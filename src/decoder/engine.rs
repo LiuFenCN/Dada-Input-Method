@@ -389,6 +389,18 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 if composed.chars().count() > 1 && seen.insert(composed.clone()) {
                     cands.push((composed.clone(), u64::MAX / 2));
                 }
+                // 【整句层·自学习词字串】输入拼音恰为已学多字词的连续子串时，直接给出
+                // 对应汉字子串（学 星露谷物语 后：xinglugu → 星露谷、wuyu → 物语）——
+                // 解决"短拼音与已学长词不匹配"，免去挨个选字。紧跟整串组词之后置顶，
+                // 与整词层同权重档（emoji/表情插入点仍在整词层之后，不受影响）。
+                let pinyin_whole: String = sylls_pinyin.concat();
+                if let Some(subs) = dict.user_substr.get(&pinyin_whole) {
+                    for (sub, w) in subs {
+                        if seen.insert(sub.clone()) {
+                            cands.push((sub.clone(), u64::MAX / 2 + *w));
+                        }
+                    }
+                }
                 // ② 分词层·单字候选：某音节的单字（含模糊等价音节），按词频降序追加
                 let push_seg = |cands: &mut Vec<(String, u64)>,
                                 seen: &mut std::collections::HashSet<String>,
@@ -422,7 +434,6 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 }
                 // 枚举所有连续音节子串匹配到的词典词（整串/前缀/中段/后缀）
                 let mut spans: Vec<(usize, String, u64)> = Vec::new();
-                let mut has_full_span = false;
                 for i in 0..m {
                     let mut key = String::new();
                     for j in i..m {
@@ -431,9 +442,6 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                             for (w, wt) in list {
                                 if w.chars().count() > 1 {
                                     spans.push((j - i + 1, w.clone(), *wt));
-                                    if j - i + 1 == m {
-                                        has_full_span = true;
-                                    }
                                 }
                             }
                         }
@@ -446,15 +454,12 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                         cands.push((w.clone(), u64::MAX / 2 + wt));
                     }
                 }
-                // 【整句层·关联新词】整串无完整词典词时，用相邻字关联度即时拼新词
-                // （呜+呼+起 -> 呜呼起；呜呼+起飞 -> 呜呼起飞），不在词库的组合也
-                // 能据此生成，正是"记关联度而非堆整词"的价值。已含整串词典词的
-                // 输入不再重复拼，避免噪声。
-                if !has_full_span {
-                    if let Some((aw, asc)) = assoc_compose(&sylls_pinyin, dict) {
-                        if seen.insert(aw.clone()) {
-                            cands.push((aw, u64::MAX / 8 + asc));
-                        }
+                // 【整句层·关联新词】用相邻字关联度即时拼新词（呜+呼+起 -> 呜呼起）。
+                // 即使整串已有完整词典词也运行：让自学习到的新组合（如 物→语 的 物语）
+                // 在词典词之后作为补充出现；结果与词典词重复时被 seen 去重，不产生噪声。
+                if let Some((aw, asc)) = assoc_compose(&sylls_pinyin, dict) {
+                    if seen.insert(aw.clone()) {
+                        cands.push((aw, u64::MAX / 8 + asc));
                     }
                 }
                 // ② 分词层：其余音节的单字候选（第一音节已在整句层后提前给出）
@@ -1068,7 +1073,10 @@ fn word_lattice(
 /// 这正是"记关联度而非堆整词"的价值：新组合不必等词库更新。
 /// 关联度缺失时回落到字频；返回 (新词, 分数)；某音节无候选则 None。
 fn assoc_compose(sylls: &[String], dict: &Dict) -> Option<(String, u64)> {
-    const PER: usize = 6;
+    // 每音节候选字放宽到前 30：若仍只取前 6（按字频），低字频但高关联度的字
+    // （星、露、谷…）会被挡在池外，自学习到的关联链根本组建不起来。放宽后由
+    // beam 剪枝兜底，开销可忽略。
+    const PER: usize = 30;
     const BEAM: usize = 3;
     let mut choices: Vec<Vec<(char, u64)>> = Vec::with_capacity(sylls.len());
     for s in sylls {

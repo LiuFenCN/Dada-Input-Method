@@ -243,6 +243,15 @@ impl UserDict {
             }
         }
         Self::apply_assoc_to(dict, &self.assoc);
+        // 自学习词字串索引：由 pinyin_spaced 全量重建（幂等，可反复 apply）。
+        dict.user_substr.clear();
+        for (_key, words) in &self.pinyin {
+            for (word, count) in words {
+                if let Some(spaced) = self.pinyin_spaced.get(word) {
+                    Self::add_user_substr(dict, word, spaced, *count);
+                }
+            }
+        }
     }
 
     /// 单条立即生效（记录时调用，避免每次重放全量）。
@@ -283,6 +292,37 @@ impl UserDict {
                 a.entry(w[0]).or_default().insert(w[1], cnt);
             }
             Self::apply_assoc_to(dict, &a);
+        }
+        // 自学习词字串索引：单条立即生效（与 apply_to 同语义，幂等）。
+        if word.chars().count() >= 2 && !pinyin_spaced.is_empty() {
+            Self::add_user_substr(dict, word, pinyin_spaced, count);
+        }
+    }
+
+    /// 把"词 + 带空格拼音"的连续子串（长度≥2）写入 `Dict::user_substr`：
+    /// 学「星露谷物语」(xing lu gu wu yu) → xinglu→星露、xinglugu→星露谷、
+    /// lugu→露谷、wuyu→物语 …，打短拼音也能直接命中已学长词的前/中/后段。
+    /// 权重取 max（幂等，热重载/多次 apply 不膨胀）；音节与字数必须对齐。
+    fn add_user_substr(dict: &mut Dict, word: &str, spaced: &str, count: u64) {
+        let sylls: Vec<&str> = spaced.split_whitespace().collect();
+        let chars: Vec<char> = word.chars().collect();
+        if sylls.len() != chars.len() || chars.len() < 2 {
+            return;
+        }
+        let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
+        for i in 0..chars.len() {
+            for j in (i + 1)..=chars.len() {
+                if j - i < 2 {
+                    continue;
+                }
+                let key: String = sylls[i..j].concat();
+                let sub: String = chars[i..j].iter().collect();
+                let list = dict.user_substr.entry(key).or_default();
+                match list.iter_mut().find(|(x, _)| x == &sub) {
+                    Some((_, ww)) => *ww = (*ww).max(w),
+                    None => list.push((sub, w)),
+                }
+            }
         }
     }
 

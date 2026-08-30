@@ -53,6 +53,11 @@ pub struct Dict {
     /// 由基础词库（多字词相邻字对）静态种子 + 个人词库自学习动态叠加，
     /// 任意不在词典里的新组合也能据此即时拼出（见 `engine::assoc_compose`）。
     pub assoc: HashMap<char, HashMap<char, u64>>,
+    /// 用户自学习词的字串索引：连续拼音子串(去空格) -> (汉字子串, 权重)。
+    /// 学习「星露谷物语」(xing lu gu wu yu) 后，打 xinglugu 直接命中「星露谷」、
+    /// wuyu 命中「物语」——解决"短拼音与已学长词不匹配"（自学习词不必等整串重拼，
+    /// 前缀/中段/后缀子串都能直接命中；与 `assoc` 大词库方案互补）。
+    pub user_substr: HashMap<String, Vec<(String, u64)>>,
 }
 
 const CHAR_PER_SYLL: usize = 40;
