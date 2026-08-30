@@ -1,0 +1,233 @@
+use std::path::PathBuf;
+use libloading::{Library, Symbol};
+
+pub mod ffi;
+pub mod ai;
+pub mod sync;
+pub mod engine;
+pub mod server;
+pub mod http_server;
+pub mod config_api;
+/// 自研输入法解码核心（替换 Rime 解码层：全拼/T9/双拼/笔画/英文）
+pub mod decoder;
+
+use crate::ffi::*;
+
+/// RIME 输入法核心引擎封装
+pub struct RimeEngine {
+    api: *const RimeApi,
+    _lib: Library,
+}
+
+// 线程安全声明
+unsafe impl Send for RimeEngine {}
+unsafe impl Sync for RimeEngine {}
+
+impl RimeEngine {
+    /// 初始化 RIME 引擎
+    pub fn new() -> Result<Self, String> {
+        let dll_path = Self::find_rime_dll()?;
+        
+        let lib = unsafe { Library::new(&dll_path) }
+            .map_err(|e| format!("Failed to load rime.dll: {}", e))?;
+        
+        let get_api: Symbol<unsafe extern "C" fn() -> *const RimeApi> = unsafe {
+            lib.get(b"rime_get_api")
+                .map_err(|e| format!("Failed to get rime_get_api: {}", e))?
+        };
+        
+        let api = unsafe { get_api() };
+        if api.is_null() {
+            return Err("rime_get_api returned null".into());
+        }
+        
+        Ok(Self { api, _lib: lib })
+    }
+    
+    /// 查找 rime.dll 位置
+    fn find_rime_dll() -> Result<PathBuf, String> {
+        // 跨平台库名：Windows=rime.dll, Linux/Android=librime.so, macOS=librime.dylib
+        let lib_name = if cfg!(windows) {
+            "rime.dll"
+        } else if cfg!(target_os = "android") {
+            "librime.so"
+        } else {
+            "librime.so"
+        };
+
+        let path_sep = if cfg!(windows) { ';' } else { ':' };
+
+        let mut paths = vec![
+            // exe 同目录
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(lib_name))),
+            // 项目 lib 目录
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib").join(lib_name)),
+            // weasel output 目录
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("weasel").join("output").join(lib_name)),
+        ];
+
+        if cfg!(windows) {
+            paths.push(Some(PathBuf::from(r"C:\Program Files\Rime\weasel-0.17.4\rime.dll")));
+        }
+
+        // 也检查 PATH/LD_LIBRARY_PATH 中的库
+        let path_var = if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" };
+        if let Ok(path_env) = std::env::var(path_var) {
+            for dir in path_env.split(path_sep) {
+                if !dir.is_empty() {
+                    paths.push(Some(PathBuf::from(dir).join(lib_name)));
+                }
+            }
+        }
+
+        for path in paths.into_iter().flatten() {
+            if path.exists() {
+                return Ok(path);
+            }
+        }
+
+        Err(format!("{} not found. Place it in lib/ or weasel/output/ directory", lib_name))
+    }
+    
+    /// 获取 API 引用
+    pub fn api(&self) -> &RimeApi {
+        unsafe { &*self.api }
+    }
+    
+    /// 初始化 RIME 运行时
+    pub fn initialize(&self, shared_data_dir: &str, user_data_dir: &str) -> Result<(), String> {
+        let api = self.api();
+        
+        let shared_dir_cstr = std::ffi::CString::new(shared_data_dir)
+            .map_err(|e| format!("Invalid shared_data_dir: {}", e))?;
+        let user_dir_cstr = std::ffi::CString::new(user_data_dir)
+            .map_err(|e| format!("Invalid user_data_dir: {}", e))?;
+        
+        let traits = RimeTraits {
+            data_size: std::mem::size_of::<RimeTraits>() as i32 - 4,
+            shared_data_dir: shared_dir_cstr.as_ptr(),
+            user_data_dir: user_dir_cstr.as_ptr(),
+            distribution_name: b"IME Custom\0".as_ptr() as *const std::ffi::c_char,
+            distribution_code_name: b"ime-custom\0".as_ptr() as *const std::ffi::c_char,
+            distribution_version: b"0.1.0\0".as_ptr() as *const std::ffi::c_char,
+            app_name: b"ime.rust\0".as_ptr() as *const std::ffi::c_char,
+            modules: std::ptr::null(),
+            min_log_level: 0,
+            log_dir: std::ptr::null(),
+            prebuilt_data_dir: std::ptr::null(),
+            staging_dir: std::ptr::null(),
+        };
+        
+        if unsafe { (api.initialize)(&traits as *const _ as *mut _) } != 0 {
+            Ok(())
+        } else {
+            Err("Failed to initialize RIME".into())
+        }
+    }
+    
+    /// 关闭 RIME
+    pub fn finalize(&self) {
+        let api = self.api();
+        unsafe { (api.finalize)(); }
+    }
+    
+    /// 创建输入会话
+    pub fn create_session(&self) -> RimeSessionId {
+        let api = self.api();
+        unsafe { (api.create_session)() }
+    }
+    
+    /// 销毁会话
+    pub fn destroy_session(&self, session_id: RimeSessionId) -> Bool {
+        let api = self.api();
+        unsafe { (api.destroy_session)(session_id) }
+    }
+    
+    /// 处理按键
+    pub fn process_key(&self, session_id: RimeSessionId, keycode: i32, mask: i32) -> Bool {
+        let api = self.api();
+        unsafe { (api.process_key)(session_id, keycode, mask) }
+    }
+    
+    /// 获取候选列表
+    pub fn get_context(&self, session_id: RimeSessionId) -> Option<RimeContext> {
+        let api = self.api();
+        let mut ctx = RimeContext::default();
+        ctx.data_size = std::mem::size_of::<RimeContext>() as i32 - 4;
+        
+        if unsafe { (api.get_context)(session_id, &mut ctx as *mut _) } != 0 {
+            Some(ctx)
+        } else {
+            None
+        }
+    }
+    
+    /// 获取上屏文本
+    pub fn get_commit(&self, session_id: RimeSessionId) -> Option<RimeCommit> {
+        let api = self.api();
+        let mut commit = RimeCommit::default();
+        commit.data_size = std::mem::size_of::<RimeCommit>() as i32 - 4;
+        
+        if unsafe { (api.get_commit)(session_id, &mut commit as *mut _) } != 0 {
+            Some(commit)
+        } else {
+            None
+        }
+    }
+    
+    /// 提交组合
+    pub fn commit_composition(&self, session_id: RimeSessionId) -> Bool {
+        let api = self.api();
+        unsafe { (api.commit_composition)(session_id) }
+    }
+    
+    /// 清空组合
+    pub fn clear_composition(&self, session_id: RimeSessionId) {
+        let api = self.api();
+        unsafe { (api.clear_composition)(session_id) };
+    }
+    
+    /// 选择候选
+    pub fn select_candidate(&self, session_id: RimeSessionId, index: usize) -> Bool {
+        let api = self.api();
+        unsafe { (api.select_candidate)(session_id, index) }
+    }
+    
+    /// 获取版本
+    pub fn get_version(&self) -> String {
+        let api = self.api();
+        unsafe { 
+            let ptr = (api.get_version)();
+            if ptr.is_null() { 
+                String::new()
+            } else { 
+                std::ffi::CStr::from_ptr(ptr)
+                    .to_string_lossy()
+                    .to_string()
+            }
+        }
+    }
+    
+    /// 获取输入字符串
+    pub fn get_input(&self, session_id: RimeSessionId) -> String {
+        let api = self.api();
+        unsafe {
+            let ptr = (api.get_input)(session_id);
+            if ptr.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(ptr)
+                    .to_string_lossy()
+                    .to_string()
+            }
+        }
+    }
+}
+
+impl Drop for RimeEngine {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}

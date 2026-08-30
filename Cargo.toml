@@ -1,0 +1,70 @@
+[workspace]
+members = ["ime-win", "ime-android"]
+
+[package]
+name = "ime-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ime_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ime-core"
+path = "src/main.rs"
+
+[dependencies]
+# FFI
+libloading = "0.8"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Async
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+
+# Networking for mDNS
+mdns-sd = "0.5"
+
+# 网卡枚举：多网卡主机（Windows）向各网卡定向广播地址发送信标
+if-addrs = "0.7"
+
+# AI inference (ONNX) —— 当前 LocalAiService 为占位实现，待接入真实模型时启用
+# ort = { version = "2.0.0-rc.13", features = ["load-dynamic"] }
+
+# HTTP Client (使用 rustls 避免对 OpenSSL 的依赖，支持 Android 交叉编译)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# UUID
+uuid = { version = "1", features = ["v4"] }
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Windows-specific
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.20"
+windows = { version = "0.58", features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+# 剪贴板图片：CF_DIB → PNG 转换（仅 Windows）
+image = "0.25"
+
+[build-dependencies]
+

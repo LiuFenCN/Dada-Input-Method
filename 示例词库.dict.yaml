@@ -1,0 +1,13 @@
+---
+name: 示例词库
+version: "1.0"
+sort: by_weight
+# 这是给「哒哒输入法」导入的示例词库
+# 格式：词<TAB>拼音（空格隔开）<TAB>词频（可选）
+---
+
+牛气冲天	niu qi chong tian	60
+心旷神怡	xin kuang shen yi	55
+科技新语	ke ji xin yu	40
+天天向上	tian tian xiang shang	50
+万事如意	wan shi ru yi	45

@@ -1,0 +1,50 @@
+---
+name: net
+version: "2026.08"
+sort: by_weight
+use_preset_vocabulary: false
+# 可选分类词库：网络流行语（设置程序「词库管理」页可开关）
+# 收录近年常用网络热词；格式：词 \t 拼音 \t 词频
+---
+
+绝绝子	jue jue zi	35
+破防	po fang	40
+躺平	tang ping	40
+内卷	nei juan	40
+摆烂	bai lan	40
+社死	she si	40
+无语子	wu yu zi	40
+好家伙	hao jia huo	40
+真香	zhen xiang	40
+打工人	da gong ren	40
+干饭人	gan fan ren	40
+干饭	gan fan	40
+锦鲤	jin li	40
+戏精	xi jing	40
+铁憨憨	tie han han	40
+小确幸	xiao que xing	40
+暴风吸入	bao feng xi ru	35
+多喝热水	duo he re shui	35
+你品品	ni pin pin	40
+燃起来了	ran qi lai le	40
+凡尔赛	fan er sai	40
+柠檬精	ning meng jing	40
+吃瓜群众	chi gua qun zhong	40
+十级学者	shi ji xue zhe	35
+上头	shang tou	40
+下头	xia tou	40
+拿捏	na nie	40
+格局	ge ju	40
+破圈	po quan	40
+出圈	chu quan	40
+爷青回	ye qing hui	35
+爷青结	ye qing jie	35
+飒	sa	40
+爱了爱了	ai le ai le	40
+姐妹	ji mei	40
+集美	ji mei	40
+憨憨	han han	40
+机智的一批	ji zhi de yi pi	30
+无语	wu yu	40
+离谱	li pu	40
+狂飙	kuang biao	40

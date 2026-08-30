@@ -1,0 +1,16 @@
+[package]
+name = "ime-win"
+version = "0.1.0"
+edition = "2021"
+description = "C-ABI bindings for Dadashurufa IME core (Windows / Weasel) — replaces Rime"
+
+[lib]
+name = "ime_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+ime-core = { path = "../" }
+log = "0.4"
+
+[dev-dependencies]
+libloading = "0.8"
