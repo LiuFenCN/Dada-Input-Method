@@ -46,6 +46,7 @@ import com.yuyan.imemodule.prefs.behavior.KeyboardOneHandedMod
 import com.yuyan.imemodule.prefs.behavior.PopupMenuMode
 import com.yuyan.imemodule.prefs.behavior.SkbMenuMode
 import com.yuyan.imemodule.service.DecodingInfo
+import com.yuyan.imemodule.service.ClipboardHelper
 import com.yuyan.imemodule.service.ImeService
 import com.yuyan.imemodule.singleton.EnvironmentSingleton
 import com.yuyan.imemodule.utils.DevicesUtils
@@ -76,17 +77,37 @@ import kotlin.math.absoluteValue
  */
 @SuppressLint("ViewConstructor")
 class InputView(context: Context, private val service: ImeService) : LifecycleRelativeLayout(context), IResponseKeyEvent {
+    /** 缓冲删空后的"空删除"标志：组字/候选被删除到空后，下一次删除先空吞一次，
+     *  避免误删已上屏文本（用户长按删除键清空输入时，最后一下不吞掉正文）。 */
+    private var pendingEmptyDelete = false
     private val appPrefs = getInstance()
     private val clipboardItemTimeout = appPrefs.clipboard.clipboardItemTimeout.getValue()
     // ---- 三空格翻译（与 Windows 端语义一致：未组词时 300ms 内连按三次空格触发，第三次空格被吞掉）----
+    // 快速打字误触防护：非空格键按下立即重置计数（要求三空格严格连续）；第 3 次空格后不立即
+    // 翻译，进入 500ms 延迟确认窗口（pendingTranslate + postDelayed），窗口内继续输入/切换
+    // 焦点则取消，用户停下等结果才真正执行翻译。
     private var lastSpacePressTime = 0L
     private var spacePressCount = 0
+    private var pendingTranslate = false
+    private val translateConfirmRunnable = Runnable {
+        if (pendingTranslate) {
+            pendingTranslate = false
+            triggerTranslateFullText()
+        }
+    }
     private var chinesePrediction = true
     var isAddPhrases = false
     private val mChoiceNotifier = ChoiceNotifier()
     var mSkbRoot: RelativeLayout
     var mSkbCandidatesBarView: CandidatesBar
     private var mHoderLayoutLeft: LinearLayout
+    private var keyCount: Int = 0
+    // 【哒哒输入法-卡死诊断 v2】不再用心跳（空闲等待会误报 MAIN_BLOCKED），改为
+    // 直接测量 onKeyEvent 字母/删除分支的执行耗时：>120ms 打印 KEY_SLOW + 主线程堆栈；
+    // 并打 KEY_IN/KEY_OUT 跟踪，确认按键是否真的进入 onKeyEvent（定位"按键失灵"层）。
+    fun checkMainThreadBlocked() {
+        // 占位保留：耗时测量在 onKeyEvent 内做（见 processInput 入口/出口）
+    }
     private var mHoderLayoutRight: LinearLayout
     private lateinit var mOnehandHoderLayout: LinearLayout
     var mAddPhrasesLayout: EditPhrasesView
@@ -369,6 +390,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     override fun responseKeyEvent(sKey: SoftKey) {
         val keyCode = sKey.code
+        // 【哒哒输入法-卡死诊断 v3】键盘点击入口：确认按键是否到达软键盘层
+        //（若此处有日志但 processKeyUp/processInput 无 → 键被 responseKeyEvent 内分支吞；
+        //  若此处也无 → 触摸/UI 层没分发，主线程卡死或视图失效）。
+        android.util.Log.d("DecoderVal", "RESP_KEY code=$keyCode label=${sKey.keyLabel}")
         if(sKey.isUserDefKey)processUserDefKey(keyCode, sKey.keyLabel)
         else if(sKey.isUniStrKey){
             if (!DecodingInfo.isAssociate && !DecodingInfo.isCandidatesEmpty) chooseAndUpdate()
@@ -399,6 +424,15 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     fun processKeyUp(event: KeyEvent): Boolean {
+        android.util.Log.d("DecoderVal", "KEY_UP code=${event.keyCode}")
+        // 三空格误触防护（与 Windows 端一致）：1) 非空格键按下 → 重置空格计数，要求三空格
+        // 严格连续（中间不能有其它键）才计数；2) 延迟确认窗口（第 3 次空格后 500ms）内收到
+        // 任意按键 → 取消未决翻译，说明刚才是误触。
+        if (pendingTranslate) cancelPendingTranslate()
+        if (event.keyCode != KeyEvent.KEYCODE_SPACE) {
+            spacePressCount = 0
+            lastSpacePressTime = 0
+        }
         if(event.isSystem) return processSystemKeys(event)
         else if(isFunctionKey(event.keyCode)){
             processFunctionKey(event)
@@ -489,8 +523,21 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         lastSpacePressTime = now
         if (spacePressCount < 3) return false
         spacePressCount = 0
-        triggerTranslateFullText()
+        // 延迟确认：第 3 次空格不立即翻译，进入 500ms 确认窗口。窗口内继续输入/切换焦点
+        // 时由 processKeyUp/onStartInputView/onWindowHidden 调用 cancelPendingTranslate 取消；
+        // 窗口到期无输入（用户停下等结果，是有意翻译）才真正执行翻译。
+        pendingTranslate = true
+        removeCallbacks(translateConfirmRunnable)
+        postDelayed(translateConfirmRunnable, 500)
         return true  // 吞掉第三次空格
+    }
+
+    // 取消未决的三空格翻译（延迟确认窗口内收到任意按键/切换输入框/键盘隐藏时调用）
+    private fun cancelPendingTranslate() {
+        if (pendingTranslate) {
+            pendingTranslate = false
+            removeCallbacks(translateConfirmRunnable)
+        }
     }
 
     private fun triggerTranslateFullText() {
@@ -554,7 +601,11 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     private fun processInput(event: KeyEvent): Boolean {
+        val keyStart = android.os.SystemClock.uptimeMillis()
         val keyCode = event.keyCode
+        // 【哒哒输入法-卡死诊断 v2】KEY_IN 跟踪：确认按键是否进入 onKeyEvent
+        //（定位"按键失灵"到底在输入法外层还是内层）。
+        android.util.Log.d("DecoderVal", "KEY_IN keyCode=$keyCode keyCount=${++keyCount}")
         // 【修复】软键盘事件使用9-arg构造函数，unicodeChar始终为0。
         // 当unicodeChar为0时，从keyCode派生实际字符。
         val unicodeChar = event.unicodeChar
@@ -566,8 +617,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         val label = keyChar.toChar().toString()
         android.util.Log.d("DecoderVal", "processInput keyCode=$keyCode keyChar='$keyChar' isChinese=${InputModeSwitcher.isChinese} isEnglish=${InputModeSwitcher.isEnglish}")
 
-        return when {
+        val result = when {
             keyCode == KeyEvent.KEYCODE_DEL -> {
+                checkMainThreadBlocked()
                 if (Kernel.isInSyllableEdit) {
                     // 编辑态按删除：先把已编辑的整段上屏，再正常删除（下一轮输入从干净状态开始）
                     Kernel.commitEditPhrase()?.let { if (it.isNotEmpty()) commitDecInfoText(it) }
@@ -589,12 +641,19 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                         // 一律走解码器侧删除回退最后输入（修复 Bug1：候选空了但拼音还在时
                         // 若去 sendKeyEvent 会导致拼音卡住无法选择/删除）。
                         DecodingInfo.deleteAction()
+                        // 删除后缓冲已空 → 标记下次删除先空吞一次（防误删已上屏文本）
+                        pendingEmptyDelete = Kernel.isFinish
                         updateCandidate()
                     } else {
-                        // 无候选或仅剩联想候选：清掉残留候选后直接删除光标前已上屏字符
+                        // 无候选或仅剩联想候选：清掉残留候选后删除光标前已上屏字符
                         if (!DecodingInfo.isCandidatesEmpty) DecodingInfo.reset()
-                        service.getTextBeforeCursor(1).takeIf { it.isNotEmpty() }?.let { textBeforeCursors.push(it) }
-                        sendKeyEvent(keyCode)
+                        if (pendingEmptyDelete) {
+                            // 空删除：缓冲刚从"有"删到"空"，本次不真正删除已上屏文本
+                            pendingEmptyDelete = false
+                        } else {
+                            service.getTextBeforeCursor(1).takeIf { it.isNotEmpty() }?.let { textBeforeCursors.push(it) }
+                            sendKeyEvent(keyCode)
+                        }
                     }
                 }
                 true
@@ -604,10 +663,25 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                     // 编辑态继续打字：先把已编辑的整段上屏，再开始新的输入
                     Kernel.commitEditPhrase()?.let { if (it.isNotEmpty()) commitDecInfoText(it) }
                 }
+                checkMainThreadBlocked()
                 textBeforeCursors.clear()
+                val t0 = System.nanoTime()
                 DecodingInfo.inputAction(event)
-                android.util.Log.d("DecoderVal", "processInput inputAction done candidates=${DecodingInfo.candidates.size}")
+                val inputMs = (System.nanoTime() - t0) / 1_000_000
+                val t1 = System.nanoTime()
                 updateCandidate()
+                val uiMs = (System.nanoTime() - t1) / 1_000_000
+                android.util.Log.d("DecoderVal", "processInput inputAction done candidates=${DecodingInfo.candidates.size} inputMs=${inputMs}ms uiMs=${uiMs}ms")
+                if (inputMs > 200 || uiMs > 200) {
+                    android.util.Log.e("DecoderVal", "SLOW_KEY inputMs=" + inputMs + " uiMs=" + uiMs + " cand=" + DecodingInfo.candidates.size)
+                    val st = Thread.currentThread().stackTrace
+                    android.util.Log.e("DecoderVal", st.joinToString("\n") { it.toString() })
+                }
+                if (keyCount++ % 10 == 0) {
+                    val mi = android.os.Debug.MemoryInfo()
+                    android.os.Debug.getMemoryInfo(mi)
+                    android.util.Log.e("DecoderVal", "MEM nativePss=" + mi.nativePss + " dalvikPss=" + mi.dalvikPss + " totalPss=" + mi.totalPss)
+                }
                 true
             }
             keyCode != 0 -> {
@@ -623,6 +697,14 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             }
             else -> false
         }
+        // 【哒哒输入法-卡死诊断 v2】KEY_OUT + 耗时：>120ms 打印主线程堆栈（真卡点）
+        val keyElapsed = android.os.SystemClock.uptimeMillis() - keyStart
+        if (keyElapsed > 120) {
+            android.util.Log.e("DecoderVal", "KEY_SLOW keyCode=$keyCode elapsed=${keyElapsed}ms keyCount=$keyCount")
+            android.util.Log.e("DecoderVal", Thread.currentThread().stackTrace.joinToString("\n") { it.toString() })
+        }
+        android.util.Log.d("DecoderVal", "KEY_OUT keyCode=$keyCode elapsed=${keyElapsed}ms")
+        return result
     }
 
     fun resetToIdleState() {
@@ -718,6 +800,12 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
 
         override fun onClickMore(level: Int) {
+            // 密码保险箱模式：候选栏右箭头 = 保险箱翻页
+            if (com.yuyan.inputmethod.DecoderEngine.isVaultActive()) {
+                com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(1)
+                DecodingInfo.updateDecodingCandidate()
+                return
+            }
             if (level == 0) {
                 onSettingsMenuClick(SkbMenuMode.CandidatesMore)
             } else {
@@ -734,7 +822,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
 
         override fun onClickClearClipBoard() {
-            DataBaseKT.instance.clipboardDao().deleteAllExceptKeep()
+            ClipboardHelper.clearHistoryExceptKeep()
             (KeyboardManager.instance.currentContainer as? ClipBoardContainer)?.showClipBoardView(SkbMenuMode.ClipBoard)
         }
     }
@@ -806,6 +894,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     fun startVoiceInput() = service.startVoiceInput()
 
     private fun commitText(text: String) {
+        pendingEmptyDelete = false
         if (isAddPhrases) mAddPhrasesLayout.commitText(text)
         else service.commitText(StringUtils.converted2FlowerTypeface(text))
     }
@@ -831,6 +920,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     private fun commitDecInfoText(resultText: String?) {
         resultText ?: return
+        pendingEmptyDelete = false
         if (isAddPhrases) {
             mAddPhrasesLayout.commitText(resultText)
         } else {
@@ -872,6 +962,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     fun onStartInputView(editorInfo: EditorInfo, restarting: Boolean) {
+        // 切换输入框（焦点切换）→ 取消未决的三空格翻译，避免触发时翻错输入框内容
+        cancelPendingTranslate()
         InputModeSwitcher.requestInputWithSkb(editorInfo)
         if (!restarting) {
             resetToIdleState()
@@ -895,6 +987,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     fun onWindowHidden() {
+        // 键盘隐藏 → 取消未决的三空格翻译
+        cancelPendingTranslate()
         if (isAddPhrases) {
             isAddPhrases = false
             mAddPhrasesLayout.addPhrasesHandle()

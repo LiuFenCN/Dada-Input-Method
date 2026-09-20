@@ -1,0 +1,219 @@
+/// 与 Rust 后端约定一致的 API 客户端（相对路径 fetch，走本地 HTTP）
+import type {
+  AppState,
+  ColorScheme,
+  CustomDict,
+  DictBrowse,
+  PairStatus,
+  Phrase,
+  VaultStatus,
+  VaultEntryInfo,
+  VaultEntryFull,
+  VaultGroup,
+  VaultEntryReq,
+} from "../types";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  const body = await res.json();
+  if (!body.ok) {
+    throw new Error(body.error || `请求失败 ${res.status}`);
+  }
+  return body.data as T;
+}
+
+export const api = {
+  health: () =>
+    request<{ ok: boolean; app: string; version: string }>("/api/health"),
+  state: () => request<AppState>("/api/state"),
+  geolocate: () => request<{ lat: string; lng: string }>("/api/geolocate"),
+
+  // 外观
+  appearance: (a: {
+    page_size?: number;
+    color_scheme?: string;
+    horizontal?: boolean;
+    font_face?: string;
+    font_point?: number;
+  }) =>
+    request<void>("/api/appearance", {
+      method: "PUT",
+      body: JSON.stringify(a),
+    }),
+  comments: (c: {
+    show?: boolean;
+    comment_on_top?: boolean;
+    comment_position?: number;
+  }) =>
+    request<void>("/api/comments", { method: "PUT", body: JSON.stringify(c) }),
+  theme: (mode: number) =>
+    request<void>("/api/theme", { method: "PUT", body: JSON.stringify({ mode }) }),
+  extra: (x: {
+    enter_selects?: boolean;
+    fuzzy_bits?: number;
+    trad_mode?: boolean;
+    quick_translate?: boolean;
+    custom_background?: string;
+    corner_image?: string;
+    corner_position?: number;
+    sound_enabled?: boolean;
+    sound_wav?: string;
+    keyviz_enabled?: boolean;
+    theme_auto_switch?: boolean;
+    day_scheme?: string;
+    night_scheme?: string;
+    location_lat?: string;
+    location_lng?: string;
+    candidate_follow?: number;
+    translate_src_lang?: string;
+    translate_tgt_lang?: string;
+    input_lang?: string;
+    game_mode?: boolean;
+    game_process_list?: string;
+  }) =>
+    request<void>("/api/extra", { method: "PUT", body: JSON.stringify(x) }),
+  keyviz: (k: {
+    keyviz_enabled?: boolean;
+    keyviz_position?: number;
+    keyviz_duration_ms?: number;
+    keyviz_opacity?: number;
+    keyviz_font_size?: number;
+    keyviz_bg?: number;
+    keyviz_text?: number;
+    keyviz_mouse_track?: number;
+    keyviz_anim?: number;
+    keyviz_filter?: number;
+    keyviz_filter_mode?: number;
+  }) =>
+    request<void>("/api/keyviz", { method: "PUT", body: JSON.stringify(k) }),
+
+  // 常用语
+  phrases: (phrases: Phrase[]) =>
+    request<void>("/api/phrases", {
+      method: "PUT",
+      body: JSON.stringify({ phrases }),
+    }),
+
+  // 快捷键
+  shortcuts: (s: {
+    cn_en?: boolean;
+    full_half?: boolean;
+    punct?: boolean;
+    page?: boolean;
+  }) =>
+    request<void>("/api/shortcuts", { method: "PUT", body: JSON.stringify(s) }),
+
+  // 配色方案
+  schemes: () => request<ColorScheme[]>("/api/schemes"),
+  saveScheme: (id: string, colors: Record<string, string>) =>
+    request<void>("/api/schemes", {
+      method: "PUT",
+      body: JSON.stringify({ id, colors }),
+    }),
+
+  // 剪贴板
+  clipboard: (c: { enabled?: boolean; port?: number; receive_dir?: string }) =>
+    request<void>("/api/clipboard", { method: "PUT", body: JSON.stringify(c) }),
+
+  // 词库
+  dictBrowse: (browseId: string) =>
+    request<DictBrowse>(
+      `/api/dict/browse?browse_id=${encodeURIComponent(browseId)}`,
+    ),
+  dictEntryDelete: (browseId: string, index: number) =>
+    request<void>("/api/dict/entry_delete", {
+      method: "POST",
+      body: JSON.stringify({ browse_id: browseId, index }),
+    }),
+  dictClear: () =>
+    request<void>("/api/dict/clear", { method: "POST", body: "{}" }),
+  dictImport: (name: string, content: string) =>
+    request<void>("/api/dict/import", {
+      method: "POST",
+      body: JSON.stringify({ name, content }),
+    }),
+  dictRemove: (id: string) =>
+    request<void>("/api/dict/remove", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  dictEnabled: (ids: string) =>
+    request<void>("/api/dict/enabled", {
+      method: "PUT",
+      body: JSON.stringify({ ids }),
+    }),
+  dictCustom: (dicts: CustomDict[]) =>
+    request<void>("/api/dict/custom", {
+      method: "PUT",
+      body: JSON.stringify({ dicts }),
+    }),
+
+  // 设备配对（代理 ime-core）
+  pairStatus: () => request<PairStatus>("/api/pair/status"),
+  pairAction: (a: {
+    action: string;
+    addr?: string;
+    port?: number;
+    code?: string;
+    device_id?: string;
+    name?: string;
+    master?: boolean;
+    pairing?: boolean;
+  }) =>
+    request<void>("/api/pair/action", {
+      method: "POST",
+      body: JSON.stringify(a),
+    }),
+
+  // 密码保险箱（代理 ime-core /vault/*）
+  vaultStatus: () => request<VaultStatus>("/api/vault/status"),
+  vaultCreate: (password: string) =>
+    request<void>("/api/vault/create", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  vaultUnlock: (password: string) =>
+    request<void>("/api/vault/unlock", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  vaultLock: () =>
+    request<void>("/api/vault/lock", { method: "POST", body: "{}" }),
+  vaultEntries: () => request<VaultEntryInfo[]>("/api/vault/entries"),
+  vaultGetEntry: (group_path: string[], title: string) =>
+    request<VaultEntryFull>("/api/vault/entry", {
+      method: "GET",
+      body: JSON.stringify({ group_path, title }),
+    }),
+  vaultAddEntry: (e: VaultEntryReq) =>
+    request<void>("/api/vault/entry", {
+      method: "POST",
+      body: JSON.stringify(e),
+    }),
+  vaultUpdateEntry: (e: VaultEntryReq) =>
+    request<void>("/api/vault/entry", {
+      method: "PUT",
+      body: JSON.stringify(e),
+    }),
+  vaultDeleteEntry: (group_path: string[], title: string) =>
+    request<void>("/api/vault/entry", {
+      method: "DELETE",
+      body: JSON.stringify({ group_path, title }),
+    }),
+  vaultGroups: () => request<VaultGroup[]>("/api/vault/groups"),
+  vaultAddGroup: (parent: string[], name: string) =>
+    request<void>("/api/vault/group", {
+      method: "POST",
+      body: JSON.stringify({ parent, name }),
+    }),
+  vaultDeleteGroup: (path: string[]) =>
+    request<void>("/api/vault/group", {
+      method: "DELETE",
+      body: JSON.stringify({ path }),
+    }),
+  vaultSave: () =>
+    request<void>("/api/vault/save", { method: "POST", body: "{}" }),
+};

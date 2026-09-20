@@ -21,8 +21,13 @@ pub struct Dict {
     /// 用户在左栏点选某读音(可能把一段拆成多音节)时，反推数字分段并重解码。
     pub syll_to_t9: HashMap<String, String>,
     pub char_by_t9: HashMap<String, Vec<(String, u64)>>,
-    pub word_by_pinyin: HashMap<String, Vec<(String, u64)>>,
-    pub word_by_t9: HashMap<String, Vec<(String, u64)>>,
+    /// 【哒哒输入法-内存优化】词字符串池：word_by_pinyin / word_by_t9 的多字词
+    /// 字符串唯一存储于此，索引表只存 (u32 池索引, 权重)——同一个词不再在
+    /// 多张索引表里各克隆一份 String（55 万词 × 2 表 × ~40B ≈ 省 100MB+ native
+    /// 内存，降低系统 LMK 杀输入法进程概率）。
+    pub word_pool: Vec<String>,
+    pub word_by_pinyin: HashMap<String, Vec<(u32, u64)>>,
+    pub word_by_t9: HashMap<String, Vec<(u32, u64)>>,
     /// 词 -> (带空格拼音, 词频)：解码时反推九键顶部拼音串（按词频取最高频拼音）。
     pub word_to_pinyin: HashMap<String, (String, u64)>,
     /// 自定义短语：编码(小写字母/数字) -> 短语列表（来自 custom_phrases.dict.yaml）。
@@ -36,8 +41,12 @@ pub struct Dict {
     /// 五笔 86：(编码, 词, 词频)，按编码字典序升序、同码词频降序，供前缀二分
     /// （来自 wubi86.dict.yaml，单字与词组同表）
     pub wubi_entries: Vec<(String, String, u64)>,
-    /// 英文：(小写, 原样) 词表（来自 en.dict.yaml / en_ext.dict.yaml）
-    pub english_words: Vec<(String, String)>,
+    /// 英文：(小写, 原样, 词频) 词表（来自 en.dict.yaml / en_ext.dict.yaml）。
+    /// 词频来自词库第三列（sort: by_weight，权重越高越常用），英文候选排序用。
+    pub english_words: Vec<(String, String, u64)>,
+    /// 英文自学习词：(小写, 原样, 选中次数)。用户选中的英文词（含带空格/撇号词），
+    /// decode_english 精确/前缀命中时置顶（优先于静态词表，词频=选中次数）。
+    pub english_extra: Vec<(String, String, u64)>,
     /// 常用字集合（笔画候选优先展示）
     pub known_common: HashSet<char>,
     /// 单字权重：字 -> 各读音下的最大词频。用于笔画等"无频次索引"的候选排序
@@ -58,11 +67,31 @@ pub struct Dict {
     /// wuyu 命中「物语」——解决"短拼音与已学长词不匹配"（自学习词不必等整串重拼，
     /// 前缀/中段/后缀子串都能直接命中；与 `assoc` 大词库方案互补）。
     pub user_substr: HashMap<String, Vec<(String, u64)>>,
+    /// 九键按键字母偏好：按键数字 -> 字母 -> 使用次数。
+    /// 用户在九键按 5 后点选 l（而非默认 j），累计 l 的偏好；`pending_alts`
+    /// 候选字母排序时按此频率降序（选 l 多 → 按 5 默认先出 l）。
+    /// 来源：UserDict 的 t9 表 "L{数字}" 特殊键（word 为单字母）。
+    pub t9_letter_freq: HashMap<char, HashMap<char, u64>>,
 }
 
-const CHAR_PER_SYLL: usize = 40;
 const CHAR_PER_T9: usize = 60;
-const WORD_PER_KEY: usize = 200;
+/// 每拼音/数字串索引的最大词数：词库加载后全量 HashMap 结构膨胀达 10-30 倍，
+/// WORD_PER_KEY=200 使 native 堆吃 800MB（Android 输入法卡死/被杀根因）。
+/// 单字候选（char_by_syll）不截断仍全量；整词候选 60 词/键已足够（九键整词
+/// 通常只有几个到几十个），低频词退化为单字候选仍可达。
+const WORD_PER_KEY: usize = 60;
+/// 每个拼音子串最多保留的词典长词子串数（按词频降序截断，控制噪声）。
+const SUBSTR_PER_KEY: usize = 12;
+
+/// 是否跳过五笔码表加载：Android 端无五笔键盘，跳过省 ~25MB native 内存。
+/// Windows 端在加载前显式 set_skip_wubi(false) 保持全量五笔能力。
+static SKIP_WUBI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_skip_wubi(v: bool) {
+    SKIP_WUBI.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+fn skip_wubi() -> bool {
+    SKIP_WUBI.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// 可选分类词库：设置程序「词库管理」页可开关。
 /// 数据文件放在词典目录下，文件名 `{id}.dict.yaml`；未显式设置启用列表时默认全部启用
@@ -141,7 +170,8 @@ fn custom_dict_enabled(id: &str) -> bool {
 
 /// 解析一份 Rime 词表（`词 \t 拼音 \t 词频`）并入字典：
 /// 单音节 → 音节/汉字/T9 索引；多音节 → 整词拼音/T9 索引；并累积字间关联度种子。
-fn parse_dict_lines(d: &mut Dict, content: &str) {
+/// `pool_idx` 为构建期局部反查表（多字词入池幂等用），构建完成后由调用方释放。
+pub(crate) fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, content: &str) {
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("---") {
@@ -189,18 +219,48 @@ fn parse_dict_lines(d: &mut Dict, content: &str) {
             insert_word_pinyin(&mut d.word_to_pinyin, word, syll.clone(), weight);
         } else {
             let pnospace: String = sylls.concat();
+            let wi = pool_word_fast(&mut d.word_pool, pool_idx, word);
             d.word_by_pinyin
                 .entry(pnospace.clone())
                 .or_default()
-                .push((word.to_string(), weight));
+                .push((wi, weight));
             let t9 = pinyin_to_t9(&pnospace);
             d.word_by_t9
                 .entry(t9)
                 .or_default()
-                .push((word.to_string(), weight));
+                .push((wi, weight));
             insert_word_pinyin(&mut d.word_to_pinyin, word, pinyin.to_string(), weight);
         }
     }
+}
+
+/// 【哒哒输入法-内存优化】词入池（构建期快速版）：返回词在 word_pool 的索引
+/// （幂等——同词复用索引）。`idx` 是构建期的**局部**反查表，构建完成后即
+/// drop 释放（约 35MB），解码路径不依赖它。
+pub fn pool_word_fast(
+    pool: &mut Vec<String>,
+    idx: &mut HashMap<String, u32>,
+    w: &str,
+) -> u32 {
+    if let Some(&i) = idx.get(w) {
+        return i;
+    }
+    let i = pool.len() as u32;
+    pool.push(w.to_string());
+    idx.insert(w.to_string(), i);
+    i
+}
+
+/// 【哒哒输入法-内存优化】词入池（动态期线性版）：user_dict 自学习插入为
+/// 单条低频操作（一次选词插一个词），线性查重 ~1ms 可接受，换取不常驻
+/// 54 万条反查表（省 ~35MB native 内存）。
+pub fn pool_word(pool: &mut Vec<String>, w: &str) -> u32 {
+    if let Some(i) = pool.iter().position(|s| s == w) {
+        return i as u32;
+    }
+    let i = pool.len() as u32;
+    pool.push(w.to_string());
+    i
 }
 
 impl Dict {
@@ -208,10 +268,12 @@ impl Dict {
     /// 再按启用配置加载可选分类词库（成语/地名/人名/网络/诗词/专业术语）。
     pub fn from_rime_dict_dir(dir: &Path) -> Dict {
         let mut d = Dict::default();
+        // 构建期局部反查表：多字词入池幂等用，构建完成即 drop（省 ~35MB 常驻）
+        let mut pool_idx: HashMap<String, u32> = HashMap::new();
         for fname in ["8105.dict.yaml", "base.dict.yaml"] {
             let p = dir.join(fname);
             if let Ok(content) = std::fs::read_to_string(&p) {
-                parse_dict_lines(&mut d, &content);
+                parse_dict_lines(&mut d, &mut pool_idx, &content);
             }
         }
         // 可选分类词库：按启用配置加载（未配置时全部启用）
@@ -221,7 +283,7 @@ impl Dict {
             }
             let p = dir.join(format!("{}.dict.yaml", id));
             if let Ok(content) = std::fs::read_to_string(&p) {
-                parse_dict_lines(&mut d, &content);
+                parse_dict_lines(&mut d, &mut pool_idx, &content);
             }
         }
         // 自定义词库：扫描 `custom_*.dict.yaml`（设置程序「添加词库」导入）。
@@ -252,14 +314,17 @@ impl Dict {
                     continue;
                 }
                 if let Ok(content) = std::fs::read_to_string(&p) {
-                    parse_dict_lines(&mut d, &content);
+                    parse_dict_lines(&mut d, &mut pool_idx, &content);
                 }
             }
         }
         // 排序 + 截断 + 去重
+        // 【哒哒输入法】char_by_syll 不做条数截断：仅按词频降序排序保留全部汉字，
+        // 否则音节候选被砍到前 40 字（如 qi 的 40 位后是 柒 1055），生僻/低频字
+        // 永远打不出来。全部候选由前端滚动分页逐行呈现，不增加渲染开销。
         for v in d.char_by_syll.values_mut() {
             v.sort_by(|a, b| b.1.cmp(&a.1));
-            v.truncate(CHAR_PER_SYLL);
+            v.dedup_by(|a, b| a.0 == b.0);
         }
         for v in d.char_by_t9.values_mut() {
             v.sort_by(|a, b| b.1.cmp(&a.1));
@@ -273,6 +338,7 @@ impl Dict {
             v.sort_by(|a, b| b.1.cmp(&a.1));
             v.truncate(WORD_PER_KEY);
         }
+        // 词典长词子串：已整体移除（内存优化），user_substr/assoc 兜底。
         for v in d.syll_by_t9.values_mut() {
             v.sort();
             v.dedup();
@@ -312,18 +378,98 @@ impl Dict {
         d.char_weight = cw;
         // 笔画索引（同目录下的 stroke.dict.yaml，缺失则跳过）
         load_stroke_path(&mut d, dir);
-        // 五笔索引（同目录下的 wubi86.dict.yaml，缺失则跳过）
-        load_wubi_path(&mut d, dir);
+        // 五笔索引：Android 端无五笔键盘，跳过加载省 ~25MB native 内存
+        // （Windows 端在 dada_init 前 set_skip_wubi(false) 保持全量）。
+        if !skip_wubi() {
+            load_wubi_path(&mut d, dir);
+        }
         // 英文索引（同目录下的 en.dict.yaml / en_ext.dict.yaml，缺失则跳过）
         load_english_path(&mut d, dir);
         // 自定义短语（同目录下的 custom_phrases.dict.yaml，缺失则跳过）
-        load_custom_phrases_path(&mut d, dir);
+        load_custom_phrases_path(&mut d, &mut pool_idx, dir);
         // emoji/颜文字：内置默认表 + 同目录 emoji.dict.yaml 追加
         init_default_emoji(&mut d);
         load_emoji_path(&mut d, dir);
+        // 【哒哒输入法-内存优化】word_to_pinyin 降采样：55 万条（含大量低频多字词）
+        // 压缩为「全部单字 + 词频≥10 的多字词」。低频词拼音缺失仅影响其候选拼音
+        // 显示/T9锁定匹配（极端低频词罕见，无感知损失）。输入法进程被杀根因是
+        // totalPss 563MB + 设备可用内存仅 2GB，此表结构开销 ~150MB 必须压缩。
+        d.trim_word_to_pinyin(300);
         // 默认不开启模糊拼音（空配置），调用方通过 apply_fuzzy 启用。
         d.apply_fuzzy(&crate::decoder::engine::FuzzyConfig::empty());
+        // 【哒哒输入法-内存优化】字间关联度降采样：每前字最多保留 Top-64 后字（按权重）。
+        // base 词库 55 万词的全部相邻字对使 assoc 表膨胀 ~100MB；词频最低的后字
+        // 基本只影响生僻组合的自然度排序，截断后候选质量无感知损失，native 堆省 60-70%。
+        const ASSOC_MAX_PER_HEAD: usize = 16;
+        for m in d.assoc.values_mut() {
+            if m.len() > ASSOC_MAX_PER_HEAD {
+                let mut v: Vec<(char, u64)> = m.drain().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.truncate(ASSOC_MAX_PER_HEAD);
+                for (ch, w) in v {
+                    m.insert(ch, w);
+                }
+            }
+        }
+        // 【哒哒输入法-内存诊断】打印各表规模，定位 native 堆内存大头。
+        let est = |v: &Vec<(u32, u64)>| v.len() * 16;
+        log::info!(
+            "[DictMem] word_pool={} syll_set={} char_by_syll={} syll_by_t9={} syll_to_t9={} char_by_t9={} word_by_pinyin={} word_by_t9={} word_to_pinyin={} word_by_code={} emoji={} assoc={} assoc_heads={}",
+            d.word_pool.len(),
+            d.syll_set.len(),
+            d.char_by_syll.values().map(|v| v.len()).sum::<usize>(),
+            d.syll_by_t9.values().map(|v| v.len()).sum::<usize>(),
+            d.syll_to_t9.len(),
+            d.char_by_t9.values().map(|v| v.len()).sum::<usize>(),
+            d.word_by_pinyin.values().map(|v| v.len()).sum::<usize>(),
+            d.word_by_t9.values().map(|v| v.len()).sum::<usize>(),
+            d.word_to_pinyin.len(),
+            d.word_by_code.values().map(|v| v.len()).sum::<usize>(),
+            d.emoji_by_key.values().map(|v| v.len()).sum::<usize>(),
+            d.assoc.values().map(|v| v.len()).sum::<usize>(),
+            d.assoc.len(),
+        );
+        log::info!(
+            "[DictMem] approx_bytes word_by_pinyin={} word_by_t9={} word_to_pinyin={}",
+            d.word_by_pinyin.values().map(&est).sum::<usize>(),
+            d.word_by_t9.values().map(&est).sum::<usize>(),
+            d.word_to_pinyin
+                .iter()
+                .map(|(k, (p, _))| k.len() + p.len() + 24)
+                .sum::<usize>(),
+        );
         d
+    }
+
+    /// 【哒哒输入法-内存优化】词池索引 + 权重 -> (词 String, 权重)。
+    /// 所有 word_by_pinyin / word_by_t9 查询消费方统一走这里（池化后索引表只存
+    /// u32 索引，取词时经词池还原）。
+    #[inline]
+    pub fn word_at(&self, wi: u32, wt: u64) -> (String, u64) {
+        (self.word_pool[wi as usize].clone(), wt)
+    }
+
+    /// 【哒哒输入法-内存优化】降采样 word_to_pinyin：保留全部单字 + 词频 ≥ min_weight
+    /// 的多字词（重建 HashMap 释放低频词占用的容量/结构开销，压缩 native 内存，
+    /// 降低系统 LMK 杀输入法进程概率）。
+    pub fn trim_word_to_pinyin(&mut self, min_weight: u64) {
+        if min_weight <= 1 {
+            return;
+        }
+        let kept: std::collections::HashMap<String, (String, u64)> = self
+            .word_to_pinyin
+            .iter()
+            .filter(|(w, (_, wt))| w.chars().count() == 1 || *wt >= min_weight)
+            .map(|(w, v)| (w.clone(), v.clone()))
+            .collect();
+        let before = self.word_to_pinyin.len();
+        self.word_to_pinyin = kept;
+        log::info!(
+            "[DictMem] trim_word_to_pinyin {} -> {} (min_weight={})",
+            before,
+            self.word_to_pinyin.len(),
+            min_weight
+        );
     }
 
     /// 根据模糊拼音配置生成音节/数字串等价映射。开启后 `decode_pinyin` 与
@@ -553,11 +699,23 @@ pub(crate) fn load_english_path(d: &mut Dict, dir: &Path) {
             if lower.chars().any(|c| !c.is_ascii_lowercase()) {
                 continue;
             }
-            d.english_words.push((lower, word.to_string()));
+            // 词频：第三列权重（en.dict.yaml 为 by_weight 排序，越靠前越常用）。
+            // 无权重列/非法时给 1，保证顺序稳定；词频只用于候选排序不参与权重体系。
+            let weight: u64 = parts
+                .get(2)
+                .and_then(|w| w.trim().parse().ok())
+                .unwrap_or(1);
+            d.english_words.push((lower, word.to_string(), weight));
         }
     }
-    d.english_words.sort();
-    d.english_words.dedup();
+    // 按 (小写, 原样) 去重：词频高的排前、保留（en 与 en_ext 可能重复）。
+    d.english_words.sort_by(|a, b| {
+        (&a.0, &a.1).cmp(&(&b.0, &b.1)).then(b.2.cmp(&a.2))
+    });
+    d.english_words
+        .dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    // 再按小写字典序（decode 时按词频排序，此处只为确定性输出）
+    d.english_words.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
 }
 
 /// 从同目录 `custom_phrases.dict.yaml` 加载自定义短语（缺失跳过）。
@@ -569,7 +727,26 @@ pub(crate) fn load_english_path(d: &mut Dict, dir: &Path) {
 ///   由 `decode_pinyin` 置于候选顶部；
 /// - `word_by_pinyin` / `word_by_t9`：编码若恰为合法拼音串或纯字母，
 ///   顺带并入整词层与九键整词查询，使全拼整词与九键也能命中。
-pub(crate) fn load_custom_phrases_path(d: &mut Dict, dir: &Path) {
+/// 全角→半角归一化：U+FF01~U+FF5E（全角 ASCII 区）映射回对应半角字符。
+/// 用于触发文本/速记码，兼容设置界面中文态下被转成全角保存的数据（如 ＠→@）。
+fn normalize_halfwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xFF01..=0xFF5E).contains(&u) {
+                char::from_u32(u - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn load_custom_phrases_path(
+    d: &mut Dict,
+    pool_idx: &mut HashMap<String, u32>,
+    dir: &Path,
+) {
     let p = dir.join("custom_phrases.dict.yaml");
     let content = match std::fs::read_to_string(&p) {
         Ok(c) => c,
@@ -586,37 +763,46 @@ pub(crate) fn load_custom_phrases_path(d: &mut Dict, dir: &Path) {
             continue;
         }
         let code = parts[0].trim().to_lowercase();
+        // 触发码全角→半角归一化：用户在设置界面用输入法输入 @ 时，中文态全角
+        // 逻辑会把 @ 存成全角 ＠（U+FF20），导致解码器查半角 @ 永不命中。
+        // 这里把全角 ASCII 区（U+FF01~U+FF5E）统一映射回半角，保证符号/字母/数字
+        // 触发码无论以全角还是半角保存都能命中。
+        let code = normalize_halfwidth(&code);
         let text = parts[1].trim();
         if code.is_empty() || text.is_empty() {
             continue;
         }
-        if code
-            .chars()
-            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
-        {
+        // 触发文本允许任意非空白、非 # 字符（含 @ 等符号），使「@ → qq.com」
+        // 这类符号触发可用；仅字母/数字编码才并入拼音/九键索引，避免污染整词层。
+        if code.chars().any(|c| c.is_whitespace() || c == '#') {
             continue;
         }
         let weight: u64 = parts
             .get(2)
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(100);
-        // 速记码精确匹配索引（decode_pinyin 置顶）
+        let is_alnum_code = code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        // 速记码精确匹配索引（decode_pinyin 置顶 / 符号触发查询）
         d.word_by_code
             .entry(code.clone())
             .or_default()
             .push((text.to_string(), weight));
         // 整词拼音索引：编码是拼音串时（如 nihao）全拼整词层也能命中
-        d.word_by_pinyin
-            .entry(code.clone())
-            .or_default()
-            .push((text.to_string(), weight));
+        if is_alnum_code {
+            let wi = pool_word_fast(&mut d.word_pool, pool_idx, text);
+            d.word_by_pinyin
+                .entry(code.clone())
+                .or_default()
+                .push((wi, weight));
+        }
         // 九键整词索引：纯字母编码换算数字串
         if code.chars().all(|c| c.is_ascii_lowercase()) {
             let t9 = pinyin_to_t9(&code);
+            let wi = pool_word_fast(&mut d.word_pool, pool_idx, text);
             d.word_by_t9
                 .entry(t9)
                 .or_default()
-                .push((text.to_string(), weight));
+                .push((wi, weight));
         }
     }
     for v in d.word_by_code.values_mut() {

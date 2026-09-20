@@ -49,6 +49,10 @@ pub struct UserDict {
     pub pinyin: HashMap<String, HashMap<String, u64>>,
     /// 九键：key(数字串) -> word -> 选中次数
     pub t9: HashMap<String, HashMap<String, u64>>,
+    /// 英文：key(小写) -> 原词 -> 选中次数（mode=3）。
+    /// 英文候选自学习：选中的英文词（含 No Man's Sky 等带空格/撇号词）记到这里，
+    /// decode_english 精确/前缀命中时置顶（比静态词表优先）。
+    pub english: HashMap<String, HashMap<String, u64>>,
     /// word -> 带空格拼音（补全 word_to_pinyin，便于组词拼音反推/左栏分段）
     pub pinyin_spaced: HashMap<String, String>,
     /// 字间关联度自学习：前字 -> 后字 -> 出现次数。
@@ -66,9 +70,16 @@ impl UserDict {
     }
 
     /// 记录一次用户选择。
-    /// `mode`: 0=全拼, 1=九键；`key` 为对应模式的 lookup key；`pinyin_spaced` 仅全拼需要（用于 word_to_pinyin）。
+    /// `mode`: 0=全拼, 1=九键, 3=英文；`key` 为对应模式的 lookup key（英文=小写）；
+    /// `pinyin_spaced` 仅全拼需要（用于 word_to_pinyin）。
     pub fn record(&mut self, mode: u8, key: &str, word: &str, pinyin_spaced: &str) {
-        let map = if mode == 1 { &mut self.t9 } else { &mut self.pinyin };
+        let map = if mode == 1 {
+            &mut self.t9
+        } else if mode == 3 {
+            &mut self.english
+        } else {
+            &mut self.pinyin
+        };
         map.entry(key.to_string())
             .or_default()
             .entry(word.to_string())
@@ -100,7 +111,7 @@ impl UserDict {
 
     /// 是否空（无学习记录）。
     pub fn is_empty(&self) -> bool {
-        self.pinyin.is_empty() && self.t9.is_empty() && self.assoc.is_empty()
+        self.pinyin.is_empty() && self.t9.is_empty() && self.english.is_empty() && self.assoc.is_empty()
     }
 
     // ---- 跨端同步：序列化 / 双向对等合并 ----
@@ -123,6 +134,17 @@ impl UserDict {
             for (word, count) in words {
                 out.push(UserDictEntry {
                     mode: 1,
+                    key: key.clone(),
+                    word: word.clone(),
+                    count: *count,
+                    spaced: String::new(),
+                });
+            }
+        }
+        for (key, words) in &self.english {
+            for (word, count) in words {
+                out.push(UserDictEntry {
+                    mode: 3,
                     key: key.clone(),
                     word: word.clone(),
                     count: *count,
@@ -192,6 +214,14 @@ impl UserDict {
                         changed += 1;
                     }
                 }
+                3 => {
+                    let m = self.english.entry(e.key.clone()).or_default();
+                    let cur = m.entry(e.word.clone()).or_insert(0);
+                    if e.count > *cur {
+                        *cur = e.count;
+                        changed += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -239,7 +269,12 @@ impl UserDict {
         }
         for (key, words) in &self.t9 {
             for (word, count) in words {
-                Self::apply_t9(dict, key, word, *count);
+                Self::apply_t9_entry(dict, key, word, *count);
+            }
+        }
+        for (key, words) in &self.english {
+            for (word, count) in words {
+                Self::apply_english(dict, key, word, *count);
             }
         }
         Self::apply_assoc_to(dict, &self.assoc);
@@ -265,6 +300,12 @@ impl UserDict {
                 .and_then(|m| m.get(word))
                 .copied()
                 .unwrap_or(1)
+        } else if mode == 3 {
+            self.english
+                .get(key)
+                .and_then(|m| m.get(word))
+                .copied()
+                .unwrap_or(1)
         } else {
             self.pinyin
                 .get(key)
@@ -273,7 +314,9 @@ impl UserDict {
                 .unwrap_or(1)
         };
         if mode == 1 {
-            Self::apply_t9(dict, key, word, count);
+            Self::apply_t9_entry(dict, key, word, count);
+        } else if mode == 3 {
+            Self::apply_english(dict, key, word, count);
         } else {
             Self::apply_pinyin(dict, key, word, count, &self.pinyin_spaced);
         }
@@ -378,16 +421,17 @@ impl UserDict {
             }
         }
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
+        let wi = crate::decoder::dict::pool_word(&mut dict.word_pool, word);
         for ek in &eff_keys {
             if let Some(list) = dict.word_by_pinyin.get_mut(ek) {
-                if let Some(e) = list.iter_mut().find(|(x, _)| x == word) {
+                if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
                     e.1 = e.1.max(w);
                 } else {
-                    list.push((word.to_string(), w));
+                    list.push((wi, w));
                 }
                 list.sort_by(|a, b| b.1.cmp(&a.1));
             } else {
-                dict.word_by_pinyin.insert(ek.clone(), vec![(word.to_string(), w)]);
+                dict.word_by_pinyin.insert(ek.clone(), vec![(wi, w)]);
             }
         }
         // 单字：同步 char_by_syll（key 即音节，仅用第一个规范化键）
@@ -403,25 +447,93 @@ impl UserDict {
         }
         // word_to_pinyin：仅当缺失，便于组词拼音反推
         if !dict.word_to_pinyin.contains_key(word) {
-            let sp = spaced.get(word).cloned().unwrap_or_else(|| key.to_string());
+            let sp = spaced
+                .get(word)
+                .cloned()
+                // 无拼音列时按音节切分重建（"xingne" → "xing ne"）：
+                // 否则无空格拼音会让 top_pinyin 解析成 1 个"音节"，被 active 过滤后
+                // 回退到最高频字读音（行→hang），rank 按错误读音删掉行呢/行么。
+                .or_else(|| split_pinyin_sylls(dict, &key))
+                .unwrap_or_else(|| key.to_string());
             dict.word_to_pinyin.insert(word.to_string(), (sp, w));
         }
     }
 
+    /// t9 词条应用入口：键以 "L" 开头的是【九键字母偏好】记录（L5 -> 5 键偏好字母），
+    /// 写入 `Dict::t9_letter_freq`（不污染词库、不进候选）；普通键走 `apply_t9`。
+    fn apply_t9_entry(dict: &mut Dict, key: &str, word: &str, count: u64) {
+        if let Some(d) = key.strip_prefix('L') {
+            if let (Some(dc), Some(wc)) = (d.chars().next(), word.chars().next()) {
+                let m = dict.t9_letter_freq.entry(dc).or_default();
+                let e = m.entry(wc).or_insert(0);
+                *e = (*e).max(count);
+            }
+            return;
+        }
+        Self::apply_t9(dict, key, word, count);
+    }
+
+    /// 英文自学习应用：小写 key -> 原词 -> 次数，写入 `Dict::english_extra`
+    /// （decode_english 命中时置顶）。取 max 保证幂等（热重载/重复 apply 不膨胀）。
+    fn apply_english(dict: &mut Dict, key: &str, word: &str, count: u64) {
+        if key.is_empty() || word.is_empty() {
+            return;
+        }
+        if let Some(e) = dict
+            .english_extra
+            .iter_mut()
+            .find(|(l, o, _)| l == key && o == word)
+        {
+            e.2 = e.2.max(count);
+        } else {
+            dict.english_extra
+                .push((key.to_string(), word.to_string(), count));
+        }
+    }
+
     fn apply_t9(dict: &mut Dict, key: &str, word: &str, count: u64) {
+        // 【哒哒】防错词污染自学习库：词的读音九键必须与 key 匹配（全等或互为前缀）
+        // 才叠加。历史脏词「是机好图」(shiji+haotu=7445442688) 被记到 744542688 键上，
+        // 导致该串 top 词/top 拼音/候选/删除键状态全被污染；「实际凹凸」(744542688)
+        // 正常放行。多字词查不到读音视为无法校验 → 拒绝；单字查不到读音放行
+        // （单字记录是前缀语义，危害极小）。
+        // 【多音字校验修复】逐字重建只取词频最高读音会误拒：行呢 的 行 取 hang(426)
+        // → 426463 ≠ 946463 被拒，自学习词从文件加载时进不了九键候选。改用
+        // 多音全枚举（任一读音组合匹配即放行），并用匹配的带空格读音修正
+        // word_to_pinyin（apply_pinyin 在无拼音列时兜底了无空格 key "xingne"，
+        // 会污染 top_pinyin/组词使 comp 错乱）。
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
+        match word_t9_matching_reading(dict, word, key) {
+            Some(spaced) => {
+                dict.word_to_pinyin.insert(word.to_string(), (spaced, w));
+            }
+            None => {
+                // 多字词读音键与 key 不一致（如打 96894=you xi 选「哟西」yo xi=9694）
+                // 也放行：key 是用户【真实输入串】，词由用户在该串候选中主动选出，
+                // 下次打同串应直接命中。仅跳过读音校验，但必须用 key 重建带空格拼音
+                // （split_pinyin_sylls，如 96894 -> "you xi"）：否则词无 word_to_pinyin，
+                // rank_words_by_active 按最低分排到候选末尾，用户感知"自学习没生效"——
+                // 悠西读音键恰=96894 有拼音能排前、哟西 9694 没拼音被压后。
+                if word.chars().count() >= 2 {
+                    if let Some(sp) = split_pinyin_sylls(dict, key) {
+                        dict.word_to_pinyin.insert(word.to_string(), (sp, w));
+                    }
+                }
+            }
+        }
+        let wi = crate::decoder::dict::pool_word(&mut dict.word_pool, word);
         if let Some(list) = dict.word_by_t9.get_mut(key) {
-            if let Some(e) = list.iter_mut().find(|(x, _)| x == word) {
+            if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
                 e.1 = e.1.max(w);
             } else {
-                list.push((word.to_string(), w));
+                list.push((wi, w));
             }
             list.sort_by(|a, b| b.1.cmp(&a.1));
             if list.len() > 1024 {
                 list.truncate(1024);
             }
         } else {
-            dict.word_by_t9.insert(key.to_string(), vec![(word.to_string(), w)]);
+            dict.word_by_t9.insert(key.to_string(), vec![(wi, w)]);
         }
         if word.chars().count() == 1 {
             if let Some(list) = dict.char_by_t9.get_mut(key) {
@@ -467,14 +579,14 @@ impl UserDict {
                     dict.char_by_syll.insert(r.clone(), vec![(word.to_string(), w)]);
                 }
                 if let Some(list) = dict.word_by_pinyin.get_mut(&r) {
-                    if let Some(e) = list.iter_mut().find(|(x, _)| x == word) {
+                    if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
                         e.1 = e.1.max(w);
                     } else {
-                        list.push((word.to_string(), w));
+                        list.push((wi, w));
                     }
                     list.sort_by(|a, b| b.1.cmp(&a.1));
                 } else {
-                    dict.word_by_pinyin.insert(r.clone(), vec![(word.to_string(), w)]);
+                    dict.word_by_pinyin.insert(r.clone(), vec![(wi, w)]);
                 }
             }
         }
@@ -482,6 +594,12 @@ impl UserDict {
 
     /// 保存为 TSV 文件。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        fs::write(path, self.serialize())
+    }
+
+    /// 【哒哒输入法-卡顿修复】只序列化不写盘（save 的字符串构建部分抽出），
+    /// 供 JNI 后台线程锁内序列化、锁外写盘，避免主线程每次选词被全量写盘卡住。
+    pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# dadashurufa user dictionary v2 (TSV: mode\\tkey\\tword\\tcount\\t[pinyin] | A\\t前字\\t后字\\t次数)\n");
         let mut pkeys: Vec<&String> = self.pinyin.keys().collect();
@@ -507,6 +625,18 @@ impl UserDict {
                 }
             }
         }
+        // 英文自学习：小写 key -> 原词 -> 次数
+        let mut ekeys: Vec<&String> = self.english.keys().collect();
+        ekeys.sort();
+        for k in ekeys {
+            if let Some(words) = self.english.get(k) {
+                let mut wk: Vec<(&String, &u64)> = words.iter().collect();
+                wk.sort_by(|a, b| b.1.cmp(a.1));
+                for (word, count) in wk {
+                    out.push_str(&format!("E\t{}\t{}\t{}\n", k, word, count));
+                }
+            }
+        }
         // 字间关联度：前字 -> 后字 -> 次数（按前字、后字排序，保证可读/可 diff）
         let mut akeys: Vec<char> = self.assoc.keys().copied().collect();
         akeys.sort();
@@ -521,10 +651,7 @@ impl UserDict {
                 }
             }
         }
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(path, out)
+        out
     }
 
     /// 导入 rime 标准 `词\t拼音\t权重` 词库文件，合并进当前索引（不重置既有内容）。
@@ -532,6 +659,15 @@ impl UserDict {
     pub fn import_rime_dict_file(path: &Path, dict: &mut Dict) -> std::io::Result<usize> {
         let content = fs::read_to_string(path)?;
         let mut added = 0usize;
+        // 【内存优化-回归修复】批量导入必须用快速幂等入池：先一次性构建完整
+        // 反查表（~100ms），循环内 O(1)，避免线性查重 O(n²) 卡死（1 万词 ×
+        // 54 万词池 = 数百亿次比较）。表为局部变量，导入完成即释放不常驻。
+        let mut pool_idx: std::collections::HashMap<String, u32> = dict
+            .word_pool
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with("---") {
@@ -571,12 +707,13 @@ impl UserDict {
                 insert_word_pinyin(&mut dict.word_to_pinyin, word, syll, weight);
             } else {
                 let pnospace: String = sylls.concat();
+                let wi = crate::decoder::dict::pool_word_fast(&mut dict.word_pool, &mut pool_idx, word);
                 dict.word_by_pinyin
                     .entry(pnospace.clone())
                     .or_default()
-                    .push((word.to_string(), weight));
+                    .push((wi, weight));
                 let t9 = pinyin_to_t9(&pnospace);
-                dict.word_by_t9.entry(t9).or_default().push((word.to_string(), weight));
+                dict.word_by_t9.entry(t9).or_default().push((wi, weight));
                 insert_word_pinyin(&mut dict.word_to_pinyin, word, pinyin.to_string(), weight);
             }
         }
@@ -610,6 +747,126 @@ impl UserDict {
             v.dedup();
         }
         Ok(added)
+    }
+}
+
+/// 多音字全枚举校验：返回词的任一与 key 兼容（全等/互为前缀）的读音组合（带空格）。/// 历史 bug：「行呢」逐字重建取到 行=hang(426)+呢(63)=426463，与真实读音 xing ne
+/// (946463) 不符，导致自学习词从文件加载时被校验拒绝，永远进不了九键候选；
+/// 而 apply_pinyin 在无拼音列时兜底写入无空格 key（"xingne"），又污染 top_pinyin
+/// 使 comp 错乱。本函数枚举每字全部读音组合，匹配的返回【带空格拼音】供
+/// apply_t9 修正 word_to_pinyin；读音完全不符的脏词仍被拒绝。
+fn word_t9_matching_reading(dict: &Dict, word: &str, key: &str) -> Option<String> {
+    if let Some((p, _)) = dict.word_to_pinyin.get(word) {
+        let t9: String = p
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| match c.to_ascii_lowercase() {
+                'a' | 'b' | 'c' => '2',
+                'd' | 'e' | 'f' => '3',
+                'g' | 'h' | 'i' => '4',
+                'j' | 'k' | 'l' => '5',
+                'm' | 'n' | 'o' => '6',
+                'p' | 'q' | 'r' | 's' => '7',
+                't' | 'u' | 'v' => '8',
+                'w' | 'x' | 'y' | 'z' => '9',
+                _ => ' ',
+            })
+            .filter(|c| *c != ' ')
+            .collect();
+        if !t9.is_empty() && (t9.starts_with(key) || key.starts_with(&t9)) {
+            return Some(p.clone());
+        }
+    }
+    // 多音字枚举：(t9, spaced) 组合
+    let mut combos: Vec<(String, String)> = vec![(String::new(), String::new())];
+    for ch in word.chars() {
+        let readings = dict.syllable_readings_of(&ch.to_string());
+        if readings.is_empty() {
+            return None;
+        }
+        let mut next: Vec<(String, String)> = Vec::new();
+        for r in &readings {
+            let rt9 = pinyin_to_t9(r);
+            for (t, s) in &combos {
+                let spaced = if s.is_empty() {
+                    r.clone()
+                } else {
+                    format!("{} {}", s, r)
+                };
+                next.push((format!("{}{}", t, rt9), spaced));
+            }
+        }
+        combos = next;
+    }
+    combos
+        .iter()
+        .find(|(t, _)| t.starts_with(key) || key.starts_with(t))
+        .map(|(_, s)| s.clone())
+}
+
+/// 把连续拼音串按合法音节贪婪最长切分（"xingne" → "xing ne"、"wurenshenkong" →
+/// "wu ren shen kong"）。用于 user_dict 无拼音列时重建带空格拼音（word_to_pinyin
+/// 需要带空格格式：无空格会被 top_pinyin 解析成单音节、被 active 过滤后回退到
+/// 最高频字读音，导致 rank 按错误读音删掉自学习词）。切不开返回 None。
+fn split_pinyin_sylls(dict: &Dict, key: &str) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = key;
+    while !rest.is_empty() {
+        let max_l = std::cmp::min(6, rest.len());
+        let mut matched: Option<&str> = None;
+        for l in (1..=max_l).rev() {
+            let cand = &rest[..l];
+            if dict.syll_to_t9.contains_key(cand) || dict.char_by_syll.contains_key(cand) {
+                matched = Some(cand);
+                break;
+            }
+        }
+        match matched {
+            Some(m) => {
+                out.push(m.to_string());
+                rest = &rest[m.len()..];
+            }
+            None => return None,
+        }
+    }
+    Some(out.join(" "))
+}
+
+/// 词的读音对应的九键数字串（用于自学习键位校验）。
+/// 优先取 word_to_pinyin；缺失时按逐字词频最高读音重建（如「实际凹凸」在
+/// word_to_pinyin 缺失，逐字 shi+ji+ao+tu=744542688）。任意字读音缺失返回 None。
+pub(crate) fn word_t9_digits(dict: &Dict, word: &str) -> Option<String> {    if let Some((p, _)) = dict.word_to_pinyin.get(word) {
+        let t9: String = p
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| match c.to_ascii_lowercase() {
+                'a' | 'b' | 'c' => '2',
+                'd' | 'e' | 'f' => '3',
+                'g' | 'h' | 'i' => '4',
+                'j' | 'k' | 'l' => '5',
+                'm' | 'n' | 'o' => '6',
+                'p' | 'q' | 'r' | 's' => '7',
+                't' | 'u' | 'v' => '8',
+                'w' | 'x' | 'y' | 'z' => '9',
+                _ => ' ',
+            })
+            .filter(|c| *c != ' ')
+            .collect();
+        if !t9.is_empty() {
+            return Some(t9);
+        }
+    }
+    let mut out = String::new();
+    for ch in word.chars() {
+        let s = ch.to_string();
+        let readings = dict.syllable_readings_of(&s);
+        let r = readings.first()?;
+        out.push_str(dict.syll_to_t9.get(r.as_str())?);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -651,6 +908,12 @@ impl UserDict {
                     }
                     "T" => {
                         ud.t9.entry(f[1].to_string()).or_default().insert(f[2].to_string(), count);
+                    }
+                    "E" => {
+                        ud.english
+                            .entry(f[1].to_string())
+                            .or_default()
+                            .insert(f[2].to_string(), count);
                     }
                     "A" => {
                         let a = f[1].chars().next();
@@ -695,7 +958,7 @@ mod tests {
         ud.apply_to(&mut dict);
         let w1 = dict.word_by_pinyin["wuhuqifei"]
             .iter()
-            .find(|(w, _)| w == "呜呼起飞")
+            .find(|(wi, _)| dict.word_pool[*wi as usize] == "呜呼起飞")
             .map(|(_, wt)| *wt)
             .unwrap();
         assert_eq!(w1, USER_TIER + 3 * USER_BUMP);
@@ -709,12 +972,12 @@ mod tests {
             let list = &dict.word_by_pinyin["wuhuqifei"];
             let wx = list
                 .iter()
-                .find(|(w, _)| w == "芜湖起飞")
+                .find(|(wi, _)| dict.word_pool[*wi as usize] == "芜湖起飞")
                 .map(|(_, wt)| *wt)
                 .unwrap();
             let wh = list
                 .iter()
-                .find(|(w, _)| w == "呜呼起飞")
+                .find(|(wi, _)| dict.word_pool[*wi as usize] == "呜呼起飞")
                 .map(|(_, wt)| *wt)
                 .unwrap();
             (wx, wh)
@@ -723,7 +986,7 @@ mod tests {
         assert_eq!(wuxu, USER_TIER + 13 * USER_BUMP, "芜湖起飞权重应为累计次数档");
         assert!(wuxu > wuhu, "重复选择后芜湖起飞应压过呜呼起飞: {} vs {}", wuxu, wuhu);
         // 首位必须是芜湖起飞
-        assert_eq!(dict.word_by_pinyin["wuhuqifei"][0].0, "芜湖起飞");
+        assert_eq!(dict.word_pool[dict.word_by_pinyin["wuhuqifei"][0].0 as usize], "芜湖起飞");
     }
 
     /// 双向对等合并：词频取最大值收敛；关联度取最大值（幂等，不无限累加）；spaced 补全。

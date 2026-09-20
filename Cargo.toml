@@ -1,5 +1,5 @@
 [workspace]
-members = ["ime-win", "ime-android"]
+members = ["ime-win", "ime-android", "dada-tsf"]
 
 [package]
 name = "ime-core"
@@ -38,7 +38,7 @@ if-addrs = "0.7"
 # ort = { version = "2.0.0-rc.13", features = ["load-dynamic"] }
 
 # HTTP Client (使用 rustls 避免对 OpenSSL 的依赖，支持 Android 交叉编译)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 
 # UUID
 uuid = { version = "1", features = ["v4"] }
@@ -46,6 +46,7 @@ uuid = { version = "1", features = ["v4"] }
 # Logging
 log = "0.4"
 env_logger = "0.11"
+keepass = { version = "0.13.25", features = ["save_kdbx4"] }
 
 # Windows-specific
 [target.'cfg(windows)'.dependencies]
@@ -61,6 +62,8 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
 ] }
 
 # 剪贴板图片：CF_DIB → PNG 转换（仅 Windows）

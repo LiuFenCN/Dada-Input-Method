@@ -3,9 +3,12 @@ package com.yuyan.inputmethod
 import android.content.Context
 import android.view.KeyEvent
 import com.dadashurufa.ime.DecoderNative
+import com.dadashurufa.ime.ImeCore
 import com.yuyan.imemodule.application.CustomConstant
 import com.yuyan.imemodule.utils.thread.ThreadPoolUtils
 import com.yuyan.inputmethod.core.CandidateListItem
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 
 /**
@@ -21,6 +24,9 @@ import java.util.Locale
  * - 音节编辑状态无需维护，isInSyllableEdit=false。
  */
 object DecoderEngine {
+
+    /** 候选分页大小：UI 一次渲染的候选数。滚动到底自动追加下一批，全量候选可见。 */
+    private const val CANDIDATE_PAGE_SIZE = 60
 
     var showCandidates: List<CandidateListItem> = emptyList()
     var showComposition: String = ""
@@ -50,10 +56,33 @@ object DecoderEngine {
      *  注：emoji 曾放尾部，但解码候选有 100+ 条（JNI MAX_CAND），emoji 被推到
      *  不可见位置，用户从未看到。现提到中文之前（与 Windows 端"整词后单字前"思路
      *  一致，这里直接置顶更直观），中文候选仍在其后可选，点击即上屏不记词库。 */
+    /** 全拼/双拼候选：候选列表（已放弃拼音注释显示） */
+    private fun pinyinCandidatesWithComments(): List<CandidateListItem> {
+        val words = DecoderNative.pinyinCandidates()
+        // 已放弃注音：注释统一为空串
+        return words.mapIndexedNotNull { i, w ->
+            if (w.isEmpty()) null else CandidateListItem("", w, "")
+        }
+    }
+
+    /**
+     * 展示给 UI 的候选：
+     * - T9：首屏分页（虚拟化渲染）。native 全量返回（用户要求候选完整、不设数量上限），
+     *   UI 一次只布局 PAGE_SIZE 个，滚动到底由 getNextPageCandidates 追加下一批——
+     *   极端输入（30+ 数字随意按键）候选可达 400+，一次 Flexbox 全量布局 + 全量对象
+     *   构造会主线程卡死（日志：cand=1004、RSS 1GB+、ResponseDelay 397→1365ms）。
+     *   分页后用户滚动可看到全部候选，不受"数量上限"影响。
+     * - 非 T9（全拼/双拼/笔画/英文）：候选规模天然有限，保持旧全量逻辑。
+     * - 密码保险箱：vault 页直接返回（页内翻页走 vaultPageTurn）。
+     */
     val displayCandidates: List<CandidateListItem>
         get() {
-            // emoji 从第 5 位（index 4）开始：常用语不足 4 个时，从解码候选中补足前 4 位，
-            // 避免 emoji 挤占高频候选首位。
+            if (isVaultActive()) return showCandidates
+            if (mode == Mode.T9) {
+                // T9 无输入（数字串清空/重置后 raw 已置空）时返回空，防 stale raw 泄漏旧候选
+                if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyList()
+                return candidatePage(0, CANDIDATE_PAGE_SIZE)
+            }
             val prefix = showCandidates.take(maxOf(0, 4 - phraseCandidates.size))
             return phraseCandidates + prefix + emojiCandidates + showCandidates.drop(prefix.size)
         }
@@ -189,21 +218,30 @@ object DecoderEngine {
         }
     }
 
+    @Synchronized
     fun init(dictDir: String): Boolean {
-        if (initialized) return true
+        android.util.Log.i("DadaT9", "init called initialized=$initialized appCtx=${appContext != null}")
+        if (initialized) {
+            // 已初始化也确保个人词库已加载：早期 init 可能因 appContext 未 attach 跳过
+            // initUserDict，若不补则自学习只写盘不生效（"无人深空"记录了多次但候选不出）。
+            ensureUserDictLoaded()
+            return true
+        }
         val ok = DecoderNative.initSafe(dictDir)
         initialized = ok
         if (ok) {
-            // 个人词库（自学习）：从 app 私有目录加载 user_dict.txt 并叠加进工作词典
-            val ctx = appContext
-            if (ctx != null) {
-                val ud = java.io.File(ctx.filesDir, "user_dict.txt").absolutePath
-                DecoderNative.initUserDictSafe(ud)
-                android.util.Log.i("Decoder", "DecoderEngine initUserDict -> $ud")
-            }
+            ensureUserDictLoaded()
         }
         android.util.Log.i("Decoder", "DecoderEngine.init(dictDir=$dictDir) -> $ok")
         return ok
+    }
+
+    /** 加载个人词库并叠加进工作词典（幂等；重复调用只是重读文件+apply，无害）。 */
+    private fun ensureUserDictLoaded() {
+        val ctx = appContext ?: return
+        val ud = java.io.File(ctx.filesDir, "user_dict.txt").absolutePath
+        DecoderNative.initUserDictSafe(ud)
+        android.util.Log.i("DadaT9", "initUserDict -> $ud")
     }
 
     fun selectSchema(schema: String): Boolean = true
@@ -217,9 +255,170 @@ object DecoderEngine {
     fun isFinish(): Boolean =
         pendingDigits.isEmpty() && pinyinBuffer.isEmpty()
         && dpBuffer.isEmpty() && strokeBuffer.isEmpty() && enBuffer.isEmpty()
+        && !vaultActive
+
+    // =====================================================================
+    // 密码保险箱（u 键入口）：输入 u 后按数字键 / 点击入口 → 进入保险箱，
+    // 数字 1-9 选择条目（填充密码），方向键/翻页键翻页，字母/退格退出。
+    // =====================================================================
+    var vaultActive = false
+        private set
+    private var vaultAllEntries: List<VaultEntry> = emptyList()
+    private var vaultPage = 0
+    private val VAULT_PAGE_SIZE = 9
+
+    data class VaultEntry(
+        val groupPath: List<String>,
+        val title: String,
+        val username: String,
+        val url: String,
+    )
+
+    /** 是否正处于保险箱选择模式 */
+    fun isVaultActive(): Boolean = vaultActive
+
+    private fun parseVaultEntries(json: String): List<VaultEntry> {
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val gp = o.optJSONArray("group_path") ?: JSONArray()
+                VaultEntry(
+                    (0 until gp.length()).map { gp.getString(it) },
+                    o.optString("title", ""),
+                    o.optString("username", ""),
+                    o.optString("url", ""),
+                )
+            }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    private fun vaultStatusUnlocked(): Boolean {
+        return try {
+            val o = JSONObject(ImeCore.vaultStatusSafe())
+            o.optBoolean("exists", false) && o.optBoolean("unlocked", false)
+        } catch (_: Exception) { false }
+    }
+
+    /** 进入保险箱模式：u 作为入口，候选区显示密钥条目列表。 */
+    fun enterVault() {
+        vaultActive = true
+        vaultPage = 0
+        pinyinBuffer.clear()
+        val status = try { JSONObject(ImeCore.vaultStatusSafe()) } catch (_: Exception) { JSONObject() }
+        val exists = status.optBoolean("exists", false)
+        val unlocked = status.optBoolean("unlocked", false)
+        if (!exists) {
+            showComposition = "u"
+            showCandidates = listOf(CandidateListItem("vault_msg", "🔒 尚未创建保险箱，请到设置→密码保险箱创建"))
+            prefixsArr = emptyArray(); preCommitText = ""
+            applyCase()
+            return
+        }
+        if (!unlocked) {
+            showComposition = "u"
+            showCandidates = listOf(CandidateListItem("vault_msg", "🔒 保险箱已锁定，请到设置→密码保险箱解锁"))
+            prefixsArr = emptyArray(); preCommitText = ""
+            applyCase()
+            return
+        }
+        loadVaultPage()
+    }
+
+    /** 退出保险箱模式（回到拼音空状态）。 */
+    fun exitVault() {
+        vaultActive = false
+        vaultAllEntries = emptyList()
+        vaultPage = 0
+    }
+
+    private fun loadVaultPage() {
+        if (!vaultActive) return
+        vaultAllEntries = parseVaultEntries(ImeCore.vaultListEntriesSafe())
+        val total = vaultAllEntries.size
+        val pageCount = ((total + VAULT_PAGE_SIZE - 1) / VAULT_PAGE_SIZE).coerceAtLeast(1)
+        vaultPage = vaultPage.coerceIn(0, pageCount - 1)
+        val start = vaultPage * VAULT_PAGE_SIZE
+        val page = vaultAllEntries.drop(start).take(VAULT_PAGE_SIZE)
+        showCandidates = page.map { e ->
+            // text=标题，pinyin=用户名（候选下方小字）
+            CandidateListItem("vault", e.title, e.username)
+        }
+        showComposition = when {
+            total == 0 -> "u·保险箱（暂无条目）"
+            pageCount == 1 -> "u·保险箱（${total} 条）"
+            else -> "u·保险箱 ${vaultPage + 1}/$pageCount（${total} 条）"
+        }
+        prefixsArr = emptyArray()
+        preCommitText = ""
+        applyCase()
+    }
+
+    /** 保险箱翻页：delta=±1 */
+    fun vaultPageTurn(delta: Int) {
+        if (!vaultActive) return
+        val total = vaultAllEntries.size
+        val pageCount = ((total + VAULT_PAGE_SIZE - 1) / VAULT_PAGE_SIZE).coerceAtLeast(1)
+        vaultPage = (vaultPage + delta + pageCount) % pageCount
+        loadVaultPage()
+    }
+
+    /** 选择当前页第 index 个条目：填充其密码（无密码则用户名）并上屏。 */
+    private fun commitVaultEntry(index: Int): String? {
+        if (!vaultActive) return null
+        val e = vaultAllEntries.drop(vaultPage * VAULT_PAGE_SIZE).getOrNull(index) ?: return null
+        val full = try {
+            JSONObject(ImeCore.vaultGetEntrySafe(JSONArray(e.groupPath).toString(), e.title))
+        } catch (_: Exception) { JSONObject() }
+        val password = full.optString("password", "")
+        val username = full.optString("username", "")
+        val text = if (password.isNotEmpty()) password else username
+        if (text.isEmpty()) return null
+        preCommitText = text
+        exitVault()
+        applyCase()
+        return text
+    }
+
+    /** 保险箱模式下处理按键（数字选择/翻页/退格退出/字母退出）。 */
+    private fun handleVaultKey(event: KeyEvent) {
+        val kc = event.keyCode
+        when {
+            kc in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> {
+                val idx = kc - KeyEvent.KEYCODE_1
+                commitVaultEntry(idx)
+            }
+            kc == KeyEvent.KEYCODE_DPAD_LEFT || kc == KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                vaultPageTurn(if (kc == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1)
+            }
+            kc == KeyEvent.KEYCODE_DEL || kc == KeyEvent.KEYCODE_BACK -> exitVault()
+            else -> {
+                // 字母/符号：退出保险箱并正常输入
+                exitVault()
+                when (mode) {
+                    Mode.QUANPIN -> onLetter(event)
+                    Mode.DOUBLE_PINYIN -> onDoublePinyin(event)
+                    Mode.STROKE -> onStroke(event)
+                    Mode.ENGLISH -> onEnglish(event)
+                    else -> {}
+                }
+            }
+        }
+    }
 
     fun onNormalKey(event: KeyEvent) {
         if (!ensureInit()) { android.util.Log.w("DecoderVal", "onNormalKey ensureInit=false keyCode=${event.keyCode}"); return }
+        // 密码保险箱模式：数字选择 / 方向键翻页 / 退格退出 / 字母退出并正常输入
+        if (vaultActive) {
+            handleVaultKey(event)
+            return
+        }
+        // u 入口触发：全拼模式刚输入 u（尚未跟拼音字母），下一键为数字键 → 进入保险箱
+        if (mode == Mode.QUANPIN && pinyinBuffer.length == 1 && pinyinBuffer[0] == 'u'
+            && event.keyCode in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9) {
+            enterVault()
+            return
+        }
         when (mode) {
             Mode.T9 -> onDigit(event)
             Mode.QUANPIN -> onLetter(event)
@@ -259,18 +458,113 @@ object DecoderEngine {
         val d = digitOf(event.keyCode) ?: return
         pendingDigits += d
         // 追加数字：保留已选拼音(forced)，仅延伸进行中音节（不重置选音，避免逐字组词/选音丢失）
-        val seg = DecoderNative.t9AppendDigit(d.toString())
-        t9SyllableAlts = seg.map { it.split('|') }
-        syncT9Forced()  // 与 native 对齐（native 已保留/延伸 forced）
+        DecoderNative.t9AppendDigit(d.toString())
+        android.util.Log.d("DadaT9", "digit=$d pend=$pendingDigits")
+        // 【哒哒输入法】一次 JNI 拉取全部九键状态（原 6 次往返 → 1 次，提升打字性能）
+        syncT9State()
+        applyCase()
+    }
+
+    /** 一次性拉取九键全部状态（段拼音/forced/pendingAlts/候选/组字串/segExtra）。 */
+    private fun syncT9State() {
+        val s = DecoderNative.t9SyncState() ?: return
+        val lines = s.split('\n', limit = 6)
+        if (lines.size < 6) return
+        // 行1 段拼音：段间 \x01，段内 "syl|syl"
+        t9SyllableAlts = lines[0].split('\u0001').map { it.split('|') }
+        // 行2 forced
+        val nativeForced = lines[1].split('|')
+        t9Forced = Array(t9SyllableAlts.size) { i -> nativeForced.getOrNull(i) ?: "" }
+        // 行3 pendingAlts
+        val pendingAlts = lines[2].split('\u0001').filter { it.isNotEmpty() }
         // 存在进行中尾音节时，把左侧栏激活段指到该段（显示其候选首字母 h/g/i 等）
-        val pendingAlts = DecoderNative.t9GetPendingAlts()
         t9ActiveSegment = if (pendingAlts.isNotEmpty()) t9SyllableAlts.size - 1 else 0
         showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
-        showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
-        showComposition = DecoderNative.t9Composition()
+        // 行4 composition
+        showComposition = lines[3]
+        // 行5 候选：只存 raw（不 map 全量对象，避免每键构造数百对象卡死主线程），
+        // 首屏分页由 candidatePage 惰性构造，滚动追加见 getNextPageCandidates
+        t9RawAll = lines[4].split('\u0001').filter { it.isNotEmpty() }
+        showCandidates = candidatePage(0, CANDIDATE_PAGE_SIZE)
+        // 行6 segExtra
+        t9SegExtraList = parseT9SegExtra(lines[5])
         preCommitText = ""
-        syncT9SegExtra()
-        applyCase()
+        val t9SyllStr = showSyllables.joinToString("|")
+        val t9ForcedStr = t9Forced.joinToString("|")
+        android.util.Log.d("DadaT9", "sync syll=$t9SyllStr forced=$t9ForcedStr comp=$showComposition cand=${showCandidates.size} pend=$pendingDigits")
+    }
+
+    private fun parseT9SegExtra(raw: String): List<List<Pair<String, Int>>> =
+        raw.split('\u0001').filter { it.isNotEmpty() }.map { line ->
+            line.split('|').mapNotNull { item ->
+                val idx = item.lastIndexOf(':')
+                if (idx <= 0) return@mapNotNull null
+                val len = item.substring(idx + 1).toIntOrNull() ?: return@mapNotNull null
+                item.substring(0, idx) to len
+            }
+        }
+
+    /** 九键 raw 候选（native 返回全量，仅存引用不做对象化；分页时按需 map）。
+     *  这是性能关键：一次按键极端输入候选可达数百（如 30+ 数字串 436 项），
+     *  若每键全量 map 成 CandidateListItem 再交给 UI，主线程构造+GC 会卡死
+     *  （日志：cand=1004、RSS 1GB+）。只 map 当前显示的部分，滚动再取。 */
+    private var t9RawWords: List<String> = emptyList()
+    private var t9RawChars: List<String> = emptyList()
+
+    /** sync 行5 的整体候选 raw（words+chars 拼接），有值时优先使用（省一次 JNI 拆分） */
+    private var t9RawAll: List<String> = emptyList()
+
+    /** 常用语/emoji 候选缓存：candidateAt 按显示顺序索引时需要，避免每次访问重算 */
+    private var cachedPhrase: List<CandidateListItem> = emptyList()
+    private var cachedEmoji: List<CandidateListItem> = emptyList()
+
+    /** 九键 raw 候选拼接（整词优先；已锁定拼音 t9Forced 非空时单字优先） */
+    private fun allRawCandidates(): List<String> =
+        if (t9RawAll.isNotEmpty()) t9RawAll
+        else if (t9Forced.any { it.isNotEmpty() }) t9RawChars + t9RawWords else t9RawWords + t9RawChars
+
+    /** 显示列表头部：解码候选中补足「常用语不足 4 个」的个数（emoji 从第 5 位开始） */
+    private fun rawFrontCount(): Int = maxOf(0, 4 - cachedPhrase.size)
+
+    /** 显示列表总长度 = 常用语 + 解码补足 + emoji + 其余解码候选 */
+    private fun candidateTotal(): Int {
+        val raw = allRawCandidates()
+        val frontN = rawFrontCount()
+        return cachedPhrase.size + frontN + cachedEmoji.size + (raw.size - frontN)
+    }
+
+    /** 按显示顺序惰性取第 idx 个候选（不构建全量列表，杜绝每键 1000+ 对象构造） */
+    private fun candidateAt(idx: Int): CandidateListItem? {
+        if (idx < 0) return null
+        val raw = allRawCandidates()
+        val frontN = rawFrontCount()
+        var i = idx
+        if (i < cachedPhrase.size) return cachedPhrase[i]
+        i -= cachedPhrase.size
+        if (i < frontN) return CandidateListItem("", raw[i])
+        i -= frontN
+        if (i < cachedEmoji.size) return cachedEmoji[i]
+        i -= cachedEmoji.size
+        val ri = i + frontN
+        return if (ri < raw.size) CandidateListItem("", raw[ri]) else null
+    }
+
+    /** 按显示顺序取 [offset, offset+count) 段候选（惰性 map，仅构造本页对象） */
+    private fun candidatePage(offset: Int, count: Int): List<CandidateListItem> =
+        (offset until minOf(offset + count, candidateTotal())).mapNotNull { candidateAt(it) }
+
+    /** 九键候选 = 整词(words) + 单字(chars)，整词优先——「实际凹凸」等整词直接可见。
+     *  旧实现只显示 chars（单字），跨切分枚举出的整词（实际凹凸/凹凸）永远选不到。
+     *  【哒哒输入法-九键修复】已锁定拼音（t9Forced 非空）时单字优先：chars 已把
+     *  锁定段单字（皮/疲/脾…）放最前，避免无关整词（气压你可）占候选首位；
+     *  未锁定仍整词优先。返回【首屏分页】（候选完整可滚动追加，见 getNextPageCandidates）。 */
+    private fun t9Candidates(): List<CandidateListItem> {
+        t9RawWords = DecoderNative.t9Words().filter { it.isNotEmpty() }
+        t9RawChars = DecoderNative.t9Chars().filter { it.isNotEmpty() }
+        t9RawAll = emptyList()
+        cachedPhrase = phraseCandidates
+        cachedEmoji = emojiCandidates
+        return candidatePage(0, CANDIDATE_PAGE_SIZE)
     }
 
     private fun deleteT9() {
@@ -289,9 +583,32 @@ object DecoderEngine {
             syncT9Forced()
             t9ActiveSegment = lastForced.coerceAtMost(t9SyllableAlts.size - 1)
             showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
-            showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+            showCandidates = t9Candidates()
             showComposition = DecoderNative.t9Composition()
             syncT9SegExtra()
+            // 若这次清空后 forced 已无残留且还有数字串：一步到位继续删一位数字。
+            // 否则用户清完选音后连按删除只见拼音/候选微变（"删除键按了没用"）。
+            if (t9Forced.none { it.isNotEmpty() } && pendingDigits.isNotEmpty()) {
+                pendingDigits = pendingDigits.dropLast(1)
+                if (pendingDigits.isEmpty()) {
+                    DecoderNative.resetSafe()
+                    t9SyllableAlts = emptyList(); t9Forced = emptyArray(); t9ActiveSegment = 0; showSyllables = emptyArray(); t9SegExtraList = emptyList()
+                    prefixsArr = emptyArray()
+                    showCandidates = emptyList(); showComposition = ""
+                    t9WordSessionText.clear(); t9WordSessionDigits = ""
+                } else {
+                    DecoderNative.t9SetPending(pendingDigits)
+                    val seg = DecoderNative.t9SegmentSyllables()
+                    t9SyllableAlts = seg.map { it.split('|') }
+                    t9Forced = Array(t9SyllableAlts.size) { "" }
+                    val pendingAlts = DecoderNative.t9GetPendingAlts()
+                    t9ActiveSegment = if (pendingAlts.isNotEmpty()) t9SyllableAlts.size - 1 else 0
+                    showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
+                    showComposition = DecoderNative.t9Composition()
+                    showCandidates = t9Candidates()
+                    syncT9SegExtra()
+                }
+            }
             applyCase()
             return
         }
@@ -315,7 +632,7 @@ object DecoderEngine {
                 val pendingAlts = DecoderNative.t9GetPendingAlts()
                 t9ActiveSegment = if (pendingAlts.isNotEmpty()) t9SyllableAlts.size - 1 else 0
                 showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
-                showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+                showCandidates = t9Candidates()
                 showComposition = DecoderNative.t9Composition()
                 syncT9SegExtra()
             }
@@ -343,6 +660,22 @@ object DecoderEngine {
         val alts = t9SyllableAlts[s]
         if (altIndex !in alts.indices) return false
         val chosen = alts[altIndex]
+        // 九键字母偏好学习：在进行中尾音节段（末段）点选拼音/字母时，累计
+        // 键位→首字母偏好（按 5 选 l → 记录 5→l），native 下次按 5 时 l 排前、
+        // 默认选音跟随 l（L{数字} 特殊键，不污染词库）。
+        if (s == t9SyllableAlts.size - 1
+            && DecoderNative.t9GetPendingAlts().isNotEmpty()
+            && pendingDigits.isNotEmpty()
+            && chosen.isNotEmpty()
+        ) {
+            val d = pendingDigits.last()
+            if (d.isDigit()) {
+                DecoderNative.recordUserChoiceSafe(
+                    1, "L$d", chosen.first().lowercaseChar().toString(), ""
+                )
+                DecoderNative.saveUserDictSafe()
+            }
+        }
         // 锁定指定段为所选拼音；其余段保持空（沿用 top 词拼音自动选音）
         val forced = Array(t9SyllableAlts.size) { i ->
             if (i == s) chosen else (t9Forced.getOrNull(i) ?: "")
@@ -357,10 +690,12 @@ object DecoderEngine {
         t9SyllableAlts = seg2.map { it.split('|') }
         showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
         showComposition = DecoderNative.t9Composition()
-        showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+        showCandidates = t9Candidates()
         syncT9SegExtra()
         // 逐个选：锁定后推进到下一段（最后一段则停留，便于继续改/选尾音节首字母）
         t9ActiveSegment = (s + 1).coerceAtMost(t9SyllableAlts.size - 1)
+        val t9ForcedStr2 = t9Forced.joinToString("|")
+        android.util.Log.d("DadaT9", "sel seg=$s alt=$altIndex chosen=$chosen forced=$t9ForcedStr2 comp=$showComposition cand=${showCandidates.size}")
         applyCase()
         return true
     }
@@ -372,15 +707,32 @@ object DecoderEngine {
      */
     fun selectT9SegOption(segment: Int, pinyin: String): Boolean {
         if (pinyin.isEmpty() || pendingDigits.isEmpty()) return false
+        // 九键字母偏好学习：点单字母（如按 5 后点 l）时累计键位→字母偏好，
+        // native 下次按该键时该字母排前/默认（L{数字} 特殊键，不污染词库）。
+        if (pinyin.length == 1 && pinyin[0].isLetter()) {
+            val d = pendingDigits.last()
+            if (d.isDigit()) {
+                DecoderNative.recordUserChoiceSafe(1, "L$d", pinyin.lowercase(), "")
+                DecoderNative.saveUserDictSafe()
+            }
+        }
         DecoderNative.t9SelectSegOptionSafe(segment, pinyin)
         val seg = DecoderNative.t9SegmentSyllables()
         t9SyllableAlts = seg.map { it.split('|') }
         syncT9Forced()
         val pendingAlts = DecoderNative.t9GetPendingAlts()
-        t9ActiveSegment = if (pendingAlts.isNotEmpty()) t9SyllableAlts.size - 1 else 0
+        // 重切分后左栏推进：优先指向【最后一个已锁定段 + 1】（用户继续选下一段，
+        // 如锁定 shi|ji 后点 seg_extra ji -> 左栏应显示 26 段 ao 的候选，而不是回到 shi）；
+        // 无锁定但有进行中尾音节时指到末段；否则从第一段开始。
+        val lastLocked = t9Forced.indexOfLast { it.isNotEmpty() }
+        t9ActiveSegment = when {
+            lastLocked >= 0 -> (lastLocked + 1).coerceAtMost(t9SyllableAlts.size - 1)
+            pendingAlts.isNotEmpty() -> t9SyllableAlts.size - 1
+            else -> 0
+        }
         showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
         showComposition = DecoderNative.t9Composition()
-        showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+        showCandidates = t9Candidates()
         syncT9SegExtra()
         applyCase()
         return true
@@ -398,7 +750,19 @@ object DecoderEngine {
     fun selectPinyin(index: Int): String? = null
 
     fun selectCandidate(index: Int): String? {
-        val item = displayCandidates.getOrNull(index) ?: return null
+        // T9：惰性取（显示列表分页累积，滚动加载后 index 可超过首屏 PAGE_SIZE）；
+        // vault/非 T9：从显示列表取。
+        val item = if (mode == Mode.T9 && !isVaultActive()) {
+            candidateAt(index)
+        } else {
+            displayCandidates.getOrNull(index)
+        } ?: return null
+        // 密码保险箱：vault 条目直接填充（空格/点选与数字键一致）；vault_hint 进入保险箱
+        if (item.comment == "vault") return commitVaultEntry(index)
+        if (item.comment == "vault_hint") {
+            enterVault()
+            return null
+        }
         // 常用语（E1）/ Emoji（E4）：直接提交整条文本并清空输入，不记入个人词库
         if (item.comment == "phrase" || item.comment == "emoji") {
             preCommitText = item.text
@@ -426,10 +790,19 @@ object DecoderEngine {
             // 同键上再记一次（权重多叠一层，无害）。
             if (t9WordSessionText.isEmpty()) t9WordSessionDigits = pendingDigits
             t9WordSessionText.append(text)
+            // 已锁定拼音段（如左侧选过 shi|ji）的 top 词，必须在 consume 前取
+            // （consume 会把 forced 截断）：上屏 = 锁定词 + 本次词（实际 + 凹凸）。
+            val locked = DecoderNative.t9LockedWord()
             val consumed = if (text.length >= 2) DecoderNative.t9ConsumeWord(text)
-                           else DecoderNative.t9ConsumeFirstSyllable()
+                           // 单字：优先按所选字【真实读音】消费（修复自动切分与字音不一致时
+                           // 剩余串错位成 niang 且无候选，如 7864264 选「缩」suo=786），
+                           // 失败再回退按自动切分首音节消费。
+                           else DecoderNative.t9ConsumeChar(text) || DecoderNative.t9ConsumeFirstSyllable()
             if (consumed) {
-                preCommitText = text
+                // 只在【多字词】消费剩余段时拼锁定段 top 词（实际 + 凹凸 = 实际凹凸）。
+                // 单字消费的是锁定段本身（锁定 dai 选"戴"、锁定 ling 选"领"），
+                // 拼 locked 会把同一个字/同键词重复上屏（戴戴/森森/净领/书球）。
+                preCommitText = if (locked.isNotEmpty() && text.length >= 2) locked + text else text
                 // 关键：把 Kotlin 侧 pendingDigits 重新对齐到 native 的真实剩余数字串。
                 // 否则 Kotlin 仍持有完整旧串（含已上屏音节），随后删除会
                 // t9SetPending(完整旧串) 把已上屏字的拼音/候选又带回（"删除带出已上屏字"bug）。
@@ -440,18 +813,34 @@ object DecoderEngine {
                 t9ActiveSegment = 0
                 showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
                 showComposition = DecoderNative.t9Composition()
-                showCandidates = DecoderNative.t9Chars().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+                showCandidates = t9Candidates()
                 syncT9SegExtra()
                 // 整串全部音节已消费完（本次组词结束）：把累计的多字词记到整串数字键上
                 if (pendingDigits.isEmpty()) {
                     commitT9WordSession()
                 }
                 applyCase()
-                return text
+                return preCommitText
             }
             // 消费失败：整段上屏兜底，先清掉本次累计（防残留到下一段输入）
             t9WordSessionText.clear()
             t9WordSessionDigits = ""
+        }
+        // 全拼【选分词保留剩余续打】：输入 meihao 选"美"→ 剩余 hao 保留，候选继续显示 好/号/豪…
+        // 再选"好"时剩余为空 → 走默认分支整段上屏。选整词"美好"剩余为空 → 直接整段上屏。
+        // （双拼因需把剩余全拼反编回双拼码，暂不启用，保持整段上屏原逻辑）
+        if (mode == Mode.QUANPIN && pinyinBuffer.isNotEmpty()) {
+            val remaining = DecoderNative.pinyinInputRemainingSafe(text)
+            if (remaining.isNotEmpty()) {
+                preCommitText = text
+                pinyinBuffer.setLength(0); pinyinBuffer.append(remaining)
+                DecoderNative.inputPinyinSafe(remaining)
+                showComposition = remaining
+                showCandidates = pinyinCandidatesWithComments()
+                prefixsArr = emptyArray()
+                applyCase()
+                return text
+            }
         }
         // 默认：提交候选并清空（整句全选 / 非九键模式 / 消费失败兜底一次性上屏）
         preCommitText = text
@@ -475,25 +864,48 @@ object DecoderEngine {
      */
     private fun recordUserChoice(word: String) {
         if (word.isEmpty()) return
-        val (m, key, pinyin) = if (mode == Mode.T9) {
-            Triple(1, pendingDigits, "")
-        } else {
-            val expanded = if (mode == Mode.DOUBLE_PINYIN)
-                DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
-            else pinyinBuffer.toString()
-            Triple(0, expanded.replace("'", ""), expanded.replace("'", " "))
+        val (m, key, pinyin) = when {
+            mode == Mode.T9 -> Triple(1, pendingDigits, "")
+            // 英文自学习：key=小写输入、word=原词（含大小写/空格/撇号如 No Man's Sky），
+            // native 记入英文自学习表，下次精确/前缀命中置顶。
+            mode == Mode.ENGLISH -> Triple(3, enBuffer.toString().lowercase(), "")
+            else -> {
+                val expanded = if (mode == Mode.DOUBLE_PINYIN)
+                    DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
+                else pinyinBuffer.toString()
+                Triple(0, expanded.replace("'", ""), expanded.replace("'", " "))
+            }
         }
         if (key.isEmpty()) return
+        android.util.Log.i("DadaT9", "record mode=$m key=$key word=$word pinyin=$pinyin")
         DecoderNative.recordUserChoiceSafe(m, key, word, pinyin)
-        DecoderNative.saveUserDictSafe()
+        scheduleUserDictSave()
+    }
+
+    // 【哒哒输入法-卡顿修复】个人词库写盘防抖：选词后不再同步全量写盘（300KB+
+    // 主线程写盘会让"到一个阶段后按键不输出"），改为 3 秒合并一次、放后台线程执行。
+    // 每次 record 刷新延迟；3 秒内多次选词只写一次盘；切输入法/隐藏键盘时强制立即保存。
+    private val saveHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val saveBg = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val saveRunnable = Runnable {
+        saveBg.execute { DecoderNative.saveUserDictSafe() }
+    }
+    private fun scheduleUserDictSave() {
+        saveHandler.removeCallbacks(saveRunnable)
+        saveHandler.postDelayed(saveRunnable, 3000)
+    }
+    fun flushUserDictSave() {
+        saveHandler.removeCallbacks(saveRunnable)
+        saveBg.execute { DecoderNative.saveUserDictSafe() }
     }
 
     /** 整词自学习收尾：本次逐字组词累计成多字词时，把整词记到【整串数字键】上
      *  （如 243698334→陈宇飞），使其下次输入同串时以词句候选置顶；单字/空串不记。 */
     private fun commitT9WordSession() {
         if (t9WordSessionText.length >= 2 && t9WordSessionDigits.isNotEmpty()) {
+            android.util.Log.i("DadaT9", "commitT9 digits=${t9WordSessionDigits} text=${t9WordSessionText}")
             DecoderNative.recordUserChoiceSafe(1, t9WordSessionDigits, t9WordSessionText.toString(), "")
-            DecoderNative.saveUserDictSafe()
+            scheduleUserDictSave()
         }
         t9WordSessionText.clear()
         t9WordSessionDigits = ""
@@ -513,7 +925,13 @@ object DecoderEngine {
         } else return
         DecoderNative.inputPinyinSafe(pinyinBuffer.toString()) // 仅用于产出候选词
         showComposition = pinyinBuffer.toString()             // 候选栏显示正在输入的拼音（而非组词汉字）
-        showCandidates = DecoderNative.pinyinCandidates().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+        showCandidates = pinyinCandidatesWithComments()
+        // 密码保险箱入口：输入 u（还未跟其它拼音字母）时，候选顶部显示保险箱入口提示
+        if (pinyinBuffer.length == 1 && pinyinBuffer[0] == 'u') {
+            showCandidates = listOf(
+                CandidateListItem("vault_hint", "🔒 密码保险箱：按数字键选择密钥", "")
+            ) + showCandidates
+        }
         prefixsArr = emptyArray()
         preCommitText = ""
         applyCase()
@@ -529,7 +947,7 @@ object DecoderEngine {
                 // （如 "nih" 解析不出完整音节会返回空串，导致删除后拼音行凭空消失）。
                 DecoderNative.inputPinyinSafe(pinyinBuffer.toString()) // 仅触发候选词计算（副作用）
                 showComposition = pinyinBuffer.toString()
-                showCandidates = DecoderNative.pinyinCandidates().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+                showCandidates = pinyinCandidatesWithComments()
             }
         }
         applyCase()
@@ -554,7 +972,7 @@ object DecoderEngine {
         // 顶部显示【展开后的全拼】(nihc -> ni'hao)：原始双拼码用户看不懂，
         // 也就发现不了自己还剩半截音节没打完。
         showComposition = DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
-        showCandidates = DecoderNative.pinyinCandidates().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+        showCandidates = pinyinCandidatesWithComments()
         prefixsArr = emptyArray()
         preCommitText = ""
         applyCase()
@@ -568,7 +986,7 @@ object DecoderEngine {
             } else {
                 DecoderNative.inputDoublePinyinSafe(dpBuffer.toString())
                 showComposition = DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
-                showCandidates = DecoderNative.pinyinCandidates().filter { it.isNotEmpty() }.map { CandidateListItem("", it) }
+                showCandidates = pinyinCandidatesWithComments()
             }
         }
         applyCase()
@@ -648,6 +1066,9 @@ object DecoderEngine {
         dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
         prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""; preCommitText = ""
         t9WordSessionText.clear(); t9WordSessionDigits = ""
+        t9RawWords = emptyList(); t9RawChars = emptyList(); t9RawAll = emptyList()
+        cachedPhrase = emptyList(); cachedEmoji = emptyList()
+        exitVault()
     }
 
     fun predictAssociationWords(text: String) {
@@ -660,7 +1081,23 @@ object DecoderEngine {
     }
 
     fun getPrefixs(): Array<String> = prefixsArr
-    fun getNextPageCandidates(): Array<CandidateListItem> = displayCandidates.toTypedArray()
+
+    /**
+     * 【哒哒输入法】翻页取候选：
+     * - T9：从【全量 raw 候选】按显示顺序取尚未显示的下批（每批 PAGE_SIZE 个，惰性构造）。
+     * - 非 T9：旧逻辑从 displayCandidates 取未显示部分。
+     * 旧实现返回整个候选列表，每次翻页 append 完整列表 → 候选一直重复
+     * （用户报"候选只有四行，再往下拉就是重复的四行"）。
+     */
+    fun getNextPageCandidates(): Array<CandidateListItem> {
+        val shown = com.yuyan.imemodule.service.DecodingInfo.candidates.size
+        if (mode == Mode.T9 && !isVaultActive()) {
+            if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyArray()
+            return candidatePage(shown, CANDIDATE_PAGE_SIZE).toTypedArray()
+        }
+        val all = displayCandidates
+        return if (shown < all.size) all.drop(shown).toTypedArray() else emptyArray()
+    }
 
     fun destroy() {
         initialized = false

@@ -149,7 +149,7 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
         etDeviceName.setText(obj.optString("device_name", ""))
         swMaster.isChecked = obj.optBoolean("is_master", false)
         val pairing = obj.optBoolean("in_pairing_mode", false)
-        val port = obj.optInt("http_port", 9877)
+        val port = obj.optInt("http_port", 15987)
 
         // 本机配对码 + 开始/退出配对按钮
         val code = obj.optString("my_pairing_code", "")
@@ -275,7 +275,7 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
             val name = d.optString("device_name", "Unknown")
             val type = d.optString("device_type", "Other")
             val addr = d.optString("addr", "")
-            val port = d.optInt("port", 9877)
+            val port = d.optInt("port", 15987)
             val row = rowView("$name（$type） $addr")
             // 点击设备 → 输入对方配对码 → 发起配对（蓝牙式）
             row.setOnClickListener {

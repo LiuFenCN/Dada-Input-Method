@@ -12,6 +12,7 @@ use ime_core::config_api::ConfigService;
 use ime_core::decoder::UserDict;
 use ime_core::engine::{EngineConfig, InputEngine};
 use ime_core::sync::{SyncService, DeviceType};
+use ime_core::vault::VaultService;
 
 /// 文件日志器（无控制台子系统，日志写入文件）
 struct FileLogger {
@@ -40,11 +41,13 @@ impl log::Log for FileLogger {
 }
 
 /// 本地时间戳格式化（无 chrono 依赖，Howard Hinnant 算法）
+/// SystemTime::now() 返回 UTC，需加 8 小时得到中国标准时间（无夏令时）
 fn format_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + 8 * 3600;
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     let h = rem / 3600;
@@ -159,6 +162,17 @@ fn main() {
 
     let engine = Arc::new(Mutex::new(engine));
 
+    // 端口探测：默认 15986/15987（避开 Windows 动态保留区间 9736-10262 等），
+    // 被保留/占用时自动 +1 重试并写回注册表，彻底解决"ime-core 离线"。
+    #[cfg(windows)]
+    let ws_port = pick_port("DadaCoreWsPort", 15986);
+    #[cfg(not(windows))]
+    let ws_port: u16 = 15986;
+    #[cfg(windows)]
+    let http_port = pick_port("ClipboardSyncPort", 15987);
+    #[cfg(not(windows))]
+    let http_port: u16 = 15987;
+
     // 启动 WebSocket 服务器（后台线程）
     let engine_ws = engine.clone();
     std::thread::spawn(move || {
@@ -170,8 +184,8 @@ fn main() {
             }
         };
         rt.block_on(async {
-            log::info!("Starting WebSocket server on port 9876...");
-            if let Err(e) = ime_core::server::run_server(engine_ws, 9876).await {
+            log::info!("Starting WebSocket server on port {}...", ws_port);
+            if let Err(e) = ime_core::server::run_server(engine_ws, ws_port).await {
                 log::error!("WebSocket server error: {}", e);
             }
         });
@@ -184,10 +198,10 @@ fn main() {
     let config_service = Arc::new(ConfigService::new(&ai_data_dir, &deployer_path));
 
     // 创建 LAN 同步服务（mDNS 发现 + 设备同步）
-    // ws_port=9876 用于本地输入引擎 WebSocket；http_port=9877 用于局域网剪贴板/AI 同步
+    // ws_port 用于本地输入引擎 WebSocket；http_port 用于局域网剪贴板/AI 同步
     // persist_dir 与 AI 数据同目录（APPDATA/Rime），存放 dadasync.json（设备身份/配对/主设备标志）
-    let mut sync_service = SyncService::new("DadaIME-Windows", DeviceType::Windows, 9876, &ai_data_dir);
-    sync_service.set_http_port(9877);
+    let mut sync_service = SyncService::new("DadaIME-Windows", DeviceType::Windows, ws_port, &ai_data_dir);
+    sync_service.set_http_port(http_port);
     let sync_service = Arc::new(sync_service);
     log::info!("Sync service created: device_id={}", sync_service.device_id());
 
@@ -204,6 +218,13 @@ fn main() {
     }
 
     let sync_for_http = sync_service.clone();
+
+    // 密码保险箱服务（kdbx 文件落在用户数据目录，随 dadasync 密文通道同步）
+    let vault_path = std::path::Path::new(&ai_data_dir).join("vault.kdbx");
+    let vault_service = Arc::new(ime_core::vault::VaultService::new(vault_path.clone()));
+    log::info!("Vault service created: {}", vault_path.display());
+
+    let vault_for_http = vault_service.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
@@ -213,8 +234,8 @@ fn main() {
             }
         };
         rt.block_on(async {
-            log::info!("Starting HTTP server on port 9877...");
-            if let Err(e) = ime_core::http_server::run_http_server(ai_http, config_service, sync_for_http, 9877).await {
+            log::info!("Starting HTTP server on port {}...", http_port);
+            if let Err(e) = ime_core::http_server::run_http_server(ai_http, config_service, sync_for_http, vault_for_http, http_port).await {
                 log::error!("HTTP server error: {}", e);
             }
         });
@@ -222,6 +243,7 @@ fn main() {
 
     // 启动剪贴板监控（每 2 秒轮询，变化时广播到已发现的设备）
     let sync_for_clipboard = sync_service.clone();
+    let vault_for_clipboard = vault_service.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
@@ -231,7 +253,7 @@ fn main() {
             }
         };
         rt.block_on(async {
-            monitor_clipboard(sync_for_clipboard).await;
+            monitor_clipboard(sync_for_clipboard, vault_for_clipboard).await;
         });
     });
 
@@ -255,7 +277,7 @@ fn main() {
     // 核心服务不显示托盘图标（避免与WeaselServer托盘重复，用户仅需一个输入法图标）
     // 通过命名管道 / HTTP API 接收 WeaselServer 的退出指令，无UI时长期后台运行
     log::info!("Running ime-core in HEADLESS mode (no tray icon, background service)");
-    log::info!("Service running. HTTP API on http://127.0.0.1:9877  |  WebSocket API on ws://127.0.0.1:9876");
+    log::info!("Service running. HTTP API on http://127.0.0.1:{}  |  WebSocket API on ws://127.0.0.1:{}", http_port, ws_port);
 
     // 【哒哒输入法】watchdog：守护 WeaselServer.exe，缺失则从 exe 同目录拉起。
     // 防止输入法服务意外退出导致“打不出中文”；与 TSF 端 start_service.bat 自愈互补。
@@ -357,6 +379,65 @@ fn find_weasel_deployer() -> String {
     "WeaselDeployer.exe".to_string()
 }
 
+/// 剪贴板写入使用的隐藏窗口句柄（惰性创建，进程内复用）。
+/// Win+V 剪贴板历史服务(cbdhsvc)只记录带有效窗口句柄的 OpenClipboard 写入，
+/// 用 HWND(NULL) 或 HWND_MESSAGE 消息窗口写入虽能粘贴但往往不进入历史。
+/// 这里创建真实的顶层工具窗口（1×1、移出屏幕、显示但不抢焦点、不进任务栏/Alt-Tab），
+/// 作为剪贴板所有者，使写入被 Win+V 历史服务识别。
+#[cfg(windows)]
+fn clipboard_hwnd() -> windows::Win32::Foundation::HWND {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_POPUP, WS_VISIBLE, WNDCLASSW,
+    };
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    // HWND 是 *mut c_void，非 Send/Sync，静态里存 isize 再重建
+    static HWND_CELL: OnceLock<isize> = OnceLock::new();
+    let raw = *HWND_CELL.get_or_init(|| unsafe {
+        const CLASS_NAME: &str = "DadaClipboardHiddenWnd";
+        let wcs: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut wc = WNDCLASSW::default();
+        wc.lpfnWndProc = Some(wnd_proc);
+        wc.hInstance = GetModuleHandleW(None).unwrap_or_default().into();
+        wc.lpszClassName = windows::core::PCWSTR(wcs.as_ptr());
+        let _ = RegisterClassW(&wc);
+        // 真实顶层窗口：WS_POPUP|WS_VISIBLE，1×1，移出屏幕(-100,-100)，
+        // WS_EX_TOOLWINDOW 不进任务栏/Alt-Tab，WS_EX_NOACTIVATE 不抢焦点。
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            windows::core::PCWSTR(wcs.as_ptr()),
+            windows::core::PCWSTR(wcs.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            -100,
+            -100,
+            1,
+            1,
+            HWND::default(),
+            None,
+            wc.hInstance,
+            None,
+        )
+        .unwrap_or_default();
+        hwnd.0 as isize
+    });
+    HWND(raw as *mut core::ffi::c_void)
+}
+
 /// 读取 Windows 剪贴板文本
 #[cfg(windows)]
 fn read_clipboard_text() -> Option<String> {
@@ -365,10 +446,10 @@ fn read_clipboard_text() -> Option<String> {
     };
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
-    use windows::Win32::Foundation::{HWND, HGLOBAL};
+    use windows::Win32::Foundation::HGLOBAL;
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
             return None;
         }
 
@@ -413,10 +494,10 @@ fn read_clipboard_image() -> Option<(u64, Vec<u8>)> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::CF_DIB;
-    use windows::Win32::Foundation::{HWND, HGLOBAL};
+    use windows::Win32::Foundation::HGLOBAL;
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
             return None;
         }
         let result = (|| {
@@ -471,76 +552,6 @@ fn read_clipboard_image() -> Option<(u64, Vec<u8>)> {
     None
 }
 
-/// 读取 Windows 剪贴板中的文件列表（CF_HDROP，资源管理器复制/剪切产生）。
-/// 返回 (文件名, 文件内容) 列表；剪贴板无文件 / 读取失败返回 None。
-/// 仅读取常规文件并跳过目录；单个文件超过大小上限（10MB，含 base64 膨胀后
-/// 仍小于 HTTP 20MB 限制）则跳过。
-#[cfg(windows)]
-fn read_clipboard_files() -> Option<Vec<(String, Vec<u8>)>> {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    };
-    use windows::Win32::System::Ole::CF_HDROP;
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-    use windows::Win32::Foundation::HWND;
-
-    const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
-
-    unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
-            return None;
-        }
-        let result = (|| {
-            if !IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
-                return None;
-            }
-            let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
-            let hdrop = HDROP(handle.0);
-            let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
-            if count == 0 {
-                return None;
-            }
-            let mut files = Vec::new();
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len + 1) as usize];
-                DragQueryFileW(hdrop, i, Some(&mut buf));
-                let path = String::from_utf16_lossy(&buf[..len as usize]);
-                let p = std::path::PathBuf::from(&path);
-                if !p.is_file() {
-                    continue; // 目录不发送
-                }
-                let Ok(meta) = p.metadata() else { continue };
-                if meta.len() > MAX_FILE_SIZE {
-                    log::info!("[CLIPBOARD] 文件过大跳过: {} ({} bytes)", path, meta.len());
-                    continue;
-                }
-                let Ok(data) = std::fs::read(&p) else { continue };
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("file_{}", i));
-                files.push((name, data));
-            }
-            if files.is_empty() {
-                None
-            } else {
-                Some(files)
-            }
-        })();
-        let _ = CloseClipboard();
-        result
-    }
-}
-
-#[cfg(not(windows))]
-fn read_clipboard_files() -> Option<Vec<(String, Vec<u8>)>> {
-    None
-}
-
 /// 剪贴板文件快速签名（"路径:长度:修改时间;"），仅枚举路径不读内容，
 /// 供轮询去重用——剪贴板文件未变化时无需重复读取大文件内容。
 #[cfg(windows)]
@@ -550,10 +561,9 @@ fn clipboard_files_sig() -> Option<String> {
     };
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-    use windows::Win32::Foundation::HWND;
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
             return None;
         }
         let result = (|| {
@@ -604,18 +614,15 @@ fn clipboard_files_sig() -> Option<String> {
     None
 }
 
-/// 写入 Windows 剪贴板文件列表（CF_HDROP），便于直接粘贴到资源管理器等应用。
+/// 构建 CF_HDROP 对应的 HGLOBAL（DROPFILES 头 + UTF-16 路径列表），
+/// 返回 HANDLE 供 SetClipboardData 使用（所有权移交给剪贴板，失败则释放）。
 #[cfg(windows)]
-fn set_clipboard_files(paths: &[String]) {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
+fn build_hdrop_global(paths: &[String]) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::System::Ole::CF_HDROP;
-    use windows::Win32::Foundation::{HANDLE, HWND};
 
     if paths.is_empty() {
-        return;
+        return None;
     }
     // DROPFILES 头(20 字节) + 各路径 UTF-16（以 \0 分隔）+ 结尾双 \0
     let mut raw: Vec<u8> = Vec::with_capacity(20 + paths.iter().map(|p| p.len() * 2 + 2).sum::<usize>() + 2);
@@ -632,24 +639,177 @@ fn set_clipboard_files(paths: &[String]) {
     raw.extend_from_slice(&[0u8; 2]); // 结尾双 null 的第二个 null
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
         if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, raw.len()) {
             let ptr = GlobalLock(hglobal);
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(raw.as_ptr(), ptr as *mut u8, raw.len());
                 let _ = GlobalUnlock(hglobal);
-                let _ = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hglobal.0));
+                return Some(HANDLE(hglobal.0));
             }
+        }
+    }
+    None
+}
+
+/// 写入 Windows 剪贴板文件列表（CF_HDROP），便于直接粘贴到资源管理器等应用。
+#[cfg(windows)]
+fn set_clipboard_files(paths: &[String]) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Ole::CF_HDROP;
+
+    if paths.is_empty() {
+        return;
+    }
+    unsafe {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Some(handle) = build_hdrop_global(paths) {
+            let _ = SetClipboardData(CF_HDROP.0 as u32, handle);
         }
         let _ = CloseClipboard();
     }
 }
 
+/// 读取 HKCU\Software\Dadashurufa\DadaIME 下 DWORD 值；失败返回默认值
+#[cfg(windows)]
+fn reg_read_dword(name: &str, default: u32) -> u32 {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    let sub = w!("Software\\Dadashurufa\\DadaIME");
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let ret = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub,
+            PCWSTR(wide_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+    };
+    if ret.0 == 0 { val } else { default }
+}
+
+/// 写入 HKCU\Software\Dadashurufa\DadaIME 下 DWORD 值（不存在时自动创建）
+#[cfg(windows)]
+fn reg_write_dword(name: &str, value: u32) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegCreateKeyExW, RegSetValueExW, RegCloseKey, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_DWORD,
+    };
+    let sub = w!("Software\\Dadashurufa\\DadaIME");
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut key = HKEY::default();
+        let ret = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
+        if ret.is_ok() {
+            let data =
+                std::slice::from_raw_parts(&value as *const u32 as *const u8, std::mem::size_of::<u32>());
+            let _ = RegSetValueExW(key, PCWSTR(wide_name.as_ptr()), 0, REG_DWORD, Some(data));
+            let _ = RegCloseKey(key);
+        }
+    }
+}
+
+/// 端口探测：读注册表默认端口 → 尝试绑定（含 +1 重试，最多 20 个）→
+/// 成功写回注册表实际端口并返回。规避 Windows 动态保留端口区间（bind 10013）。
+#[cfg(windows)]
+fn pick_port(reg_name: &str, default: u16) -> u16 {
+    let base = reg_read_dword(reg_name, default as u32) as u16;
+    for i in 0..20u16 {
+        let p = base.saturating_add(i);
+        match std::net::TcpListener::bind(("127.0.0.1", p)) {
+            Ok(_) => {
+                if i != 0 {
+                    reg_write_dword(reg_name, p as u32);
+                    log::info!("端口 {} 默认 {} 被占用/保留，改用 {} 并写回注册表", reg_name, base, p);
+                } else {
+                    log::info!("端口 {} 使用 {}（注册表值）", reg_name, p);
+                }
+                return p;
+            }
+            Err(e) => {
+                log::warn!(
+                    "端口 {} 绑定失败: {} (os error {}), 尝试下一个",
+                    p,
+                    e,
+                    e.raw_os_error().unwrap_or(0)
+                );
+            }
+        }
+    }
+    base
+}
+
+/// 读取 HKCU\Software\Dadashurufa\DadaIME 下字符串值；失败返回 None
+#[cfg(windows)]
+fn reg_read_str(name: &str) -> Option<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    };
+    let sub = w!("Software\\Dadashurufa\\DadaIME");
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let ret = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub,
+            PCWSTR(wide_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    if ret.0 == 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    } else {
+        None
+    }
+}
+
+/// 文件/图片接收目录：优先注册表 ClipboardReceiveDir，缺省 %APPDATA%\Rime\transfers
+fn receive_dir() -> std::path::PathBuf {
+    if let Some(dir) = reg_read_str("ClipboardReceiveDir") {
+        let p = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+    std::env::var("APPDATA")
+        .map(|p| std::path::PathBuf::from(p).join("Rime").join("transfers"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("transfers"))
+}
+
 /// 剪贴板监控：每 2 秒轮询，文本/文件/图片变化时广播到已发现设备
-async fn monitor_clipboard(sync_service: Arc<SyncService>) {
+async fn monitor_clipboard(sync_service: Arc<SyncService>, vault_service: Arc<VaultService>) {
     let mut last_text: Option<String> = None;
     let mut last_image_hash: Option<u64> = None; // 上次已广播的图片 DIB 哈希
     let mut prev_image_hash: Option<u64> = None; // 上一轮轮询看到的图片 DIB 哈希
@@ -691,24 +851,31 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>) {
                     size,
                     payload.device_id
                 );
-                if kind == "image" {
-                    // 写入 Windows 系统剪贴板，便于直接粘贴（同时记录 DIB 哈希防回环）
-                    #[cfg(windows)]
-                    {
-                        if let Some(dib_hash) = set_clipboard_image(&payload.data) {
-                            last_received_image_hash = Some(dib_hash);
-                            log::info!(
-                                "[CLIPBOARD] 已将从设备 {} 收到的图片写入剪贴板 (dib_hash={:016x})",
-                                payload.device_id,
-                                dib_hash
+                // 密码保险箱同步：密文直接导入本地库（需本地已解锁且主密码一致；否则拒绝）
+                if kind == "vault" {
+                    match vault_service.import_bytes(&payload.data) {
+                        Ok(()) => {
+                            if let Err(e) = vault_service.save() {
+                                log::error!("[VAULT] 同步导入后保存失败: {}", e);
+                            } else {
+                                log::info!(
+                                    "[VAULT] 已从设备 {} 导入并保存密码库 ({} bytes)",
+                                    payload.device_id,
+                                    size
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[VAULT] 导入对端密文失败（未解锁或主密码不一致）: {}",
+                                e
                             );
                         }
                     }
+                    continue;
                 }
-                // 落盘保存（图片/文件均保留一份副本）
-                let dir = std::env::var("APPDATA")
-                    .map(|p| std::path::PathBuf::from(p).join("Rime").join("transfers"))
-                    .unwrap_or_else(|_| std::path::PathBuf::from("transfers"));
+                // 落盘保存（图片/文件均保留一份副本），得到文件路径用于 CF_HDROP
+                let dir = receive_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let safe_name: String = payload
                     .name
@@ -726,16 +893,38 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>) {
                 } else {
                     safe_name
                 });
-                if std::fs::write(&target, &payload.data).is_ok() {
+                let saved_path = if std::fs::write(&target, &payload.data).is_ok() {
                     log::info!("[SYNC] 负载已保存: {}", target.display());
-                    // 文件写入剪贴板（CF_HDROP），便于直接粘贴到资源管理器等应用
-                    if kind == "file" {
-                        #[cfg(windows)]
-                        {
-                            let path_str = target.to_string_lossy().to_string();
-                            set_clipboard_files(&[path_str]);
-                            log::info!("[CLIPBOARD] 已将从设备 {} 收到的文件写入剪贴板", payload.device_id);
+                    Some(target.to_string_lossy().to_string())
+                } else {
+                    None
+                };
+                // 写入 Windows 系统剪贴板（图片=CF_DIB，文件=CF_HDROP）
+                #[cfg(windows)]
+                {
+                    if kind == "image" {
+                        match set_clipboard_image(&payload.data, saved_path.as_deref()) {
+                            Some(dib_hash) => {
+                                last_received_image_hash = Some(dib_hash);
+                                log::info!(
+                                    "[CLIPBOARD] 已将从设备 {} 收到的图片写入剪贴板 (dib_hash={:016x})",
+                                    payload.device_id,
+                                    dib_hash
+                                );
+                            }
+                            None => {
+                                log::error!(
+                                    "[CLIPBOARD] 图片写入剪贴板失败（无法解码或不支持的格式），{} bytes 已落盘 transfers 供取用",
+                                    payload.data.len()
+                                );
+                            }
                         }
+                    } else if let Some(path_str) = saved_path {
+                        set_clipboard_files(&[path_str]);
+                        log::info!(
+                            "[CLIPBOARD] 已将从设备 {} 收到的文件写入剪贴板",
+                            payload.device_id
+                        );
                     }
                 }
                 // 避免把刚写入的剪贴板内容再广播回其他设备
@@ -753,26 +942,15 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>) {
         #[cfg(windows)]
         {
             if let Some(sig) = clipboard_files_sig() {
-                // 文件签名未变（同一批文件仍留在剪贴板）→ 不重复广播
+                // 文件复制（CF_HDROP，如资源管理器 Ctrl+C 文件）属于本地文件操作，
+                // 不参与跨端「剪贴板同步」。剪贴板同步只同步「文本/图片内容」本身。
+                // 此时剪贴板通常还带文件名文本(CF_UNICODETEXT)，一并忽略，
+                // 避免把"文件名"当作文本广播到其他设备。
                 if last_files_sig.as_deref() != Some(sig.as_str()) {
                     last_files_sig = Some(sig);
-                    // 文件复制时剪贴板通常同时含文件名文本（CF_UNICODETEXT），
-                    // 记录之，避免之后按"文本"再广播一遍文件名。
                     last_text = read_clipboard_text();
                     last_image_hash = None;
                     prev_image_hash = None;
-                    if let Some(files) = read_clipboard_files() {
-                        for (name, data) in &files {
-                            log::info!(
-                                "[CLIPBOARD] 本地剪贴板文件: {} ({} bytes) -> 广播",
-                                name,
-                                data.len()
-                            );
-                            sync_service
-                                .broadcast_payload("file", name, "application/octet-stream", data)
-                                .await;
-                        }
-                    }
                 }
             } else {
             let text = read_clipboard_text();
@@ -893,10 +1071,10 @@ fn set_clipboard_text(text: &str) {
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Foundation::HANDLE;
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
             return;
         }
         let _ = EmptyClipboard();
@@ -918,34 +1096,53 @@ fn set_clipboard_text(text: &str) {
     }
 }
 
-/// 写入 Windows 剪贴板图片（PNG 字节 → CF_DIB，可粘贴到画图/微信等应用）。
+/// 写入 Windows 剪贴板图片（PNG/JPEG 字节 → CF_DIB，可粘贴到画图/微信等应用）。
+/// 同时写入 CF_HDROP 文件项（指向落盘的图片副本），允许在资源管理器/文件夹
+/// 直接粘贴为文件（否则"文件夹粘贴没有任何反应"）。
+///
+/// Win+V 剪贴板历史服务(cbdhsvc)对单条图片有约 4MB 的存储上限：超过上限的
+/// DIB 会被**静默丢弃**——仍可立即粘贴，但不进历史。手机高清截图解码后的
+/// DIB 动辄 10MB+，这正是"QQ 能粘贴但 Win+V 看不到任何"的根因。这里把 DIB
+/// 下采样到 3.6MB 以内，保证图片能进 Win+V 剪贴板历史。
 /// 返回写入的 DIB 内容哈希，供防回环比较；失败返回 None。
 #[cfg(windows)]
-fn set_clipboard_image(png: &[u8]) -> Option<u64> {
+fn set_clipboard_image(png: &[u8], file_path: Option<&str>) -> Option<u64> {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::System::Ole::CF_DIB;
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
+    use windows::Win32::Foundation::HANDLE;
 
-    let img = image::load_from_memory(png).ok()?;
+    let mut img = image::load_from_memory(png).ok()?;
+    // Win+V 历史图片上限约 4MB：超限 DIB 被静默丢弃（不进历史，但可立即粘贴）。
+    // 按像素总量下采样到 3.6MB 以内，保证图片能进剪贴板历史。
+    const MAX_DIB_BYTES: usize = 3_600_000;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w * h * 4 > MAX_DIB_BYTES {
+        let scale = ((MAX_DIB_BYTES / 4) as f64 / (w * h) as f64).sqrt();
+        let nw = ((w as f64 * scale) as u32).max(1);
+        let nh = ((h as f64 * scale) as u32).max(1);
+        img = img.resize(nw, nh, image::imageops::FilterType::Lanczos3);
+    }
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as i32, rgba.height() as i32);
     let row_size = (w as usize) * 4; // 32 位像素，行天然 4 字节对齐
 
-    // BITMAPINFOHEADER(40) + 自顶向下 BGRA 像素数据
+    // BITMAPINFOHEADER(40) + 自底向上 BGRA 像素数据
+    // biHeight 为正 = bottom-up DIB（首行对应图像底行），故像素行必须按 y 从大到小写入；
+    // 否则图像会上下颠倒（垂直翻转）。
     let mut dib = Vec::with_capacity(40 + row_size * h as usize);
     dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
     dib.extend_from_slice(&(w as u32).to_le_bytes()); // biWidth
-    dib.extend_from_slice(&(h as u32).to_le_bytes()); // biHeight（正 = 自顶向下）
+    dib.extend_from_slice(&(h as u32).to_le_bytes()); // biHeight（正 = 自底向上）
     dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
     dib.extend_from_slice(&(row_size * h as usize).to_le_bytes()); // biSizeImage
     dib.extend_from_slice(&[0u8; 16]); // biXPels/biYPels/biClrUsed/biClrImportant
     let raw = rgba.as_raw(); // 扁平 RGBA 字节序
-    for y in 0..h as usize {
+    for y in (0..h as usize).rev() {
         for x in 0..w as usize {
             let i = (y * w as usize + x) * 4;
             dib.push(raw[i + 2]); // B
@@ -957,10 +1154,11 @@ fn set_clipboard_image(png: &[u8]) -> Option<u64> {
     let dib_hash = fnv1a_bytes(&dib);
 
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
             return None;
         }
         let _ = EmptyClipboard();
+        // CF_DIB：图片本体（QQ/画图/微信按图片粘贴）
         if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
             let ptr = GlobalLock(hglobal);
             if !ptr.is_null() {
@@ -970,13 +1168,20 @@ fn set_clipboard_image(png: &[u8]) -> Option<u64> {
                 let _ = SetClipboardData(CF_DIB.0 as u32, handle);
             }
         }
+        // 同一会话附带 CF_HDROP 文件项（指向落盘的图片副本）：
+        // 允许在资源管理器/文件夹直接粘贴为文件。
+        if let Some(path) = file_path {
+            if let Some(hdrop) = build_hdrop_global(&[path.to_string()]) {
+                let _ = SetClipboardData(CF_HDROP.0 as u32, hdrop);
+            }
+        }
         let _ = CloseClipboard();
     }
     Some(dib_hash)
 }
 
 #[cfg(not(windows))]
-fn set_clipboard_image(_png: &[u8]) -> Option<u64> {
+fn set_clipboard_image(_png: &[u8], _file_path: Option<&str>) -> Option<u64> {
     None
 }
 

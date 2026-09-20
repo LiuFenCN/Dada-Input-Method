@@ -137,6 +137,33 @@ pub extern "C" fn dada_get_pinyin_candidates() -> *mut c_char {
     cstr_out(items.join("|"))
 }
 
+/// 【哒哒输入法】候选词对应拼音注释（`|` 分隔，与候选顺序一致；无注释为空串）。
+/// Windows 候选窗在 ShowComments 开启时调用，与安卓 JNI 共用同一份注释源。
+#[no_mangle]
+pub extern "C" fn dada_get_pinyin_comments() -> *mut c_char {
+    let items = get_session()
+        .map(|g| g.lock().unwrap().pinyin_candidates_with_comments())
+        .unwrap_or_default();
+    cstr_out(
+        items
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+    )
+}
+
+/// 【哒哒输入法】常用语：按触发文本精确查询（`|` 分隔，词频排序）。
+/// 供 Windows 候选窗对符号键（如 @）做常用语触发；无匹配返回空串。
+#[no_mangle]
+pub extern "C" fn dada_query_phrases(code: *const c_char) -> *mut c_char {
+    let s = unsafe { cstr_in(code) };
+    let items = get_session()
+        .map(|g| g.lock().unwrap().query_phrase_candidates(&s))
+        .unwrap_or_default();
+    cstr_out(items.join("|"))
+}
+
 /// 组字区拼音显示（音节分词）：如 "wu hu qi fei"、进行中 "wo zhi d"。
 /// 替代连续拼音串，与九键 T9 的 "ni hao" 显示一致。C++ 侧负责 `dada_free_string`。
 #[no_mangle]
@@ -546,4 +573,36 @@ pub extern "C" fn dada_translate_zh_en(text: *const c_char) -> *mut c_char {
 pub extern "C" fn dada_translate_en_zh(text: *const c_char) -> *mut c_char {
     let s = unsafe { cstr_in(text) };
     cstr_out(ime_core::decoder::en_to_zh(&s).unwrap_or_default())
+}
+
+/// 本地多语言翻译（中文 → 目标语言本地词典，不联网）：
+/// text=中文词、tgt=目标语言（en/ja/ko/ru/ug/bo/fr/de/es）。未命中返回空串。
+#[no_mangle]
+pub extern "C" fn dada_translate_local(text: *const c_char, tgt: *const c_char) -> *mut c_char {
+    let s = unsafe { cstr_in(text) };
+    let g = unsafe { cstr_in(tgt) };
+    cstr_out(ime_core::decoder::translate::translate_local(&s, &g).unwrap_or_default())
+}
+/// 在线翻译（多语言，MyMemory/Google gtx）：text 原文、src 源语言（"auto"=自动检测）、
+/// tgt 目标语言（zh-CN/en/ja/ko/ru/ug/bo/fr/de/es）。成功返回译文，失败返回空串。
+/// 多语言词库转写（日/维/藏）：text=拉丁转写，lang=ja/ug/bo，返回 | 分隔候选；其他语言返回空。
+#[no_mangle]
+pub extern "C" fn dada_multilang_input(text: *const c_char, lang: *const c_char) -> *mut c_char {
+    let s = unsafe { cstr_in(text) };
+    let l = unsafe { cstr_in(lang) };
+    cstr_out(ime_core::decoder::multilang::multilang_input(&s, &l))
+}
+
+/// 阻塞式（内部 reqwest blocking），供服务端候选直翻在后台线程调用。
+#[no_mangle]
+pub extern "C" fn dada_translate_online(
+    text: *const c_char,
+    src: *const c_char,
+    tgt: *const c_char,
+) -> *mut c_char {
+    let t = unsafe { cstr_in(text) };
+    let s = unsafe { cstr_in(src) };
+    let g = unsafe { cstr_in(tgt) };
+    let out = ime_core::decoder::translate::translate_online(&t, &s, &g).unwrap_or_default();
+    cstr_out(out)
 }

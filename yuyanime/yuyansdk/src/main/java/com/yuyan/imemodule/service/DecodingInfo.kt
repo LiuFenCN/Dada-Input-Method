@@ -111,6 +111,12 @@ object DecodingInfo {
 
     val nextPageCandidates: Int   // 获取下一页的候选词
         get() {
+            // 密码保险箱模式：滚动/翻页 = 保险箱翻页（重新渲染当前页）
+            if (com.yuyan.inputmethod.DecoderEngine.isVaultActive()) {
+                com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(1)
+                candidatesLiveData.value = Kernel.candidates
+                return 0
+            }
             val cands = Kernel.nextPageCandidates
             if (cands.isNotEmpty()) {
                 candidatesLiveData.postValue(candidatesLiveData.value?.plus(cands))

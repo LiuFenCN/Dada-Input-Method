@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.Toast
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.yuyan.imemodule.R
@@ -24,6 +25,7 @@ import com.yuyan.imemodule.prefs.AppPrefs
 import com.yuyan.imemodule.prefs.behavior.ClipboardLayoutMode
 import com.yuyan.imemodule.prefs.behavior.PopupMenuMode
 import com.yuyan.imemodule.prefs.behavior.SkbMenuMode
+import com.yuyan.imemodule.service.ClipboardHelper
 import com.yuyan.imemodule.singleton.EnvironmentSingleton
 import com.yuyan.imemodule.keyboard.InputView
 import com.yuyan.imemodule.keyboard.KeyboardManager
@@ -99,7 +101,21 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
         val adapter = ClipBoardAdapter(context, copyContents)
         mRVSymbolsView.setAdapter(null)
         mRVSymbolsView.setOnItemClickListener{ _: View?, position: Int ->
-            inputView.responseLongKeyEvent(Pair(PopupMenuMode.Text, copyContents[position].content))
+            val item = copyContents[position]
+            if (item.type == ClipboardHelper.TYPE_IMAGE || item.type == ClipboardHelper.TYPE_FILE) {
+                // 图片/文件：不再尝试 commitContent 直接插入（QQ 等应用不支持，容易失败），
+                // 点击即同步到系统剪贴板，并确保文件已落到公共目录（文件管理器可见）。
+                // 同一张图重复点击不会反复写入剪贴板，避免剪贴板/历史里反复堆积同一张图。
+                val ready = ClipboardHelper.applyHistoryClip(item)
+                Toast.makeText(
+                    context,
+                    if (ready) "已同步到剪贴板，可长按粘贴或到文件管理器选择发送"
+                    else "同步失败，文件不存在",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                inputView.responseLongKeyEvent(Pair(PopupMenuMode.Text, item.content))
+            }
             if(!CustomConstant.lockClipBoardEnable)KeyboardManager.instance.switchKeyboard()
         }
         mRVSymbolsView.setSwipeMenuCreator{ _: SwipeMenu, rightMenu: SwipeMenu, position: Int ->
@@ -126,7 +142,7 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
                     showClipBoardView(SkbMenuMode.ClipBoard)
                 } else if(menuBridge.position == 1){
                     val data: Clipboard = copyContents.removeAt(position)
-                    DataBaseKT.instance.clipboardDao().deleteByContent(data.content)
+                    ClipboardHelper.deleteEntry(data)
                     mRVSymbolsView.adapter?.notifyItemRemoved(position)
                 }
             } else {

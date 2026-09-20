@@ -106,3 +106,21 @@ _broadcast*
 _check_*
 _tmp_*
 _clip_test*
+# ===== 临时诊断（补充 2026-09-20） =====
+.diag_db/
+_keyviz_ref/
+_keyviz_ref2/
+_fb_*.png
+_img*.png
+_k[0-9].png
+_m[0-9].png
+_shot*.png
+_screenshot_theme.png
+_theme_ui.png
+_ui_fb*.png
+qc
+qfailure
+query
+
+# ===== 前端依赖 =====
+node_modules/

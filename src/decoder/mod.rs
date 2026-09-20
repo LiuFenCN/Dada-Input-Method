@@ -16,6 +16,8 @@ pub mod session;
 pub mod user_dict;
 pub mod s2t;
 pub mod translate;
+pub mod tone_pinyin;
+pub mod multilang;
 
 // 便于 JNI / FFI 直接 `use ime_core::decoder::{...}` 引用
 pub use dict::Dict;
@@ -30,3 +32,4 @@ pub use english::decode_english;
 pub use session::DecoderSession;
 pub use s2t::{s2t, t2s};
 pub use translate::{zh_to_en, en_to_zh};
+pub use multilang::{multilang_input, INPUT_LANG_CODES};

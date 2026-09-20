@@ -17,6 +17,8 @@ use std::sync::{Arc, OnceLock};
 use ime_core::ai::{AiRerankRequest, AiService, ContextAiService};
 use ime_core::decoder::UserDict;
 use ime_core::sync::{SyncService, DeviceType};
+use ime_core::vault::VaultService;
+use std::path::PathBuf;
 
 /// 解码核心 JNI 桥（替换 Rime 的解码层）
 mod decoder_jni;
@@ -52,6 +54,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
     mut env: JNIEnv,
     _class: JClass,
     data_dir: JString,
+    android_id: JString,
 ) -> jni::sys::jboolean {
     init_android_logger();
     log::info!("[JNI] init called");
@@ -61,6 +64,14 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
         Err(_) => return jni::sys::JNI_FALSE,
     };
     log::info!("[JNI] data_dir = {}", data_dir);
+
+    // 稳定设备标识（Android ANDROID_ID）：重装应用后不变 → dadasync.json 丢失时
+    // device_id 仍由它派生，避免「更新/重装后设备匹配失效」。
+    let android_id: String = match env.get_string(&android_id) {
+        Ok(s) => s.into(),
+        Err(_) => String::new(),
+    };
+    log::info!("[JNI] android_id = {}", android_id);
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -73,10 +84,12 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
     let ai_service: Arc<dyn AiService> = Arc::new(ContextAiService::new(&data_dir));
     log::info!("[JNI] AI service initialized");
 
-    // ws_port=9876（未使用，仅占位）；http_port=9877 用于局域网同步
+    // ws_port=15986（未使用，仅占位）；http_port=15987 用于局域网同步（避开 Windows 保留区间）
     // persist_dir=dataDir（filesDir），存放 dadasync.json（设备身份/配对/主设备标志）
-    let mut sync_service = SyncService::new("Dadashurufa-Android", DeviceType::Android, 9876, &data_dir);
-    sync_service.set_http_port(9877);
+    // android_id 作为稳定 id 种子：重装后 device_id 不变，设备匹配不失效
+    let mut sync_service = SyncService::new_with_seed(
+        "Dadashurufa-Android", DeviceType::Android, 15986, &data_dir, Some(&android_id));
+    sync_service.set_http_port(15987);
     let sync_service = Arc::new(sync_service);
     log::info!("[JNI] Sync service created: device_id={}", sync_service.device_id());
 
@@ -94,8 +107,8 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
     // 启动同步专用 HTTP 服务器，接收局域网其他设备推送的剪贴板/AI 统计
     let sync_for_http = sync_service.clone();
     runtime.spawn(async move {
-        log::info!("[JNI] 启动同步 HTTP 服务器 (port 9877)");
-        if let Err(e) = ime_core::http_server::run_sync_http_server(sync_for_http, 9877).await {
+        log::info!("[JNI] 启动同步 HTTP 服务器 (port 15987)");
+        if let Err(e) = ime_core::http_server::run_sync_http_server(sync_for_http, 15987).await {
             log::error!("[JNI] sync HTTP server error: {}", e);
         }
     });
@@ -764,4 +777,187 @@ fn extract_string_list(env: &mut JNIEnv, list: &JObject) -> Vec<String> {
     }
 
     result
+}
+
+// =====================================================================
+// 密码保险箱（u 键入口：u + 数字键选择密钥填充）
+// 复用 ime_core::vault::VaultService；kdbx 文件在 filesDir/vault.kdbx。
+// =====================================================================
+
+static VAULT: OnceLock<std::sync::Mutex<VaultService>> = OnceLock::new();
+
+fn vault_service() -> Option<&'static std::sync::Mutex<VaultService>> {
+    VAULT.get()
+}
+
+/// Java: ImeCore.vaultInit(path: String): Boolean —— 设置 kdbx 文件路径（filesDir/vault.kdbx）
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jboolean {
+    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
+    if path.is_empty() {
+        return jni::sys::JNI_FALSE;
+    }
+    let svc = VaultService::new(PathBuf::from(&path));
+    match VAULT.set(std::sync::Mutex::new(svc)) {
+        Ok(()) => {
+            log::info!("[JNI] vaultInit: {}", path);
+            jni::sys::JNI_TRUE
+        }
+        Err(_) => jni::sys::JNI_TRUE, // 已初始化（路径不变，直接可用）
+    }
+}
+
+/// Java: ImeCore.vaultStatus(): String JSON {exists, unlocked, entry_count, group_count, path}
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultStatus(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = match vault_service() {
+        Some(svc) => {
+            let s = svc.lock().unwrap();
+            let st = s.status();
+            serde_json::json!({
+                "exists": st.exists,
+                "unlocked": st.unlocked,
+                "entry_count": st.entry_count,
+                "group_count": st.group_count,
+                "path": s.path().display().to_string(),
+            })
+        }
+        None => serde_json::json!({
+            "exists": false, "unlocked": false, "entry_count": 0, "group_count": 0, "path": "",
+        }),
+    };
+    let s = serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string());
+    env.new_string(&s)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Java: ImeCore.vaultCreate(password: String): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultCreate(
+    mut env: JNIEnv,
+    _class: JClass,
+    password: JString,
+) -> jboolean {
+    let Some(svc) = vault_service() else {
+        return jni::sys::JNI_FALSE;
+    };
+    let password: String = env.get_string(&password).map(|s| s.into()).unwrap_or_default();
+    match svc.lock().unwrap().create(&password) {
+        Ok(()) => {
+            log::info!("[JNI] vaultCreate ok");
+            jni::sys::JNI_TRUE
+        }
+        Err(e) => {
+            log::warn!("[JNI] vaultCreate: {}", e);
+            jni::sys::JNI_FALSE
+        }
+    }
+}
+
+/// Java: ImeCore.vaultUnlock(password: String): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultUnlock(
+    mut env: JNIEnv,
+    _class: JClass,
+    password: JString,
+) -> jboolean {
+    let Some(svc) = vault_service() else {
+        return jni::sys::JNI_FALSE;
+    };
+    let password: String = env.get_string(&password).map(|s| s.into()).unwrap_or_default();
+    match svc.lock().unwrap().unlock(&password) {
+        Ok(()) => {
+            log::info!("[JNI] vaultUnlock ok");
+            jni::sys::JNI_TRUE
+        }
+        Err(e) => {
+            log::warn!("[JNI] vaultUnlock: {}", e);
+            jni::sys::JNI_FALSE
+        }
+    }
+}
+
+/// Java: ImeCore.vaultLock(): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultLock(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    let Some(svc) = vault_service() else {
+        return jni::sys::JNI_FALSE;
+    };
+    svc.lock().unwrap().lock();
+    jni::sys::JNI_TRUE
+}
+
+/// Java: ImeCore.vaultListEntries(): String JSON 数组 [{group_path, title, username, url}]
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultListEntries(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = match vault_service() {
+        Some(svc) => {
+            let s = svc.lock().unwrap();
+            match s.with_ref(|v| v.list_entries().unwrap_or_default()) {
+                Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string()),
+                Err(e) => {
+                    log::warn!("[JNI] vaultListEntries: {}", e);
+                    "[]".to_string()
+                }
+            }
+        }
+        None => "[]".to_string(),
+    };
+    env.new_string(&json)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Java: ImeCore.vaultGetEntry(groupPath: String, title: String): String JSON
+/// groupPath 为 JSON 数组字符串（如 "[\"工作\"]"）；返回含 password 的完整字段。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultGetEntry(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_path: JString,
+    title: JString,
+) -> jstring {
+    let group_path: Vec<String> = env
+        .get_string(&group_path)
+        .ok()
+        .and_then(|s| {
+            let owned: String = s.into();
+            serde_json::from_str(&owned).ok()
+        })
+        .unwrap_or_default();
+    let title: String = env.get_string(&title).map(|s| s.into()).unwrap_or_default();
+    let json = match vault_service() {
+        Some(svc) => {
+            let s = svc.lock().unwrap();
+            match s.with_ref(|v| v.get_entry(&group_path, &title)) {
+                Ok(Ok(entry)) => serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string()),
+                Ok(Err(e)) => {
+                    log::warn!("[JNI] vaultGetEntry({:?}, {}): {}", group_path, title, e);
+                    "{}".to_string()
+                }
+                Err(e) => {
+                    log::warn!("[JNI] vaultGetEntry({:?}, {}): {}", group_path, title, e);
+                    "{}".to_string()
+                }
+            }
+        }
+        None => "{}".to_string(),
+    };
+    env.new_string(&json)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }

@@ -12,6 +12,7 @@
 use crate::ai::{AiRerankRequest, AiService};
 use crate::config_api::ConfigService;
 use crate::sync::SyncService;
+use crate::vault::VaultService;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +23,7 @@ pub async fn run_http_server(
     ai_service: Arc<dyn AiService>,
     config_service: Arc<ConfigService>,
     sync_service: Arc<SyncService>,
+    vault_service: Arc<VaultService>,
     port: u16,
 ) -> Result<(), String> {
     // 绑定 0.0.0.0：允许局域网其他设备（手机等）访问 /sync/* 同步端点；
@@ -39,9 +41,10 @@ pub async fn run_http_server(
                 let svc = ai_service.clone();
                 let cfg = config_service.clone();
                 let sync = sync_service.clone();
+                let vault = vault_service.clone();
                 let src_ip = addr.ip().to_string();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, svc, cfg, sync, src_ip).await {
+                    if let Err(e) = handle_connection(stream, svc, cfg, sync, vault, src_ip).await {
                         log::error!("HTTP connection error: {}", e);
                     }
                 });
@@ -58,6 +61,7 @@ async fn handle_connection(
     ai_service: Arc<dyn AiService>,
     config_service: Arc<ConfigService>,
     sync_service: Arc<SyncService>,
+    vault_service: Arc<VaultService>,
     src_ip: String,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 8192];
@@ -83,8 +87,16 @@ async fn handle_connection(
                 } else {
                     Vec::new()
                 };
-                let (status, content_type, body_out) =
-                    handle_request(&header_str, &body, &ai_service, &config_service, &sync_service, &src_ip).await;
+                let (status, content_type, body_out) = handle_request(
+                    &header_str,
+                    &body,
+                    &ai_service,
+                    &config_service,
+                    &sync_service,
+                    &vault_service,
+                    &src_ip,
+                )
+                .await;
                 let resp = build_response(status, content_type, &body_out);
                 stream
                     .write_all(resp.as_bytes())
@@ -124,6 +136,7 @@ async fn handle_request(
     ai_service: &Arc<dyn AiService>,
     config_service: &Arc<ConfigService>,
     sync_service: &Arc<SyncService>,
+    vault_service: &Arc<VaultService>,
     src_ip: &str,
 ) -> (&'static str, &'static str, Vec<u8>) {
     let mut lines = header.lines();
@@ -143,6 +156,14 @@ async fn handle_request(
     let is_local = src_ip == "127.0.0.1" || src_ip == "::1" || src_ip.starts_with("127.");
     if !is_local && !path.starts_with("/sync/") {
         return ("403 Forbidden", "text/plain", b"forbidden: local only".to_vec());
+    }
+
+    // 密码保险箱端点（仅本机；密文走 /sync/payload 同步）
+    if path.starts_with("/vault/") {
+        if !is_local {
+            return ("403 Forbidden", "text/plain", b"forbidden: local only".to_vec());
+        }
+        return handle_vault_request(method, path, body, vault_service, sync_service).await;
     }
 
     match (method, path) {
@@ -572,6 +593,232 @@ async fn handle_request(
                 .to_vec(),
         ),
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    }
+}
+
+// ==================== 密码保险箱端点（/vault/*，仅本机） ====================
+
+#[derive(Deserialize)]
+struct VaultPasswordReq {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct VaultEntryReq {
+    #[serde(default)]
+    group_path: Vec<String>,
+    title: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Deserialize)]
+struct VaultEntryRef {
+    #[serde(default)]
+    group_path: Vec<String>,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct VaultGroupReq {
+    #[serde(default)]
+    parent: Vec<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct VaultGroupRef {
+    path: Vec<String>,
+}
+
+/// vault 变更后保存并广播密文到已配对设备（多端同步）
+async fn vault_save_and_broadcast(
+    vault: &Arc<VaultService>,
+    sync: &Arc<SyncService>,
+) -> Result<(), String> {
+    vault.save().map_err(|e| e.to_string())?;
+    match vault.export_bytes() {
+        Ok(bytes) => {
+            sync.broadcast_payload("vault", "vault.kdbx", "application/octet-stream", &bytes)
+                .await;
+            Ok(())
+        }
+        Err(e) => Err(format!("导出密文失败: {}", e)),
+    }
+}
+
+async fn handle_vault_request(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    vault: &Arc<VaultService>,
+    sync: &Arc<SyncService>,
+) -> (&'static str, &'static str, Vec<u8>) {
+    let ok = |v: serde_json::Value| {
+        (
+            "200 OK",
+            "application/json",
+            serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()),
+        )
+    };
+    let err = |code: &'static str, e: String| {
+        (
+            code,
+            "application/json",
+            format!(r#"{{"error":"{}"}}"#, e.replace('"', "'")).into_bytes(),
+        )
+    };
+    let bad_json =
+        |e: serde_json::Error| err("400 Bad Request", format!("invalid json: {}", e));
+
+    match (method, path) {
+        ("GET", "/vault/status") => {
+            let s = vault.status();
+            ok(serde_json::json!({
+                "exists": s.exists,
+                "unlocked": s.unlocked,
+                "entry_count": s.entry_count,
+                "group_count": s.group_count,
+                "path": vault.path().display().to_string(),
+            }))
+        }
+        ("POST", "/vault/create") => {
+            let req: VaultPasswordReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.create(&req.password) {
+                Ok(()) => ok(serde_json::json!({"created": true, "unlocked": true})),
+                Err(e) => err("500 Internal Server Error", e.to_string()),
+            }
+        }
+        ("POST", "/vault/unlock") => {
+            let req: VaultPasswordReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.unlock(&req.password) {
+                Ok(()) => ok(serde_json::json!({"unlocked": true})),
+                Err(e) => err("401 Unauthorized", e.to_string()),
+            }
+        }
+        ("POST", "/vault/lock") => {
+            vault.lock();
+            ok(serde_json::json!({"locked": true}))
+        }
+        ("GET", "/vault/entries") => match vault.with_ref(|v| v.list_entries()) {
+            Ok(Ok(list)) => {
+                let val = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+                ok(val)
+            }
+            Ok(Err(e)) | Err(e) => err("409 Conflict", e.to_string()),
+        },
+        ("GET", "/vault/entry") => {
+            let req: VaultEntryRef = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_ref(|v| v.get_entry(&req.group_path, &req.title)) {
+                Ok(Ok(full)) => {
+                    let val =
+                        serde_json::to_value(&full).unwrap_or_else(|_| serde_json::json!({}));
+                    ok(val)
+                }
+                Ok(Err(e)) | Err(e) => err("404 Not Found", e.to_string()),
+            }
+        }
+        ("POST", "/vault/entry") => {
+            let req: VaultEntryReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_mut(|v| {
+                v.add_entry(&req.group_path, &req.title, &req.username, &req.password, &req.url, &req.notes)
+            }) {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({"added": true})),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("409 Conflict", e.to_string()),
+                Err(e) => err("409 Conflict", e.to_string()),
+            }
+        }
+        ("PUT", "/vault/entry") => {
+            let req: VaultEntryReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_mut(|v| {
+                v.update_entry(&req.group_path, &req.title, &req.username, &req.password, &req.url, &req.notes)
+            }) {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({"updated": true})),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("404 Not Found", e.to_string()),
+                Err(e) => err("404 Not Found", e.to_string()),
+            }
+        }
+        ("DELETE", "/vault/entry") => {
+            let req: VaultEntryRef = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_mut(|v| v.delete_entry(&req.group_path, &req.title)) {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({"deleted": true})),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("404 Not Found", e.to_string()),
+                Err(e) => err("404 Not Found", e.to_string()),
+            }
+        }
+        ("GET", "/vault/groups") => match vault.with_ref(|v| v.list_groups()) {
+            Ok(Ok(list)) => {
+                let val = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+                ok(val)
+            }
+            Ok(Err(e)) | Err(e) => err("409 Conflict", e.to_string()),
+        },
+        ("POST", "/vault/group") => {
+            let req: VaultGroupReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_mut(|v| v.add_group(&req.parent, &req.name)) {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({"added": true})),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("409 Conflict", e.to_string()),
+                Err(e) => err("409 Conflict", e.to_string()),
+            }
+        }
+        ("DELETE", "/vault/group") => {
+            let req: VaultGroupRef = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match vault.with_mut(|v| v.delete_group(&req.path)) {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({"deleted": true})),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("404 Not Found", e.to_string()),
+                Err(e) => err("404 Not Found", e.to_string()),
+            }
+        }
+        ("POST", "/vault/save") => match vault_save_and_broadcast(vault, sync).await {
+            Ok(()) => ok(serde_json::json!({"saved": true, "synced": true})),
+            Err(e) => err("500 Internal Server Error", e),
+        },
+        _ => err("404 Not Found", format!("unknown vault endpoint: {}", path)),
     }
 }
 

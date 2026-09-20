@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="transfers" path="transfers/" />
+    <!-- 跨端剪贴板图片暂存目录：图片只进剪贴板，用户粘贴时才落到设备上 -->
+    <cache-path name="clipboard_images" path="clipboard_images/" />
+    <!-- 剪贴板历史图片/文件缓存目录：本地复制或跨端同步的图片/文件先进剪贴板，用户粘贴时才真正使用 -->
+    <cache-path name="clipboard_cache" path="clipboard_cache/" />
 </paths>

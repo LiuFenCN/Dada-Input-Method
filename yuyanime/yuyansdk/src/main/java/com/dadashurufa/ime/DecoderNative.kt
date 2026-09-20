@@ -22,6 +22,8 @@ object DecoderNative {
     external fun init(cnDictsDir: String): Boolean
     external fun inputPinyin(input: String): String?
     external fun getPinyinCandidates(): Array<String>?
+    /** 与 getPinyinCandidates 一一对应的拼音注释（无注释为空串）。 */
+    external fun getPinyinComments(): Array<String>?
     external fun inputDoublePinyin(input: String): String?
     external fun setDoublePinyinScheme(scheme: Int)
     /** 只展开、不解码：把双拼码转成可读全拼（nihc -> ni'hao），供候选栏顶部显示 */
@@ -41,10 +43,17 @@ object DecoderNative {
     external fun setT9Forced(forced: String)
     external fun t9SelectSegOption(segment: Int, pinyin: String)
     external fun consumeT9FirstSyllable(): Boolean
+    external fun consumeT9Char(word: String): Boolean
     external fun consumeT9Word(word: String): Boolean
+    /** 全拼/双拼"选分词保留剩余续打"：返回选 `word` 后未消费的尾部拼音（空=已全部消费） */
+    external fun pinyinInputRemaining(word: String): String?
     external fun getT9Forced(): String?
     /** 读回当前九键数字串（消费音节后的剩余），供 Kotlin `pendingDigits` 在逐字组词后重新对齐 */
     external fun getT9Digits(): String?
+    /** 锁定段（forced 前缀）对应的 top 词：如锁定 shi|ji 且数字前缀 74454 → 实际，供选剩余候选时拼完整词 */
+    external fun getT9LockedWord(): String?
+    /** 九键一次同步全部状态（合并多次 JNI 往返，提升打字性能）：6 行聚合串 */
+    external fun t9SyncState(): String?
     external fun reset()
     // ---- 个人词库 / 自学习（C 功能）----
     /** 设置个人词库文件路径（app 私有目录下的 user_dict.txt）并加载 */
@@ -83,6 +92,10 @@ object DecoderNative {
     fun pinyinCandidates(): List<String> =
         runCatching { getPinyinCandidates() }.getOrNull()?.toList() ?: emptyList()
 
+    /** 拼音注释（与 pinyinCandidates 对齐；无注释为空串）。 */
+    fun pinyinComments(): List<String> =
+        runCatching { getPinyinComments() }.getOrNull()?.toList() ?: emptyList()
+
     fun t9Syllables(digit: String): List<String> =
         runCatching { inputT9Digit(digit) }.getOrNull()?.toList() ?: emptyList()
 
@@ -120,15 +133,27 @@ object DecoderNative {
     fun t9ConsumeFirstSyllable(): Boolean =
         runCatching { consumeT9FirstSyllable() }.getOrDefault(false)
 
+    /** 九键逐字组词-按字音消费：按所选汉字真实读音消费对应数字键（修复自动切分与字音不一致时
+     *  剩余串错位成 niang 且无候选）。失败时调用方回退到 `t9ConsumeFirstSyllable`。 */
+    fun t9ConsumeChar(word: String): Boolean =
+        runCatching { consumeT9Char(word) }.getOrDefault(false)
+
     /** 九键灵活组词：提交多音节候选词(如"我想吃")，只消费对应前 N 音节、保留剩余续打。 */
     fun t9ConsumeWord(word: String): Boolean =
         runCatching { consumeT9Word(word) }.getOrDefault(false)
+
+    /** 全拼/双拼选词后未消费的尾部拼音（空=已全部消费，调用方整段上屏）。 */
+    fun pinyinInputRemainingSafe(word: String): String =
+        runCatching { pinyinInputRemaining(word) }.getOrNull() ?: ""
 
     /** 读取当前强制拼音串（'|' 分隔），供 Kotlin 同步 t9Forced 状态。 */
     fun t9GetForced(): String = runCatching { getT9Forced() }.getOrNull() ?: ""
 
     /** 当前九键数字串（消费音节后的剩余）。提交候选后用于把 `pendingDigits` 重新对齐，避免缓冲错位 */
     fun t9GetDigits(): String = runCatching { getT9Digits() }.getOrNull() ?: ""
+
+    /** 锁定段（forced 前缀）对应的 top 词（如 锁定 shi|ji 前缀 74454 → 实际），无锁定返回空串 */
+    fun t9LockedWord(): String = runCatching { getT9LockedWord() }.getOrNull() ?: ""
 
     fun t9SetPending(pending: String): List<String> =
         runCatching { setT9Pending(pending) }.getOrNull()?.toList() ?: emptyList()

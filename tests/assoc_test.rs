@@ -174,3 +174,33 @@ fn real_word_not_overshadowed_by_assoc() {
         &r.candidates.iter().take(5).collect::<Vec<_>>()
     );
 }
+
+/// 输入优化：整串 meiguanxi 无完整词典/自学习结果时，用已学子串贪心覆盖直接拼词。
+/// 已学 meiguan(没关)+xi(系) 或 mei(没)+guanxi(关系) 都能拼出 没关系，
+/// 免去"选完 mei 后 guanxi 被拆成 guan+xi 单独选字"。
+#[test]
+fn substr_compose_uses_learned_substrings() {
+    let mut d = custom_dict();
+    // 补充 meiguanxi 三个音节
+    for s in ["mei", "guan", "xi"] {
+        d.syll_set.insert(s.into());
+    }
+    d.char_by_syll.insert("mei".into(), vec![("没".into(), 100), ("每".into(), 90), ("美".into(), 80)]);
+    d.char_by_syll.insert("guan".into(), vec![("关".into(), 100), ("管".into(), 90)]);
+    d.char_by_syll.insert("xi".into(), vec![("系".into(), 100), ("西".into(), 90), ("细".into(), 80)]);
+    // 字间关联：关→系（关系 的种子），让单音节回退 xi 选 系 而非 西
+    d.add_word_pairs("关系", 10);
+    for (c, p) in [("没", "mei"), ("每", "mei"), ("美", "mei"), ("关", "guan"), ("管", "guan"), ("系", "xi"), ("西", "xi"), ("细", "xi")] {
+        d.word_to_pinyin.insert(c.to_string(), (p.to_string(), 100));
+    }
+    // 已学子串：meiguan→没关、guanxi→关系（整串 meiguanxi 不学）
+    d.user_substr.insert("meiguan".into(), vec![("没关".into(), 1_000_000_000)]);
+    d.user_substr.insert("guanxi".into(), vec![("关系".into(), 1_000_000_000)]);
+    let r = decode_pinyin("meiguanxi", &d);
+    let top: Vec<String> = r.candidates.iter().take(8).map(|(w, _)| w.clone()).collect();
+    assert!(
+        top.iter().any(|w| w == "没关系"),
+        "meiguanxi 应由已学子串贪心覆盖直接拼出 没关系: {:?}",
+        top
+    );
+}

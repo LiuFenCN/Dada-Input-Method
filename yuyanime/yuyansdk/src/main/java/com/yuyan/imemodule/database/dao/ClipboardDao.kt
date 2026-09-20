@@ -25,4 +25,10 @@ interface ClipboardDao : BaseDao<Clipboard> {
 
     @Query("DELETE FROM clipboard WHERE isKeep = 0")
     fun deleteAllExceptKeep()
+
+    @Query("SELECT * FROM clipboard WHERE isKeep = 0")
+    fun getAllNotKeep(): List<Clipboard>
+
+    @Query("SELECT * FROM clipboard ORDER BY time ASC LIMIT :limit")
+    fun getOldest(limit: Int): List<Clipboard>
 }

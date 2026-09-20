@@ -1,0 +1,1846 @@
+//! 配置读写层（镜像 C++ ConfigStore：yaml + 注册表 + 常用语 + 词库 + 配对）。
+//! React 壳设置程序与原生 ime_settings.exe 读写同一批 yaml/注册表/词库文件。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use serde_yaml::{Mapping, Number, Value};
+
+// ============ 常量（与原生一致） ============
+
+/// 模糊拼音 11 项（bitmask 与 ime_core 一致）
+pub const FUZZY_NAMES: [&str; 11] = [
+    "z/zh 混淆",
+    "c/ch 混淆",
+    "s/sh 混淆",
+    "h/f 混淆",
+    "n/l 混淆",
+    "r/l 混淆",
+    "an/ang 混淆",
+    "en/eng 混淆",
+    "in/ing 混淆",
+    "ian/iang 混淆",
+    "uan/uang 混淆",
+];
+
+/// 可选分类词库（与引擎 OPTIONAL_DICTS 顺序一致）
+pub const DICT_OPT_IDS: [&str; 6] = ["idiom", "place", "name", "net", "poem", "tech"];
+pub const DICT_OPT_NAMES: [&str; 6] = [
+    "成语俗语", "地名", "人名", "网络流行语", "诗词名句", "专业术语",
+];
+
+/// AI 提示词模板（词库管理页展示 + 「复制」按钮共用）
+pub const DICT_PROMPT_TEMPLATE: &str =
+    "“请生成 Rime 词库：每行 词<TAB>拼音<TAB>词频，拼音全小写、音节间空格分隔。主题：成语俗语，共 500 条。”";
+
+const REG_ROOT: &str = r"Software\Dadashurufa\DadaIME";
+
+// ============ 数据结构 ============
+
+/// 单条常用语：编码 → 文本
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phrase {
+    pub code: String,
+    pub text: String,
+}
+
+/// 自学习词库词条（user_dict.txt）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserDictEntry {
+    pub mode: String, // P 全拼 / T 九键 / A 字间关联
+    pub key: String,  // 拼音或九键数字串（A 行为前字）
+    pub word: String, // 词（A 行为后字）
+    pub count: String,
+}
+
+/// 自定义词库（注册表 CustomDicts）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomDict {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// 词条浏览结果（自学习 / 雾凇拼音 / 可选词库 / 自定义词库）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictBrowse {
+    pub entries: Vec<UserDictEntry>,
+    pub readonly: bool,
+    pub path: String,
+    pub name: String,
+}
+
+/// 单套配色方案：id + 展示名 + 全部颜色字段（#RRGGBB）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorScheme {
+    pub id: String,
+    pub name: String,
+    pub colors: std::collections::BTreeMap<String, String>,
+}
+
+/// 完整设置状态（GET /api/state）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppState {
+    // 候选框
+    pub page_size: i32,
+    pub color_scheme: String,
+    pub color_schemes: Vec<String>,
+    pub color_scheme_names: Vec<String>,
+    pub horizontal: bool,
+    pub font_face: String,
+    pub font_point: i32,
+    pub enter_selects: bool,
+    pub fuzzy_bits: u32,
+    pub fuzzy_names: Vec<String>,
+    pub candidate_follow: i32,
+    // 拼音注释
+    pub show_comments: bool,
+    pub comment_on_top: bool,
+    pub comment_position: i32,
+    // 外观增强
+    pub theme_mode: i32,
+    // 日间/夜间自动切换（日出日落）
+    pub theme_auto_switch: bool,
+    pub day_scheme: String,
+    pub night_scheme: String,
+    pub location_lat: String,
+    pub location_lng: String,
+    pub trad_mode: bool,
+    pub quick_translate: bool,
+    // 翻译多语言（源自动检测 + 目标语言）
+    pub translate_src_lang: String,
+    pub translate_tgt_lang: String,
+    // 输入语言（词库输入方案：zh/en/ja/ko/ru/ug/bo/fr/de/es，默认 zh）
+    pub input_lang: String,
+    // 候选窗自定义
+    pub custom_background: String,
+    pub corner_image: String,
+    pub corner_position: i32,
+    pub sound_enabled: bool,
+    pub sound_wav: String,
+    // 游戏模式（游戏画面按键直通，输入框正常输入）
+    pub game_mode: bool,
+    pub game_process_list: String,
+    // 按键提示（Keyviz 风格）
+    pub keyviz_enabled: bool,
+    pub keyviz_position: i32,
+    pub keyviz_duration_ms: i32,
+    pub keyviz_opacity: i32,
+    pub keyviz_font_size: i32,
+    pub keyviz_bg: i32,
+    pub keyviz_text: i32,
+    pub keyviz_mouse_track: i32,
+    pub keyviz_anim: i32,
+    pub keyviz_filter: i32,
+    pub keyviz_filter_mode: i32,
+    pub keyviz_keycap: i32,
+    pub keyviz_mouse_follow: i32,
+    pub keyviz_indicator_size: i32,
+    // 常用语
+    pub phrases: Vec<Phrase>,
+    // 快捷键
+    pub shortcut_cn_en: bool,
+    pub shortcut_full_half: bool,
+    pub shortcut_punct: bool,
+    pub shortcut_page: bool,
+    // 剪贴板
+    pub clipboard_enabled: bool,
+    pub clipboard_port: i32,
+    pub clipboard_receive_dir: String,
+    // 词库
+    pub user_dict: Vec<UserDictEntry>,
+    pub user_dict_path: String,
+    pub enabled_dicts: String,
+    pub dict_opt_ids: Vec<String>,
+    pub dict_opt_names: Vec<String>,
+    pub custom_dicts: Vec<CustomDict>,
+    pub dict_dir: String,
+    /// 词条数，顺序与词库列表一致：[自学习, base, ...可选(6), ...自定义]
+    pub dict_counts: Vec<i32>,
+    pub dict_prompt_template: String,
+    // 路径
+    pub data_dir: String,
+}
+
+// ============ 路径 ============
+
+fn exe_dir() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(p) => p
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+        Err(_) => PathBuf::from("."),
+    }
+}
+
+/// 数据目录：优先 DADA_DATA_DIR 环境变量（测试用），否则 exe 同目录 data
+pub fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("DADA_DATA_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    exe_dir().join("data")
+}
+
+fn yaml_path(name: &str) -> PathBuf {
+    data_dir().join(name)
+}
+
+/// 用户配置目录 = %APPDATA%\Rime（与后端/ime-core 一致；不可用时回退 data）。
+/// 注意：后端 WeaselServer 通过 rime_api->config_open("weasel") 读取的是
+/// %APPDATA%\Rime 下的 weasel.yaml / weasel.custom.yaml，设置程序必须写同一份，
+/// 否则「预览配色」与「候选窗实际配色」会不一致。
+fn user_custom_dir() -> PathBuf {
+    if let Ok(a) = std::env::var("APPDATA") {
+        if !a.is_empty() {
+            let p = PathBuf::from(a).join("Rime");
+            if p.exists() || std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
+    data_dir()
+}
+
+fn weasel_custom() -> PathBuf {
+    user_custom_dir().join("weasel.custom.yaml")
+}
+fn rime_custom() -> PathBuf {
+    user_custom_dir().join("rime_ice.custom.yaml")
+}
+fn default_custom() -> PathBuf {
+    user_custom_dir().join("default.custom.yaml")
+}
+fn weasel_yaml() -> PathBuf {
+    yaml_path("weasel.yaml")
+}
+
+/// 词典目录 = <安装目录>\data\decoder
+pub fn dict_dir() -> PathBuf {
+    data_dir().join("decoder")
+}
+
+
+
+/// 首次启动迁移：旧版设置程序把配色写在 <安装目录>\data\weasel.custom.yaml，
+/// 后端实际读 %APPDATA%\Rime\weasel.custom.yaml。若 APPDATA 版不存在或缺失
+/// style/color_scheme，则把 data 版的关键字段合并过去（保留 APPDATA 版已有的
+/// preset_color_schemes 等完整内容）。
+pub fn migrate_legacy_custom() {
+    let legacy = yaml_path("weasel.custom.yaml");
+    if !legacy.exists() {
+        return;
+    }
+    let legacy_doc: Option<serde_yaml::Value> =
+        std::fs::read_to_string(&legacy).ok().and_then(|s| serde_yaml::from_str(&s).ok());
+    let Some(legacy_doc) = legacy_doc else { return };
+    let Some(legacy_patch) = legacy_doc.get("patch") else { return };
+    if !legacy_patch.is_mapping() { return; }
+
+    let target = weasel_custom();
+    let mut doc: serde_yaml::Value = std::fs::read_to_string(&target)
+        .ok()
+        .and_then(|s| serde_yaml::from_str(&s).ok())
+        .unwrap_or_else(|| serde_yaml::from_str("patch: {}
+").unwrap());
+
+    let need_update = {
+        let patch = doc.get("patch");
+        match patch {
+            Some(p) => p.get("style").map(|s| s.get("color_scheme").is_none()).unwrap_or(true)
+                || p.get("style/color_scheme").is_none(),
+            None => true,
+        }
+    };
+
+    if need_update {
+        if let serde_yaml::Value::Mapping(root) = &mut doc {
+            let patch = root.entry(serde_yaml::Value::String("patch".into()))
+                .or_insert(serde_yaml::Value::Mapping(Default::default()));
+            if let serde_yaml::Value::Mapping(pm) = patch {
+                // 复制 style 子键
+                if let Some(style) = legacy_patch.get("style") {
+                    pm.insert(serde_yaml::Value::String("style".into()), style.clone());
+                }
+                // 复制扁平 style/* 键
+                if let serde_yaml::Value::Mapping(lp) = legacy_patch {
+                    for (k, v) in lp {
+                        if let serde_yaml::Value::String(ks) = k {
+                            if ks.starts_with("style/") {
+                                pm.insert(serde_yaml::Value::String(ks.clone()), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(s) = serde_yaml::to_string(&doc) {
+            let _ = std::fs::write(&target, s);
+        }
+    }
+}
+
+fn custom_phrases_path() -> PathBuf {
+    dict_dir().join("custom_phrases.dict.yaml")
+}
+
+/// 自学习词库：%APPDATA%\DadaIME\user_dict.txt（与后端一致）
+pub fn user_dict_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("DadaIME").join("user_dict.txt");
+        }
+    }
+    exe_dir().join("user_dict.txt")
+}
+
+// ============ YAML 工具 ============
+
+fn load_yaml(p: &Path) -> Value {
+    match std::fs::read_to_string(p) {
+        Ok(s) => serde_yaml::from_str(&s).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
+fn save_yaml(p: &Path, root: &Value) -> bool {
+    match serde_yaml::to_string(root) {
+        Ok(s) => {
+            if let Some(parent) = p.parent() {
+                if !parent.exists() && std::fs::create_dir_all(parent).is_err() {
+                    return false;
+                }
+            }
+            std::fs::write(p, s).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+/// 取 patch 子节点（不存在则创建为 Mapping）
+fn patch_node(root: &mut Value) -> &mut Value {
+    if !root.is_mapping() {
+        *root = Value::Mapping(Mapping::new());
+    }
+    let m = root.as_mapping_mut().unwrap();
+    m.entry(Value::String("patch".into()))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    m.get_mut(&Value::String("patch".into())).unwrap()
+}
+
+fn get_nested<'a>(map: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = map;
+    for key in path.split('/') {
+        let m = cur.as_mapping()?;
+        cur = m.get(&Value::String(key.to_string()))?;
+    }
+    Some(cur)
+}
+
+fn get_str(map: &Value, path: &str, def: &str) -> String {
+    match get_nested(map, path) {
+        Some(Value::String(s)) => s.clone(),
+        _ => def.to_string(),
+    }
+}
+
+fn get_int(map: &Value, path: &str, def: i32) -> i32 {
+    match get_nested(map, path) {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(def as i64) as i32,
+        _ => def,
+    }
+}
+
+fn get_bool(map: &Value, path: &str, def: bool) -> bool {
+    match get_nested(map, path) {
+        Some(Value::Bool(b)) => *b,
+        _ => def,
+    }
+}
+
+fn set_nested(map: &mut Value, path: &str, value: Value) {
+    let mut cur = map;
+    let keys: Vec<&str> = path.split('/').collect();
+    for (i, key) in keys.iter().enumerate() {
+        let last = i == keys.len() - 1;
+        let k = Value::String(key.to_string());
+        if last {
+            if !cur.is_mapping() {
+                *cur = Value::Mapping(Mapping::new());
+            }
+            cur.as_mapping_mut().unwrap().insert(k, value);
+            break;
+        }
+        if !cur.is_mapping() {
+            *cur = Value::Mapping(Mapping::new());
+        }
+        let m = cur.as_mapping_mut().unwrap();
+        if !m.get(&k).map_or(false, |v| v.is_mapping()) {
+            m.insert(k.clone(), Value::Mapping(Mapping::new()));
+        }
+        let next = m.get_mut(&k).unwrap();
+        cur = next;
+    }
+}
+
+fn remove_nested(map: &mut Value, path: &str) {
+    let keys: Vec<&str> = path.split('/').collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut cur = map;
+    for (i, key) in keys.iter().enumerate() {
+        let last = i == keys.len() - 1;
+        let k = Value::String(key.to_string());
+        if last {
+            if let Some(m) = cur.as_mapping_mut() {
+                m.remove(&k);
+            }
+            return;
+        }
+        if !cur.is_mapping() {
+            return;
+        }
+        let m = cur.as_mapping_mut().unwrap();
+        if !m.get(&k).map_or(false, |v| v.is_mapping()) {
+            return;
+        }
+        cur = m.get_mut(&k).unwrap();
+    }
+}
+
+// ============ 注册表 ============
+
+fn reg_open() -> Option<winreg::RegKey> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    hkcu.create_subkey(REG_ROOT).ok().map(|(k, _)| k)
+}
+
+fn reg_read_dword(name: &str, def: u32) -> u32 {
+    if let Some(key) = reg_open() {
+        if let Ok(v) = key.get_value::<u32, _>(name) {
+            return v;
+        }
+    }
+    def
+}
+
+fn reg_read_str(name: &str, def: &str) -> String {
+    if let Some(key) = reg_open() {
+        if let Ok(v) = key.get_value::<String, _>(name) {
+            return v;
+        }
+    }
+    def.to_string()
+}
+
+fn reg_write_dword(name: &str, v: u32) -> bool {
+    if let Some(key) = reg_open() {
+        return key.set_value(name, &v).is_ok();
+    }
+    false
+}
+
+fn reg_write_str(name: &str, v: &str) -> bool {
+    if let Some(key) = reg_open() {
+        return key.set_value(name, &v).is_ok();
+    }
+    false
+}
+
+// ============ 读取：候选框 ============
+
+pub fn page_size() -> i32 {
+    // 与候选窗 UI（DadaWithWeasel 读注册表 PageSize）同源，避免"设置 9 实际 5"分裂。
+    // 注册表有合法值则以其为准（写入时同步 yaml+注册表）；否则回退 yaml。
+    let reg = reg_read_dword("PageSize", 0);
+    if reg >= 3 && reg <= 9 {
+        return reg as i32;
+    }
+    let mut root = load_yaml(&default_custom());
+    let patch = patch_node(&mut root);
+    let v = get_int(patch, "menu/page_size", 5);
+    if v < 3 || v > 9 {
+        5
+    } else {
+        v
+    }
+}
+
+pub fn color_scheme() -> String {
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    get_str(patch, "style/color_scheme", "dada_wechat")
+}
+
+pub fn horizontal() -> bool {
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    get_bool(patch, "style/horizontal", true)
+}
+
+pub fn font_face() -> String {
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    get_str(patch, "style/font_face", "")
+}
+
+pub fn font_point() -> i32 {
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    let v = get_int(patch, "style/font_point", 14);
+    if v < 8 || v > 32 {
+        14
+    } else {
+        v
+    }
+}
+
+pub fn enter_selects() -> bool {
+    reg_read_dword("EnterSelectsCandidate", 0) != 0
+}
+
+pub fn fuzzy_bits() -> u32 {
+    reg_read_dword("FuzzyConfig", 0x53F7)
+}
+
+pub fn show_comments() -> bool {
+    let mut root = load_yaml(&rime_custom());
+    let patch = patch_node(&mut root);
+    get_bool(patch, "translator/always_show_comments", false)
+}
+
+pub fn comment_on_top() -> bool {
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    get_bool(patch, "style/comment_on_top", false)
+}
+
+/// 注音位置：0=下 1=上 2=右 3=左。优先读注册表 CommentPosition（DadaWithWeasel
+/// 渲染用），无则从 yaml style/comment_position 回退，再回退 comment_on_top。
+pub fn comment_position() -> i32 {
+    let reg = reg_read_dword("CommentPosition", 0xFFFFFFFF);
+    if reg <= 3 {
+        return reg as i32;
+    }
+    let mut root = load_yaml(&weasel_custom());
+    let patch = patch_node(&mut root);
+    let pos = get_int(patch, "style/comment_position", -1);
+    if (0..=3).contains(&pos) {
+        return pos;
+    }
+    if comment_on_top() {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn theme_mode() -> i32 {
+    reg_read_dword("ThemeMode", 2) as i32
+}
+
+// 日间/夜间自动切换（日出日落）
+pub fn theme_auto_switch() -> bool {
+    reg_read_dword("ThemeAutoSwitch", 0) != 0
+}
+pub fn day_scheme() -> String {
+    reg_read_str("DayScheme", "dada_wechat")
+}
+pub fn night_scheme() -> String {
+    reg_read_str("NightScheme", "dada_dark")
+}
+pub fn location_lat() -> String {
+    reg_read_str("LocationLat", "23.1")
+}
+pub fn location_lng() -> String {
+    reg_read_str("LocationLng", "114.4")
+}
+
+/// 通过 IP 定位自动获取经纬度（调用 ip-api.com，系统 curl.exe）
+pub fn geo_locate() -> Option<(String, String)> {
+    let out = std::process::Command::new("curl.exe")
+        .args(["-s", "--max-time", "5", "http://ip-api.com/json/?fields=lat,lon"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    let lat = v.get("lat")?.as_f64()?;
+    let lon = v.get("lon")?.as_f64()?;
+    Some((format!("{:.4}", lat), format!("{:.4}", lon)))
+}
+
+pub fn trad_mode() -> bool {
+    reg_read_dword("TradMode", 0) != 0
+}
+
+pub fn quick_translate() -> bool {
+    reg_read_dword("QuickTranslate", 1) != 0
+}
+
+/// 翻译源语言：auto=自动检测（默认），或具体语言代码（zh-CN/en/ja/ko/ru/ug/bo/fr/de/es）
+pub fn translate_src_lang() -> String {
+    reg_read_str("TranslateSrcLang", "auto")
+}
+
+/// 翻译目标语言（默认 en）
+pub fn translate_tgt_lang() -> String {
+    reg_read_str("TranslateTargetLang", "en")
+}
+
+/// 翻译语言代码白名单（与后端 Translate.cpp 一致）
+/// 当前输入语言（词库输入方案）：zh/en/ja/ko/ru/ug/bo/fr/de/es，默认 zh。
+pub fn input_lang() -> String {
+    let v = reg_read_str("InputLang", "zh");
+    if INPUT_LANG_CODES.contains(&v.as_str()) { v } else { "zh".to_string() }
+}
+
+pub const INPUT_LANG_CODES: [&str; 10] =
+    ["zh", "en", "ja", "ko", "ru", "ug", "bo", "fr", "de", "es"];
+
+pub fn apply_input_lang(lang: &str) -> bool {
+    if !INPUT_LANG_CODES.contains(&lang) {
+        return false;
+    }
+    reg_write_str("InputLang", lang)
+}
+
+pub const TRANSLATE_LANG_CODES: [&str; 10] =
+    ["zh-CN", "en", "ja", "ko", "ru", "ug", "bo", "fr", "de", "es"];
+
+/// 写翻译源/目标语言（注册表，TSF 翻译每次读取；非法值回退默认）
+pub fn apply_translate_langs(src: &str, tgt: &str) -> bool {
+    let src = src.trim();
+    let tgt = tgt.trim();
+    let src_ok = src == "auto" || TRANSLATE_LANG_CODES.contains(&src);
+    let tgt_ok = TRANSLATE_LANG_CODES.contains(&tgt);
+    let s = if src_ok { src } else { "auto" };
+    let t = if tgt_ok { tgt } else { "en" };
+    reg_write_str("TranslateSrcLang", s) & reg_write_str("TranslateTargetLang", t)
+}
+
+pub fn custom_background() -> String {
+    reg_read_str("CustomBackground", "")
+}
+
+pub fn corner_image() -> String {
+    reg_read_str("CornerImage", "")
+}
+
+pub fn corner_position() -> i32 {
+    let v = reg_read_dword("CornerPosition", 0);
+    if v > 3 {
+        0
+    } else {
+        v as i32
+    }
+}
+
+pub fn sound_enabled() -> bool {
+    reg_read_dword("SoundEnabled", 0) != 0
+}
+
+pub fn sound_wav() -> String {
+    reg_read_str("SoundWav", "")
+}
+
+/// 游戏模式开关：注册表 GameMode=1 时启用（游戏画面按键直通）。
+pub fn game_mode() -> bool {
+    reg_read_dword("GameMode", 0) != 0
+}
+
+/// 游戏进程列表（逗号分隔的 exe 名，如 "wegame.exe,minecraft.exe"）。
+pub fn game_process_list() -> String {
+    reg_read_str("GameProcessList", "")
+}
+
+/// 按键提示（Keyviz 风格）完整配置
+pub struct KeyvizConfig {
+    pub enabled: bool,
+    pub position: i32,
+    pub duration_ms: i32,
+    pub opacity: i32,
+    pub font_size: i32,
+    pub bg: i32,
+    pub text: i32,
+    pub mouse_track: i32,
+    pub anim: i32,
+    pub filter: i32,
+    pub filter_mode: i32,
+    pub keycap: i32,
+    pub mouse_follow: i32,
+    pub indicator_size: i32,
+}
+
+/// 按键提示开关：注册表 KeyvizEnabled=1 时启用。
+pub fn keyviz_enabled() -> bool {
+    reg_read_dword("KeyvizEnabled", 0) != 0
+}
+
+/// 按键提示外观/行为配置（注册表）。
+pub fn keyviz_position() -> i32 {
+    reg_read_dword("KeyvizPosition", 0) as i32
+}
+pub fn keyviz_duration_ms() -> i32 {
+    reg_read_dword("KeyvizDurationMs", 900) as i32
+}
+pub fn keyviz_opacity() -> i32 {
+    reg_read_dword("KeyvizOpacity", 234) as i32
+}
+pub fn keyviz_font_size() -> i32 {
+    reg_read_dword("KeyvizFontSize", 28) as i32
+}
+pub fn keyviz_bg() -> i32 {
+    reg_read_dword("KeyvizBg", 0) as i32
+}
+pub fn keyviz_text() -> i32 {
+    reg_read_dword("KeyvizText", 0) as i32
+}
+pub fn keyviz_mouse_track() -> i32 {
+    reg_read_dword("KeyvizMouseTrack", 0) as i32
+}
+pub fn keyviz_anim() -> i32 {
+    reg_read_dword("KeyvizAnim", 1) as i32
+}
+pub fn keyviz_filter() -> i32 {
+    reg_read_dword("KeyvizFilter", 0) as i32
+}
+pub fn keyviz_filter_mode() -> i32 {
+    reg_read_dword("KeyvizFilterMode", 0) as i32
+}
+pub fn keyviz_keycap() -> i32 {
+    reg_read_dword("KeyvizKeycap", 0) as i32
+}
+pub fn keyviz_mouse_follow() -> i32 {
+    reg_read_dword("KeyvizMouseFollow", 0) as i32
+}
+pub fn keyviz_indicator_size() -> i32 {
+    reg_read_dword("KeyvizIndicatorSize", 50) as i32
+}
+/// 候选窗跟随模式：0=跟随输入光标（默认），1=跟随鼠标光标（server 端读取）
+pub fn candidate_follow() -> i32 {
+    reg_read_dword("CandidateFollow", 0) as i32
+}
+pub fn apply_candidate_follow(v: i32) -> bool {
+    reg_write_dword("CandidateFollow", v as u32)
+}
+
+/// 写按键提示全部配置（注册表），保存后重启 dada_keyviz.exe 立即生效。
+pub fn save_keyviz(cfg: &KeyvizConfig) -> bool {
+    let _ = reg_write_dword("KeyvizEnabled", if cfg.enabled { 1 } else { 0 });
+    let _ = reg_write_dword("KeyvizPosition", cfg.position as u32);
+    let _ = reg_write_dword("KeyvizDurationMs", cfg.duration_ms as u32);
+    let _ = reg_write_dword("KeyvizOpacity", cfg.opacity as u32);
+    let _ = reg_write_dword("KeyvizFontSize", cfg.font_size as u32);
+    let _ = reg_write_dword("KeyvizBg", cfg.bg as u32);
+    let _ = reg_write_dword("KeyvizText", cfg.text as u32);
+    let _ = reg_write_dword("KeyvizMouseTrack", cfg.mouse_track as u32);
+    let _ = reg_write_dword("KeyvizAnim", cfg.anim as u32);
+    let _ = reg_write_dword("KeyvizFilter", cfg.filter as u32);
+    let _ = reg_write_dword("KeyvizFilterMode", cfg.filter_mode as u32);
+    let _ = reg_write_dword("KeyvizKeycap", cfg.keycap as u32);
+    let _ = reg_write_dword("KeyvizMouseFollow", cfg.mouse_follow as u32);
+    let _ = reg_write_dword("KeyvizIndicatorSize", cfg.indicator_size as u32);
+    let ok = true;
+    // 重启进程使配置立即生效：先同步杀掉旧实例，再启动新实例（避免单实例互斥导致新实例退出）
+    // 全部走 run_detached（CREATE_NO_WINDOW），杜绝终端窗口闪现
+    let _ = run_detached(std::path::Path::new("taskkill"), &["/IM", "dada_keyviz.exe", "/F"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if cfg.enabled {
+        let exe = exe_dir().join("dada_keyviz.exe");
+        if exe.exists() {
+            let _ = run_detached(&exe, &[]);
+        }
+    }
+    ok
+}
+
+/// 应用按键提示开关：写注册表并启停 dada_keyviz.exe（exe 同目录）。
+/// 启用 → 启动进程（单实例互斥）；关闭 → 结束进程。
+pub fn apply_keyviz(enabled: bool) -> bool {
+    let ok = reg_write_dword("KeyvizEnabled", if enabled { 1 } else { 0 });
+    let exe = exe_dir().join("dada_keyviz.exe");
+    if enabled {
+        if exe.exists() {
+            let _ = run_detached(&exe, &[]);
+        }
+    } else {
+        let _ = run_detached(std::path::Path::new("taskkill"), &["/IM", "dada_keyviz.exe", "/F"]);
+    }
+    ok
+}
+
+/// 从 <安装目录>\data\weasel.yaml 解析指定配色方案，生成 ColorData 键值串
+/// （与 DadaWithWeasel 读取的格式一致："text_color=0xaarrggbb;back_color=…;"）。
+/// ime-settings 保存外观时同步写 ColorData，否则 WeaselServer 读到空串会回退
+/// 内置默认配色，造成「选的微信主题实际不是微信」。
+pub fn resolve_color_data(scheme: &str) -> String {
+    let root = load_yaml(&weasel_yaml());
+    let Some(ps) = root.get("preset_color_schemes") else { return String::new() };
+    let Some(sc) = ps.get(scheme) else { return String::new() };
+    const KEYS: [&str; 16] = [
+        "text_color", "candidate_text_color", "candidate_back_color", "back_color",
+        "border_color", "shadow_color", "hilited_text_color", "hilited_back_color",
+        "hilited_candidate_text_color", "hilited_candidate_back_color",
+        "hilited_label_text_color", "hilited_comment_text_color",
+        "label_color", "comment_text_color", "prevpage_color", "nextpage_color",
+    ];
+    let mut out = String::new();
+    for k in KEYS {
+        if let Some(v) = sc.get(k).and_then(|v| v.as_str()) {
+            if let Some(argb) = normalize_argb(v) {
+                out.push_str(k);
+                out.push_str("=0x");
+                out.push_str(&argb);
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+/// 配色值转 8 位 ARGB（支持 0xRRGGBB / #RRGGBB / 0xaarrggbb / 十进制 ARGB 整数）
+fn normalize_argb(s: &str) -> Option<String> {
+    let t = s.trim();
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .or_else(|| t.strip_prefix('#'));
+    if let Some(h) = hex {
+        if h.len() == 6 {
+            return Some(format!("ff{}", h.to_ascii_lowercase()));
+        }
+        if h.len() == 8 {
+            return Some(h.to_ascii_lowercase());
+        }
+        return None;
+    }
+    // 十进制（weasel.yaml 的 color_format: argb 时可能是十进制整数）
+    if let Ok(v) = t.parse::<u64>() {
+        if v > 0xFF_FF_FF_FF {
+            return None;
+        }
+        return Some(format!("{:08x}", v));
+    }
+    None
+}
+
+pub fn color_schemes() -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "dada_sougou".into(),
+        "dada_wechat".into(),
+        "dada_dark".into(),
+    ];
+    let root = load_yaml(&weasel_yaml());
+    if let Some(preset) = root.get("preset_color_schemes") {
+        if let Some(m) = preset.as_mapping() {
+            for k in m.keys() {
+                if let Value::String(s) = k {
+                    out.push(s.clone());
+                }
+            }
+        }
+    }
+    let mut uniq: Vec<String> = Vec::new();
+    for s in out {
+        if !uniq.contains(&s) {
+            uniq.push(s);
+        }
+    }
+    uniq
+}
+
+/// 与 color_schemes() 一一对应的中文名称列表（从 weasel.yaml 的 name 字段读取）
+pub fn color_scheme_names() -> Vec<String> {
+    let ids = color_schemes();
+    let root = load_yaml(&weasel_yaml());
+    let mut name_map = std::collections::HashMap::new();
+    if let Some(preset) = root.get("preset_color_schemes") {
+        if let Some(m) = preset.as_mapping() {
+            for (k, v) in m {
+                if let (Value::String(id), Some(cmap)) = (k, v.as_mapping()) {
+                    let name = match cmap.get(&Value::String("name".into())) {
+                        Some(Value::String(n)) => n.clone(),
+                        _ => id.clone(),
+                    };
+                    name_map.insert(id.clone(), name);
+                }
+            }
+        }
+    }
+    ids.iter()
+        .map(|id| name_map.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect()
+}
+
+/// 候选窗配色涉及的全部颜色字段（按显示顺序，前端预览/编辑共用）
+pub const COLOR_FIELDS: [&str; 16] = [
+    "back_color",
+    "candidate_back_color",
+    "text_color",
+    "candidate_text_color",
+    "hilited_back_color",
+    "hilited_candidate_back_color",
+    "hilited_text_color",
+    "hilited_candidate_text_color",
+    "hilited_label_text_color",
+    "hilited_comment_text_color",
+    "label_color",
+    "comment_text_color",
+    "border_color",
+    "shadow_color",
+    "prevpage_color",
+    "nextpage_color",
+];
+
+/// 把 yaml 中的 0xRRGGBB 转成网页用的 #RRGGBB（无法解析返回空串）
+fn hex_to_css(v: &str) -> String {
+    let t = v.trim();
+    let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if (t.len() != 6 && t.len() != 8) || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    format!("#{}", t.to_lowercase())
+}
+
+/// 把网页用的 #RRGGBB 转回 yaml 的 0xRRGGBB（无法解析返回原串）
+fn css_to_hex(v: &str) -> String {
+    let t = v.trim();
+    let t = t.strip_prefix('#').unwrap_or(t);
+    if t.len() == 6 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return format!("0x{}", t.to_uppercase());
+    }
+    v.to_string()
+}
+
+/// 读取 weasel.yaml 全部配色方案的完整颜色数据（含名称与每个颜色字段）
+pub fn color_scheme_data() -> Vec<ColorScheme> {
+    let mut out = Vec::new();
+    let root = load_yaml(&weasel_yaml());
+    let Some(preset) = root.get("preset_color_schemes") else {
+        return out;
+    };
+    let Some(m) = preset.as_mapping() else {
+        return out;
+    };
+    for (k, v) in m {
+        let Value::String(id) = k else { continue };
+        let Some(cmap) = v.as_mapping() else { continue };
+        let mut colors = std::collections::BTreeMap::new();
+        for (ck, cv) in cmap {
+            let Value::String(fk) = ck else { continue };
+            // YAML 中 0xRRGGBB 可能被解析为整数，需同时处理字符串和整数
+            let raw = if let Some(s) = cv.as_str() {
+                s.to_string()
+            } else if let Some(n) = cv.as_u64() {
+                if n > 0xFFFFFF { format!("0x{:08X}", n) } else { format!("0x{:06X}", n) }
+            } else if let Some(n) = cv.as_i64() {
+                let u = n as u64;
+                if u > 0xFFFFFF { format!("0x{:08X}", u) } else { format!("0x{:06X}", u) }
+            } else {
+                continue;
+            };
+            let css = hex_to_css(&raw);
+            if !css.is_empty() {
+                colors.insert(fk.clone(), css);
+            }
+        }
+        let name = match cmap.get(&Value::String("name".into())) {
+            Some(Value::String(n)) => n.clone(),
+            _ => id.clone(),
+        };
+        out.push(ColorScheme {
+            id: id.clone(),
+            name,
+            colors,
+        });
+    }
+    out
+}
+
+/// 把修改后的配色写回 weasel.yaml 的 preset_color_schemes[id]，成功返回 true。
+pub fn save_color_scheme(id: &str, colors: &std::collections::BTreeMap<String, String>) -> bool {
+    let mut root = load_yaml(&weasel_yaml());
+    let Some(preset) = root.get_mut("preset_color_schemes") else {
+        return false;
+    };
+    let Some(m) = preset.as_mapping_mut() else {
+        return false;
+    };
+    let key = Value::String(id.to_string());
+    let Some(scheme) = m.get_mut(&key) else {
+        return false;
+    };
+    if !scheme.is_mapping() {
+        return false;
+    }
+    let sm = scheme.as_mapping_mut().unwrap();
+    for (fk, css) in colors {
+        let css = css.trim();
+        let css = css.strip_prefix('#').unwrap_or(css);
+        if css.len() == 6 && css.chars().all(|c| c.is_ascii_hexdigit()) {
+            sm.insert(Value::String(fk.clone()), Value::String(css_to_hex(css)));
+        }
+    }
+    save_yaml(&weasel_yaml(), &root)
+}
+
+// ============ 读取：快捷键 / 剪贴板 ============
+
+pub fn shortcut_cn_en() -> bool {
+    reg_read_dword("ShortcutCnEn", 1) != 0
+}
+pub fn shortcut_full_half() -> bool {
+    reg_read_dword("ShortcutFullHalf", 1) != 0
+}
+pub fn shortcut_punct() -> bool {
+    reg_read_dword("ShortcutPunct", 1) != 0
+}
+pub fn shortcut_page() -> bool {
+    reg_read_dword("ShortcutPage", 1) != 0
+}
+
+pub fn clipboard_enabled() -> bool {
+    reg_read_dword("ClipboardSyncEnabled", 1) != 0
+}
+pub fn clipboard_port() -> i32 {
+    let v = reg_read_dword("ClipboardSyncPort", 15987);
+    if v < 1024 || v > 65535 {
+        15987
+    } else {
+        v as i32
+    }
+}
+
+/// 文件/图片接收目录（注册表 ClipboardReceiveDir；缺省 %APPDATA%\Rime\transfers）
+pub fn clipboard_receive_dir() -> String {
+    let v = reg_read_str("ClipboardReceiveDir", "");
+    if !v.trim().is_empty() {
+        return v;
+    }
+    std::env::var("APPDATA")
+        .map(|p| format!("{}\\Rime\\transfers", p))
+        .unwrap_or_else(|_| "transfers".to_string())
+}
+
+// ============ 常用语 ============
+
+pub fn custom_phrases() -> Vec<Phrase> {
+    let mut out = Vec::new();
+    let p = custom_phrases_path();
+    if !p.exists() {
+        return out;
+    }
+    if let Ok(content) = std::fs::read_to_string(&p) {
+        for line in content.lines() {
+            let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() || t.starts_with('#') || t == "---" || t == "..." {
+                continue;
+            }
+            if let Some(tab) = t.find('\t') {
+                let code = &t[..tab];
+                let rest = &t[tab + 1..];
+                let text = match rest.find('\t') {
+                    Some(tab2) => &rest[..tab2],
+                    None => rest,
+                };
+                if code.is_empty() || text.is_empty() {
+                    continue;
+                }
+                // 触发文本：不允许空白/#（避免与行结构/注释混淆），其余字符均可（含 @ 等符号）
+                let code = normalize_halfwidth(code);
+                let valid_code = !code
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '#');
+                if valid_code {
+                    out.push(Phrase {
+                        code: code.to_string(),
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_custom_phrases(phrases: &[Phrase]) -> bool {
+    let p = custom_phrases_path();
+    if let Some(parent) = p.parent() {
+        if !parent.exists() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut s = String::new();
+    s.push_str("---\n");
+    s.push_str("name: custom_phrases\n");
+    s.push_str("version: \"1.0\"\n");
+    s.push_str("sort: by_weight\n");
+    s.push_str("use_preset_vocabulary: false\n");
+    s.push_str("...\n");
+    for ph in phrases {
+        let code = normalize_halfwidth(&ph.code.trim());
+        let text = ph.text.trim();
+        if code.is_empty() || text.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("{}\t{}\t100\n", code, text));
+    }
+    std::fs::write(&p, s).is_ok()
+}
+
+/// 全角→半角归一化（U+FF01~U+FF5E → ASCII）：保证触发文本以 @ 等半角符号保存，
+/// 避免用户在设置界面中文态输入 @ 时被全角化（＠）导致解码端查不到。
+fn normalize_halfwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xFF01..=0xFF5E).contains(&u) {
+                char::from_u32(u - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+// ============ 自学习词库（user_dict.txt） ============
+
+fn read_text_file(p: &Path) -> Option<String> {
+    std::fs::read(p)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn write_text_file(p: &Path, s: &str) -> bool {
+    if let Some(parent) = p.parent() {
+        if !parent.exists() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(p, s).is_ok()
+}
+
+pub fn user_dict_entries() -> Vec<UserDictEntry> {
+    let mut out = Vec::new();
+    let p = user_dict_path();
+    let Some(content) = read_text_file(&p) else {
+        return out;
+    };
+    for line in content.lines() {
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = t.split('\t').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        out.push(UserDictEntry {
+            mode: cols[0].into(),
+            key: cols[1].into(),
+            word: cols[2].into(),
+            count: cols[3].into(),
+        });
+    }
+    out
+}
+
+pub fn write_user_dict_entries(entries: &[UserDictEntry]) -> bool {
+    let mut s = String::from(
+        "# dadashurufa user dictionary v2 (TSV: mode\tkey\tword\tcount\t[pinyin] | A\t前字\t后字\t次数)\n",
+    );
+    for e in entries {
+        if e.mode.is_empty() || e.key.is_empty() || e.word.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("{}\t{}\t{}\t{}\n", e.mode, e.key, e.word, e.count));
+    }
+    write_text_file(&user_dict_path(), &s)
+}
+
+// ============ 可选分类词库（EnabledDicts） ============
+
+/// 启用列表（逗号分隔）；注册表为空=默认全选；"NONE"=全部禁用
+pub fn enabled_dicts() -> String {
+    let v = reg_read_str("EnabledDicts", "");
+    if v.is_empty() {
+        "idiom,place,name,net,poem,tech".to_string()
+    } else {
+        v
+    }
+}
+
+pub fn apply_enabled_dicts(ids: &str) -> bool {
+    reg_write_str("EnabledDicts", ids)
+}
+
+// ============ 自定义词库（CustomDicts） ============
+
+pub fn custom_dicts() -> Vec<CustomDict> {
+    let mut out = Vec::new();
+    let s = reg_read_str("CustomDicts", "");
+    for ent in s.split(';') {
+        if ent.is_empty() {
+            continue;
+        }
+        let p1 = ent.find('|');
+        let p3 = ent.rfind('|');
+        if let (Some(a), Some(b)) = (p1, p3) {
+            if b > a {
+                let id = &ent[..a];
+                let name = &ent[a + 1..b];
+                let enabled = &ent[b + 1..] == "1";
+                if !id.is_empty() {
+                    out.push(CustomDict {
+                        id: id.into(),
+                        name: name.into(),
+                        enabled,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_custom_dicts(dicts: &[CustomDict]) -> bool {
+    let mut s = String::new();
+    for cd in dicts {
+        if !s.is_empty() {
+            s.push(';');
+        }
+        let name = if cd.name.is_empty() { &cd.id } else { &cd.name };
+        s.push_str(&format!("{}|{}|{}", cd.id, name, if cd.enabled { "1" } else { "0" }));
+    }
+    reg_write_str("CustomDicts", &s)
+}
+
+/// 读取 .dict.yaml 内容中的 name: 头（UTF-8 首 20 行）
+fn read_dict_name_from_content(content: &str) -> String {
+    for line in content.lines().take(20) {
+        let t = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = t.strip_prefix("name:") {
+            let v = rest.trim();
+            if v.len() >= 2
+                && ((v.starts_with('"') && v.ends_with('"'))
+                    || (v.starts_with('\'') && v.ends_with('\'')))
+            {
+                return v[1..v.len() - 1].to_string();
+            }
+            return v.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 由文件名 stem 生成合法 id（小写字母数字下划线）
+fn sanitize_id(stem: &str) -> String {
+    let mut out = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_lowercase() {
+            out.push(c);
+        } else if c.is_ascii_digit() {
+            out.push(c);
+        } else if c == '_' || c == '-' || c == '.' {
+            out.push('_');
+        } else if c.is_ascii_uppercase() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out = "dict".to_string();
+    }
+    out
+}
+
+/// 导入一份 .dict.yaml（内容来自前端上传）→ custom_<id>.dict.yaml 并注册为启用。
+/// 返回 Ok(id)；Err(错误信息)。
+pub fn add_custom_dict(name: &str, content: &str) -> Result<String, String> {
+    let mut stem = name.to_string();
+    if stem.len() >= 5 && stem[stem.len() - 5..] == *".dict" {
+        stem = stem[..stem.len() - 5].to_string();
+    }
+    let id = sanitize_id(&stem);
+    let mut list = custom_dicts();
+    let mut final_id = id.clone();
+    let mut n = 1u32;
+    while list.iter().any(|cd| cd.id == final_id) {
+        final_id = format!("{id}_{n}");
+        n += 1;
+    }
+    // 目录可写探测
+    let dir = dict_dir();
+    if !dir.exists() && std::fs::create_dir_all(&dir).is_err() {
+        return Err("词典目录不可写（请用管理员身份运行设置程序）".into());
+    }
+    let dst = dir.join(format!("custom_{final_id}.dict.yaml"));
+    if let Err(e) = std::fs::write(&dst, content) {
+        let _ = e;
+        return Err("词典目录不可写（请用管理员身份运行设置程序）".into());
+    }
+    let mut cname = read_dict_name_from_content(content);
+    if cname.is_empty() {
+        cname = stem;
+    }
+    list.push(CustomDict {
+        id: final_id.clone(),
+        name: cname,
+        enabled: true,
+    });
+    if !apply_custom_dicts(&list) {
+        return Err("注册表写入失败".into());
+    }
+    Ok(final_id)
+}
+
+/// 删除自定义词库（文件 + 注册表）
+pub fn remove_custom_dict(id: &str) -> bool {
+    let list = custom_dicts();
+    let mut keep = Vec::new();
+    let mut removed = false;
+    for cd in list {
+        if cd.id == id {
+            removed = true;
+            let p = dict_dir().join(format!("custom_{id}.dict.yaml"));
+            let _ = std::fs::remove_file(p);
+        } else {
+            keep.push(cd);
+        }
+    }
+    if !removed {
+        return false;
+    }
+    apply_custom_dicts(&keep)
+}
+
+// ============ 词条浏览（雾凇拼音/可选/自定义 .dict.yaml） ============
+
+/// 解析 .dict.yaml 内容 → 词条列表（跳过 YAML 头/注释/键）
+fn parse_dict_yaml(content: &str) -> Vec<UserDictEntry> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let t = raw.trim();
+        if t.is_empty() || t == "---" || t == "..." || t.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let word = parts[0];
+        if word.is_empty() || word.ends_with(':') {
+            continue; // 残留 yaml 键（如 name: xxx）
+        }
+        // 最后一段为数字 → 词频；其余为拼音
+        let mut freq = "0".to_string();
+        let mut py_end = parts.len();
+        if let Ok(_) = parts[parts.len() - 1].parse::<u64>() {
+            freq = parts[parts.len() - 1].to_string();
+            py_end = parts.len() - 1;
+        }
+        let pinyin = parts[1..py_end].join(" ");
+        out.push(UserDictEntry {
+            mode: String::new(),
+            key: pinyin,
+            word: word.to_string(),
+            count: freq,
+        });
+    }
+    out
+}
+
+/// 浏览词条：browse_id 为空 → 自学习词库；否则 base/可选/自定义 .dict.yaml
+pub fn browse_dict(browse_id: &str) -> DictBrowse {
+    // 自学习
+    if browse_id.is_empty() {
+        return DictBrowse {
+            entries: user_dict_entries(),
+            readonly: false,
+            path: user_dict_path().to_string_lossy().into_owned(),
+            name: "自学习词条".into(),
+        };
+    }
+    // 雾凇拼音 base 与可选分类：只读；自定义：custom_<id>.dict.yaml
+    let readonly = browse_id == "base" || DICT_OPT_IDS.contains(&browse_id);
+    let fname = if readonly {
+        format!("{browse_id}.dict.yaml")
+    } else {
+        format!("custom_{browse_id}.dict.yaml")
+    };
+    let path = dict_dir().join(&fname);
+    let name = if browse_id == "base" {
+        "雾凇拼音".to_string()
+    } else if let Some(i) = DICT_OPT_IDS.iter().position(|&x| x == browse_id) {
+        DICT_OPT_NAMES[i].to_string()
+    } else {
+        custom_dicts()
+            .iter()
+            .find(|cd| cd.id == browse_id)
+            .map(|cd| cd.name.clone())
+            .unwrap_or_else(|| browse_id.to_string())
+    };
+    let entries = match read_text_file(&path) {
+        Some(c) => parse_dict_yaml(&c),
+        None => Vec::new(),
+    };
+    DictBrowse {
+        entries,
+        readonly,
+        path: path.to_string_lossy().into_owned(),
+        name,
+    }
+}
+
+/// 自定义词库词条删除：按展示索引删除对应行并写回（保留 YAML 头/注释）
+pub fn delete_custom_dict_entry(browse_id: &str, index: usize) -> Result<(), String> {
+    let fname = format!("custom_{browse_id}.dict.yaml");
+    let path = dict_dir().join(&fname);
+    let Some(content) = read_text_file(&path) else {
+        return Err("读取词库文件失败".into());
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    // 重新计算词条 → 文件行号
+    let mut entry_line = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        let t = line.trim_end_matches(['\r', '\n']).trim();
+        if t.is_empty() || t == "---" || t == "..." || t.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        if parts[0].is_empty() || parts[0].ends_with(':') {
+            continue;
+        }
+        entry_line.push(li);
+    }
+    if index >= entry_line.len() {
+        return Err("词条不存在".into());
+    }
+    let line_idx = entry_line[index];
+    let mut new_lines: Vec<&str> = lines.to_vec();
+    new_lines.remove(line_idx);
+    let out = new_lines.join("\n");
+    if !write_text_file(&path, &out) {
+        return Err("写入词库文件失败，请检查文件权限".into());
+    }
+    Ok(())
+}
+
+// ============ 写入 ============
+
+/// 应用外观（候选框 yaml + 镜像注册表）。返回是否成功。
+pub fn apply_appearance(
+    page_size: i32,
+    color_scheme: &str,
+    horizontal: bool,
+    font_face: &str,
+    font_point: i32,
+) -> bool {
+    {
+        let mut root = load_yaml(&default_custom());
+        let patch = patch_node(&mut root);
+        set_nested(patch, "menu/page_size", Value::Number(Number::from(page_size)));
+        if !save_yaml(&default_custom(), &root) {
+            return false;
+        }
+    }
+    {
+        let mut root = load_yaml(&weasel_custom());
+        let patch = patch_node(&mut root);
+        set_nested(patch, "style/color_scheme", Value::String(color_scheme.into()));
+        set_nested(patch, "style/color_scheme_dark", Value::String(color_scheme.into()));
+        set_nested(patch, "style/horizontal", Value::Bool(horizontal));
+        if font_face.is_empty() {
+            remove_nested(patch, "style/font_face");
+        } else {
+            set_nested(patch, "style/font_face", Value::String(font_face.into()));
+        }
+        set_nested(patch, "style/font_point", Value::Number(Number::from(font_point)));
+        if !save_yaml(&weasel_custom(), &root) {
+            return false;
+        }
+    }
+    sync_registry(page_size, color_scheme, horizontal, font_face, font_point)
+}
+
+pub fn apply_comments(show: bool, on_top: bool, position: Option<i32>) -> bool {
+    {
+        let mut root = load_yaml(&rime_custom());
+        let patch = patch_node(&mut root);
+        set_nested(patch, "translator/always_show_comments", Value::Bool(show));
+        set_nested(
+            patch,
+            "translator/spelling_hints",
+            Value::Number(Number::from(if show { 8 } else { 0 })),
+        );
+        if !save_yaml(&rime_custom(), &root) {
+            return false;
+        }
+    }
+    // 注音位置（0=下 1=上 2=右 3=左；向下兼容旧 CommentOnTop 布尔）
+    let pos = position
+        .unwrap_or(if on_top { 1 } else { 0 })
+        .clamp(0, 3);
+    {
+        let mut root = load_yaml(&weasel_custom());
+        let patch = patch_node(&mut root);
+        set_nested(patch, "style/comment_on_top", Value::Bool(pos == 1));
+        set_nested(patch, "style/comment_position", Value::Number(Number::from(pos)));
+        if !save_yaml(&weasel_custom(), &root) {
+            return false;
+        }
+    }
+    // 候选窗 UI（DadaWithWeasel）读注册表决定注释位置，必须同步
+    reg_write_dword("ShowComments", if show { 1 } else { 0 })
+        & reg_write_dword("CommentOnTop", if pos == 1 { 1 } else { 0 })
+        & reg_write_dword("CommentPosition", pos as u32)
+}
+
+pub fn dict_counts() -> Vec<i32> {
+    let mut out = Vec::new();
+    // 自学习词库（user_dict.txt）
+    out.push(count_dict_lines(&user_dict_path()));
+    // 固定雾凇拼音 base
+    out.push(count_dict_lines(&dict_dir().join("base.dict.yaml")));
+    // 可选分类词库
+    for id in DICT_OPT_IDS {
+        out.push(count_dict_lines(&dict_dir().join(format!("{id}.dict.yaml"))));
+    }
+    // 自定义词库
+    for cd in custom_dicts() {
+        out.push(count_dict_lines(
+            &dict_dir().join(format!("custom_{}.dict.yaml", cd.id)),
+        ));
+    }
+    out
+}
+
+/// 统计词库文件中实际词条行数（跳过空行/注释/YAML 头尾）
+fn count_dict_lines(p: &Path) -> i32 {
+    let Some(content) = read_text_file(p) else {
+        return 0;
+    };
+    let mut n = 0i32;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "---" || t == "..." || t.starts_with('#') {
+            continue;
+        }
+        // 数据行：词 + 编码至少两列
+        if t.split_whitespace().count() >= 2 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 镜像注册表（DadaWithWeasel 后端读取，改完即生效）
+pub fn sync_registry(
+    page_size: i32,
+    color_scheme: &str,
+    horizontal: bool,
+    font_face: &str,
+    font_point: i32,
+) -> bool {
+    let ok = reg_write_dword("PageSize", page_size as u32)
+        & reg_write_dword("CandidateLayout", if horizontal { 1 } else { 0 })
+        & reg_write_dword("FontPoint", font_point as u32)
+        & reg_write_str("FontFace", font_face)
+        & reg_write_str("ColorScheme", color_scheme)
+        & reg_write_str("ColorData", &resolve_color_data(color_scheme));
+    ok
+}
+
+/// 应用外观增强：回车行为 / 模糊拼音 / 繁体输出 / 快捷翻译 / 候选窗自定义
+pub fn apply_extra(
+    enter_selects: bool,
+    fuzzy_bits: u32,
+    trad_mode: bool,
+    quick_translate: bool,
+    bg: &str,
+    corner: &str,
+    corner_pos: i32,
+    sound_on: bool,
+    wav: &str,
+    keyviz_on: bool,
+    auto_switch: bool,
+    day_sch: &str,
+    night_sch: &str,
+    lat: &str,
+    lng: &str,
+    game_on: bool,
+    game_list: &str,
+) -> bool {
+    let pos = if corner_pos < 0 || corner_pos > 3 { 0 } else { corner_pos };
+    let ok = reg_write_dword("EnterSelectsCandidate", if enter_selects { 1 } else { 0 })
+        & reg_write_dword("FuzzyConfig", fuzzy_bits)
+        & reg_write_dword("TradMode", if trad_mode { 1 } else { 0 })
+        & reg_write_dword("QuickTranslate", if quick_translate { 1 } else { 0 })
+        & reg_write_str("CustomBackground", bg)
+        & reg_write_str("CornerImage", corner)
+        & reg_write_dword("CornerPosition", pos as u32)
+        & reg_write_dword("SoundEnabled", if sound_on { 1 } else { 0 })
+        & reg_write_str("SoundWav", wav)
+        & reg_write_dword("ThemeAutoSwitch", if auto_switch { 1 } else { 0 })
+        & reg_write_str("DayScheme", day_sch)
+        & reg_write_str("NightScheme", night_sch)
+        & reg_write_str("LocationLat", lat)
+        & reg_write_str("LocationLng", lng)
+        & reg_write_dword("GameMode", if game_on { 1 } else { 0 })
+        & reg_write_str("GameProcessList", game_list);
+    let _ = apply_keyviz(keyviz_on);
+    ok
+}
+
+pub fn apply_theme_mode(mode: i32) -> bool {
+    let m = if mode < 0 || mode > 2 { 2 } else { mode };
+    reg_write_dword("ThemeMode", m as u32)
+}
+
+pub fn apply_shortcuts(cn_en: bool, full_half: bool, punct: bool, page: bool) -> bool {
+    let ok = reg_write_dword("ShortcutCnEn", if cn_en { 1 } else { 0 })
+        & reg_write_dword("ShortcutFullHalf", if full_half { 1 } else { 0 })
+        & reg_write_dword("ShortcutPunct", if punct { 1 } else { 0 })
+        & reg_write_dword("ShortcutPage", if page { 1 } else { 0 });
+    ok
+}
+
+pub fn apply_clipboard(enabled: bool, port: i32, receive_dir: &str) -> bool {
+    let p = if port < 1024 || port > 65535 { 15987 } else { port };
+    let ok = reg_write_dword("ClipboardSyncEnabled", if enabled { 1 } else { 0 })
+        & reg_write_dword("ClipboardSyncPort", p as u32);
+    let dir = receive_dir.trim();
+    let ok_dir = if dir.is_empty() {
+        // 空=使用默认目录，删除注册表项恢复默认
+        match reg_open() {
+            Some(key) => key.delete_value("ClipboardReceiveDir").is_ok(),
+            None => false,
+        }
+    } else {
+        reg_write_str("ClipboardReceiveDir", dir)
+    };
+    ok & ok_dir
+}
+
+// ============ 部署 / 重启后端 ============
+
+/// 触发重新部署（WeaselDeployer.exe，存在才调用）。返回是否存在部署程序。
+pub fn deploy() -> bool {
+    let dep = exe_dir().join("WeaselDeployer.exe");
+    if !dep.exists() {
+        return false;
+    }
+    run_detached(&dep, &[])
+}
+
+/// 结束并重启同目录 WeaselServer.exe（Toolhelp32 枚举，禁用外部命令）。
+/// 返回是否成功拉起。
+pub fn restart_server() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut pe = windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W>() as u32,
+                ..std::mem::zeroed()
+            };
+            let mut first = true;
+            loop {
+                let ok = if first {
+                    Process32FirstW(snap, &mut pe)
+                } else {
+                    Process32NextW(snap, &mut pe)
+                };
+                first = false;
+                if ok == 0 {
+                    break;
+                }
+                // szExeFile 是 [u16; 260]
+                let name_trim = |bytes: &[u16]| -> String {
+                    let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
+                    String::from_utf16_lossy(&bytes[..end])
+                };
+                let name = name_trim(&pe.szExeFile);
+                if name.eq_ignore_ascii_case("WeaselServer.exe") {
+                    let h = OpenProcess(windows_sys::Win32::System::Threading::PROCESS_TERMINATE, 0, pe.th32ProcessID);
+                    if !h.is_null() {
+                        let _ = TerminateProcess(h, 0);
+                        windows_sys::Win32::Foundation::CloseHandle(h);
+                    }
+                }
+            }
+            windows_sys::Win32::Foundation::CloseHandle(snap);
+        }
+    }
+    let exe = exe_dir().join("WeaselServer.exe");
+    if !exe.exists() {
+        return false;
+    }
+    run_detached(&exe, &[])
+}
+
+/// 以 CREATE_NO_WINDOW 方式异步拉起进程（无终端窗口闪现）
+fn run_detached(exe: &Path, args: &[&str]) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, CREATE_NO_WINDOW,
+    };
+    use std::os::windows::ffi::OsStrExt;
+    let mut cmd: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    for a in args {
+        cmd.push(' ' as u16);
+        cmd.extend(a.encode_utf16());
+    }
+    cmd.push(0);
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    unsafe {
+        let r = CreateProcessW(
+            std::ptr::null(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        if r == 0 {
+            return false;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
+        windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+    }
+    true
+}
+
+// ============ ime-core 本地 HTTP 调用（配对） ============
+
+/// 调用 ime-core 的本地 HTTP 接口（127.0.0.1:port），返回响应体文本（失败返回空串）。
+pub fn core_http(port: u16, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(1500))
+    else {
+        return String::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+    let body_bytes = body.as_bytes();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_bytes.len(),
+        body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return String::new();
+    }
+    let _ = stream.flush();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let s = String::from_utf8_lossy(&buf).into_owned();
+    match s.find("\r\n\r\n") {
+        Some(idx) => s[idx + 4..].to_string(),
+        None => s,
+    }
+}
+
+// ============ 状态组装 ============
+
+/// 组装完整状态
+pub fn state() -> AppState {
+    AppState {
+        page_size: page_size(),
+        color_scheme: color_scheme(),
+        color_schemes: color_schemes(),
+        color_scheme_names: color_scheme_names(),
+        horizontal: horizontal(),
+        font_face: font_face(),
+        font_point: font_point(),
+        enter_selects: enter_selects(),
+        fuzzy_bits: fuzzy_bits(),
+        fuzzy_names: FUZZY_NAMES.iter().map(|s| s.to_string()).collect(),
+        show_comments: show_comments(),
+        comment_on_top: comment_on_top(),
+        comment_position: comment_position(),
+        theme_mode: theme_mode(),
+        theme_auto_switch: theme_auto_switch(),
+        day_scheme: day_scheme(),
+        night_scheme: night_scheme(),
+        location_lat: location_lat(),
+        location_lng: location_lng(),
+        trad_mode: trad_mode(),
+        quick_translate: quick_translate(),
+        translate_src_lang: translate_src_lang(),
+        translate_tgt_lang: translate_tgt_lang(),
+        input_lang: input_lang(),
+        custom_background: custom_background(),
+        corner_image: corner_image(),
+        corner_position: corner_position(),
+        sound_enabled: sound_enabled(),
+        sound_wav: sound_wav(),
+        game_mode: game_mode(),
+        game_process_list: game_process_list(),
+        keyviz_enabled: keyviz_enabled(),
+        keyviz_position: keyviz_position(),
+        keyviz_duration_ms: keyviz_duration_ms(),
+        keyviz_opacity: keyviz_opacity(),
+        keyviz_font_size: keyviz_font_size(),
+        keyviz_bg: keyviz_bg(),
+        keyviz_text: keyviz_text(),
+        keyviz_mouse_track: keyviz_mouse_track(),
+        keyviz_anim: keyviz_anim(),
+        keyviz_filter: keyviz_filter(),
+        keyviz_filter_mode: keyviz_filter_mode(),
+        keyviz_keycap: keyviz_keycap(),
+        keyviz_mouse_follow: keyviz_mouse_follow(),
+        keyviz_indicator_size: keyviz_indicator_size(),
+        candidate_follow: candidate_follow(),
+        phrases: custom_phrases(),
+        shortcut_cn_en: shortcut_cn_en(),
+        shortcut_full_half: shortcut_full_half(),
+        shortcut_punct: shortcut_punct(),
+        shortcut_page: shortcut_page(),
+        clipboard_enabled: clipboard_enabled(),
+        clipboard_port: clipboard_port(),
+        clipboard_receive_dir: clipboard_receive_dir(),
+        user_dict: user_dict_entries(),
+        user_dict_path: user_dict_path().to_string_lossy().into_owned(),
+        enabled_dicts: enabled_dicts(),
+        dict_opt_ids: DICT_OPT_IDS.iter().map(|s| s.to_string()).collect(),
+        dict_opt_names: DICT_OPT_NAMES.iter().map(|s| s.to_string()).collect(),
+        custom_dicts: custom_dicts(),
+        dict_dir: dict_dir().to_string_lossy().into_owned(),
+        dict_counts: dict_counts(),
+        dict_prompt_template: DICT_PROMPT_TEMPLATE.to_string(),
+        data_dir: data_dir().to_string_lossy().into_owned(),
+    }
+}

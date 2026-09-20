@@ -1,0 +1,571 @@
+import { useState } from "react";
+import { CardContent, CollapsibleCard } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
+import { Slider } from "@/components/ui/slider";
+import { Select } from "@/components/ui/select";
+import { Input } from "@/components/ui/input";
+import SchemeEditor from "@/components/SchemeEditor";
+import { api } from "@/lib/api";
+import type { AppState } from "@/types";
+import { cn } from "@/lib/utils";
+
+const THEME_MODES = [
+  { value: 0, label: "浅色" },
+  { value: 1, label: "深色" },
+  { value: 2, label: "跟随系统" },
+];
+
+const CORNER_POS = [
+  { value: 0, label: "左上" },
+  { value: 1, label: "右上" },
+  { value: 2, label: "左下" },
+  { value: 3, label: "右下" },
+];
+
+const FONT_FACES = [
+  "微软雅黑",
+  "Microsoft YaHei UI",
+  "宋体",
+  "黑体",
+  "楷体",
+  "仿宋",
+  "等线",
+  "Consolas",
+  "Arial",
+  "Segoe UI",
+];
+
+// 翻译支持的语言（与后端 Translate.cpp 白名单一致）
+const TRANSLATE_LANGS = [
+  { value: "zh-CN", label: "中文" },
+  { value: "en", label: "英语" },
+  { value: "ja", label: "日语" },
+  { value: "ko", label: "韩语" },
+  { value: "ru", label: "俄语" },
+  { value: "ug", label: "维吾尔语" },
+  { value: "bo", label: "藏语" },
+  { value: "fr", label: "法语" },
+  { value: "de", label: "德语" },
+  { value: "es", label: "西班牙语" },
+];
+const SRC_LANGS = [{ value: "auto", label: "自动检测" }, ...TRANSLATE_LANGS];
+// 输入语言（词库输入方案，与后端 INPUT_LANG_CODES 一致）
+const INPUT_LANGS = [
+  { value: "zh", label: "中文（拼音）" },
+  { value: "en", label: "英语" },
+  { value: "ja", label: "日语（罗马字→假名）" },
+  { value: "ko", label: "韩语" },
+  { value: "ru", label: "俄语" },
+  { value: "ug", label: "维吾尔语（新维文）" },
+  { value: "bo", label: "藏语（Wylie 转写）" },
+  { value: "fr", label: "法语" },
+  { value: "de", label: "德语" },
+  { value: "es", label: "西班牙语" },
+];
+
+// 与 ime_core 一致的模糊拼音 bitmask
+const FUZZY_BITS: { bit: number; label: string }[] = [
+  { bit: 1, label: "z/zh 混淆" },
+  { bit: 2, label: "c/ch 混淆" },
+  { bit: 4, label: "s/sh 混淆" },
+  { bit: 16, label: "h/f 混淆" },
+  { bit: 32, label: "n/l 混淆" },
+  { bit: 64, label: "r/l 混淆" },
+  { bit: 128, label: "an/ang 混淆" },
+  { bit: 256, label: "en/eng 混淆" },
+  { bit: 512, label: "in/ing 混淆" },
+  { bit: 4096, label: "ian/iang 混淆" },
+  { bit: 16384, label: "uan/uang 混淆" },
+];
+
+function Row({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-6 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="text-sm font-medium">{title}</div>
+        {desc && (
+          <div className="mt-0.5 text-xs text-muted-foreground">{desc}</div>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-3">{children}</div>
+    </div>
+  );
+}
+
+export default function AppearancePage({
+  state,
+  onThemeChange,
+}: {
+  state: AppState;
+  onThemeChange: (m: number) => void;
+}) {
+  const [saved, setSaved] = useState(false);
+  const [mode, setMode] = useState(state.theme_mode);
+  const [pageSize, setPageSize] = useState(state.page_size);
+  const [candidateFollow, setCandidateFollow] = useState(state.candidate_follow);
+  const [horizontal, setHorizontal] = useState(state.horizontal);
+  const [fontPoint, setFontPoint] = useState(state.font_point);
+  const [fontFace, setFontFace] = useState(state.font_face || "微软雅黑");
+  const [colorScheme, setColorScheme] = useState(state.color_scheme);
+  // 外观增强
+  const [enterSelects, setEnterSelects] = useState(state.enter_selects);
+  const [fuzzy, setFuzzy] = useState(state.fuzzy_bits);
+  const [tradMode, setTradMode] = useState(state.trad_mode);
+  const [quickTranslate, setQuickTranslate] = useState(state.quick_translate);
+  const [translateSrcLang, setTranslateSrcLang] = useState(state.translate_src_lang || "auto");
+  const [translateTgtLang, setTranslateTgtLang] = useState(state.translate_tgt_lang || "en");
+  const [inputLang, setInputLang] = useState(state.input_lang || "zh");
+  // 候选窗自定义
+  const [bg, setBg] = useState(state.custom_background);
+  const [corner, setCorner] = useState(state.corner_image);
+  const [cornerPos, setCornerPos] = useState(state.corner_position);
+  const [soundOn, setSoundOn] = useState(state.sound_enabled);
+  const [wav, setWav] = useState(state.sound_wav);
+  // 游戏模式
+  const [gameOn, setGameOn] = useState(state.game_mode);
+  const [gameList, setGameList] = useState(state.game_process_list);
+  // 日间/夜间自动切换
+  const [autoSwitch, setAutoSwitch] = useState(state.theme_auto_switch);
+  const [dayScheme, setDayScheme] = useState(state.day_scheme);
+  const [nightScheme, setNightScheme] = useState(state.night_scheme);
+  const [lat, setLat] = useState(state.location_lat);
+  const [lng, setLng] = useState(state.location_lng);
+
+  const flash = () => {
+    setSaved(true);
+    window.setTimeout(() => setSaved(false), 1500);
+  };
+
+  const saveTheme = (m: number) => {
+    setMode(m);
+    onThemeChange(m);
+    api.theme(m).then(flash).catch(() => flash());
+  };
+
+  const saveAppearance = (a: Parameters<typeof api.appearance>[0]) => {
+    api.appearance(a).then(flash).catch(() => flash());
+  };
+
+  const saveExtra = (x: Parameters<typeof api.extra>[0]) => {
+    api.extra(x).then(flash).catch(() => flash());
+  };
+
+  const saveFollow = (v: number) => {
+    setCandidateFollow(v);
+    api.extra({ candidate_follow: v }).then(flash).catch(() => flash());
+  };
+
+  const saveAutoTheme = (patch: Parameters<typeof api.extra>[0]) => {
+    api.extra(patch).then(flash).catch(() => flash());
+  };
+
+  const toggleFuzzy = (bit: number, on: boolean) => {
+    const next = on ? fuzzy | bit : fuzzy & ~bit;
+    setFuzzy(next);
+    saveExtra({ fuzzy_bits: next });
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-3xl space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-xl font-semibold">外观定制</h2>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            修改后立即保存并自动生效
+          </p>
+        </div>
+        <span
+          className={cn(
+            "rounded-full px-3 py-1 text-xs font-medium transition-all",
+            saved
+              ? "bg-primary/15 text-primary"
+              : "bg-muted text-muted-foreground",
+          )}
+        >
+          {saved ? "已保存" : "自动保存"}
+        </span>
+      </div>
+
+      <CollapsibleCard title={'主题模式'} desc={'设置窗口自身的外观主题'}>
+        <CardContent>
+          <div className="flex gap-2">
+            {THEME_MODES.map((t) => (
+              <button
+                key={t.value}
+                onClick={() => saveTheme(t.value)}
+                className={cn(
+                  "flex-1 rounded-md border px-4 py-2 text-sm font-medium transition-colors",
+                  mode === t.value
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-input text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'日间/夜间配色'} desc={'随日出日落自动切换配色方案'}>
+        <CardContent className="divide-y">
+          <Row title="日出日落自动切换" desc="开启后根据经纬度计算当日日出日落时间，自动切换日间/夜间配色">
+            <Switch
+              checked={autoSwitch}
+              onCheckedChange={(v) => {
+                setAutoSwitch(v);
+                saveAutoTheme({ theme_auto_switch: v });
+              }}
+            />
+          </Row>
+          <Row title="日间配色方案" desc="日出后至日落前使用">
+            <Select
+              className="w-48"
+              options={state.color_schemes.map((s, i) => ({ value: s, label: state.color_scheme_names[i] || s }))}
+              value={dayScheme}
+              onChange={(e) => {
+                setDayScheme(e.target.value);
+                saveAutoTheme({ day_scheme: e.target.value });
+              }}
+            />
+          </Row>
+          <Row title="夜间配色方案" desc="日落后至日出前使用">
+            <Select
+              className="w-48"
+              options={state.color_schemes.map((s, i) => ({ value: s, label: state.color_scheme_names[i] || s }))}
+              value={nightScheme}
+              onChange={(e) => {
+                setNightScheme(e.target.value);
+                saveAutoTheme({ night_scheme: e.target.value });
+              }}
+            />
+          </Row>
+          <Row title="纬度" desc="用于计算日出日落">
+            <div className="flex items-center gap-2">
+              <Input
+                type="password"
+                className="w-32 font-mono text-xs"
+                value={lat}
+                onChange={(e) => setLat(e.target.value)}
+                onBlur={() => saveAutoTheme({ location_lat: lat })}
+                onKeyDown={(e) => e.key === "Enter" && saveAutoTheme({ location_lat: lat })}
+              />
+              <button
+                className="text-xs px-2 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-zinc-200"
+                onClick={async () => {
+                  try {
+                    const r = await api.geolocate();
+                    setLat(r.lat);
+                    setLng(r.lng);
+                    saveAutoTheme({ location_lat: r.lat, location_lng: r.lng });
+                  } catch {
+                    alert("定位失败，请检查网络");
+                  }
+                }}
+              >
+                自动获取
+              </button>
+            </div>
+          </Row>
+          <Row title="经度" desc="用于计算日出日落">
+            <Input
+              type="password"
+              className="w-32 font-mono text-xs"
+              value={lng}
+              onChange={(e) => setLng(e.target.value)}
+              onBlur={() => saveAutoTheme({ location_lng: lng })}
+              onKeyDown={(e) => e.key === "Enter" && saveAutoTheme({ location_lng: lng })}
+            />
+          </Row>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'候选窗'} desc={'候选词窗口的布局与外观'}>
+        <CardContent className="divide-y">
+          <Row title="每页候选数" desc="单行最多显示的候选数量（3~9 个）">
+            <span className="w-6 text-right text-sm tabular-nums">
+              {pageSize}
+            </span>
+            <div className="w-40">
+              <Slider
+                min={3}
+                max={9}
+                step={1}
+                value={pageSize}
+                onValueChange={(v) => {
+                  setPageSize(v);
+                  saveAppearance({ page_size: v });
+                }}
+              />
+            </div>
+          </Row>
+
+          <Row
+            title="候选窗位置"
+            desc="跟随输入光标时，候选窗贴合输入点（CEF 应用无系统插入符时自动跟随鼠标）"
+          >
+            <div className="flex gap-2">
+              {[
+                { v: 0, label: '跟随输入光标' },
+                { v: 1, label: '跟随鼠标' },
+              ].map((o) => (
+                <button
+                  key={o.v}
+                  onClick={() => saveFollow(o.v)}
+                  className={cn(
+                    'rounded-md border px-3 py-1.5 text-sm font-medium transition-colors',
+                    candidateFollow === o.v
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-input text-muted-foreground hover:bg-accent hover:text-foreground',
+                  )}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          </Row>
+
+          <Row title="候选排列方向" desc="横排显示候选词">
+            <Switch
+              checked={horizontal}
+              onCheckedChange={(v) => {
+                setHorizontal(v);
+                saveAppearance({ horizontal: v });
+              }}
+            />
+          </Row>
+
+          <Row title="候选字号" desc="候选文字的显示大小（8~32）">
+            <span className="w-8 text-right text-sm tabular-nums">
+              {fontPoint}
+            </span>
+            <div className="w-40">
+              <Slider
+                min={8}
+                max={32}
+                step={1}
+                value={fontPoint}
+                onValueChange={(v) => {
+                  setFontPoint(v);
+                  saveAppearance({ font_point: v });
+                }}
+              />
+            </div>
+          </Row>
+
+          <Row title="字体" desc="候选窗使用的字体">
+            <Select
+              className="w-48"
+              options={FONT_FACES.map((f) => ({ value: f, label: f }))}
+              value={fontFace}
+              onChange={(e) => {
+                setFontFace(e.target.value);
+                saveAppearance({ font_face: e.target.value });
+              }}
+            />
+          </Row>
+
+          <div className="py-4">
+            <div className="mb-2 text-sm font-medium">配色方案</div>
+            <div className="mb-1 text-xs text-muted-foreground">
+              候选窗的色彩主题（整体影响候选词、组字区、高亮条等全部配色）。
+              选择方案可实时预览效果，展开后可逐项修改颜色并保存。
+            </div>
+            <SchemeEditor
+              current={colorScheme}
+              onApply={(id) => {
+                setColorScheme(id);
+                saveAppearance({ color_scheme: id });
+              }}
+            />
+          </div>
+
+          <Row title="回车选择候选词" desc="回车直接上屏首选候选">
+            <Switch
+              checked={enterSelects}
+              onCheckedChange={(v) => {
+                setEnterSelects(v);
+                saveExtra({ enter_selects: v });
+              }}
+            />
+          </Row>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'模糊拼音'} desc={'开启后输入时对相似拼音做模糊匹配'}>
+        <CardContent className="grid grid-cols-1 gap-x-8 gap-y-1 sm:grid-cols-2">
+          {FUZZY_BITS.map((f) => {
+            const on = (fuzzy & f.bit) !== 0;
+            return (
+              <label
+                key={f.bit}
+                className="flex cursor-pointer items-center justify-between gap-4 rounded-md px-1 py-2 hover:bg-accent/60"
+              >
+                <span className="text-sm">{f.label}</span>
+                <Switch
+                  checked={on}
+                  onCheckedChange={(v) => toggleFuzzy(f.bit, v)}
+                />
+              </label>
+            );
+          })}
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'输出与翻译'} desc={'繁体输出与快捷翻译相关选项'}>
+        <CardContent className="divide-y">
+          <Row title="繁体输出" desc="候选与上屏转为繁体（可 Ctrl+Shift+F 临时切换）">
+            <Switch
+              checked={tradMode}
+              onCheckedChange={(v) => {
+                setTradMode(v);
+                saveExtra({ trad_mode: v });
+              }}
+            />
+          </Row>
+          <Row title="快捷翻译" desc="候选内直翻中英（连续三次空格触发）">
+            <Switch
+              checked={quickTranslate}
+              onCheckedChange={(v) => {
+                setQuickTranslate(v);
+                saveExtra({ quick_translate: v });
+              }}
+            />
+          </Row>
+          <Row title="翻译源语言" desc="原文语言；自动检测可识别中/日/韩/俄/维/藏，拉丁语系（英/法/德/西）交由在线服务判断">
+            <Select
+              className="w-32"
+              options={SRC_LANGS.map((l) => ({ value: l.value, label: l.label }))}
+              value={translateSrcLang}
+              onChange={(e) => {
+                setTranslateSrcLang(e.target.value);
+                saveExtra({ translate_src_lang: e.target.value });
+              }}
+            />
+          </Row>
+          <Row title="翻译目标语言" desc="翻译结果的输出语言">
+            <Select
+              className="w-32"
+              options={TRANSLATE_LANGS.map((l) => ({ value: l.value, label: l.label }))}
+              value={translateTgtLang}
+              onChange={(e) => {
+                setTranslateTgtLang(e.target.value);
+                saveExtra({ translate_tgt_lang: e.target.value });
+              }}
+            />
+          </Row>
+          <Row title="输入语言" desc="词库输入方案；选日语后按罗马字（如 konnichiwa）直接出假名，维语/藏语用拉丁转写">
+            <Select
+              className="w-40"
+              options={INPUT_LANGS.map((l) => ({ value: l.value, label: l.label }))}
+              value={inputLang}
+              onChange={(e) => {
+                setInputLang(e.target.value);
+                saveExtra({ input_lang: e.target.value });
+              }}
+            />
+          </Row>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'候选窗自定义'} desc={'背景图、角落装饰与打字音效'}>
+        <CardContent className="divide-y">
+          <Row title="背景图" desc="候选窗背景图片的本地路径">
+            <Input
+              className="w-72 font-mono text-xs"
+              placeholder="留空使用默认背景"
+              value={bg}
+              onChange={(e) => setBg(e.target.value)}
+              onBlur={() => saveExtra({ custom_background: bg })}
+              onKeyDown={(e) =>
+                e.key === "Enter" && saveExtra({ custom_background: bg })
+              }
+            />
+          </Row>
+          <Row title="角落装饰图" desc="四角可选装饰图片的本地路径">
+            <Input
+              className="w-72 font-mono text-xs"
+              placeholder="留空则不显示"
+              value={corner}
+              onChange={(e) => setCorner(e.target.value)}
+              onBlur={() => saveExtra({ corner_image: corner })}
+              onKeyDown={(e) =>
+                e.key === "Enter" && saveExtra({ corner_image: corner })
+              }
+            />
+          </Row>
+          <Row title="角落位置" desc="装饰图显示在候选窗的哪个角落">
+            <Select
+              className="w-28"
+              options={CORNER_POS.map((c) => ({ value: String(c.value), label: c.label }))}
+              value={String(cornerPos)}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setCornerPos(v);
+                saveExtra({ corner_position: v });
+              }}
+            />
+          </Row>
+          <Row title="启用打字音效" desc="敲击按键时播放音效">
+            <Switch
+              checked={soundOn}
+              onCheckedChange={(v) => {
+                setSoundOn(v);
+                saveExtra({ sound_enabled: v });
+              }}
+            />
+          </Row>
+          <Row title="音效文件" desc="打字音效 WAV 文件的本地路径">
+            <Input
+              className="w-72 font-mono text-xs"
+              placeholder="留空使用默认音效"
+              value={wav}
+              onChange={(e) => setWav(e.target.value)}
+              onBlur={() => saveExtra({ sound_wav: wav })}
+              onKeyDown={(e) =>
+                e.key === "Enter" && saveExtra({ sound_wav: wav })
+              }
+            />
+          </Row>
+        </CardContent>
+      </CollapsibleCard>
+      <CollapsibleCard title={'游戏模式'} desc={'自动识别游戏窗口：游戏画面按键直通不弹候选窗，游戏内输入框正常输入'}>
+        <CardContent className="divide-y">
+          <Row title="启用游戏模式" desc="游戏主界面打字不被输入法拦截/弹候选窗">
+            <Switch
+              checked={gameOn}
+              onCheckedChange={(v) => {
+                setGameOn(v);
+                saveExtra({ game_mode: v });
+              }}
+            />
+          </Row>
+          <Row title="追加进程（可选）" desc="自动识别未覆盖时手动添加进程名，逗号分隔">
+            <Input
+              className="w-72 font-mono text-xs"
+              placeholder="wegame.exe, game.exe"
+              value={gameList}
+              onChange={(e) => setGameList(e.target.value)}
+              onBlur={() => saveExtra({ game_process_list: gameList })}
+              onKeyDown={(e) =>
+                e.key === "Enter" && saveExtra({ game_process_list: gameList })
+              }
+            />
+          </Row>
+          <div className="py-3 text-xs text-muted-foreground">
+            提示：自动识别常见游戏引擎窗口（Unity/UE/Source/GLFW 等）及全屏窗口，无需填写；
+            游戏内聊天框/输入框可正常输入。自制输入框场景：游戏中按 Ctrl+空格 后 30 秒内可输入。
+          </div>
+        </CardContent>
+      </CollapsibleCard>
+    </div>
+  );
+}

@@ -155,7 +155,7 @@ class PhraseSettingsFragment : Fragment(R.layout.fragment_phrase_settings) {
         override fun onBindViewHolder(holder: VH, position: Int) {
             val p = items[position]
             holder.text.text = p.text
-            holder.keyword.text = "缩写：${p.keyword}"
+            holder.keyword.text = "触发：${p.keyword}"
             holder.itemView.setOnClickListener { showEditDialog(position, p.text, p.keyword) }
         }
 

@@ -10,6 +10,10 @@ pub mod http_server;
 pub mod config_api;
 /// 自研输入法解码核心（替换 Rime 解码层：全拼/T9/双拼/笔画/英文）
 pub mod decoder;
+/// 密码保险箱（KeePass kdbx4 存储 + 主密码解锁 + 条目/分组管理）
+pub mod vault;
+/// TSF ↔ DadaEngine 本地协议（二进制帧 + 桌面会话状态机）
+pub mod tsf_proto;
 
 use crate::ffi::*;
 

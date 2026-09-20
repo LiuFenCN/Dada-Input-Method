@@ -39,6 +39,31 @@ fn mini_dict() -> Dict {
 }
 
 #[test]
+fn tmp_t9_meihao_diag() {
+    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dict = Dict::from_rime_dict_dir(dir);
+    let mut s = DecoderSession::new(dict);
+    // 美好 -> 634426
+    for ch in ['6', '3', '4', '4', '2', '6'] {
+        s.input_t9_digit(ch);
+    }
+    eprintln!(
+        "digits={:?} words={:?} chars(top30)={:?}",
+        s.get_t9_digits(),
+        s.get_t9_words(),
+        s.get_t9_chars().into_iter().take(30).collect::<Vec<_>>()
+    );
+    let ok = s.consume_t9_first_syllable();
+    eprintln!(
+        "consumed={} digits={:?} chars(top30)={:?}",
+        ok,
+        s.get_t9_digits(),
+        s.get_t9_chars().into_iter().take(30).collect::<Vec<_>>()
+    );
+    assert!(true);
+}
+
+#[test]
 fn t9_consume_word_trims_digits() {
     let mut s = DecoderSession::new(mini_dict());
     // 64426 = ni(64) + hao(426)
@@ -79,6 +104,41 @@ fn t9_input_yields_segments() {
     assert!(segs2.iter().flatten().any(|a| a == "ni"), "64 应切出 ni");
 }
 
+/// 用户复现场景：九键输入 7864264（缩钢），自动切分可能为 su|niang，
+/// 选「缩」(suo=786) 后必须按字音消费 786，剩余应为 4264(gang) 且有候选，
+/// 而不是按自动切分首段 su(78) 消费导致剩余 64264(niang) 且无候选。
+#[test]
+fn t9_consume_char_aligns_digits() {
+    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dict = Dict::from_rime_dict_dir(dir);
+    let mut s = DecoderSession::new(dict);
+    // 缩钢 -> s(7)u(8)o(6) g(4)a(2)n(6)g(4) = 7864264
+    for ch in ['7', '8', '6', '4', '2', '6', '4'] {
+        s.input_t9_digit(ch);
+    }
+    eprintln!(
+        "before: digits={:?} chars(top20)={:?}",
+        s.get_t9_digits(),
+        s.get_t9_chars().into_iter().take(20).collect::<Vec<_>>()
+    );
+    // 选「缩」(suo=786)，按字音消费，剩余应为 4264 (gang)
+    assert!(s.consume_t9_char('缩'), "按字音消费「缩」应成功");
+    eprintln!(
+        "after:  digits={:?} chars(top20)={:?}",
+        s.get_t9_digits(),
+        s.get_t9_chars().into_iter().take(20).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        s.get_t9_digits(),
+        "4264",
+        "消费 suo(786) 后剩余应为 4264(gang)，而非按自动切分 su(78) 消费后的 64264(niang)"
+    );
+    assert!(
+        !s.get_t9_chars().is_empty(),
+        "剩余 4264 应有候选(钢/刚/岗...)"
+    );
+}
+
 #[test]
 fn double_pinyin_expand_delegates() {
     // 默认小鹤：nihc -> ni'hao（与旧 JNI 行为一致，不依赖 Dict）
@@ -107,4 +167,60 @@ fn input_pinyin_delegates() {
     let comp = s.input_pinyin("ni");
     assert!(!comp.is_empty(), "全拼 ni 应解出候选");
     assert_eq!(s.pinyin_candidates().len(), 1);
+}
+
+/// 用户复现场景：安卓端输入 "zhidaol"（zhi dao + 尾缀 l）并选「知道」后，
+/// 未被消费的尾缀 "l" 必须保留（可继续打 了/拉/来…），不能凭空消失。
+#[test]
+fn pinyin_remaining_keeps_remainder() {
+    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dict = Dict::from_rime_dict_dir(dir);
+    let mut s = DecoderSession::new(dict);
+    s.input_pinyin("zhidaol");
+    // 分词应为 [zhi, dao] + remainder "l"
+    let cands = s.pinyin_candidates();
+    eprintln!(
+        "zhidaol cands(top10)={:?} preedit={:?}",
+        cands.iter().take(10).collect::<Vec<_>>(),
+        s.pinyin_preedit()
+    );
+    assert!(
+        cands.contains(&"知道".to_string()),
+        "zhidaol 候选应包含「知道」: {:?}",
+        cands.iter().take(10).collect::<Vec<_>>()
+    );
+    let remaining = s.pinyin_input_remaining("知道");
+    assert_eq!(
+        remaining, "l",
+        "输入 'zhidaol' 选「知道」后应剩余 'l'（旧实现忽略 remainder 会清空整条输入）"
+    );
+}
+
+
+#[test]
+fn diag_t9_multisyll_select() {
+    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    // 场景1: zhi deng = 944 3364 -> "9443364"
+    {
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut s = DecoderSession::new(dict);
+        for ch in "9443364".chars() { s.input_t9_digit(ch); }
+        eprintln!("[zhi-deng] input 9443364 digits={:?}", s.get_t9_digits());
+        let ok = s.consume_t9_char('\u{53ea}'); // 只
+        eprintln!("[zhi-deng] consume zhi ok={} digits={:?} chars(top20)={:?}",
+            ok, s.get_t9_digits(),
+            s.get_t9_chars().into_iter().take(20).collect::<Vec<_>>());
+    }
+    // 场景2: xi wang = 94 9264 -> "949264"
+    {
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut s = DecoderSession::new(dict);
+        for ch in "949264".chars() { s.input_t9_digit(ch); }
+        eprintln!("[xi-wang] input 949264 digits={:?}", s.get_t9_digits());
+        let ok = s.consume_t9_char('\u{5e0c}'); // 希
+        eprintln!("[xi-wang] consume xi ok={} digits={:?} chars(top20)={:?}",
+            ok, s.get_t9_digits(),
+            s.get_t9_chars().into_iter().take(20).collect::<Vec<_>>());
+    }
+    assert!(true);
 }

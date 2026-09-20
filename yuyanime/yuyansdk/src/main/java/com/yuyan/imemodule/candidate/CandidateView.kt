@@ -132,7 +132,7 @@ class CandidateView(context: Context, private val service: ImeService) : Lifecyc
                 if(keyCode == KeyEvent.KEYCODE_SPACE && event.isCtrlPressed ){
                     InputModeSwitcher.switchModeForUserKey(InputModeSwitcher.USER_KEYCODE_LANG)
                     resetToIdleState()
-                    Toast.makeText(context, if(InputModeSwitcher.isEnglish)"语燕输入法-英文" else "语燕输入法-拼音", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, if(InputModeSwitcher.isEnglish)"哒哒输入法-英文" else "哒哒输入法-拼音", Toast.LENGTH_LONG).show()
                 }
                 true
             }
@@ -147,7 +147,11 @@ class CandidateView(context: Context, private val service: ImeService) : Lifecyc
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (!DecodingInfo.isCandidatesEmpty) {
+                // 密码保险箱模式：左右方向键 = 保险箱翻页
+                if (com.yuyan.inputmethod.DecoderEngine.isVaultActive()) {
+                    com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1)
+                    updateCandidate()
+                } else if (!DecodingInfo.isCandidatesEmpty) {
                     mSkbCandidatesBarView.updateActiveCandidateNo(keyCode)
                 } else {
                     sendKeyEvent(keyCode)
@@ -157,7 +161,12 @@ class CandidateView(context: Context, private val service: ImeService) : Lifecyc
             // E6 翻页键自定义（实体键盘）：逗号/句号 或 方括号 翻页候选
             KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_PERIOD -> {
                 val mode = appPrefs.input.pageKeyMode.getValue()
-                if (mode == PageKeyMode.COMMA_PERIOD && !DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate) {
+                if (com.yuyan.inputmethod.DecoderEngine.isVaultActive()) {
+                    if (keyCode == KeyEvent.KEYCODE_COMMA) com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(-1)
+                    else com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(1)
+                    updateCandidate()
+                    true
+                } else if (mode == PageKeyMode.COMMA_PERIOD && !DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate) {
                     if (keyCode == KeyEvent.KEYCODE_COMMA) mSkbCandidatesBarView.pagePrev()
                     else mSkbCandidatesBarView.pageNext()
                     true
@@ -165,7 +174,12 @@ class CandidateView(context: Context, private val service: ImeService) : Lifecyc
             }
             KeyEvent.KEYCODE_LEFT_BRACKET, KeyEvent.KEYCODE_RIGHT_BRACKET -> {
                 val mode = appPrefs.input.pageKeyMode.getValue()
-                if (mode == PageKeyMode.BRACKET && !DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate) {
+                if (com.yuyan.inputmethod.DecoderEngine.isVaultActive()) {
+                    if (keyCode == KeyEvent.KEYCODE_LEFT_BRACKET) com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(-1)
+                    else com.yuyan.inputmethod.DecoderEngine.vaultPageTurn(1)
+                    updateCandidate()
+                    true
+                } else if (mode == PageKeyMode.BRACKET && !DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate) {
                     if (keyCode == KeyEvent.KEYCODE_LEFT_BRACKET) mSkbCandidatesBarView.pagePrev()
                     else mSkbCandidatesBarView.pageNext()
                     true

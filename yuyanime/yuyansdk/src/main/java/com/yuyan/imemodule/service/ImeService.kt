@@ -1,11 +1,13 @@
 package com.yuyan.imemodule.service
 
 import android.Manifest
+import android.content.ClipDescription
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.speech.RecognitionListener
@@ -22,6 +24,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.yuyan.imemodule.R
@@ -41,6 +44,7 @@ import com.yuyan.imemodule.singleton.EnvironmentSingleton
 import com.yuyan.imemodule.manager.InputModeSwitcher
 import com.yuyan.imemodule.ui.activity.VoicePermissionActivity
 import com.yuyan.imemodule.utils.KeyboardLoaderUtil
+import com.yuyan.imemodule.utils.LogUtil
 import com.yuyan.imemodule.utils.StringUtils
 import com.yuyan.imemodule.utils.isDarkMode
 import com.yuyan.imemodule.view.preference.ManagedPreference
@@ -55,6 +59,7 @@ import splitties.bitflags.hasFlag
  */
 class ImeService : InputMethodService() {
     companion object {
+        private const val TAG = "DadaIME"
         @Volatile var instance: ImeService? = null
             private set
     }
@@ -131,6 +136,10 @@ class ImeService : InputMethodService() {
 
     override fun onStartInput(editorInfo: EditorInfo?, restarting: Boolean) {
         android.util.Log.i("IME_DEBUG", "onStartInput() restarting=$restarting inputType=${editorInfo?.inputType}")
+        // 诊断：目标应用包名与声明可接收的内容类型（图片/文件直接插入用）
+        if (editorInfo != null) {
+            android.util.Log.i("IME_DEBUG", "editorInfo: pkg=${editorInfo.packageName} mimeTypes=${editorInfo.contentMimeTypes?.joinToString(",")}")
+        }
         YuyanEmojiCompat.setEditorInfo(editorInfo)
         handleHardwareKeyboard()
         if (isHardwareKeyboard)mCandidateView?.onStartInput(editorInfo, restarting)
@@ -147,6 +156,7 @@ class ImeService : InputMethodService() {
     override fun onDestroy() {
         if (instance == this) instance = null
         destroyVoiceRecognizer()
+        runCatching { com.yuyan.inputmethod.DecoderEngine.flushUserDictSave() }
         super.onDestroy()
         removeOnChangedListener(onThemeChangeListener)
         clipboardUpdateContent.unregisterOnChangeListener(clipboardUpdateContentListener)
@@ -509,6 +519,91 @@ class ImeService : InputMethodService() {
      */
     fun commitText(text: String, newCursorPosition: Int) {
         currentInputConnection.commitText(StringUtils.converted2FlowerTypeface(text), newCursorPosition)
+    }
+
+    /**
+     * 向输入框直接提交非文本内容（图片/文件）。
+     * 使用 InputConnection.commitContent() 将 FileProvider URI 直接插入目标应用。
+     * 返回 true 表示目标应用已接收；false 表示不支持，调用方应回退到写入系统剪贴板。
+     *
+     * 关键点：目标应用（QQ/微信等）的 InputConnection 判断是否愿意接收时，
+     * 会拿 EditorInfo.contentMimeTypes 里声明的类型逐个调 ClipDescription.hasMimeType(声明类型)，
+     * 若声明的是通配符 image 类型而描述里只有具体类型，会匹配失败。
+     * 因此 ClipDescription 必须同时携带具体类型、通配符、应用声明类型与全匹配类型。
+     *
+     * commitContent 签名随 API 变化（Android 15+ 增加 Bundle 参数），用反射调用以兼容各版本；
+     * 先以 ONLY_IF_HANDLED(2) 精确尝试，失败再以 0 强制尝试一次。
+     */
+    fun commitContent(uri: Uri, mimeType: String, label: String? = null): Boolean {
+        val ic = currentInputConnection ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false
+        // 目标应用声明的可接收内容类型
+        val declared = currentInputEditorInfo?.contentMimeTypes?.toList() ?: emptyList()
+        // 候选 mime：具体类型 + 通配符 + 应用声明类型 + 全匹配
+        val mimes = LinkedHashSet<String>()
+        if (mimeType.isNotBlank()) mimes.add(mimeType)
+        mimes.addAll(declared)
+        when {
+            mimeType.startsWith("image/") -> {
+                mimes.add("image/*")
+                mimes.add("application/octet-stream")
+            }
+            mimeType.startsWith("audio/") -> mimes.add("audio/*")
+            mimeType.startsWith("video/") -> mimes.add("video/*")
+            else -> mimes.add("application/octet-stream")
+        }
+        mimes.add("*/*")
+        // label 清理
+        val safeLabel = (label ?: "")
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .take(200)
+            .ifBlank { "dada_content" }
+        return try {
+            val description = ClipDescription(safeLabel, mimes.toTypedArray())
+            val info = InputContentInfo(uri, description)
+            // 反射取两种签名的 commitContent（3 参数支持 Android 15+，2 参数兼容旧版）
+            val m3 = try {
+                InputConnection::class.java.getMethod(
+                    "commitContent", InputContentInfo::class.java,
+                    Int::class.javaPrimitiveType, Bundle::class.java
+                )
+            } catch (_: NoSuchMethodException) {
+                null
+            }
+            val m2 = if (m3 != null) null else try {
+                InputConnection::class.java.getMethod(
+                    "commitContent", InputContentInfo::class.java,
+                    Int::class.javaPrimitiveType
+                )
+            } catch (_: NoSuchMethodException) {
+                null
+            }
+            val method = m3 ?: m2 ?: return false
+            for (flag in intArrayOf(2, 0)) {
+                val ok = try {
+                    info.requestPermission()
+                    val r = if (m3 != null) {
+                        method.invoke(ic, info, flag, null)
+                    } else {
+                        method.invoke(ic, info, flag)
+                    }
+                    r as? Boolean ?: false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    android.util.Log.d("IME_DEBUG", "commitContent OK flag=$flag declared=$declared mimes=$mimes label=$safeLabel uri=$uri")
+                    return true
+                }
+            }
+            info.releasePermission()
+            android.util.Log.d("IME_DEBUG", "commitContent REJECTED declared=$declared mimes=$mimes label=$safeLabel uri=$uri")
+            false
+        } catch (_: Throwable) {
+            android.util.Log.d("IME_DEBUG", "commitContent EXCEPTION declared=$declared mimes=$mimes uri=$uri")
+            false
+        }
     }
 
     fun getTextBeforeCursor(length:Int) : String {

@@ -36,6 +36,9 @@ class ValidationActivity : Activity() {
             android.util.Log.e("DecoderVal", "no external decoder dir")
             return
         }
+        // 【必】先 attach：否则 DecoderEngine.init 里 appContext=null，initUserDict 跳过，
+        // user_dict（自学习）不加载 → "无人深空"等自学习词验证不到。
+        DecoderEngine.attach(applicationContext)
         DecoderEngine.init(dir)
         val sb = StringBuilder()
         sb.appendLine("=== Validation start dir=$dir initialized=${DecoderEngine.initialized} ===")
@@ -66,6 +69,78 @@ class ValidationActivity : Activity() {
         testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('9', '4', '2', '6', '4'), "T9-zhang")
         // 真实键盘派发：九键发送"组字母"键码(m=6,g=4,a=2 ...)，验证 digitOf 组字母->数字映射
         testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('m', 'g', 'g', 'a', 'm'), "T9-keys")
+        // 【无人深空 9873674365664】自学习决定性验证：加载 user_dict 后输入同串，候选必须含"无人深空"
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('9', '8', '7', '3', '6', '7', '4', '3', '6', '5', '6', '6', '4'), "T9-wuren")
+        // 【5487 九键 jiu+shi 整词】输入 5487，候选必须含 就是/九十/就使（jiu 段+尾前缀 s 展开），
+        // 且 jiu 段单字（就/酒/久/九）不丢失（修复前 words 空、候选只剩尾音节单字）。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('5', '4', '8', '7'), "T9-5487")
+        // 【946463 xing ne】尾段 63 是完整音节，禁止前缀展开成 neng(6364) 拼出没按的键
+        // （修复前候选首位是 性能 xing neng）；候选应只含键数一致的词（行么 等）。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('9', '4', '6', '4', '6', '3'), "T9-xingne")
+        // 【9694 yo+xi 选哟】复现"选了一个哟后，候选拼音变成 xi h"：模拟点候选「哟」
+        // （consume 路径）与选拼音 yo（select 路径）后，再按 4 观察 comp 是否 xi h。
+        try {
+            DecoderEngine.setMode(CustomConstant.SCHEMA_ZH_T9)
+            DecoderEngine.reset()
+            for (c in listOf('9', '6', '9', '4')) DecoderEngine.onNormalKey(key(c))
+            val compB = DecoderEngine.showComposition
+            val candsB = DecoderEngine.showCandidates.take(10).joinToString { it.text }
+            val yoIdx = DecoderEngine.showCandidates.indexOfFirst { it.text == "哟" }
+            val consumed = if (yoIdx >= 0) DecoderEngine.selectCandidate(yoIdx) != null else false
+            val compC = DecoderEngine.showComposition
+            val forcedC = DecoderNative.t9GetForced()
+            DecoderEngine.onNormalKey(key('4'))
+            val compD = DecoderEngine.showComposition
+            sb.appendLine("[A:T9-yoxi-consume] compB='$compB' cands=[$candsB] yoIdx=$yoIdx consumed=$consumed compAfter='$compC' forced='$forcedC' press4='$compD'")
+        } catch (e: Throwable) {
+            sb.appendLine("[A:T9-yoxi-consume] EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
+        }
+        try {
+            DecoderEngine.setMode(CustomConstant.SCHEMA_ZH_T9)
+            DecoderEngine.reset()
+            for (c in listOf('9', '6', '9', '4')) DecoderEngine.onNormalKey(key(c))
+            val okSel = DecoderEngine.selectT9SegOption(0, "yo")
+            val compS = DecoderEngine.showComposition
+            DecoderEngine.onNormalKey(key('4'))
+            val compS2 = DecoderEngine.showComposition
+            sb.appendLine("[A:T9-yoxi-select] okSel=$okSel compAfter='$compS' press4='$compS2'")
+        } catch (e: Throwable) {
+            sb.appendLine("[A:T9-yoxi-select] EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
+        }
+        // 用户"打 you xi 选哟后变 xi h"：穷举全部输入变体，定位 h 来源。
+        for (seq in listOf("9694", "96894", "96944", "968944")) {
+            try {
+                DecoderEngine.setMode(CustomConstant.SCHEMA_ZH_T9)
+                DecoderEngine.reset()
+                for (c in seq) DecoderEngine.onNormalKey(key(c))
+                val compB = DecoderEngine.showComposition
+                val candsB = DecoderEngine.showCandidates.take(8).joinToString { it.text }
+                val yoIdx = DecoderEngine.showCandidates.indexOfFirst { it.text == "哟" }
+                val consumed = if (yoIdx >= 0) DecoderEngine.selectCandidate(yoIdx) != null else false
+                val compC = DecoderEngine.showComposition
+                val forcedC = DecoderNative.t9GetForced()
+                val syllC = DecoderNative.t9SegmentSyllables()
+                DecoderEngine.onNormalKey(key('4'))
+                val compD = DecoderEngine.showComposition
+                sb.appendLine("[A:T9-yoxi-seq$seq] compB='$compB' cands=[$candsB] yoIdx=$yoIdx consumed=$consumed compAfter='$compC' sylls='$syllC' forced='$forcedC' press4='$compD'")
+            } catch (e: Throwable) {
+                sb.appendLine("[A:T9-yoxi-seq$seq] EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        // 锁 xi 后按 4：唯一可能产生 "xi h" 的路径（decode_t9_forced 锁定重建 944 -> [94]+[4]）。
+        try {
+            DecoderEngine.setMode(CustomConstant.SCHEMA_ZH_T9)
+            DecoderEngine.reset()
+            for (c in "9694") DecoderEngine.onNormalKey(key(c))
+            DecoderEngine.selectCandidate(DecoderEngine.showCandidates.indexOfFirst { it.text == "哟" })
+            DecoderEngine.selectT9SegOption(0, "xi")
+            val compLock = DecoderEngine.showComposition
+            DecoderEngine.onNormalKey(key('4'))
+            val compLock4 = DecoderEngine.showComposition
+            sb.appendLine("[A:T9-yoxi-lockxi4] lockXiComp='$compLock' press4='$compLock4'")
+        } catch (e: Throwable) {
+            sb.appendLine("[A:T9-yoxi-lockxi4] EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
+        }
         // 验证九键【按段选音 + 候选词跟随拼音重排】：64426 默认 ni hao，
         // 左栏选 mi(段0) -> 组合 mi hao，推进段1；再选 gao(段1) -> 组合 mi gao，
         // 候选词应跟随变到米糕靠前。

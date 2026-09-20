@@ -1,0 +1,492 @@
+//! TSF 文本服务注册模块（Rust 重写，蓝图 WeaselTSF/Server.cpp + Register.cpp）
+//!
+//! 导出：DllGetClassObject / DllCanUnloadNow / DllRegisterServer / DllUnregisterServer
+//! 注册：HKCR\CLSID + InprocServer32 + TIP 分类 + 输入法 Profile（ITfInputProcessorProfileMgr）
+
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicI32, Ordering};
+use std::ffi::c_void;
+use windows::core::{implement, GUID, HRESULT, Interface, IUnknown, PCWSTR, Ref, BOOL};
+use windows::Win32::Foundation::{
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, S_FALSE, S_OK, WIN32_ERROR,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SERVER, IClassFactory, IClassFactory_Impl,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows::Win32::System::Registry::{
+    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CLASSES_ROOT, HKEY, KEY_WRITE,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::UI::TextServices::*;
+
+use crate::tsf::DadaTsf;
+
+// 【哒哒输入法】独立 CLSID/Profile GUID（与 weasel 版一致）
+pub const CLSID_TEXT_SERVICE: GUID = GUID::from_u128(0xf9a5d8c2_e8b3_4d71_9f2a_1c6b5e4d3f2a);
+pub const GUID_PROFILE: GUID = GUID::from_u128(0xb7c3e4f1_92d8_4a6b_85e2_7f1a3c5d9e6b);
+pub const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
+pub const GUID_DISPLAY_ATTR_INPUT: GUID = GUID::from_u128(0x2ac87e79_3260_4b32_9dea_f8390976c20b);
+
+const TEXT_SERVICE_DESC: &str = "哒哒输入法";
+const THREADING_MODEL: &str = "Apartment";
+
+// MAKELANGID(LANG_CHINESE, SUBLANG_*)
+const LANGID_HANS: u16 = 0x0804;
+const LANGID_HANT: u16 = 0x0404;
+const LANGID_HONGKONG: u16 = 0x0c04;
+const LANGID_MACAU: u16 = 0x1404;
+const LANGID_SINGAPORE: u16 = 0x1004;
+
+/// DLL 引用计数
+static DLL_REF: AtomicI32 = AtomicI32::new(-1);
+fn dll_addref() {
+    DLL_REF.fetch_add(1, Ordering::SeqCst);
+}
+fn dll_release() {
+    DLL_REF.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// IClassFactory：创建 DadaTsf 文本服务实例
+#[implement(IClassFactory)]
+pub struct DadaClassFactory;
+
+impl IClassFactory_Impl for DadaClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Ref<'_, IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut core::ffi::c_void,
+    ) -> windows::core::Result<()> {
+        if ppvobject.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe { *ppvobject = core::ptr::null_mut() };
+        if !punkouter.is_null() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        let com: windows::core::ComObject<DadaTsf> = DadaTsf::default().into();
+        let unknown: IUnknown = com.to_interface();
+        let hr = unsafe { unknown.query(riid, ppvobject) };
+        drop(unknown);
+        drop(com);
+        hr.ok()
+    }
+
+    fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
+        if flock.as_bool() {
+            dll_addref();
+        } else {
+            dll_release();
+        }
+        Ok(())
+    }
+}
+
+/// 文本服务入口：COM 通过 DllGetClassObject 获取 IClassFactory
+#[no_mangle]
+pub unsafe extern "system" fn DllGetClassObject(
+    rclsid: *const GUID,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() || rclsid.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+    if *rclsid != CLSID_TEXT_SERVICE {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    // 每次创建类工厂（调用频率极低，无需静态缓存）
+    let com: windows::core::ComObject<DadaClassFactory> = DadaClassFactory.into();
+    let factory: IUnknown = com.to_interface();
+    let hr = unsafe { factory.query(riid, ppv) };
+    drop(factory);
+    drop(com);
+    hr
+}
+
+/// ================= fail fast (0xc0000409) 诊断 =================
+/// 宿主（Chromium 系）打字闪退 = 进程内某处主动 RaiseFailFastException。
+/// 本 VEH 在崩溃瞬间抓 RIP/栈/模块列表写入 failfast.log，用于定位触发点。
+/// 仅在 0xc0000409 时介入，写完日志返回 CONTINUE_SEARCH，不影响崩溃流程。
+
+#[repr(C)]
+struct XcpRecord {
+    code: u32,
+    flags: u32,
+    rec: *mut XcpRecord,
+    addr: *mut c_void,
+    nparams: u32,
+    _pad: u32,
+    info: [u64; 15],
+}
+#[repr(C)]
+struct XcpPointers {
+    rec: *mut XcpRecord,
+    ctx: *mut c_void,
+}
+#[repr(C)]
+struct ModEntryW {
+    dw_size: u32,
+    mod_id: u32,
+    proc_id: u32,
+    glb_use: u32,
+    proc_use: u32,
+    base: *mut u8,
+    mod_size: u32,
+    hmod: *mut c_void,
+    sz_mod: [u16; 256],
+    sz_path: [u16; 260],
+}
+
+#[allow(non_snake_case)]
+unsafe extern "system" {
+    fn AddVectoredExceptionHandler(first: u32, handler: *const c_void) -> *mut c_void;
+    fn CreateFileA(name: *const i8, access: u32, share: u32, sec: *const c_void, disp: u32, flags: u32, tmpl: *const c_void) -> *mut c_void;
+    fn WriteFile(h: *mut c_void, buf: *const c_void, n: u32, written: *mut u32, ov: *const c_void) -> i32;
+    fn SetFilePointer(h: *mut c_void, dist: i32, dist_hi: *mut i32, method: u32) -> u32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Module32FirstW(snap: *mut c_void, me: *mut ModEntryW) -> i32;
+    fn Module32NextW(snap: *mut c_void, me: *mut ModEntryW) -> i32;
+}
+
+static FF_INSTALLED: AtomicBool = AtomicBool::new(false);
+static FF_LOG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// 安装 fail fast 诊断 VEH（DllMain PROCESS_ATTACH 调用；幂等）
+pub fn install_failfast_diag() {
+    if FF_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let _ = AddVectoredExceptionHandler(1, failfast_veh as *const c_void);
+    }
+}
+
+unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
+    unsafe {
+        if ep.is_null() {
+            return 0;
+        }
+        let rec = (*ep).rec;
+        if rec.is_null() || ((*rec).code != 0xc0000409 && (*rec).code != 0xc0000005 && (*rec).code != 0xc000041d && (*rec).code != 0x80000003) {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+        let ctx = (*ep).ctx as *const u8;
+        let rip = if ctx.is_null() { 0 } else { *(ctx.add(0xF0) as *const u64) };
+        let rsp = if ctx.is_null() { 0 } else { *(ctx.add(0x90) as *const u64) };
+        let param = if (*rec).nparams > 0 { (*rec).info[0] } else { 0 };
+        let mut h = FF_LOG.load(Ordering::SeqCst);
+        if h.is_null() {
+            let path = b"D:\\Program Files\\DadaIME\\data\\failfast.log\0";
+            let f = CreateFileA(
+                path.as_ptr() as *const i8,
+                0x40000000, // GENERIC_WRITE
+                1 | 2,      // SHARE_READ|SHARE_WRITE
+                std::ptr::null(),
+                4,          // OPEN_ALWAYS
+                0x80,       // NORMAL
+                std::ptr::null(),
+            );
+            if !f.is_null() && f as usize != usize::MAX {
+                let _ = SetFilePointer(f, 0, std::ptr::null_mut(), 2); // FILE_END
+                h = f;
+                FF_LOG.store(h, Ordering::SeqCst);
+            }
+        }
+        if !h.is_null() {
+            let mut buf = [0u8; 16384];
+            let mut n = 0usize;
+            let w64 = |b: &mut [u8], o: &mut usize, v: u64| {
+                b[*o..*o + 8].copy_from_slice(&v.to_le_bytes());
+                *o += 8;
+            };
+            buf[n..n + 8].copy_from_slice(b"DADAFSTK");
+            n += 8;
+            w64(&mut buf, &mut n, rip);
+            w64(&mut buf, &mut n, rsp);
+            w64(&mut buf, &mut n, param);
+            // 栈数据：从 rsp 向低地址读
+            let mut sp = rsp;
+            let mut guard = 0u32;
+            while n + 8 <= buf.len() && guard < 1024 {
+                let v = (sp as *const u64).read_unaligned();
+                w64(&mut buf, &mut n, v);
+                sp = sp.wrapping_sub(8);
+                guard += 1;
+            }
+            let mut written = 0u32;
+            let _ = WriteFile(h, buf.as_ptr() as *const c_void, n as u32, &mut written, std::ptr::null());
+            // 模块列表（尽力而为；失败不影响已写栈）
+            let snap = CreateToolhelp32Snapshot(0x00000008, 0); // TH32CS_SNAPMODULE
+            if !snap.is_null() && snap as usize != usize::MAX {
+                let mut me: ModEntryW = std::mem::zeroed();
+                me.dw_size = std::mem::size_of::<ModEntryW>() as u32;
+                if Module32FirstW(snap, &mut me) != 0 {
+                    let mut mbuf = [0u8; 65536];
+                    let mut mn = 0usize;
+                    mbuf[mn..mn + 5].copy_from_slice(b"MODS\n");
+                    mn += 5;
+                    let mut me2 = me;
+                    loop {
+                        if mn + 8 + 8 + 4 + 4 <= mbuf.len() {
+                            let base = me2.base as u64;
+                            let size = me2.mod_size as u64;
+                            mbuf[mn..mn + 8].copy_from_slice(&base.to_le_bytes());
+                            mn += 8;
+                            mbuf[mn..mn + 8].copy_from_slice(&size.to_le_bytes());
+                            mn += 8;
+                            // 名称 UTF-16LE（截断写）
+                            let mut np = mn;
+                            for &u in me2.sz_mod.iter().take(120) {
+                                if u == 0 {
+                                    break;
+                                }
+                                if np + 2 <= mbuf.len() {
+                                    mbuf[np..np + 2].copy_from_slice(&u.to_le_bytes());
+                                    np += 2;
+                                }
+                            }
+                            mbuf[np] = 0x0A; // \n
+                            mn = np + 1;
+                        }
+                        if Module32NextW(snap, &mut me2) == 0 {
+                            break;
+                        }
+                    }
+                    let _ = WriteFile(h, mbuf.as_ptr() as *const c_void, mn as u32, &mut written, std::ptr::null());
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
+        0 // CONTINUE_SEARCH：让 WER/宿主默认处理继续
+    }
+}
+
+/// DLL 入口：PROCESS_DETACH（进程退出/卸载本 DLL）时停止所有自建后台线程，
+/// 避免 DLL 已卸载后线程仍执行已释放代码 → 0xC0000005 宿主进程闪退。
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(
+    _module: *mut core::ffi::c_void,
+    reason: u32,
+    _reserved: *mut core::ffi::c_void,
+) -> i32 {
+    if reason == 1 {
+        // DLL_PROCESS_ATTACH：安装 fail fast 诊断（宿主闪退取证）
+        // VEH 已移除（v9）：全局 VEH 干扰异常分发链，可能是"记事本+微软拼音/豆包 无崩溃记录闪退"的诱因
+    }
+    if reason == 3 {
+        // DLL_PROCESS_DETACH
+        crate::bg_threads::shutdown_all();
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
+    if DLL_REF.load(Ordering::SeqCst) >= 0 {
+        S_FALSE
+    } else {
+        S_OK
+    }
+}
+
+fn clsid_string() -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        CLSID_TEXT_SERVICE.data1, CLSID_TEXT_SERVICE.data2, CLSID_TEXT_SERVICE.data3,
+        CLSID_TEXT_SERVICE.data4[0], CLSID_TEXT_SERVICE.data4[1], CLSID_TEXT_SERVICE.data4[2],
+        CLSID_TEXT_SERVICE.data4[3], CLSID_TEXT_SERVICE.data4[4], CLSID_TEXT_SERVICE.data4[5],
+        CLSID_TEXT_SERVICE.data4[6], CLSID_TEXT_SERVICE.data4[7]
+    )
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// DLL 自身完整路径（GetModuleHandleExW 从代码地址取模块句柄，
+/// 避免 GetModuleFileNameW(None) 返回宿主 exe 路径）
+fn dll_path() -> String {
+    unsafe {
+        let mut hmod = windows::Win32::Foundation::HMODULE::default();
+        let addr = dll_path as *const core::ffi::c_void as *const u16;
+        let ok = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(addr),
+            &mut hmod,
+        );
+        if ok.is_err() || hmod.0.is_null() {
+            return String::new();
+        }
+        let mut path_buf = [0u16; 1024];
+        let len = GetModuleFileNameW(Some(hmod), &mut path_buf);
+        String::from_utf16_lossy(&path_buf[..len as usize])
+    }
+}
+
+/// 注册文本服务（HKCR\CLSID + InprocServer32）
+unsafe fn register_server() -> bool {
+    let clsid_key = format!("CLSID\\{}", clsid_string());
+    let clsid_wide = wide(&clsid_key);
+    let desc_wide = wide(TEXT_SERVICE_DESC);
+    let inproc_wide = wide("InprocServer32");
+    let model_wide = wide(THREADING_MODEL);
+
+    let mut hkey: HKEY = HKEY::default();
+    let r = RegCreateKeyExW(
+        HKEY_CLASSES_ROOT,
+        PCWSTR(clsid_wide.as_ptr()),
+        None,
+        None,
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        None,
+        &mut hkey,
+        None,
+    );
+    if r != WIN32_ERROR(0) {
+        return false;
+    }
+    let desc_bytes =
+        unsafe { std::slice::from_raw_parts(desc_wide.as_ptr() as *const u8, desc_wide.len() * 2) };
+    let _ = RegSetValueExW(hkey, PCWSTR::null(), None, REG_SZ, Some(desc_bytes));
+
+    let mut hsub: HKEY = HKEY::default();
+    let r2 = RegCreateKeyExW(
+        hkey,
+        PCWSTR(inproc_wide.as_ptr()),
+        None,
+        None,
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        None,
+        &mut hsub,
+        None,
+    );
+    if r2 != WIN32_ERROR(0) {
+        return false;
+    }
+    // DLL 全路径（模块句柄而非宿主 exe）
+    let dll_path = dll_path();
+    let path_wide = wide(&dll_path);
+    let path_bytes =
+        unsafe { std::slice::from_raw_parts(path_wide.as_ptr() as *const u8, path_wide.len() * 2) };
+    let _ = RegSetValueExW(hsub, PCWSTR::null(), None, REG_SZ, Some(path_bytes));
+    let tm_name_wide = wide("ThreadingModel");
+    let model_bytes =
+        unsafe { std::slice::from_raw_parts(model_wide.as_ptr() as *const u8, model_wide.len() * 2) };
+    let _ = RegSetValueExW(hsub, PCWSTR(tm_name_wide.as_ptr()), None, REG_SZ, Some(model_bytes));
+    true
+}
+
+/// 注册输入法 Profile（ITfInputProcessorProfileMgr）
+unsafe fn register_profiles() -> bool {
+    let mgr: windows::core::Result<ITfInputProcessorProfileMgr> =
+        CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_ALL);
+    let Ok(mgr) = mgr else { return false };
+
+    let icon_wide = wide(&dll_path());
+    let desc_wide = wide(TEXT_SERVICE_DESC);
+
+    let langs: [(u16, bool); 5] = [
+        (LANGID_HANS, true),
+        (LANGID_HANT, true),
+        (LANGID_HONGKONG, false),
+        (LANGID_MACAU, false),
+        (LANGID_SINGAPORE, false),
+    ];
+    for (lang, enable) in langs {
+        let r = mgr.RegisterProfile(
+            &CLSID_TEXT_SERVICE,
+            lang,
+            &GUID_PROFILE,
+            desc_wide.as_slice(),
+            icon_wide.as_slice(),
+            0,
+            windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(),
+            0,
+            enable,
+            0,
+        );
+        if r.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// TSF 分类（0.61 提供的 TFCAT GUID）
+const CATEGORIES: [GUID; 12] = [
+    GUID_TFCAT_CATEGORY_OF_TIP,
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_SECUREMODE,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_TIPCAP_WOW16,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_PROP_AUDIODATA,
+    GUID_TFCAT_PROP_INKDATA,
+    GUID_TFCAT_PROPSTYLE_STATIC,
+];
+
+unsafe fn register_categories() -> bool {
+    let cat: windows::core::Result<ITfCategoryMgr> =
+        CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER);
+    let Ok(cat) = cat else { return false };
+    for g in CATEGORIES {
+        let r = cat.RegisterCategory(&CLSID_TEXT_SERVICE, &g, &CLSID_TEXT_SERVICE);
+        if r.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn delete_reg_key(subkey: &str) {
+    let wide = wide(subkey);
+    let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(wide.as_ptr()));
+}
+
+unsafe fn unregister_profiles() {
+    let mgr: windows::core::Result<ITfInputProcessorProfileMgr> =
+        CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_ALL);
+    let Ok(mgr) = mgr else { return };
+    for lang in [LANGID_HANS, LANGID_HANT, LANGID_HONGKONG, LANGID_MACAU, LANGID_SINGAPORE] {
+        let _ = mgr.UnregisterProfile(&CLSID_TEXT_SERVICE, lang, &GUID_PROFILE, 0);
+    }
+}
+
+unsafe fn unregister_categories() {
+    let cat: windows::core::Result<ITfCategoryMgr> =
+        CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER);
+    let Ok(cat) = cat else { return };
+    for g in CATEGORIES {
+        let _ = cat.UnregisterCategory(&CLSID_TEXT_SERVICE, &g, &CLSID_TEXT_SERVICE);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
+    if register_server() && register_profiles() && register_categories() {
+        S_OK
+    } else {
+        let _ = DllUnregisterServer();
+        windows::core::HRESULT(0x8000_4005u32 as i32) // E_FAIL
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
+    unregister_profiles();
+    unregister_categories();
+    let cs = clsid_string();
+    delete_reg_key(&format!("CLSID\\{}", cs));
+    delete_reg_key(&format!("Software\\Microsft\\CTF\\TIP\\{}", cs));
+    S_OK
+}

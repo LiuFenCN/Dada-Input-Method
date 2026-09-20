@@ -212,12 +212,21 @@ struct PersistState {
 }
 
 impl PersistState {
-    fn default(device_name: &str, device_type: &DeviceType) -> Self {
-        let id = format!(
-            "{}-{}",
-            uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("unknown"),
-            device_type.to_string().to_lowercase()
-        );
+    /// id_seed：稳定设备标识种子（如 Android 的 ANDROID_ID）。重装应用后 dadasync.json
+    /// 丢失时，用种子派生同样的 device_id，避免「更新/重装后设备匹配失效」。
+    fn default(device_name: &str, device_type: &DeviceType, id_seed: Option<&str>) -> Self {
+        let id = match id_seed {
+            Some(seed) if !seed.is_empty() => format!(
+                "dada-{}-{}",
+                seed.chars().take(8).collect::<String>(),
+                device_type.to_string().to_lowercase()
+            ),
+            _ => format!(
+                "{}-{}",
+                uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("unknown"),
+                device_type.to_string().to_lowercase()
+            ),
+        };
         Self {
             device_id: id,
             device_name: device_name.to_string(),
@@ -228,7 +237,8 @@ impl PersistState {
     }
 
     /// 从持久化文件载入；不存在或损坏则生成新状态并落盘
-    fn load(persist_dir: &str, device_name: &str, device_type: &DeviceType) -> Self {
+    fn load(persist_dir: &str, device_name: &str, device_type: &DeviceType,
+            id_seed: Option<&str>) -> Self {
         let path = PathBuf::from(persist_dir).join("dadasync.json");
         if let Ok(content) = std::fs::read_to_string(&path) {
             if let Ok(mut s) = serde_json::from_str::<PersistState>(&content) {
@@ -242,7 +252,7 @@ impl PersistState {
                 }
             }
         }
-        let s = Self::default(device_name, device_type);
+        let s = Self::default(device_name, device_type, id_seed);
         s.save(&path);
         s
     }
@@ -297,7 +307,13 @@ pub struct SyncService {
 
 impl SyncService {
     pub fn new(device_name: &str, device_type: DeviceType, ws_port: u16, persist_dir: &str) -> Self {
-        let state = PersistState::load(persist_dir, device_name, &device_type);
+        Self::new_with_seed(device_name, device_type, ws_port, persist_dir, None)
+    }
+
+    /// 带稳定 id 种子创建（Android 传 ANDROID_ID；win 传 None 保持随机 UUID）
+    pub fn new_with_seed(device_name: &str, device_type: DeviceType, ws_port: u16,
+                         persist_dir: &str, id_seed: Option<&str>) -> Self {
+        let state = PersistState::load(persist_dir, device_name, &device_type, id_seed);
         let is_master = state.is_master;
         let paired: HashMap<String, PairedDevice> = state
             .paired
@@ -673,11 +689,24 @@ impl SyncService {
     /// 把对端加入已配对列表并持久化（幂等）。
     /// 无论是否已存在都落盘：重新配对可能覆盖旧记录（如旧版保存的空 pairing_code，
     /// 不覆盖则磁盘上仍是「旧版配对」，重启后界面继续显示旧版配对）。
+    /// 【哒哒输入法】去重增强：同一设备（同名同类型）在重装/更新后 device_id 会变化
+    /// （安卓端重装后 UUID 重新生成），若只按 device_id 去重会残留旧条目，导致
+    /// 「同一台设备出现两条」。这里在插入前清理「同名同类型但 id 不同」的旧条目，
+    /// 使重新配对表现为「更新设备信息」而非「新增设备」。
     pub fn add_paired(&self, peer: PairedDevice) {
         let name = peer.device_name.clone();
         let is_new = {
             let mut paired = self.paired.lock().unwrap();
             let existed = paired.contains_key(&peer.device_id);
+            // 清理同名同类型的旧 id 条目（安卓重装后 id 变化时替换而非追加）
+            if !existed {
+                let new_id = peer.device_id.clone();
+                let new_name = peer.device_name.clone();
+                let new_ty = peer.device_type.clone();
+                paired.retain(|id, p| {
+                    id == &new_id || !(p.device_name == new_name && p.device_type == new_ty)
+                });
+            }
             paired.insert(peer.device_id.clone(), peer);
             !existed
         };

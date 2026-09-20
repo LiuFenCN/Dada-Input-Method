@@ -99,8 +99,60 @@ class OtherSettingsFragment: ManagedPreferenceFragment(AppPrefs.getInstance().ot
             }
     }
 
+    /** 密码保险箱：创建/解锁/锁定（u 键入口的数据源）。 */
+    private fun showVaultDialog() {
+        val ctx = requireContext()
+        val status = try {
+            org.json.JSONObject(com.dadashurufa.ime.ImeCore.vaultStatusSafe())
+        } catch (_: Exception) { null }
+        val exists = status?.optBoolean("exists", false) ?: false
+        val unlocked = status?.optBoolean("unlocked", false) ?: false
+        val entryCount = status?.optInt("entry_count", 0) ?: 0
+        val edit = android.widget.EditText(ctx).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = if (exists) "输入主密码解锁" else "设置主密码（至少 4 位）"
+        }
+        val builder = AlertDialog.Builder(ctx)
+            .setTitle(if (unlocked) "密码保险箱（已解锁 · $entryCount 条）" else "密码保险箱")
+            .setMessage(
+                when {
+                    unlocked -> "已解锁，点击「锁定」可收起；再次使用需输入主密码"
+                    exists -> "输入主密码解锁后，即可在输入 u 时用数字键选择密钥填充"
+                    else -> "首次使用请设置主密码。多端同步需所有设备主密码一致。"
+                }
+            )
+            .setView(edit)
+        if (unlocked) {
+            builder.setNeutralButton("锁定") { _, _ ->
+                com.dadashurufa.ime.ImeCore.vaultLockSafe()
+                Toast.makeText(ctx, "保险箱已锁定", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            builder.setPositiveButton(if (exists) "解锁" else "创建并解锁") { _, _ ->
+                val pw = edit.text.toString()
+                if (pw.length < 4) {
+                    Toast.makeText(ctx, "主密码至少 4 位", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val ok = if (exists) com.dadashurufa.ime.ImeCore.vaultUnlockSafe(pw)
+                         else com.dadashurufa.ime.ImeCore.vaultCreateSafe(pw)
+                Toast.makeText(
+                    ctx,
+                    if (ok) (if (exists) "解锁成功" else "保险箱已创建并解锁")
+                    else "操作失败：主密码错误或保险箱已解锁",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        builder.setNegativeButton("取消", null).show()
+    }
+
     override fun onPreferenceUiCreated(screen: PreferenceScreen) {
         val ctx = requireContext()
+        screen.addPreference("密码保险箱", summary = "u 键入口 · kdbx 加密存储 · 主密码解锁") {
+            showVaultDialog()
+        }
         screen.addPreference(R.string.export_user_data) {
             lifecycleScope.launch {
                 exportTimestamp = System.currentTimeMillis()

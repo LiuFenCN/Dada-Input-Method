@@ -20,8 +20,10 @@ object ImeCore {
         System.loadLibrary("ime_android")
     }
 
-    /** 初始化 AI + 同步服务。dataDir 为应用私有目录（filesDir），返回是否成功。 */
-    external fun init(dataDir: String): Boolean
+    /** 初始化 AI + 同步服务。dataDir 为应用私有目录（filesDir），androidId 为稳定设备标识
+     * （Settings.Secure.ANDROID_ID，重装不变）——dadasync.json 丢失时 device_id 由它派生，
+     * 避免「更新/重装后设备匹配失效」。返回是否成功。 */
+    external fun init(dataDir: String, androidId: String): Boolean
 
     /** 将剪贴板文本广播到局域网其他已配对设备（异步 POST /sync/clipboard）。 */
     external fun syncClipboard(text: String)
@@ -82,8 +84,32 @@ object ImeCore {
     /** 拒绝对端配对请求（移除请求 + 回传 accepted=false）。 */
     external fun rejectPairRequest(deviceId: String): Boolean
 
+    // ---- 密码保险箱（kdbx）----
+
+    /** 设置 kdbx 文件路径（filesDir/vault.kdbx），应用启动时调用一次。 */
+    external fun vaultInit(path: String): Boolean
+
+    /** 保险箱状态 JSON {exists, unlocked, entry_count, group_count, path}。 */
+    external fun vaultStatus(): String
+
+    /** 创建保险箱并解锁（主密码至少 4 位）。 */
+    external fun vaultCreate(password: String): Boolean
+
+    /** 用主密码解锁。 */
+    external fun vaultUnlock(password: String): Boolean
+
+    /** 锁定（清内存主密码）。 */
+    external fun vaultLock(): Boolean
+
+    /** 条目列表 JSON 数组 [{group_path, title, username, url}]（不含密码）。 */
+    external fun vaultListEntries(): String
+
+    /** 取完整条目 JSON（含 password）。groupPath 为 JSON 数组字符串，如 "[\"工作\"]"。 */
+    external fun vaultGetEntry(groupPath: String, title: String): String
+
     // ---- 空安全封装 ----
-    fun initSafe(dataDir: String): Boolean = runCatching { init(dataDir) }.getOrDefault(false)
+    fun initSafe(dataDir: String, androidId: String): Boolean =
+        runCatching { init(dataDir, androidId) }.getOrDefault(false)
     fun syncClipboardSafe(text: String) = runCatching { syncClipboard(text) }.getOrDefault(Unit)
     fun pollReceivedClipboardSafe(): String? = runCatching { pollReceivedClipboard() }.getOrNull()
     fun setDeviceNameSafe(name: String): Boolean = runCatching { setDeviceName(name) }.getOrDefault(false)
@@ -110,4 +136,14 @@ object ImeCore {
         runCatching { acceptPairRequest(deviceId) }.getOrDefault(false)
     fun rejectPairRequestSafe(deviceId: String): Boolean =
         runCatching { rejectPairRequest(deviceId) }.getOrDefault(false)
+
+    // ---- 密码保险箱空安全封装 ----
+    fun vaultInitSafe(path: String): Boolean = runCatching { vaultInit(path) }.getOrDefault(false)
+    fun vaultStatusSafe(): String = runCatching { vaultStatus() }.getOrDefault("{}")
+    fun vaultCreateSafe(password: String): Boolean = runCatching { vaultCreate(password) }.getOrDefault(false)
+    fun vaultUnlockSafe(password: String): Boolean = runCatching { vaultUnlock(password) }.getOrDefault(false)
+    fun vaultLockSafe(): Boolean = runCatching { vaultLock() }.getOrDefault(false)
+    fun vaultListEntriesSafe(): String = runCatching { vaultListEntries() }.getOrDefault("[]")
+    fun vaultGetEntrySafe(groupPath: String, title: String): String =
+        runCatching { vaultGetEntry(groupPath, title) }.getOrDefault("{}")
 }

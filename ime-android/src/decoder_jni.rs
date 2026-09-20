@@ -66,8 +66,19 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_init(
     _class: JClass,
     dict_dir: JString,
 ) -> jboolean {
+    // DecoderNative 独立入口（不走 ImeCore.init 时 logger 未初始化，Rust log 全丢）：
+    // 这里确保 android logger 就绪，让 record/apply/t9sync 的诊断日志能进 logcat。
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("DadashurufaIME"),
+    );
     let dir: String = jstr(&mut env, &dict_dir);
     log::info!("[DecoderJNI] init dict_dir={}", dir);
+    // Android 端无五笔键盘：跳过 wubi86.dict.yaml 加载，省 ~25MB native 内存
+    // （输入法内存过大是系统 LMK 杀进程/卡死的根因之一）。
+    ime_core::decoder::dict::set_skip_wubi(true);
     let dict = Dict::from_rime_dict_dir(Path::new(&dir));
     if dict.char_by_syll.is_empty() {
         log::error!("[DecoderJNI] dict empty (check path): {}", dir);
@@ -114,6 +125,30 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getPinyinCandidate
         .unwrap_or_default();
     // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
     let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
+    to_jstring_array(&mut env, &items)
+}
+
+/// Java: DecoderNative.getPinyinComments(): String[]
+///
+/// 与 `getPinyinCandidates()` 一一对应的拼音注释（每项为候选词的拼音，如 "ni hao"；
+/// 无注释的词条为空串）。由共享 `pinyin_candidates_with_comments()` 一次取回，
+/// 候选与注释同源同序，Kotlin 侧按 index 对齐即可。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getPinyinComments(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jarray {
+    let items: Vec<String> = get_session()
+        .map(|g| {
+            g.lock()
+                .unwrap()
+                .pinyin_candidates_with_comments()
+                .into_iter()
+                .take(MAX_CAND)
+                .map(|(_, cm)| cm)
+                .collect()
+        })
+        .unwrap_or_default();
     to_jstring_array(&mut env, &items)
 }
 
@@ -226,6 +261,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_appendT9Digit(
     _class: JClass,
     digit: JString,
 ) -> jarray {
+    let t0 = std::time::Instant::now();
     let d = jstr(&mut env, &digit);
     let ch = d.chars().next().unwrap_or('\0');
     let sylls: Vec<String> = match get_session() {
@@ -238,6 +274,15 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_appendT9Digit(
             .collect(),
         None => return std::ptr::null_mut(),
     };
+    if t0.elapsed().as_millis() > 100 {
+        log::error!("[DecoderJNI] SLOW_APPEND d={} cost={:?}", ch, t0.elapsed());
+    }
+    log::info!(
+        "[DecoderJNI] appendT9Digit d={} sylls={} cost={:?}",
+        ch,
+        sylls.join("/"),
+        t0.elapsed()
+    );
     to_jstring_array(&mut env, &sylls)
 }
 
@@ -271,8 +316,9 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Chars(
     let items = get_session()
         .map(|g| g.lock().unwrap().get_t9_chars())
         .unwrap_or_default();
-    // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
-    let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
+    // 【哒哒输入法】单字候选【全部返回】：候选必须完整显示（用户要求），
+    // 任何截断都会让后面的字永远看不到。卡顿由 RecyclerView 虚拟化承担。
+    log::info!("[DecoderJNI] getT9Chars n={}", items.len());
     to_jstring_array(&mut env, &items)
 }
 
@@ -367,6 +413,91 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9SegExtra(
     to_jstring_array(&mut env, &items)
 }
 
+/// Java: DecoderNative.t9SyncState(): String
+///
+/// 【哒哒输入法】九键一次同步全部状态（合并多次 JNI 往返，提升打字性能）。
+/// 返回格式（\n 分行，共 6 行；\x01 分数组元素；| 分段内备选）：
+///   行1 段拼音：段间 \x01，段内 "syl|syl"
+///   行2 forced：| 分隔
+///   行3 pendingAlts：\x01 分隔
+///   行4 composition：原文
+///   行5 候选：\x01 分隔
+///   行6 segExtra：段间 \x01，段内 "syl:len|syl:len"
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_t9SyncState(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let s: String = get_session()
+        .map(|g| {
+            let t0 = std::time::Instant::now();
+            let mut g = g.lock().unwrap();
+            let segs: Vec<String> = g
+                .get_t9_syllables()
+                .iter()
+                .map(|s| s.join("|"))
+                .collect();
+            let forced = g.get_t9_forced().join("|");
+            let pending = g.get_t9_pending_alts().join("\u{1}");
+            let comp = g.get_t9_composition();
+            let chars = g.get_t9_chars();
+            let words = g.get_t9_words();
+            if words.len() > 2000 || chars.len() > 2000 {
+                log::error!("[DecoderJNI] HUGE_CAND n_words={} n_chars={} digits={}", words.len(), chars.len(), g.t9_digits);
+            }
+            log::info!(
+                "[DecoderJNI] t9sync pend={} words[0..4]={:?} chars[0..4]={:?} n_words={} n_chars={} cost={:?}",
+                g.t9_digits,
+                words.iter().take(4).collect::<Vec<_>>(),
+                chars.iter().take(4).collect::<Vec<_>>(),
+                words.len(),
+                chars.len(),
+                t0.elapsed()
+            );
+            // 候选 = 整词(words) + 单字(chars)：跨切分枚举出的「实际凹凸/凹凸」整词
+            // 直接可见可点。【全部返回，不截断】——任何数量限制都会让后面的候选
+            // 永远看不到（用户明确要求候选完整）。
+            // 【哒哒输入法-九键修复】已锁定拼音（forced 非空）时，候选首位必须
+            // 是锁定读音的词/字：words 首位匹配锁定读音（如"皮痒了"）则 words
+            // 优先；否则（词库无匹配整词，首位是"养了/气压你可"等无关词）把
+            // 单字候选置顶（chars 已把锁定段单字"皮/疲/脾"放最前），避免用户
+            // 选 pi 后候选被 qi 开头的无关词占据。
+            let has_forced = g.get_t9_forced().iter().any(|f| !f.is_empty());
+            let w_first_ok = words
+                .first()
+                .map(|w| g.t9_word_matches_locked(w))
+                .unwrap_or(false);
+            let cands: Vec<String> = if has_forced && !w_first_ok {
+                chars.iter().chain(words.iter()).cloned().collect()
+            } else {
+                words.iter().chain(chars.iter()).cloned().collect()
+            };
+            let extra: Vec<String> = g
+                .get_t9_seg_extra()
+                .iter()
+                .map(|ex| {
+                    ex.iter()
+                        .map(|(syl, len)| format!("{}:{}", syl, len))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                segs.join("\u{1}"),
+                forced,
+                pending,
+                comp,
+                cands.join("\u{1}"),
+                extra.join("\u{1}")
+            )
+        })
+        .unwrap_or_default();
+    env.new_string(&s)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Java: DecoderNative.t9SelectSegOption(segment: Int, pinyin: String): void
 #[no_mangle]
 pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_t9SelectSegOption(
@@ -413,6 +544,29 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_consumeT9FirstSyll
     }
 }
 
+/// Java: DecoderNative.consumeT9Char(word: String): Boolean
+///
+/// 九键【逐字组词-按字音消费】：按所选汉字 `word` 的真实读音消费对应数字键，
+/// 保留剩余音节继续组词（修复"选字后候选拼音错位成 niang 且无候选"）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_consumeT9Char(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+) -> jboolean {
+    let w = jstr(&mut env, &word);
+    let ok = w
+        .chars()
+        .next()
+        .map(|ch| {
+            get_session()
+                .map(|g| g.lock().unwrap().consume_t9_char(ch))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
 /// Java: DecoderNative.getT9Forced(): String
 #[no_mangle]
 pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Forced(
@@ -440,6 +594,44 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Digits(
         .map(|g| g.lock().unwrap().get_t9_digits())
         .unwrap_or_default();
     env.new_string(&d)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Java: DecoderNative.pinyinInputRemaining(word: String): String
+///
+/// 全拼/双拼"选分词保留剩余续打"：在最近一次全拼解码结果上，判断所选词 `word`
+/// 消费到哪个音节，返回未被消费的尾部拼音（如 "meihao" 选"美" → "hao"，
+/// 选整词"美好" → 空）。空串 = 已全部消费，调用方按整段上屏处理。
+/// 供 Kotlin 侧在全拼/双拼选中单字或分词后继续保留剩余音节候选，而非整段清空。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinInputRemaining(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+) -> jstring {
+    let w = jstr(&mut env, &word);
+    let remaining = get_session()
+        .map(|g| g.lock().unwrap().pinyin_input_remaining(&w))
+        .unwrap_or_default();
+    env.new_string(&remaining)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Java: DecoderNative.getT9LockedWord(): String
+///
+/// 锁定段（forced 前缀）对应的 top 词：如锁定 shi|ji 且数字前缀 74454 → "实际"。
+/// 供安卓端选剩余候选词上屏时拼出完整词（实际 + 凹凸 = 实际凹凸）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9LockedWord(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let w = get_session()
+        .map(|g| g.lock().unwrap().get_t9_locked_word())
+        .unwrap_or_default();
+    env.new_string(&w)
         .map(|x| x.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
@@ -473,8 +665,8 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Words(
     let words = get_session()
         .map(|g| g.lock().unwrap().get_t9_words())
         .unwrap_or_default();
-    // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
-    let words: Vec<String> = words.into_iter().take(MAX_CAND).collect();
+    // 【哒哒输入法】整词候选【全部返回】：同单字，候选必须完整，不做数量截断。
+    log::info!("[DecoderJNI] getT9Words n={}", words.len());
     to_jstring_array(&mut env, &words)
 }
 
@@ -500,7 +692,21 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_initUserDict(
 ) {
     let p = jstr(&mut env, &path);
     if let Some(g) = get_session() {
-        g.lock().unwrap().load_user_dict(&p);
+        let mut g = g.lock().unwrap();
+        g.load_user_dict(&p);
+        let t9n = g.user_dict.t9.len();
+        let pn = g.user_dict.pinyin.len();
+        log::info!("[DecoderJNI] initUserDict path={} t9keys={} pinyin={}", p, t9n, pn);
+        // 【无人深空】诊断：打印该键在 user_dict.t9 的全部词条与计数
+        if let Some(entries) = g.user_dict.t9.get("9873674365664") {
+            let mut es: Vec<(&String, &u64)> = entries.iter().collect();
+            es.sort_by(|a, b| b.1.cmp(a.1));
+            log::info!("[DecoderJNI] t9[9873674365664] {:?}", es);
+        } else {
+            log::info!("[DecoderJNI] t9[9873674365664] MISSING");
+        }
+    } else {
+        log::error!("[DecoderJNI] initUserDict NO SESSION (get_session None)");
     }
 }
 
@@ -571,6 +777,9 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_recordUserChoice(
     let py = jstr(&mut env, &pinyin);
     if let Some(g) = get_session() {
         g.lock().unwrap().record_user_choice(mode as u8, &k, &w, &py);
+        log::info!("[DecoderJNI] record mode={} key={} word={}", mode, k, w);
+    } else {
+        log::error!("[DecoderJNI] record NO SESSION mode={} key={} word={}", mode, k, w);
     }
 }
 
@@ -580,8 +789,14 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_saveUserDict(
     _env: JNIEnv,
     _class: JClass,
 ) {
+    // 【哒哒输入法-卡顿修复】锁内仅序列化（构造 300KB 文本），锁外 fs::write：
+    // 主线程打字 record 只会被短暂锁竞争，不会被整文件写盘长时间阻塞。
     if let Some(g) = get_session() {
-        g.lock().unwrap().save_user_dict();
+        let data = g.lock().unwrap().serialize_user_dict();
+        if let Some((path, out)) = data {
+            let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new("")));
+            let _ = std::fs::write(path, out);
+        }
     }
 }
 
