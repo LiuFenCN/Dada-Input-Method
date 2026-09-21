@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::os::windows::process::CommandExt;
-use windows::core::{implement, Interface, IUnknown, GUID, Ref, Result, BOOL};
+use windows::core::{implement, Interface, IUnknown, IUnknownImpl, GUID, Ref, Result, BOOL};
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -453,8 +453,11 @@ impl DadaTsf {
             // 棣栨锛氬甫 sink 鍒涘缓缁勮瘝锛坵easel 鍚屾锛?
             if comp.is_none() {
                 if let Ok(ctx_comp) = ctx.cast::<ITfContextComposition>() {
-                    let sink: Option<ITfCompositionSink> = current_tsf()
-                        .map(|t| unsafe { ITfCompositionSink::from_raw(t as *const DadaTsf_Impl as *mut _) });
+                    // 必须传 ITfCompositionSink 自身的接口指针（vtable 偏移正确），
+                    // 不能拿 DadaTsf_Impl 外层盒子首指针强转——那是 identity（IInspectable
+                    // 布局）vtable，msctf 调 EndComposition（槽位 3）会命中 GetIids 桩 → c0000005。
+                    let sink: Option<ITfCompositionSink> =
+                        current_tsf().map(|t| t.this_sink::<ITfCompositionSink>());
                     match ctx_comp.StartComposition(ec, &write_range, sink.as_ref()) {
                         Ok(c) => {
                             if let Some(tsf) = current_tsf() {
@@ -758,10 +761,21 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
 
 // ============ 鍐呴儴杈呭姪 ============
 impl DadaTsf_Impl {
-    /// 鑾峰彇鑷韩鎺ュ彛寮曠敤锛圓dviseSink 鐢級
-    fn this_interface(&self) -> IUnknown {
-        let ptr = self as *const DadaTsf_Impl as *mut core::ffi::c_void;
-        unsafe { IUnknown::from_raw(ptr) }
+    /// 获取具体 sink 接口指针（AdviseSink 用）。
+    ///
+    /// 根因修复：之前把 identity（IInspectable 布局）指针传给 AdviseSink，msctf 直接按
+    /// 目标接口的 vtable 槽位分发回调——sink 接口第 3 个方法（槽位 3）恰好落在 IInspectable
+    /// 前缀的 GetIids 桩上（ITfThreadMgrEventSink::OnInitThreadFocus /
+    /// ITfThreadFocusSink::OnGetThreadFocus / ITfTextEditSink::EndEdit 都是槽位 3），
+    /// 桩把调用方的出参当 count/values 写 → 宿主 c0000005（崩溃 RVA 恒 0x83cf 即此桩）。
+    /// 正确：每个 IID 传各自接口的指针，由 per-interface vtable 承接槽位 3+。
+    fn this_sink<I>(&self) -> I
+    where
+        I: Interface,
+        DadaTsf_Impl: windows::core::ComObjectInterface<I>,
+    {
+        let com = self.to_object();
+        com.to_interface::<I>()
     }
 
     /// 娉ㄥ唽鍏ㄩ儴 sink
@@ -778,7 +792,7 @@ impl DadaTsf_Impl {
 
         // ITfThreadMgrEventSink
         if let Ok(src) = tm.cast::<ITfSource>() {
-            let punk = self.this_interface();
+            let punk = self.this_sink::<ITfThreadMgrEventSink>();
             match src.AdviseSink(&ITfThreadMgrEventSink::IID, &punk) {
                 Ok(cookie) => {
                     self.this.tme_sink_cookie.set(cookie);
@@ -793,7 +807,7 @@ impl DadaTsf_Impl {
         // 绉诲埌 OnSetFocus锛堝紓姝ュ洖璋冿級閲屾敞鍐屻€傝 _register_key_sink銆?
         // ITfThreadFocusSink
         if let Ok(src) = tm.cast::<ITfSource>() {
-            let punk = self.this_interface();
+            let punk = self.this_sink::<ITfThreadFocusSink>();
             match src.AdviseSink(&ITfThreadFocusSink::IID, &punk) {
                 Ok(cookie) => {
                     self.this.thread_focus_cookie.set(cookie);
@@ -882,7 +896,7 @@ impl DadaTsf_Impl {
         *self.this.focus_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         // 娉ㄥ唽 TextEditSink + TextLayoutSink
         if let Ok(src) = ctx.cast::<ITfSource>() {
-            let punk = self.this_interface();
+            let punk = self.this_sink::<ITfTextEditSink>();
             if let Ok(cookie) = src.AdviseSink(&ITfTextEditSink::IID, &punk) {
                 self.this.input_edit_cookie.set(cookie);
             }

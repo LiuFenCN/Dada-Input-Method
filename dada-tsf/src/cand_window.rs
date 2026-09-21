@@ -68,7 +68,7 @@ impl CandidateWindow {
     /// 更新内容并定位显示（不激活）
     pub fn update(&self, st: CandidateState) {
         let moved = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let m = s.x != st.x || s.y != st.y;
             *s = st;
             m
@@ -88,14 +88,21 @@ impl CandidateWindow {
     }
 }
 
-/// 销毁候选窗：置 stop 并销毁窗口 → 窗口线程 WM_DESTROY → PostQuitMessage →
-/// GetMessage 返回 0 → 线程退出（done 置位，bg_threads 卸载兜底）。
-/// 防止 Deactivate/切换输入法后残留窗口线程（孤儿线程 + DLL unload 竞态）。
+/// 销毁候选窗：置 stop 并向窗口 PostMessage(WM_CLOSE)。
+/// 关键：DestroyWindow 只能销毁本线程创建的窗口，跨线程调用会静默失败
+/// （返回 0、不触发 WM_DESTROY），导致窗口线程永远阻塞在 GetMessageW、
+/// GWLP_USERDATA 里的 Box 状态泄漏、DLL 卸载后线程执行已释放代码 → c0000005。
+/// 改用 WM_CLOSE：由系统投递到窗口线程，DefWindowProc 在正确线程 DestroyWindow
+/// → WM_DESTROY 释放 Box + PostQuitMessage → 消息循环退出。
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
         self._stop.store(true, Ordering::SeqCst);
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            // 跨线程安全：PostMessage 把消息排入目标线程队列并唤醒 GetMessageW
+            if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+                // 窗口/线程已不存在，兜底直接销毁（本线程才可能成功）
+                let _ = DestroyWindow(self.hwnd);
+            }
         }
     }
 }
@@ -186,8 +193,9 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let state = &*ptr;
                 // 拷贝状态后立即释放锁——下面 SetWindowPos/UpdateWindow 会触发
-                // WM_PAINT，paint 也要 lock；嵌套持锁会自死锁（历史卡死根因）
-                let s = state.lock().unwrap().clone();
+                // WM_PAINT，paint 也要 lock；嵌套持锁会自死锁（历史卡死根因）。
+                // unwrap_or_else：锁中毒时 panic 会穿过 extern "system" → c000041d 闪退
+                let s = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let moved = wparam.0 != 0;
                 if !s.visible {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -217,7 +225,7 @@ unsafe extern "system" fn wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
             if !ptr.is_null() {
                 let state = &*ptr;
-                let s = state.lock().unwrap().clone();
+                let s = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let rect = RECT {
                     left: ps.rcPaint.left,
                     top: ps.rcPaint.top,

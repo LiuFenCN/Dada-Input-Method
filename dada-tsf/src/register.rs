@@ -148,13 +148,17 @@ unsafe extern "system" {
     fn WriteFile(h: *mut c_void, buf: *const c_void, n: u32, written: *mut u32, ov: *const c_void) -> i32;
     fn SetFilePointer(h: *mut c_void, dist: i32, dist_hi: *mut i32, method: u32) -> u32;
     fn CloseHandle(h: *mut c_void) -> i32;
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
-    fn Module32FirstW(snap: *mut c_void, me: *mut ModEntryW) -> i32;
-    fn Module32NextW(snap: *mut c_void, me: *mut ModEntryW) -> i32;
+    fn VirtualAlloc(addr: *const c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+    fn RtlLookupFunctionEntry(control_pc: u64, image_base: *mut *mut c_void, history: *mut c_void) -> *const c_void;
+    fn RtlVirtualUnwind(flags: u32, image_base: *mut c_void, control_pc: u64, entry_data: *const c_void, context_record: *mut c_void, handler_data: *mut *mut c_void, establisher_frame: *mut u64, context_pointers: *mut c_void) -> u64;
 }
 
 static FF_INSTALLED: AtomicBool = AtomicBool::new(false);
 static FF_LOG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+// 预分配堆暂存区：VEH 处理栈溢出（STATUS_STACK_OVERFLOW）时自身不能再申请栈，
+// 否则 __chkstk 二次崩溃、日志丢失（v26 教训：85KB 栈帧正是这么炸的）。
+static FF_SCRATCH: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+const FF_SCRATCH_SIZE: usize = 96 * 1024;
 
 /// 安装 fail fast 诊断 VEH（DllMain PROCESS_ATTACH 调用；幂等）
 pub fn install_failfast_diag() {
@@ -162,6 +166,10 @@ pub fn install_failfast_diag() {
         return;
     }
     unsafe {
+        let scratch = VirtualAlloc(std::ptr::null(), FF_SCRATCH_SIZE, 0x1000 /*MEM_COMMIT*/, 4 /*PAGE_READWRITE*/);
+        if !scratch.is_null() {
+            FF_SCRATCH.store(scratch as *mut u8, Ordering::SeqCst);
+        }
         let _ = AddVectoredExceptionHandler(1, failfast_veh as *const c_void);
     }
 }
@@ -172,13 +180,27 @@ unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
             return 0;
         }
         let rec = (*ep).rec;
-        if rec.is_null() || ((*rec).code != 0xc0000409 && (*rec).code != 0xc0000005 && (*rec).code != 0xc000041d && (*rec).code != 0x80000003) {
+        let code = if rec.is_null() { 0 } else { (*rec).code };
+        if code != 0xc0000409 && code != 0xc0000005 && code != 0xc000041d && code != 0x80000003 && code != 0xc00000fd {
             return 0; // EXCEPTION_CONTINUE_SEARCH
         }
+        // 每进程最多记 4 条，避免崩溃循环刷爆日志
+        static FF_COUNT: AtomicI32 = AtomicI32::new(0);
+        if FF_COUNT.fetch_add(1, Ordering::SeqCst) >= 4 {
+            return 0;
+        }
+        let scratch = FF_SCRATCH.load(Ordering::SeqCst);
+        if scratch.is_null() {
+            return 0; // 无堆暂存区，放弃记录（绝不用栈缓冲——栈溢出时必炸）
+        }
         let ctx = (*ep).ctx as *const u8;
-        let rip = if ctx.is_null() { 0 } else { *(ctx.add(0xF0) as *const u64) };
-        let rsp = if ctx.is_null() { 0 } else { *(ctx.add(0x90) as *const u64) };
+        // CONTEXT_x64 真实偏移：Rax=0x78 Rcx=0x80 Rdx=0x88 Rsp=0x98 Rbp=0xA0 R8=0xB8 R9=0xC0 Rip=0xF8
+        let gpr = |off: usize| -> u64 { if ctx.is_null() { 0 } else { *(ctx.add(off) as *const u64) } };
+        let rip = gpr(0xF8);
+        let rsp = gpr(0x98);
+        let rbp = gpr(0xA0);
         let param = if (*rec).nparams > 0 { (*rec).info[0] } else { 0 };
+        let param1 = if (*rec).nparams > 1 { (*rec).info[1] } else { 0 };
         let mut h = FF_LOG.load(Ordering::SeqCst);
         if h.is_null() {
             let path = b"D:\\Program Files\\DadaIME\\data\\failfast.log\0";
@@ -198,68 +220,61 @@ unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
             }
         }
         if !h.is_null() {
-            let mut buf = [0u8; 16384];
+            // 全部写堆暂存区，处理函数本身零栈分配
             let mut n = 0usize;
-            let w64 = |b: &mut [u8], o: &mut usize, v: u64| {
-                b[*o..*o + 8].copy_from_slice(&v.to_le_bytes());
-                *o += 8;
-            };
-            buf[n..n + 8].copy_from_slice(b"DADAFSTK");
+            std::ptr::copy_nonoverlapping(b"DADAFSTK".as_ptr(), scratch.add(n), 8);
             n += 8;
-            w64(&mut buf, &mut n, rip);
-            w64(&mut buf, &mut n, rsp);
-            w64(&mut buf, &mut n, param);
-            // 栈数据：从 rsp 向低地址读
-            let mut sp = rsp;
-            let mut guard = 0u32;
-            while n + 8 <= buf.len() && guard < 1024 {
-                let v = (sp as *const u64).read_unaligned();
-                w64(&mut buf, &mut n, v);
-                sp = sp.wrapping_sub(8);
-                guard += 1;
+            for v in [code as u64, rip, rsp, rbp, param, param1] {
+                std::ptr::write_unaligned(scratch.add(n) as *mut u64, v);
+                n += 8;
             }
             let mut written = 0u32;
-            let _ = WriteFile(h, buf.as_ptr() as *const c_void, n as u32, &mut written, std::ptr::null());
-            // 模块列表（尽力而为；失败不影响已写栈）
-            let snap = CreateToolhelp32Snapshot(0x00000008, 0); // TH32CS_SNAPMODULE
-            if !snap.is_null() && snap as usize != usize::MAX {
-                let mut me: ModEntryW = std::mem::zeroed();
-                me.dw_size = std::mem::size_of::<ModEntryW>() as u32;
-                if Module32FirstW(snap, &mut me) != 0 {
-                    let mut mbuf = [0u8; 65536];
-                    let mut mn = 0usize;
-                    mbuf[mn..mn + 5].copy_from_slice(b"MODS\n");
-                    mn += 5;
-                    let mut me2 = me;
-                    loop {
-                        if mn + 8 + 8 + 4 + 4 <= mbuf.len() {
-                            let base = me2.base as u64;
-                            let size = me2.mod_size as u64;
-                            mbuf[mn..mn + 8].copy_from_slice(&base.to_le_bytes());
-                            mn += 8;
-                            mbuf[mn..mn + 8].copy_from_slice(&size.to_le_bytes());
-                            mn += 8;
-                            // 名称 UTF-16LE（截断写）
-                            let mut np = mn;
-                            for &u in me2.sz_mod.iter().take(120) {
-                                if u == 0 {
-                                    break;
-                                }
-                                if np + 2 <= mbuf.len() {
-                                    mbuf[np..np + 2].copy_from_slice(&u.to_le_bytes());
-                                    np += 2;
-                                }
-                            }
-                            mbuf[np] = 0x0A; // \n
-                            mn = np + 1;
-                        }
-                        if Module32NextW(snap, &mut me2) == 0 {
-                            break;
-                        }
+            // 先落盘 header（code/rip/rsp）：即便后续回溯出错，现场已记录
+            let _ = WriteFile(h, scratch as *const c_void, n as u32, &mut written, std::ptr::null());
+            // 栈回溯：用 RtlVirtualUnwind 按表展开（不盲扫栈内存，避免越界二次崩溃）。
+            // 每帧写 [Rip, Rsp]；递归环呈现为重复 Rip 序列。
+            // CONTEXT 副本放堆暂存区尾部（scratch 前 16KB 已被记录占用，从 16KB 处起用）。
+            let ctxcopy = scratch.add(16 * 1024);
+            if !ctx.is_null() {
+                std::ptr::copy_nonoverlapping(ctx, ctxcopy, 1232); // sizeof(CONTEXT_x64)=1232
+                let mut frames = 0u32;
+                let mut cur_rip = rip;
+                while frames < 64 {
+                    let mut image_base: *mut c_void = std::ptr::null_mut();
+                    let entry = RtlLookupFunctionEntry(cur_rip, &mut image_base, std::ptr::null_mut());
+                    if entry.is_null() || image_base.is_null() {
+                        break;
                     }
-                    let _ = WriteFile(h, mbuf.as_ptr() as *const c_void, mn as u32, &mut written, std::ptr::null());
+                    // HandlerData/EstabFrame 不需要，传可写空位
+                    let mut hd: *mut c_void = std::ptr::null_mut();
+                    let mut ef: u64 = 0;
+                    let prev_sp = *(ctxcopy.add(0x98) as *const u64);
+                    let next = RtlVirtualUnwind(
+                        0,
+                        image_base,
+                        cur_rip,
+                        entry,
+                        ctxcopy as *mut c_void,
+                        &mut hd,
+                        &mut ef,
+                        std::ptr::null_mut(),
+                    );
+                    let new_rip = *(ctxcopy.add(0xF8) as *const u64);
+                    let new_sp = *(ctxcopy.add(0x98) as *const u64);
+                    if n + 16 > 16 * 1024 {
+                        break; // 帧区上限 16KB，再往上是 ctxcopy
+                    }
+                    std::ptr::write_unaligned(scratch.add(n) as *mut u64, new_rip);
+                    std::ptr::write_unaligned(scratch.add(n + 8) as *mut u64, new_sp);
+                    n += 16;
+                    frames += 1;
+                    if next == 0 || new_rip == 0 || (new_sp != 0 && new_sp <= prev_sp) {
+                        break;
+                    }
+                    cur_rip = new_rip;
                 }
-                let _ = CloseHandle(snap);
+                let _ = frames;
+                let _ = WriteFile(h, scratch.add(56) as *const c_void, (n - 56) as u32, &mut written, std::ptr::null());
             }
         }
         0 // CONTINUE_SEARCH：让 WER/宿主默认处理继续
@@ -275,8 +290,11 @@ pub unsafe extern "system" fn DllMain(
     _reserved: *mut core::ffi::c_void,
 ) -> i32 {
     if reason == 1 {
-        // DLL_PROCESS_ATTACH：安装 fail fast 诊断（宿主闪退取证）
-        // VEH 已移除（v9）：全局 VEH 干扰异常分发链，可能是"记事本+微软拼音/豆包 无崩溃记录闪退"的诱因
+        // DLL_PROCESS_ATTACH：本 TSF DLL 常驻宿主进程生命周期（见 DllCanUnloadNow 恒 S_FALSE）。
+        // 候选窗线程 / 游戏检测线程是常驻线程，若 DLL 被 msctf 在输入法切换时 FreeLibrary，
+        // 线程会执行已解除映射的代码 → 0xC0000005 宿主闪退。禁止卸载是 TSF 输入法标准做法。
+        // 崩溃取证 VEH：抓 c0000005 现场 RIP/寄存器/栈顶，定位 GetIids 桩真实调用方。
+        install_failfast_diag();
     }
     if reason == 3 {
         // DLL_PROCESS_DETACH
@@ -287,11 +305,9 @@ pub unsafe extern "system" fn DllMain(
 
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_REF.load(Ordering::SeqCst) >= 0 {
-        S_FALSE
-    } else {
-        S_OK
-    }
+    // 恒 S_FALSE：拒绝被 FreeLibrary。常驻后台线程（候选窗/游戏检测）与宿主
+    // 生命周期一致，卸载会导致线程执行已解除映射代码 → 宿主 c0000005 闪退。
+    S_FALSE
 }
 
 fn clsid_string() -> String {
