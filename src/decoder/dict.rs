@@ -168,14 +168,23 @@ fn custom_dict_enabled(id: &str) -> bool {
     }
 }
 
-/// 解析一份 Rime 词表（`词 \t 拼音 \t 词频`）并入字典：
+/// 自有词库格式首行魔数（`DADADICT\t<版本>`，由 tools/dictgen 生成）。
+pub const OWN_DICT_MAGIC: &str = "DADADICT";
+
+/// 解析一份词表（`词 \t 拼音 \t 词频`）并入字典：
 /// 单音节 → 音节/汉字/T9 索引；多音节 → 整词拼音/T9 索引；并累积字间关联度种子。
 /// `pool_idx` 为构建期局部反查表（多字词入池幂等用），构建完成后由调用方释放。
+///
+/// 同时兼容自有格式（`core.dict` 等，首行 `DADADICT\t1` 魔数，直接跳过）
+/// 与用户导入的 Rime 格式 `custom_*.dict.yaml`（含 yaml 头，无 tab 行自动跳过）。
 pub(crate) fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, content: &str) {
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("---") {
             continue;
+        }
+        if line.starts_with(OWN_DICT_MAGIC) {
+            continue; // 自有格式魔数行
         }
         if !line.contains('\t') {
             continue; // 跳过 yaml 头（name:/version: 等）
@@ -264,16 +273,28 @@ pub fn pool_word(pool: &mut Vec<String>, w: &str) -> u32 {
 }
 
 impl Dict {
-    /// 解析 Rime cn_dicts 目录：默认吃 8105 字表 + base 词库，
-    /// 再按启用配置加载可选分类词库（成语/地名/人名/网络/诗词/专业术语）。
+    /// 加载词库目录（clean-room 自有格式为主）。
+    ///
+    /// 核心词库：优先 `core.dict`（tools/dictgen 生成的自有紧凑格式）；
+    /// 缺失时回退 Rime 的 `8105.dict.yaml` + `base.dict.yaml`（过渡期兼容，
+    /// 例如 Android assets 尚未用新管线重新生成时）。
+    ///
+    /// 可选分类词库（成语/地名/人名/网络/诗词/专业术语）：优先 `{id}.dict`，
+    /// 回退 `{id}.dict.yaml`；按启用配置加载（未配置时全部启用）。
     pub fn from_rime_dict_dir(dir: &Path) -> Dict {
         let mut d = Dict::default();
-        // 构建期局部反查表：多字词入池幂等用，构建完成即 drop（省 ~35MB 常驻）
+        // 构建期局部反查表：多字词入池幂等用，构建完即 drop（省 ~35MB 常驻）
         let mut pool_idx: HashMap<String, u32> = HashMap::new();
-        for fname in ["8105.dict.yaml", "base.dict.yaml"] {
-            let p = dir.join(fname);
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                parse_dict_lines(&mut d, &mut pool_idx, &content);
+        match std::fs::read_to_string(dir.join("core.dict")) {
+            Ok(content) => parse_dict_lines(&mut d, &mut pool_idx, &content),
+            Err(_) => {
+                // 过渡期回退：旧 Rime 字表 + 基础词库
+                for fname in ["8105.dict.yaml", "base.dict.yaml"] {
+                    let p = dir.join(fname);
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        parse_dict_lines(&mut d, &mut pool_idx, &content);
+                    }
+                }
             }
         }
         // 可选分类词库：按启用配置加载（未配置时全部启用）
@@ -281,9 +302,11 @@ impl Dict {
             if !optional_dict_enabled(id) {
                 continue;
             }
-            let p = dir.join(format!("{}.dict.yaml", id));
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                parse_dict_lines(&mut d, &mut pool_idx, &content);
+            for fname in [format!("{}.dict", id), format!("{}.dict.yaml", id)] {
+                if let Ok(content) = std::fs::read_to_string(dir.join(&fname)) {
+                    parse_dict_lines(&mut d, &mut pool_idx, &content);
+                    break;
+                }
             }
         }
         // 自定义词库：扫描 `custom_*.dict.yaml`（设置程序「添加词库」导入）。

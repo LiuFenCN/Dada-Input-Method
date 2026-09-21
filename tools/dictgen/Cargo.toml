@@ -1,0 +1,11 @@
+[package]
+name = "dictgen"
+version = "0.1.0"
+edition = "2021"
+
+# 哒哒输入法 clean-room 词库生成器（纯 std，无第三方依赖）
+[[bin]]
+name = "dictgen"
+path = "src/main.rs"
+
+[dependencies]
