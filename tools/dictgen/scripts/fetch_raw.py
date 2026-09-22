@@ -134,11 +134,46 @@ def export_jieba():
 def export_pinyin_char():
     from pypinyin import pinyin, Style
     from pypinyin.pinyin_dict import pinyin_dict
+    from pypinyin.phrases_dict import phrases_dict
+    from collections import defaultdict
+
+    # heteronym=True 是超宽集合（含方言/古音，如 有/wei、方/wang），
+    # 直接写入词库会让打字候选混入拼音无关字。
+    # 过滤：用词组注音共现统计区分「真多音」（行 hang/xing、重 chong/zhong）
+    # 与「错音」——保留默认读音 + 词组中出现>=3次且占比>=1% 的读音。
+    co = defaultdict(lambda: defaultdict(int))
+    for word in sorted(phrases_dict.keys()):
+        ph = pinyin(word, style=Style.NORMAL)
+        if len(word) != len(ph):
+            continue
+        for ch, p in zip(word, ph):
+            if ch.isascii() or not p:
+                continue
+            co[ch][p[0].strip().lower()] += 1
+    default_first = {}
+    for cp in sorted(pinyin_dict.keys()):
+        ch = chr(cp)
+        r = pinyin(ch, style=Style.NORMAL)
+        if r and r[0]:
+            default_first[ch] = r[0][0].strip().lower()
+
+    def keep_readings(ch, readings):
+        base = default_first.get(ch)
+        cnt = co.get(ch)
+        if not cnt:
+            return [base] if base else []
+        total = sum(cnt.values())
+        kept = []
+        for r in readings:
+            c = cnt.get(r, 0)
+            if r == base or (c >= 3 and c * 100 >= total):
+                kept.append(r)
+        return kept or ([base] if base else [])
 
     out = []
     for cp in sorted(pinyin_dict.keys()):
         ch = chr(cp)
-        # heteronym=True 取该字全部读音（多音字保留多行语义，供引擎多候选）
+        # heteronym=True 取该字全部读音，再经词组共现过滤（多音字保留多读音）
         readings = pinyin(ch, style=Style.NORMAL, heteronym=True)
         if not readings or not readings[0]:
             continue
@@ -148,6 +183,7 @@ def export_pinyin_char():
             r = r.strip().lower()
             if r and r not in seen:
                 seen.append(r)
+        seen = keep_readings(ch, seen)
         if not seen:
             continue
         out.append("%s\t%s" % (ch, ",".join(seen)))
