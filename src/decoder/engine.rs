@@ -286,6 +286,14 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 // 只认真实音节（char_by_syll）：词键（如 "wozhi"/"jieduan" 的整词拼音）
                 // 不参与切分，否则最少音节 DP 会把多音节词键当成一个"音节"，
                 // 使 jieduan 切成单段、已解析粒度失真。组词由 word_lattice 另行完成。
+                // 【v52 乱码】单字母辅音（d/n/w/h/z…）不参与 DP 切分：音节表里
+                // n=嗯、d=得 等"成音节辅音"让任意乱码（dnidnwaindiwanid）都能被切成
+                // 合法音节序列 → full_match 绕过乱码门控 → 解出"宁哈/窝的天阿"等
+                // 无意义中文 + 整串回显上屏。单键输入（w→我）由 prefix/initials 兜底，
+                // 不依赖 DP 单字母音节；真单字母音节只有 a/o/e（啊/哦/额）保留。
+                if sub_alt.len() == 1 && !matches!(sub_alt.as_str(), "a" | "o" | "e") {
+                    continue;
+                }
                 if let Some(list) = dict.char_by_syll.get(sub_alt) {
                     if let Some((c, w)) = list.first() {
                         if *w > best_w {
