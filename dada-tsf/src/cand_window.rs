@@ -41,6 +41,13 @@ const WM_UPDATE: u32 = WM_APP + 1;
 /// ERROR_CLASS_ALREADY_EXISTS（winerror.h 1415）
 const CLASS_ALREADY_EXISTS: u32 = 1415;
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// 窗口线程早期退出原因写日志（不依赖 tsf.rs 的 dlog，避免模块耦合）
 fn dlog_exit(msg: &str) {
     let _ = std::fs::OpenOptions::new()
@@ -59,6 +66,9 @@ pub struct CandidateWindow {
     /// 【v45】new() 不再阻塞等 hwnd——v44 的 rx.recv_timeout(2s) 跑在 TSF 按键线程上，
     /// 窗口线程一死，每次自愈重建都让宿主卡 2 秒（"打久了卡死"的直接原因）。
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
+    /// 创建时间戳（ms）：hwnd 迟迟不发布（线程在建窗前死亡）时据此判死，
+    /// 防"创建即死但 is_alive 恒 true 永不重建"的永久沉默死角。
+    created_ms: u64,
     pub state: Arc<Mutex<CandidateState>>,
     _thread: std::thread::JoinHandle<()>,
     _stop: Arc<AtomicBool>,
@@ -85,6 +95,7 @@ impl CandidateWindow {
         });
         Self {
             hwnd,
+            created_ms: now_ms(),
             state,
             _thread: thread,
             _stop: stop,
@@ -112,19 +123,14 @@ impl CandidateWindow {
         }
     }
 
-    /// 窗口是否仍存活。hwnd 尚未发布（0）视为"未就绪"而非死亡——
-    /// 避免刚 new 出来就被判死导致无限重建风暴。
+    /// 窗口是否仍存活。hwnd 尚未发布（0）时给 3 秒创建宽限（线程刚 spawn 属正常），
+    /// 超过仍未发布 = 线程建窗前死亡 → 判死触发重建（防永久沉默死角）。
     pub fn is_alive(&self) -> bool {
         let h = self.hwnd_val();
         if h.is_invalid() {
-            return true;
+            return now_ms().saturating_sub(self.created_ms) < 3000;
         }
         unsafe { IsWindow(Some(h)).as_bool() }
-    }
-
-    /// 窗口句柄是否已发布（用于区分"创建中"与"已死"）
-    pub fn is_ready(&self) -> bool {
-        !self.hwnd_val().is_invalid()
     }
 
     pub fn hide(&self) {

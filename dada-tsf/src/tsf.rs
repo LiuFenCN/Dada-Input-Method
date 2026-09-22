@@ -734,9 +734,16 @@ impl DadaTsf {
         if !resp.handled {
             // 【关键】超时/离线（offline=true）时 resp 是 default，其 committing_ended()
             // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
-            // 已收到键并在处理），表现为"打字偶尔打不出中文"。离线时只放行当前键、
-            // 保留 composition 引用，下一键重连后 daemon 状态可续接。
+            // 已收到键并在处理），表现为"打字偶尔打不出中文"。离线时保留 composition 引用、
+            // 下一键重连后 daemon 状态续接。
             if self.offline.load(Ordering::SeqCst) {
+                // 组词中离线：必须吞键（return true）。放行会把拼音字母直接漏进正文
+                // （截图实录：卡顿期间上屏中文失败 → "jklgaklhdlwandlhw" 原始字母入文）。
+                // daemon 已收到该键并在其缓冲里，重连后能续接，吞掉不丢字。
+                if self.composing.load(Ordering::SeqCst) {
+                    dlog("offline while composing: swallow key (no pinyin leak)");
+                    return true;
+                }
                 dlog("handle_key offline: keep composition, pass key through");
                 return false;
             }
@@ -1242,6 +1249,13 @@ fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
             owner.this.offline.store(false, Ordering::SeqCst);
             dlog("offline -> online (key probe)");
         } else {
+            // 组词中即使离线也不放行：放行会把拼音字母漏进正文（卡顿期实测
+            // "jklgaklhdlwandlhw" 原始字母入文）。返回 true 交给 OnKeyDown 吞键，
+            // daemon 恢复后从缓冲续接，不丢字、不漏拼音。
+            if owner.this.composing.load(Ordering::SeqCst) {
+                dlog("offline while composing: claim key in TestKeyDown");
+                return Ok(BOOL::from(true));
+            }
             dlog("offline pass-through (daemon unreachable)");
             return Ok(BOOL::from(false));
         }
