@@ -186,15 +186,17 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                                 let mut eng = engine.lock().unwrap();
                                 eng.handle(req.clone())
                             };
-                            // 请求日志：定位打字中 handled=false（offline/会话丢失）
+                            let frame = encode_response(&resp);
+                            if stream.write_all(&frame).is_err() {
+                                return;
+                            }
+                            // 【v47 性能】请求日志移到响应写回之后——原先它在 write_all 前
+                            // 做文件 open/append/close，直接串进"收到键→发出回复"的延迟里。
+                            // 回复先走，日志后补，按键路径少一次同步文件 I/O。
                             use std::io::Write as _IoWrite;
                             if let Ok(mut lf) = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_req.log") {
                                 let commit_show: String = resp.commit_text.chars().take(24).collect();
                                 let _ = writeln!(lf, "{} req={} handled={} composing={} preedit={:?} candidates={} commit={:?}", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len(), commit_show);
-                            }
-                            let frame = encode_response(&resp);
-                            if stream.write_all(&frame).is_err() {
-                                return;
                             }
                         }
                         None => break,
