@@ -494,17 +494,19 @@ impl DadaTsf {
             if let Ok(view) = ctx.GetActiveView() {
                 let mut ext = RECT::default();
                 let mut clipped = BOOL::default();
-                if view
-                    .GetTextExt(ec, &end, &mut ext, &mut clipped)
-                    .is_ok()
-                    && ext.right > ext.left
-                    && ext.bottom > ext.top
-                {
-                    if let Some(tsf) = current_tsf() {
-                        *tsf.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
-                            (ext.left, ext.bottom);
+                match view.GetTextExt(ec, &end, &mut ext, &mut clipped) {
+                    Ok(_) if ext.right > ext.left && ext.bottom > ext.top => {
+                        dlog(&format!("caret ext ({},{}) clipped={}", ext.left, ext.bottom, clipped.as_bool()));
+                        if let Some(tsf) = current_tsf() {
+                            *tsf.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                                (ext.left, ext.bottom);
+                        }
                     }
+                    Ok(_) => dlog("caret ext degenerate rect"),
+                    Err(e) => dlog(&format!("caret ext ERR: {e}")),
                 }
+            } else {
+                dlog("caret probe GetActiveView ERR");
             }
             let new_sel = [TF_SELECTION {
                 range: ManuallyDrop::new(Some(end)),

@@ -6,6 +6,9 @@
 //! 协议：ime_core::tsf_proto（长度前缀二进制帧）。
 //! 端口：5557（固定，避免与 WeaselServer 配对服务冲突）。
 
+// 后台服务进程：GUI 子系统，无控制台窗口（此前弹黑终端，用户关掉=杀引擎→打不了中文）
+#![windows_subsystem = "windows"]
+
 use ime_core::decoder::dict::Dict;
 use ime_core::decoder::session::DecoderSession;
 use ime_core::tsf_proto::*;
