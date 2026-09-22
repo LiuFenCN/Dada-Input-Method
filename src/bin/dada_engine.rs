@@ -69,7 +69,16 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
-            TsfRequest::KeyUp { .. } => TsfResponse::default(),
+            TsfRequest::KeyUp { sid, .. } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    // 【修复】KeyUp 返回会话真实状态而非空默认：
+                    // 空默认(handled=false+composing=false)会让 TSF 误判"组词已结束"
+                    // 而清掉 composition 引用（孤儿组词 → 组词文本漏进正文，如 w 后漏出 w+我）
+                    Some(s) => s.build_response(),
+                    None => TsfResponse::default(),
+                }
+            }
             TsfRequest::SelectCandidate { sid, index } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
@@ -177,7 +186,8 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                             // 请求日志：定位打字中 handled=false（offline/会话丢失）
                             use std::io::Write as _IoWrite;
                             if let Ok(mut lf) = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_req.log") {
-                                let _ = writeln!(lf, "{} req={} handled={} composing={} preedit={:?} candidates={}", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len());
+                                let commit_show: String = resp.commit_text.chars().take(24).collect();
+                                let _ = writeln!(lf, "{} req={} handled={} composing={} preedit={:?} candidates={} commit={:?}", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len(), commit_show);
                             }
                             let frame = encode_response(&resp);
                             if stream.write_all(&frame).is_err() {

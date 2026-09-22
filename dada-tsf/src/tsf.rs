@@ -349,6 +349,12 @@ impl DadaTsf {
                     if el > 50 {
                         dlog(&format!("request slow {}ms handled={} composing={}", el, resp.handled, resp.composing));
                     }
+                    if !resp.commit_text.is_empty() {
+                        dlog(&format!(
+                            "resp commit={:?} handled={} composing={} preedit={:?}",
+                            resp.commit_text, resp.handled, resp.composing, resp.preedit
+                        ));
+                    }
                     return resp;
                 }
             }
@@ -399,9 +405,9 @@ impl DadaTsf {
         let resp2 = resp.clone();
 
         self.request_edit_session(move |ec| {
-            dlog("commit_text edit start");
-            let Some(ctx) = self_ctx() else { dlog("commit_text no ctx"); return };
-            dlog("commit_text GetSelection...");
+            dlog("sync edit start");
+            let Some(ctx) = self_ctx() else { dlog("sync no ctx"); return };
+            dlog("sync GetSelection...");
             let mut sel = [TF_SELECTION::default()];
             let mut fetched = 0u32;
             if ctx
@@ -445,7 +451,10 @@ impl DadaTsf {
                         sel_range.clone()
                     }
                 },
-                None => sel_range.clone(),
+                None => {
+                    dlog("sync comp=None -> sel path");
+                    sel_range.clone()
+                }
             };
             let text: Vec<u16> = resp2.preedit.encode_utf16().collect();
             let sr = write_range.SetText(ec, 0, &text);
@@ -460,16 +469,20 @@ impl DadaTsf {
                         current_tsf().map(|t| t.this_sink::<ITfCompositionSink>());
                     match ctx_comp.StartComposition(ec, &write_range, sink.as_ref()) {
                         Ok(c) => {
+                            dlog("sync StartComp ok");
                             if let Some(tsf) = current_tsf() {
                                 *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                             }
                         }
-                        Err(_) => {}
+                        Err(e) => dlog(&format!("sync StartComp ERR: {e}")),
                     }
                 }
             }
             // 候选窗定位用鼠标位置（caret_screen_pos），编辑会话内不再调 GetActiveView/GetTextExt（TSF API 重入）
             // 閫夊尯绉诲埌缁勮瘝鏈熬
+            // 【v37 恢复】组词内光标管理：选区塌缩到组词端点，保证下一键插入位置正确。
+            // v35 曾怀疑它触发应用终止组词——v36 已证真根因是 commit_text 提前清引用，
+            // 与此处无关，恢复之。
             let end = match write_range.Clone() {
                 Ok(r) => r,
                 Err(_) => write_range,
@@ -513,7 +526,7 @@ impl DadaTsf {
             bg: 0xF2F2F2,
             fg: 0x1A1A1A,
             hl_bg: 0x3B82F6,
-            font_size: 18,
+            font_size: 13,
         };
         if !st.visible {
             cand.hide();
@@ -565,6 +578,7 @@ impl DadaTsf {
             let text_wide: Vec<u16> = text1.encode_utf16().collect();
             if let Some(tsf) = current_tsf() {
                 let comp_opt = { tsf.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+                dlog(&format!("commit1 comp={}", comp_opt.is_some()));
                 if let Some(c) = comp_opt {
                     match c.GetRange() {
                         Ok(r) => {
@@ -572,10 +586,12 @@ impl DadaTsf {
                             match r.SetText(ec, 0, &text_wide) { Ok(_) => dlog("commit1 SetText ok"), Err(_) => { dlog("commit1 SetText ERR - fallback sel"); let _ = sel_range.SetText(ec, 0, &text_wide); } }
                         }
                         Err(_) => {
+                            dlog("commit1 GetRange ERR - fallback sel");
                             let _ = sel_range.SetText(ec, 0, &text_wide);
                         }
                     }
                 } else {
+                    dlog("commit1 comp=None - fallback sel");
                     let _ = sel_range.SetText(ec, 0, &text_wide);
                 }
             }
@@ -588,28 +604,55 @@ impl DadaTsf {
                 let comp_opt = { tsf.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
                 if let Some(c) = comp_opt {
                     dlog("commit2 EndComposition");
+                    // 【v37】EndComposition 前取组词范围，结束后把光标塌缩到正文末尾
+                    //（否则 Win11 记事本把光标留在组词起点，新输入全插到最前面）
+                    let range = c.GetRange().ok();
                     let _ = c.EndComposition(ec);
                     dlog("commit2 EndComp done");
+                    if let Some(r) = range {
+                        let _ = r.Collapse(ec, TF_ANCHOR_END);
+                        let new_sel = [TF_SELECTION {
+                            range: ManuallyDrop::new(Some(r)),
+                            style: TF_SELECTIONSTYLE {
+                                ase: TF_AE_END,
+                                fInterimChar: false.into(),
+                            },
+                        }];
+                        if let Some(ctx2) = self_ctx() {
+                            let _ = ctx2.SetSelection(ec, &new_sel);
+                            dlog("commit2 caret to end");
+                        }
+                    }
                 }
+                // 【v36 根因修复】清理移入编辑会话内（EndComposition 之后、不持锁跨调用）：
+                // 原 v22 在闭包外同步清 None，而 TF_ES_ASYNC 闭包此刻才执行 →
+                // commit1 必读 comp=None → 走选区回退插入，组词串不被替换、
+                // 被应用固化成正文 = 拼音泄漏根因。
+                {
+                    let mut g = tsf.composition.lock().unwrap_or_else(|e| e.into_inner());
+                    *g = None;
+                }
+                tsf.comp_len.store(0, Ordering::SeqCst);
+                tsf.composing.store(false, Ordering::SeqCst);
+                dlog("commit2 state cleared");
                 // v21: EndComposition 后不锁清理（回调竞争死锁）——残留由下次组词 GetRange 失败分支安全清理
             }
             dlog("commit2 edit done");
         });
         dlog("commit_text after edits (hide cand)");
         // v22: 编辑会话已返回、锁安全——清理 composition 状态（残留会导致下次组词 SetText 失效 range 崩溃）
-        if let Some(tsf) = current_tsf() {
-            *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            tsf.comp_len.store(0, Ordering::SeqCst);
-            tsf.composing.store(false, Ordering::SeqCst);
-            dlog("commit_text state cleared (post-edit)");
-        }
         if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
         }
+        // 【v36 根因修复】此处不再同步清 composition（原 v22 清理已移入 commit2 闭包）：
+        // TF_ES_ASYNC 编辑会话在 request_edit_session 返回时"尚未执行"，
+        // 提前清 None 会让 commit1 读到 comp=None 走选区回退 = 拼音泄漏。
     }
     }
+    #[track_caller]
     fn clear_composition(&self) {
     unsafe {
+        dlog(&format!("clear_composition from {}", std::panic::Location::caller()));
         self.composing.store(false, Ordering::SeqCst);
         *self.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1002,6 +1045,7 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         _ecwrite: u32,
         _pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
+        dlog("OnCompositionTerminated fired (app killed composition)");
         // 澶栭儴缁堟缁勮瘝锛氭竻鐞嗗唴閮ㄧ姸鎬?
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
@@ -1205,10 +1249,13 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
 }
 
 fn on_key_up_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
-    let _ = owner.request(TsfRequest::KeyUp {
-        sid: 0,
-        vkey: wparam.0 as u32,
-    });
+    // 【修复】KeyUp 不再发往 daemon：
+    // 1) 解码只关心 KeyDown，KeyUp 响应恒为 handled=false，无信息量；
+    // 2) KeyUp 请求会插入响应流（用户打字快时 KeyUp 滞后于下一个 KeyDown），
+    //    与 KeyDown 的响应在时间上交错，是组词被提前清空/commit 错位的干扰源。
+    // KeyUp 一律本地吞掉（返回 false = 交还系统，不影响输入）。
+    let _ = owner;
+    let _ = wparam;
     Ok(BOOL::from(false))
 }
 
