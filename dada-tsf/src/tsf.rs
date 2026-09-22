@@ -478,35 +478,30 @@ impl DadaTsf {
                     }
                 }
             }
-            // 候选窗定位用鼠标位置（caret_screen_pos），编辑会话内不再调 GetActiveView/GetTextExt（TSF API 重入）
-            // 閫夊尯绉诲埌缁勮瘝鏈熬
-            // 【v37 恢复】组词内光标管理：选区塌缩到组词端点，保证下一键插入位置正确。
-            // v35 曾怀疑它触发应用终止组词——v36 已证真根因是 commit_text 提前清引用，
-            // 与此处无关，恢复之。
             let end = match write_range.Clone() {
                 Ok(r) => r,
                 Err(_) => write_range,
             };
-            let _ = end.Collapse(ec, TF_ANCHOR_END);
-            // 【光标定位】编辑会话内 GetTextExt 探测组词端点屏幕坐标（WeaselTSF 标准做法）：
-            // 写入 caret_pos 缓存供候选窗定位。此前缓存从未被写入，恒 (0,0)
-            // → 恒回退鼠标定位（候选窗跟鼠标不跟光标的根因）。
+            // 【光标定位】塌缩前用未塌缩的组词范围 GetTextExt 探测屏幕矩形
+            // （WeaselTSF 同款：非空范围才返回真实矩形；v41 探测塌缩后的空范围，
+            // 记事本返回退化矩形 left==right → 被丢弃 → 恒回退鼠标定位）。
+            let mut probe: Option<(i32, i32)> = None;
             if let Ok(view) = ctx.GetActiveView() {
                 let mut ext = RECT::default();
                 let mut clipped = BOOL::default();
                 match view.GetTextExt(ec, &end, &mut ext, &mut clipped) {
-                    Ok(_) if ext.right > ext.left && ext.bottom > ext.top => {
-                        dlog(&format!("caret ext ({},{}) clipped={}", ext.left, ext.bottom, clipped.as_bool()));
-                        if let Some(tsf) = current_tsf() {
-                            *tsf.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
-                                (ext.left, ext.bottom);
-                        }
-                    }
+                    Ok(_) if ext.bottom > ext.top => probe = Some((ext.right, ext.bottom)),
                     Ok(_) => dlog("caret ext degenerate rect"),
                     Err(e) => dlog(&format!("caret ext ERR: {e}")),
                 }
-            } else {
-                dlog("caret probe GetActiveView ERR");
+            }
+            let _ = end.Collapse(ec, TF_ANCHOR_END);
+            if let (Some(tsf), Some(pv)) = (current_tsf(), probe) {
+                let mut g = tsf.caret_pos.lock().unwrap_or_else(|e| e.into_inner());
+                if *g != pv {
+                    dlog(&format!("caret pos ({},{}) was {:?}", pv.0, pv.1, *g));
+                    *g = pv;
+                }
             }
             let new_sel = [TF_SELECTION {
                 range: ManuallyDrop::new(Some(end)),
@@ -718,6 +713,14 @@ impl DadaTsf {
         // 鍚屾 daemon 妯″紡鍒版湰鍦扮紦瀛橈紙閲嶈繛/澶栭儴鍒囨崲鍚庢仮澶嶄竴鑷达級
         self.ascii_mode.store(resp.ascii_mode, Ordering::SeqCst);
         if !resp.handled {
+            // 【关键】超时/离线（offline=true）时 resp 是 default，其 committing_ended()
+            // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
+            // 已收到键并在处理），表现为"打字偶尔打不出中文"。离线时只放行当前键、
+            // 保留 composition 引用，下一键重连后 daemon 状态可续接。
+            if self.offline.load(Ordering::SeqCst) {
+                dlog("handle_key offline: keep composition, pass key through");
+                return false;
+            }
             if resp.committing_ended() {
                 self.clear_composition();
             }
