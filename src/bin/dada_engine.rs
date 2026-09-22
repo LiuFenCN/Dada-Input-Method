@@ -30,9 +30,10 @@ struct Engine {
 impl Engine {
     fn new(dict: Dict) -> Self {
         let mut dec = DecoderSession::new(dict);
-        if std::path::Path::new(USER_DICT).exists() {
-            dec.load_user_dict(USER_DICT);
-        }
+        // 【v53】无条件 load：load_user_dict 同时记录 user_dict_path，
+        // 文件不存在时 from_file 返回空词典但路径已设 → 首次选词 save 才能落盘。
+        // 旧版 if exists 判断导致文件从未生成（桌面自学习全部丢失）。
+        dec.load_user_dict(USER_DICT);
         let mut e = Self {
             sessions: HashMap::new(),
             next_sid: 1,
@@ -125,6 +126,8 @@ impl Engine {
                         s.candidates.clear();
                         s.page_offset = 0;
                         s.pending_commit = None;
+                        // 【v53】失焦复位前落盘自学习（限频 3s 内未写的脏数据不丢）
+                        s.flush_user_dict();
                         s.last_handled = true;
                         s.build_response()
                     }
@@ -176,6 +179,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
     {
         let mut eng = engine.lock().unwrap();
         if let Some(s) = eng.sessions.get_mut(&0u64) {
+            s.flush_user_dict();
             s.pinyin.clear();
             s.dec.reset();
             s.candidates.clear();

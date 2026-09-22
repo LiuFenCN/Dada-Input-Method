@@ -758,6 +758,14 @@ impl DadaTsf {
         }
         if !resp.commit_text.is_empty() {
             self.commit_text(resp.commit_text.clone());
+            // 【v53 续打】部分选词（如 nizhidaoma 选「你」）后 daemon 仍返回
+            // composing=true + 残余 preedit（"zhi dao ma"）。旧版提交完就 return，
+            // 残余拼音要等下一个键才组词 → "按别的键突然冒出 zhidaoma 候选"。
+            // 提交后立即续接残余组词，状态与 daemon 同步。
+            if resp.composing || !resp.preedit.is_empty() {
+                self.composing.store(true, Ordering::SeqCst);
+                self.sync_composition(&resp);
+            }
             return true;
         }
         if resp.composing {

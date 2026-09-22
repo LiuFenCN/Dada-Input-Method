@@ -160,6 +160,11 @@ pub struct DesktopSession {
     pub last_handled: bool,
     /// 待上屏文本（选择候选/提交后暂存，由下一次响应带出）
     pub pending_commit: Option<String>,
+    /// 上次落盘个人词库的时间戳（ms）：选词即时生效走内存 apply_entry，磁盘写
+    /// 限频 3s，避免每次选词都在 daemon 全局锁内同步写 300KB 拖慢下一次按键。
+    pub last_save_ms: u64,
+    /// 自学习有未落盘变更
+    pub user_dict_dirty: bool,
 }
 
 impl DesktopSession {
@@ -173,6 +178,16 @@ impl DesktopSession {
             page_offset: 0,
             last_handled: false,
             pending_commit: None,
+            last_save_ms: 0,
+            user_dict_dirty: false,
+        }
+    }
+
+    /// 若有未落盘的自学习变更则写盘（组词结束 / 会话销毁时调用，保证不丢词）。
+    pub fn flush_user_dict(&mut self) {
+        if self.user_dict_dirty {
+            self.dec.save_user_dict();
+            self.user_dict_dirty = false;
         }
     }
 
@@ -380,12 +395,32 @@ impl DesktopSession {
         }
     }
 
-    /// 选择候选：整词上屏或选词后续打
+    /// 选择候选：整词上屏或选词续打
     pub fn select_candidate(&mut self, index: usize) {
         let Some((word, _)) = self.candidates.get(index) else {
             return;
         };
         let word = word.clone();
+        // 【v53 自学习】记录用户选词到个人词库并落盘。桌面路径此前从未调用
+        // record_user_choice（只有 Android JNI / 测试调用），导致 user_dict.yaml
+        // 根本不生成、自学习全部丢失（用户："连之前自学习的词库都丢失了"）。
+        // key 传当前完整输入缓冲，canonical_pinyin_key 会按词反推规范读音
+        // （单字 你→ni、多字 你好→nihao），部分选词也能正确归位。
+        let full_input = self.pinyin.clone();
+        if !word.is_empty() && !full_input.is_empty() {
+            self.dec.record_user_choice(0, &full_input, &word, "");
+            // 内存即时生效（record_user_choice 内已 apply_entry），磁盘写限频 3s。
+            self.user_dict_dirty = true;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if now.saturating_sub(self.last_save_ms) > 3000 {
+                self.dec.save_user_dict();
+                self.last_save_ms = now;
+                self.user_dict_dirty = false;
+            }
+        }
         // 判断剩余拼音（选词续打）
         let remaining = self.dec.pinyin_input_remaining(&word);
         if remaining.is_empty() {
