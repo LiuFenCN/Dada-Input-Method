@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -161,6 +165,15 @@ unsafe fn window_thread(
     };
     let _ = tx.send(hwnd.0 as isize);
 
+    // Win11：系统级窗口圆角 + 轻阴影（Win10 无此 API，失败静默忽略）
+    let pref = DWM_WINDOW_CORNER_PREFERENCE(DWMWCP_ROUND.0);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+
     // 消息循环（直到 stop）
     let mut msg = MSG::default();
     while !stop.load(Ordering::SeqCst) {
@@ -250,6 +263,23 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// COLORREF 字节序工具：COLORREF = 0x00BBGGRR（与网页 RGB 相反）
+fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+fn channels(c: u32) -> (u32, u32, u32) {
+    (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+}
+/// 高亮底色上可读的文字颜色（感知亮度 < 140 → 白字，否则深灰字）
+fn text_on(c: u32) -> u32 {
+    let (r, g, b) = channels(c);
+    if (299 * r + 587 * g + 114 * b) / 1000 < 140 {
+        rgb(255, 255, 255)
+    } else {
+        rgb(30, 30, 30)
+    }
+}
+
 /// 计算候选窗尺寸（像素）
 fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
@@ -259,9 +289,9 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
         return (120, line_h * s.candidates.len().max(1) as i32);
     }
     let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
-    let font = unsafe {
+    let mk_font = |h: i32| unsafe {
         CreateFontW(
-            -s.font_size.max(13),
+            -h,
             0,
             0,
             0,
@@ -277,14 +307,20 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
             PCWSTR(font_name.as_ptr()),
         )
     };
+    let font = mk_font(s.font_size.max(13));
+    let small = mk_font(10);
     let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
-    let mut total_w = 16i32;
+    let mut total_w = 20i32;
     if s.horizontal {
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            total_w += text_width(hdc, &label) + 8;
+            total_w += text_width(hdc, &label) + 2;
             if i < s.comments.len() && !s.comments[i].is_empty() {
-                total_w += text_width(hdc, &s.comments[i]) + 6;
+                let _ = SelectObject(hdc, HGDIOBJ(small.0));
+                total_w += text_width(hdc, &s.comments[i]) + 10;
+                let _ = SelectObject(hdc, HGDIOBJ(font.0));
+            } else {
+                total_w += 10;
             }
         }
     } else {
@@ -301,6 +337,7 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(small.0));
         let _ = DeleteDC(hdc);
     }
     if s.horizontal {
@@ -323,8 +360,8 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
     let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
     let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
-    let font = CreateFontW(
-        -s.font_size.max(13),
+    let mk_font = |h: i32| CreateFontW(
+        -h,
         0,
         0,
         0,
@@ -339,62 +376,77 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
         (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
         PCWSTR(font_name.as_ptr()),
     );
+    let font = mk_font(s.font_size.max(13));
+    let small = mk_font(10);
     let old = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
 
     if s.horizontal {
-        let mut x = 8i32;
+        let line_h = s.font_size.max(13) + 6;
+        let y = (line_h - s.font_size.max(13)) / 2 + 1;
+        let mut x = 10i32;
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
             let w = text_width(hdc, &label);
-            let y = 6i32;
             if i == s.highlight {
+                // 圆角高亮块：高度对齐行高（旧实现 30px 超出行高 19px，溢出突兀）
+                let hl_h = line_h - 2;
+                let hy = (line_h - hl_h) / 2;
+                let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
-                let r = RECT {
-                    left: x - 2,
-                    top: 2,
-                    right: x + w + 4,
-                    bottom: 6 + s.font_size.max(16) + 8,
-                    ..Default::default()
-                };
-                let _ = FillRect(hdc, &r, hl);
+                let op = SelectObject(hdc, HGDIOBJ(pen.0));
+                let ob = SelectObject(hdc, HGDIOBJ(hl.0));
+                let _ = RoundRect(hdc, x - 5, hy, x + w + 5, hy + hl_h, 10, 10);
+                let _ = SelectObject(hdc, op);
+                let _ = SelectObject(hdc, ob);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
                 let _ = DeleteObject(HGDIOBJ(hl.0));
             }
-            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_bg ^ 0xFFFFFF } else { s.fg }));
+            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, x, y, &wide);
-            x += w + 6;
+            x += w + 2;
             if i < s.comments.len() && !s.comments[i].is_empty() {
+                let osf = SelectObject(hdc, HGDIOBJ(small.0));
                 let cw = text_width(hdc, &s.comments[i]);
-                let _ = SetTextColor(hdc, COLORREF(s.fg ^ 0x808080));
+                let _ = SetTextColor(hdc, COLORREF(rgb(0x96, 0x9A, 0xA2)));
                 let cw2: Vec<u16> = s.comments[i].encode_utf16().collect();
-                let _ = TextOutW(hdc, x, y, &cw2);
-                x += cw + 8;
+                let _ = TextOutW(hdc, x, y + 3, &cw2);
+                x += cw + 10;
+                let _ = SelectObject(hdc, osf);
+            } else {
+                x += 10;
             }
         }
     } else {
         let line_h = s.font_size.max(13) + 6;
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let y = 4 + i as i32 * line_h;
+            let y = 3 + i as i32 * line_h;
             if i == s.highlight {
                 let w = text_width(hdc, &label);
+                let hl_h = line_h - 2;
+                let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
-                let r = RECT {
-                    left: 2,
-                    top: y - 2,
-                    right: w + 14,
-                    bottom: y + s.font_size.max(16) + 8,
-                    ..Default::default()
-                };
-                let _ = FillRect(hdc, &r, hl);
+                let op = SelectObject(hdc, HGDIOBJ(pen.0));
+                let ob = SelectObject(hdc, HGDIOBJ(hl.0));
+                let _ = RoundRect(hdc, 4, y - 1, w + 16, y - 1 + hl_h, 10, 10);
+                let _ = SelectObject(hdc, op);
+                let _ = SelectObject(hdc, ob);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
                 let _ = DeleteObject(HGDIOBJ(hl.0));
             }
-            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_bg ^ 0xFFFFFF } else { s.fg }));
+            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, 8, y, &wide);
         }
     }
+    // 1px 柔和边框：浅色文档背景上勾勒窗口轮廓（DWM 圆角会自动裁剪四角）
+    let edge = CreateSolidBrush(COLORREF(rgb(0xD2, 0xD6, 0xDE)));
+    let _ = FrameRect(hdc, rect, edge);
+    let _ = DeleteObject(HGDIOBJ(edge.0));
+
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteObject(HGDIOBJ(small.0));
 }

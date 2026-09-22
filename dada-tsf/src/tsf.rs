@@ -525,7 +525,8 @@ impl DadaTsf {
             highlight: 0,
             bg: 0xF2F2F2,
             fg: 0x1A1A1A,
-            hl_bg: 0x3B82F6,
+            // 蓝 #3B82F6 的 COLORREF（BGR 序）：原值 0x3B82F6 按 RGB 直填实为橙色
+            hl_bg: 0xF6823B,
             font_size: 13,
         };
         if !st.visible {
