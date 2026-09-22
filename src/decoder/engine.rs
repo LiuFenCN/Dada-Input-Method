@@ -595,7 +595,13 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             cand.insert(0, (remainder.clone(), u64::MAX));
         }
         if cand.is_empty() {
-            if !remainder.is_empty() {
+            // 【v50 乱码】整串一个音节都切不出（parsed_end==0）且长度≥5：判定为连打误触
+            // 的乱码（jhlkdjwa / xyzzzzqq / kliqklwjojdialwkjfkla）。旧版把乱码整串作为
+            // 唯一候选塞进候选窗，用户按空格直接上屏进正文 = "连续输入乱码"。返回空候选：
+            // 候选窗不再显示乱码词；preedit 仍回显输入便于退格；空格/回车透传原文（保留英文）。
+            if parsed_end == 0 && full.chars().count() >= 5 {
+                Vec::new()
+            } else if !remainder.is_empty() {
                 // 没有任何已解析音节/单字时（如单键 "l" / "w"），用下一音节前缀候选
                 // 兜底：direct（了/来/里…）在前、模糊等价（n/l 下的 你/那…）殿后，
                 // 保证单键 l 首位是 了/来/里 而不是 n/l 模糊混入的 你。
