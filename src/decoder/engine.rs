@@ -517,9 +517,14 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                         cands.push((aw, u64::MAX / 8 + asc));
                     }
                 }
-                // ② 分词层：首音节其余单字 + 其余音节单字（首音节最高频字已被 seen 去重，
-                // 不重复出现；组合词优先，但首音节单字整体仍排在其他音节之前）
-                for seg in &sylls_pinyin {
+                // ② 分词层：仅首音节其余单字（首音节最高频字已被 seen 去重）。
+                // 【v55 乱序修复】旧版 `for seg in &sylls_pinyin` 把每个音节的单字都塞进
+                // 候选，导致 zhidaoma 里末尾音节 ma 的单字「吗」可被直接选中 →
+                // pinyin_input_remaining 在 i=2 命中 → tail(3)="" → 误判整串消费完 →
+                // 跳过 zhi dao 只上屏「吗」→ 挨个选变成"你吗知道"（用户实测乱序）。
+                // 单字候选只保留首音节：用户从头往后选，剩余续打；"想直接上屏后段"
+                // 由整词/子串词候选（知道/你知道吗）覆盖，不需要末尾单字跳选。
+                for seg in &sylls_pinyin[..1] {
                     push_seg(&mut cands, &mut seen, seg);
                 }
                 cands
@@ -3209,16 +3214,17 @@ mod tests {
             "wuhuqifei 应含首音节 wu 候选: {:?}",
             &r.candidates.iter().take(20).collect::<Vec<_>>()
         );
-        // 分词层：后段音节候选（允许对每个分词单独选择）
+        // 分词层：后段音节单字【v55 乱序修复后不再出现】——旧版允许跳选末尾音节
+        // 单字（zhidaoma 选「吗」→ tail(3)="" → 跳过 zhi dao 只上屏吗 → "你吗知道"
+        // 乱序）。分阶段选择改为从头往后：选首音节字 → 剩余续打 → 再选下一字。
         assert!(
-            r.candidates.iter().any(|(w, _)| w == "起" || w == "气" || w == "器"),
-            "wuhuqifei 应含后段音节 qi 候选: {:?}",
-            &r.candidates.iter().take(30).collect::<Vec<_>>()
+            !r.candidates.iter().take(60).any(|(w, _)| w == "起" || w == "气"),
+            "wuhuqifei 不应含后段音节 qi 单字候选（防跳选乱序）: {:?}",
+            &r.candidates.iter().take(60).collect::<Vec<_>>()
         );
         assert!(
-            r.candidates.iter().any(|(w, _)| w == "飞" || w == "非" || w == "肥"),
-            "wuhuqifei 应含后段音节 fei 候选: {:?}",
-            &r.candidates.iter().take(40).collect::<Vec<_>>()
+            r.candidates.iter().any(|(w, _)| w == "起飞"),
+            "wuhuqifei 后段应以子串词「起飞」形式提供（整词层）"
         );
     }
 
@@ -3237,10 +3243,12 @@ mod tests {
             "nihao 应含首音节 ni 候选: {:?}",
             &r.candidates.iter().take(10).collect::<Vec<_>>()
         );
+        // 【v55 乱序修复】后段音节 hao 的单字「好」不再直接出现在初始候选（防跳选乱序，
+        // 同 wuhuqifei）。分阶段选择改为从头往后：选「你」→ 剩余 hao 续打 → 出「好」。
         assert!(
-            r.candidates.iter().any(|(w, _)| w == "好" || w == "号" || w == "毫"),
-            "nihao 应含后段音节 hao 候选: {:?}",
-            &r.candidates.iter().take(20).collect::<Vec<_>>()
+            !r.candidates.iter().take(40).any(|(w, _)| w == "好" || w == "号"),
+            "nihao 不应含后段音节 hao 单字候选（防跳选乱序）: {:?}",
+            &r.candidates.iter().take(40).collect::<Vec<_>>()
         );
     }
 
