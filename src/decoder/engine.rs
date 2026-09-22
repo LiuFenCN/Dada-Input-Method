@@ -642,7 +642,12 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         // 容错候选：主解析不完整（缩写/换位/尾部残余）时，用「完整音节/声母缩写/
         // 相邻换位」混合切分兜底，把 zhqian→之前、nhao→你好、zhaung→zhuang 补进候选。
         // 插入位置：词层（u64::MAX/2）之后、单字之前，不压过真实整词又不被单字淹没。
-        if !full_match && full.chars().count() >= 2 {
+        // 【v49 性能】长度上限 10：容错面向的是短串（zhqian/nhao/zhaung 全 ≤8）。
+        // 乱码长串（连打误触，实测 26 字母）在旧版每键走全量组合枚举 + O(L²) 子串
+        // 评分，延迟从 58ms 指数涨到 1839ms（合法拼音仅 0.5ms）→ 每键 200ms 超时
+        // → 误判离线 → 卡顿+吞键。超长残余直接跳过，走常规回显。
+        let full_len = full.chars().count();
+        if !full_match && (2..=10).contains(&full_len) {
             let tolerant = tolerant_candidates(&full, dict);
             if !tolerant.is_empty() {
                 let mut seen: std::collections::HashSet<String> =
