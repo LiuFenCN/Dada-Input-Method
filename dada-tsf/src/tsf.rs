@@ -16,7 +16,7 @@ use std::os::windows::process::CommandExt;
 use windows::core::{implement, Interface, IUnknown, IUnknownImpl, GUID, Ref, Result, BOOL};
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, GetCurrentThreadId, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -246,6 +246,10 @@ pub struct DadaTsf {
     pub offline: AtomicBool,
     /// 候选窗自愈重建节流时间戳（ms）：防窗口线程反复死亡时按键路径连环 new
     pub cand_rebuild_ms: AtomicU64,
+    /// v53 续打宽限戳（ms）：部分选词提交后残余拼音要续接，此时 commit_text
+    /// 内部 EndComposition 触发的 OnCompositionTerminated（自杀）不得向 daemon
+    /// 发 Reset（否则清掉刚要续用的残余）。1s 内的 terminated 视为自杀跳过。
+    pub term_grace_ms: AtomicU64,
 }
 
 impl Default for DadaTsf {
@@ -278,6 +282,7 @@ impl Default for DadaTsf {
             game_forced_ascii: AtomicBool::new(false),
             offline: AtomicBool::new(false),
             cand_rebuild_ms: AtomicU64::new(0),
+            term_grace_ms: AtomicU64::new(0),
         }
     }
 }
@@ -591,9 +596,11 @@ impl DadaTsf {
     /// 鍐欎細璇濆唴锛氭彁浜ゆ枃鏈紙鎻掑叆 + 缁堟缁勮瘝锛?
     /// 提交文本：两会话——会话1 SetText 替换 composition 内容，会话2 单独 EndComposition（避免 range 失效收尾卡）
     fn commit_text(&self, text: String) {
-        self.last_commit_ms.store(
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            Ordering::SeqCst);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        // 自杀宽限戳：本次提交内部 EndComposition 触发的 OnCompositionTerminated
+        // 不得向 daemon 发 Reset（v53 部分选词续打要保留残余拼音续用）。
+        self.term_grace_ms.store(now, Ordering::SeqCst);
+        self.last_commit_ms.store(now, Ordering::SeqCst);
     unsafe {
         let text1 = text.clone();
         // v20 会话1：SetText 替换 composition 内容（composition range）
@@ -1114,11 +1121,22 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         _pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
         dlog("OnCompositionTerminated fired (app killed composition)");
-        // 澶栭儴缁堟缁勮瘝锛氭竻鐞嗗唴閮ㄧ姸鎬?
+        // 外部终止组词：清理内部状态
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
         if let Some(c) = self.this.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
+        }
+        // 【v54 删除后失步】app 杀掉组词（乱打后删除/撤销等）时 daemon 端拼音
+        // 缓冲仍残留（日志实录：terminated 后 daemon 留着 "tian ya inidanidwnai"，
+        // 重打首键追加到垃圾上 → 打不出中文）。必须同步 Reset。
+        // 例外：v53 部分选词续打——commit_text 内部 EndComposition 是"自杀"，
+        // 残余拼音正要续用，1s 宽限期内跳过 Reset。
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let grace = self.this.term_grace_ms.swap(0, Ordering::SeqCst);
+        if now.saturating_sub(grace) > 1000 {
+            let _ = self.this.request(TsfRequest::Reset { sid: 0 });
+            dlog("terminated -> daemon Reset (external kill)");
         }
         Ok(())
     }
@@ -1275,6 +1293,17 @@ fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
     if owner.this.ascii_mode.load(Ordering::SeqCst) { dlog("OnTestKeyDown ascii=true pass");
         return Ok(BOOL::from(false));
     }
+    // 【v54 大小写】CapsLock 开启：字母直通系统（输入大写英文，标准 IME 行为）。
+    // 旧版忽略 CapsLock，大写状态打字母仍被组词，用户按 Shift 想输大写反而出中文。
+    // 若正在组词先清干净（TSF 侧 + daemon 侧），避免残留组词吞键。
+    if caps_lock_on() && (0x41..=0x5A).contains(&vkey) {
+        if owner.this.composing.load(Ordering::SeqCst) {
+            owner.this.clear_composition();
+            let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
+        }
+        dlog("CapsLock on: letter passthrough");
+        return Ok(BOOL::from(false));
+    }
     let r = ch != '\0' || matches!(vkey, 0x20 | 0x08 | 0x0D | 0x1B | 0xBD | 0xBB);
     dlog(&format!("OnTestKeyDown vkey=0x{:X} ch={:?} -> {}", vkey, ch, r));
     Ok(BOOL::from(r))
@@ -1341,6 +1370,11 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
         let s = GetKeyState(vk.0 as i32);
         s < 0
     }
+}
+
+/// CapsLock 是否开启（toggle 键看低位奇偶，非按下态）
+fn caps_lock_on() -> bool {
+    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
 }
 
 fn vkey_to_char(vkey: u32, shift: bool) -> char {
