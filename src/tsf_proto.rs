@@ -264,6 +264,9 @@ impl DesktopSession {
             };
             let word = if !self.candidates.is_empty() {
                 self.candidates[0].0.clone()
+            } else if self.pinyin.chars().count() >= 5 {
+                // 【v51 乱码】无候选 + 长串 = 乱码：只上屏标点，丢弃乱码缓冲
+                String::new()
             } else {
                 self.pinyin.clone()
             };
@@ -283,14 +286,24 @@ impl DesktopSession {
                 }
                 if !self.candidates.is_empty() {
                     self.select_candidate(self.page_offset);
+                    self.build_response()
+                } else if self.pinyin.chars().count() >= 5 {
+                    // 【v51 乱码】无候选 + 长串 = v50 乱码清理判定（整串切不出音节）。
+                    // 旧版把乱码原文整个上屏 = "下一次打字出现一堆英文"（实测
+                    // commit="gjangjgangjgajgjagajgjag"）。改为丢弃缓冲并吞掉空格，
+                    // 乱按后回到干净状态；短串（w/zh 等英文输入场景）仍走原文上屏。
+                    self.pinyin.clear();
+                    self.dec.reset();
+                    self.last_handled = true;
+                    self.build_response()
                 } else {
                     // 无候选：提交拼音原文
                     let text = std::mem::take(&mut self.pinyin);
                     self.dec.reset();
                     self.pending_commit = Some(text);
                     self.last_handled = true;
+                    self.build_response()
                 }
-                self.build_response()
             }
             // Backspace
             0x08 => {
@@ -305,6 +318,13 @@ impl DesktopSession {
             // Enter：提交拼音原文（不参与候选选择）
             0x0D => {
                 if self.pinyin.is_empty() && !self.phrase_active {
+                    return self.build_response();
+                }
+                if self.candidates.is_empty() && self.pinyin.chars().count() >= 5 {
+                    // 【v51 乱码】无候选 + 长串 = 乱码：丢弃缓冲（吞 Enter），不上屏英文
+                    self.pinyin.clear();
+                    self.dec.reset();
+                    self.last_handled = true;
                     return self.build_response();
                 }
                 let text = std::mem::take(&mut self.pinyin);
