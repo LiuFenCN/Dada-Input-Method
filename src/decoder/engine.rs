@@ -1568,6 +1568,12 @@ fn assoc_compose(sylls: &[String], dict: &Dict) -> Option<(String, u64)> {
     // beam 剪枝兜底，开销可忽略。
     const PER: usize = 30;
     const BEAM: usize = 3;
+    // 逐音节硬拼只适用于【自造短词】（2~4 字）。音节链过长时（乱敲键盘、
+    // 或本该由整词/自学习命中的长输入），逐字取最高关联字拼出的几乎必是
+    // 无意义长串（如 onowdnow -> 哦弄我的浓雾单位），故超过上限直接放弃。
+    if sylls.len() > 4 {
+        return None;
+    }
     let mut choices: Vec<Vec<(char, u64)>> = Vec::with_capacity(sylls.len());
     for s in sylls {
         let v: Vec<(char, u64)> = dict
