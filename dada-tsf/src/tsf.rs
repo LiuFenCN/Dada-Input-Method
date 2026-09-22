@@ -42,14 +42,54 @@ fn init_panic_hook() {
 fn dlog(msg: &str) {
 
 
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+    // 【v47 性能】热路径不再每次 open/append/close 共享文件——多进程（Firefox/记事本/
+    // TRAE…）争抢同一 dada_tsf.log 的文件锁，连打时锁 convoy 把单键处理顶过 200ms 超时
+    // → 拼音泄漏。改为：dlog 只把行 push 进内存队列（一次 Mutex 加锁，微秒级），
+    // 后台线程每 250ms 批量刷盘（每 250ms 才 open 一次文件）。
+    let line = format!("[{}] pid={} {}", chrono_lite(), std::process::id(), msg);
     {
-        let _ = writeln!(f, "[{}] pid={} {}", chrono_lite(), std::process::id(), msg);
+        let mut q = LOG_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 20000 {
+            q.push(line);
+        }
     }
+    LOG_FLUSH_ONCE.call_once(start_log_flusher);
+}
+
+static LOG_BUF: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LOG_FLUSH_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn start_log_flusher() {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    crate::bg_threads::register(stop.clone(), done.clone());
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            for _ in 0..25 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let batch: Vec<String> = {
+                let mut q = LOG_BUF.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+            {
+                use std::io::Write;
+                let _ = f.write_all(batch.join("\n").as_bytes());
+                let _ = f.write_all(b"\n");
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+    });
 }
 
 /// 娓告垙妯″紡锛氬墠鍙拌繘绋嬬敱鍚庡彴绾跨▼姣?5s 鏌ヨ锛圲I 绾跨▼闆惰繘绋嬫煡璇級銆?
