@@ -82,6 +82,13 @@ impl CandidateWindow {
         }
     }
 
+    /// 窗口是否仍存活。窗口线程若异常退出（GetMessageW 出错/收到 WM_QUIT），
+    /// 其 DestroyWindow 会使 hwnd 失效——此后 PostMessage 全部静默失败，
+    /// 表现为"候选窗消失但打字照常"。update 前检测，死了就重建。
+    pub fn is_alive(&self) -> bool {
+        unsafe { !self.hwnd.is_invalid() && IsWindow(Some(self.hwnd)).as_bool() }
+    }
+
     pub fn hide(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.visible = false;

@@ -521,9 +521,18 @@ impl DadaTsf {
     /// 鍊欓€夌獥鏇存柊锛堝畾浣?+ 鍐呭锛?
     fn update_candidate_window(&self, resp: &TsfResponse) {
 
-        if self.cand.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            let w = CandidateWindow::new();
-            *self.cand.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+        // 自愈：窗口线程异常退出后 hwnd 失效（PostMessage 静默失败 →
+        // "候选窗消失但打字照常"）。检测到死窗口就重建。
+        {
+            let mut g = self.cand.lock().unwrap_or_else(|e| e.into_inner());
+            let dead = match g.as_ref() {
+                None => true,
+                Some(w) => !w.is_alive(),
+            };
+            if dead {
+                dlog("cand window dead/absent -> rebuild");
+                *g = Some(CandidateWindow::new());
+            }
         }
         let cand = self.cand.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cand) = cand.as_ref() else { return };
