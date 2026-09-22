@@ -240,6 +240,8 @@ pub struct DadaTsf {
     pub game_forced_ascii: AtomicBool,
     /// daemon offline fallback: release all keys (passthrough)
     pub offline: AtomicBool,
+    /// 候选窗自愈重建节流时间戳（ms）：防窗口线程反复死亡时按键路径连环 new
+    pub cand_rebuild_ms: AtomicU64,
 }
 
 impl Default for DadaTsf {
@@ -271,6 +273,7 @@ impl Default for DadaTsf {
             ascii_mode: AtomicBool::new(false),
             game_forced_ascii: AtomicBool::new(false),
             offline: AtomicBool::new(false),
+            cand_rebuild_ms: AtomicU64::new(0),
         }
     }
 }
@@ -523,14 +526,21 @@ impl DadaTsf {
 
         // 自愈：窗口线程异常退出后 hwnd 失效（PostMessage 静默失败 →
         // "候选窗消失但打字照常"）。检测到死窗口就重建。
+        // 【v45】防重建风暴：hwnd 未发布（刚 new）期间 is_alive 恒 true 不会重复重建；
+        // 再加 500ms 冷却兜底，绝不在按键路径上连环 new 线程。
         {
             let mut g = self.cand.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             let dead = match g.as_ref() {
                 None => true,
                 Some(w) => !w.is_alive(),
             };
-            if dead {
-                dlog("cand window dead/absent -> rebuild");
+            if dead && now_ms.saturating_sub(self.cand_rebuild_ms.load(Ordering::SeqCst)) > 500 {
+                dlog("cand window dead -> rebuild");
+                self.cand_rebuild_ms.store(now_ms, Ordering::SeqCst);
                 *g = Some(CandidateWindow::new());
             }
         }

@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -38,8 +38,27 @@ pub struct CandidateState {
 
 const WM_UPDATE: u32 = WM_APP + 1;
 
+/// ERROR_CLASS_ALREADY_EXISTS（winerror.h 1415）
+const CLASS_ALREADY_EXISTS: u32 = 1415;
+
+/// 窗口线程早期退出原因写日志（不依赖 tsf.rs 的 dlog，避免模块耦合）
+fn dlog_exit(msg: &str) {
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+        .and_then(|mut f| {
+            use std::io::Write;
+            let _ = writeln!(f, "[cand thread] {}", msg);
+            Ok(())
+        });
+}
+
 pub struct CandidateWindow {
-    pub hwnd: HWND,
+    /// 窗口句柄由窗口线程异步创建后写入（原子共享）。
+    /// 【v45】new() 不再阻塞等 hwnd——v44 的 rx.recv_timeout(2s) 跑在 TSF 按键线程上，
+    /// 窗口线程一死，每次自愈重建都让宿主卡 2 秒（"打久了卡死"的直接原因）。
+    hwnd: Arc<std::sync::atomic::AtomicIsize>,
     pub state: Arc<Mutex<CandidateState>>,
     _thread: std::thread::JoinHandle<()>,
     _stop: Arc<AtomicBool>,
@@ -53,20 +72,27 @@ impl CandidateWindow {
         let stop_t = stop.clone();
         let done = Arc::new(AtomicBool::new(false));
         let done_t = done.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<isize>();
+        // 【v45】hwnd 由窗口线程创建后原子写入；new() 立即返回不阻塞。
+        // v44 在此 recv_timeout(2s)——跑在 TSF 按键线程上，窗口线程一死
+        // 每次自愈重建都让宿主卡满 2 秒（"打久了卡死"直接原因）。
+        let hwnd = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let hwnd_t = hwnd.clone();
         let thread = std::thread::spawn(move || {
-            let _ = unsafe { window_thread(state_t, stop_t, done_t, tx) };
+            let _ = unsafe { window_thread(state_t, stop_t, done_t, hwnd_t) };
             // 线程退出痕迹（卡死排查：若 Drop 前无此日志=窗口线程卡死）
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
                 .and_then(|mut f| { use std::io::Write; f.write_all(b"[cand thread exit]\n") });
         });
-        let hwnd = match rx.recv_timeout(std::time::Duration::from_secs(2)) { Ok(p) => HWND(p as *mut core::ffi::c_void), Err(_) => HWND::default() };
         Self {
             hwnd,
             state,
             _thread: thread,
             _stop: stop,
         }
+    }
+
+    fn hwnd_val(&self) -> HWND {
+        HWND(self.hwnd.load(Ordering::SeqCst) as *mut core::ffi::c_void)
     }
 
     /// 更新内容并定位显示（不激活）
@@ -77,24 +103,39 @@ impl CandidateWindow {
             *s = st;
             m
         };
+        let h = self.hwnd_val();
+        if h.is_invalid() {
+            return; // 窗口尚未创建（线程刚 spawn），下一键再投
+        }
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_UPDATE, WPARAM(moved as usize), LPARAM(0));
+            let _ = PostMessageW(Some(h), WM_UPDATE, WPARAM(moved as usize), LPARAM(0));
         }
     }
 
-    /// 窗口是否仍存活。窗口线程若异常退出（GetMessageW 出错/收到 WM_QUIT），
-    /// 其 DestroyWindow 会使 hwnd 失效——此后 PostMessage 全部静默失败，
-    /// 表现为"候选窗消失但打字照常"。update 前检测，死了就重建。
+    /// 窗口是否仍存活。hwnd 尚未发布（0）视为"未就绪"而非死亡——
+    /// 避免刚 new 出来就被判死导致无限重建风暴。
     pub fn is_alive(&self) -> bool {
-        unsafe { !self.hwnd.is_invalid() && IsWindow(Some(self.hwnd)).as_bool() }
+        let h = self.hwnd_val();
+        if h.is_invalid() {
+            return true;
+        }
+        unsafe { IsWindow(Some(h)).as_bool() }
+    }
+
+    /// 窗口句柄是否已发布（用于区分"创建中"与"已死"）
+    pub fn is_ready(&self) -> bool {
+        !self.hwnd_val().is_invalid()
     }
 
     pub fn hide(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.visible = false;
         drop(s);
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        let h = self.hwnd_val();
+        if !h.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
         }
     }
 }
@@ -108,11 +149,15 @@ impl CandidateWindow {
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
         self._stop.store(true, Ordering::SeqCst);
+        let h = self.hwnd_val();
+        if h.is_invalid() {
+            return; // 窗口从未创建，线程会自行退出
+        }
         unsafe {
             // 跨线程安全：PostMessage 把消息排入目标线程队列并唤醒 GetMessageW
-            if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+            if PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
                 // 窗口/线程已不存在，兜底直接销毁（本线程才可能成功）
-                let _ = DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(h);
             }
         }
     }
@@ -123,7 +168,7 @@ unsafe fn window_thread(
     state: Arc<Mutex<CandidateState>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
-    tx: std::sync::mpsc::Sender<isize>,
+    hwnd_out: Arc<std::sync::atomic::AtomicIsize>,
 ) {
     // 注册到全局线程表（DLL 卸载时统一停止，防止 unload 后执行已释放代码崩溃）
     crate::bg_threads::register(stop.clone(), done.clone());
@@ -144,10 +189,17 @@ unsafe fn window_thread(
         lpszClassName: PCWSTR(class_name.as_ptr()),
         hIconSm: HICON::default(),
     };
+    // 【v45 根因修复】同类第二次 RegisterClassExW 返回 0（ERROR_CLASS_ALREADY_EXISTS）。
+    // 旧代码把 atom==0 一律当失败 → 同进程多个 DadaTsf 实例（Firefox 多标签/多窗口）
+    // 第二个起的窗口线程"创建即死"，表现为候选窗消失 + v44 自愈每键重建卡 2s。
+    // 类已存在 = 可以直接建窗，视为成功。
     let atom = RegisterClassExW(&wc);
     if atom == 0 {
-        let _ = tx.send(0);
-        return;
+        let err = GetLastError();
+        if err.0 != CLASS_ALREADY_EXISTS {
+            dlog_exit(&format!("RegisterClass failed err={}", err.0));
+            return;
+        }
     }
 
     let hwnd = match CreateWindowExW(
@@ -166,11 +218,11 @@ unsafe fn window_thread(
     ) {
         Ok(h) => h,
         Err(_) => {
-            let _ = tx.send(0);
+            dlog_exit("cand CreateWindowEx failed");
             return;
         }
     };
-    let _ = tx.send(hwnd.0 as isize);
+    hwnd_out.store(hwnd.0 as isize, Ordering::SeqCst);
 
     // Win11：系统级窗口圆角 + 轻阴影（Win10 无此 API，失败静默忽略）
     let pref = DWM_WINDOW_CORNER_PREFERENCE(DWMWCP_ROUND.0);
@@ -185,7 +237,12 @@ unsafe fn window_thread(
     let mut msg = MSG::default();
     while !stop.load(Ordering::SeqCst) {
         let r = GetMessageW(&mut msg, None, 0, 0);
-        if r.0 == 0 || r.0 == -1 {
+        if r.0 == 0 {
+            dlog_exit("msg loop got WM_QUIT (r=0)");
+            break;
+        }
+        if r.0 == -1 {
+            dlog_exit(&format!("msg loop GetMessageW ERR err={}", GetLastError().0));
             break;
         }
         let _ = TranslateMessage(&msg);
