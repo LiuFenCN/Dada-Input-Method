@@ -488,6 +488,24 @@ impl DadaTsf {
                 Err(_) => write_range,
             };
             let _ = end.Collapse(ec, TF_ANCHOR_END);
+            // 【光标定位】编辑会话内 GetTextExt 探测组词端点屏幕坐标（WeaselTSF 标准做法）：
+            // 写入 caret_pos 缓存供候选窗定位。此前缓存从未被写入，恒 (0,0)
+            // → 恒回退鼠标定位（候选窗跟鼠标不跟光标的根因）。
+            if let Ok(view) = ctx.GetActiveView() {
+                let mut ext = RECT::default();
+                let mut clipped = BOOL::default();
+                if view
+                    .GetTextExt(ec, &end, &mut ext, &mut clipped)
+                    .is_ok()
+                    && ext.right > ext.left
+                    && ext.bottom > ext.top
+                {
+                    if let Some(tsf) = current_tsf() {
+                        *tsf.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (ext.left, ext.bottom);
+                    }
+                }
+            }
             let new_sel = [TF_SELECTION {
                 range: ManuallyDrop::new(Some(end)),
                 style: TF_SELECTIONSTYLE {
@@ -656,6 +674,9 @@ impl DadaTsf {
         dlog(&format!("clear_composition from {}", std::panic::Location::caller()));
         self.composing.store(false, Ordering::SeqCst);
         *self.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // 光标缓存作废（焦点/窗口已变，旧坐标属于上一个宿主）；
+        // 下一键 sync 闭包内 GetTextExt 会重新填入新位置
+        *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
         }
@@ -1034,6 +1055,9 @@ impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         // 澶辩劍锛氭竻闄ょ粍璇嶄笌鍊欓€夛紱娓呮敞鍐岀嚎绋嬫爣璁帮紙涓嬫鑱氱劍閲嶆柊娉ㄥ唽锛?
         self.clear_composition();
+        // daemon 会话同步复位：TSF 侧组词已清，daemon 端拼音缓冲若残留，
+        // 切回窗口继续打字会在旧缓冲上追加（状态错乱 / 候选窗不恢复）
+        let _ = self.this.request(TsfRequest::Reset { sid: 0 });
         self.this.key_sink_thread.store(0, Ordering::SeqCst);
         Ok(())
     }

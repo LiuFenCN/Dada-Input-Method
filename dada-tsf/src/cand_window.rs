@@ -283,7 +283,7 @@ fn text_on(c: u32) -> u32 {
 /// 计算候选窗尺寸（像素）
 fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
-    let line_h = s.font_size.max(13) + 6;
+    let line_h = s.font_size.max(13) + 10;
     let hdc = unsafe { CreateCompatibleDC(None) };
     if hdc.0.is_null() {
         return (120, line_h * s.candidates.len().max(1) as i32);
@@ -382,7 +382,7 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
     let _ = SetBkMode(hdc, TRANSPARENT);
 
     if s.horizontal {
-        let line_h = s.font_size.max(13) + 6;
+        let line_h = s.font_size.max(13) + 10;
         let y = (line_h - s.font_size.max(13)) / 2 + 1;
         let mut x = 10i32;
         for (i, c) in s.candidates.iter().enumerate() {
@@ -419,10 +419,10 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             }
         }
     } else {
-        let line_h = s.font_size.max(13) + 6;
+        let line_h = s.font_size.max(13) + 10;
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let y = 3 + i as i32 * line_h;
+            let y = 5 + i as i32 * line_h;
             if i == s.highlight {
                 let w = text_width(hdc, &label);
                 let hl_h = line_h - 2;
