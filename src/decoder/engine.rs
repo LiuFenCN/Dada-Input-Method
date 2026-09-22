@@ -642,12 +642,12 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         // 容错候选：主解析不完整（缩写/换位/尾部残余）时，用「完整音节/声母缩写/
         // 相邻换位」混合切分兜底，把 zhqian→之前、nhao→你好、zhaung→zhuang 补进候选。
         // 插入位置：词层（u64::MAX/2）之后、单字之前，不压过真实整词又不被单字淹没。
-        // 【v49 性能】长度上限 10：容错面向的是短串（zhqian/nhao/zhaung 全 ≤8）。
-        // 乱码长串（连打误触，实测 26 字母）在旧版每键走全量组合枚举 + O(L²) 子串
-        // 评分，延迟从 58ms 指数涨到 1839ms（合法拼音仅 0.5ms）→ 每键 200ms 超时
-        // → 误判离线 → 卡顿+吞键。超长残余直接跳过，走常规回显。
+        // 【v49→v50 性能】长度上限收紧到 7：容错面向的是短串（zhqian/nhao/zhaung 全 ≤6）。
+        // 乱码长串（连打误触）在旧版每键走全量组合枚举/束搜索 + O(L²) 子串评分：
+        // 实测 8 字母乱码（jhlkdjwa/kljgklwj）单键 74~115ms（合法拼音仅 0~2ms），
+        // 连打时迟滞明显。>7 字符基本不可能是"打错的短词"，直接跳过走常规回显。
         let full_len = full.chars().count();
-        if !full_match && (2..=10).contains(&full_len) {
+        if !full_match && (2..=7).contains(&full_len) {
             let tolerant = tolerant_candidates(&full, dict);
             if !tolerant.is_empty() {
                 let mut seen: std::collections::HashSet<String> =
@@ -1190,6 +1190,14 @@ fn tolerant_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
         }
     }
     segs.reverse();
+
+    // 【v50 性能】段数上限 5：容错面向真实打错的短词（zhaung=1 段换位、nhao=2 段、
+    // nzbc=4 段缩写）。连打误触的乱码会被切成 6~8 个纯缩写段，combos=12^6~8 远超
+    // COMBO_BUDGET → 走束搜索，实测每键 40~84ms（合法拼音 full_match 不进此路径，
+    // 0~4ms）→ 连打迟滞。段数 >5 基本不可能是"打错的单个词"，直接放弃容错走常规回显。
+    if segs.len() > 5 {
+        return Vec::new();
+    }
 
     // 单段（整串=一个音节，精确或换位）→ 该音节的单字/词候选（同正常输入该音节）
     if segs.len() == 1 {

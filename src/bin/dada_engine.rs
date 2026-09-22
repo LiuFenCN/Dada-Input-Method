@@ -170,6 +170,19 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
     stream
         .set_nodelay(true)
         .unwrap_or_default();
+    // 【v50】新连接建立即复位共享会话：桌面输入天然串行，一个连接断开（进程退出、
+    // 测试脚本、崩溃）时若残留拼音缓冲，下一个连接首键会在旧缓冲上追加 →
+    // 「首次输入有乱七八糟的东西」（实测残留 unguowo + 用户 wo → 上屏 unguowowowowo）。
+    {
+        let mut eng = engine.lock().unwrap();
+        if let Some(s) = eng.sessions.get_mut(&0u64) {
+            s.pinyin.clear();
+            s.dec.reset();
+            s.candidates.clear();
+            s.page_offset = 0;
+            s.pending_commit = None;
+        }
+    }
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
