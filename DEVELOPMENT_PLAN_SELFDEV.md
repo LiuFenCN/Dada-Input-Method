@@ -36,8 +36,16 @@ dada_tsf.dll 在宿主进程（记事本等）反复 c0000005 闪退（崩溃偏
    - DllMain 内 loader lock 下等待线程（PostThreadMessage 目标线程可能已死）。
 3. 修复后压测：记事本/QQ/Chrome/Trae 各开关输入法 100 次无闪退；任务管理器无孤儿线程。
 4. 版本化免重启部署管线（deploy_tsf.py）继续作为发布通道。
+5. 性能指标（Phase 1 达标线，打字路径全程自研栈 dada_tsf → TCP 5557 → dada_engine）：
+   - 引擎启动（含词库加载）< 200ms；
+   - 首字出候选 < 50ms；
+   - 稳态每键处理 < 5ms（TSF 侧 request 往返计时，>50ms 已有 dlog 告警）。
 
-完成标准：连续 48h 日常使用零崩溃；事件日志无 dada_tsf 模块错误。
+已完成（2026-09-22）：组词提交生命周期修复——daemon KeyUp 返回真实会话状态、
+commit 后清理移入编辑会话内（TF_ES_ASYNC 闭包异步执行语义）、光标塌缩到
+上屏文本末尾；候选窗紧凑化（13px）。拼音泄漏/光标插队 bug 全部关闭。
+
+完成标准：连续 48h 日常使用零崩溃；事件日志无 dada_tsf 模块错误；上述性能指标达标。
 
 ## Phase 2 · Clean-room 词库管线（Rust）
 
@@ -96,5 +104,9 @@ dada_tsf.dll 在宿主进程（记事本等）反复 c0000005 闪退（崩溃偏
 ## 备份纪律（贯穿全程）
 
 - 每 Phase 开始：`git tag phase-N-start`；结束：`git tag phase-N-done`。
-- 大改前 `git stash`/分支隔离，主干 master 始终可编译可安装。
+- 分支纪律：master 始终可编译、可安装、可日常使用；UI/渲染层大改（候选窗、
+  布局、管线）一律在独立分支开发，实测通过后才合入——严禁在 master 累积
+  大量未实测提交后一次性编译部署（2026-09-22 卡顿事故教训：60 个未测 UI
+  提交一次带入 = 全系统窗口未响应，回退成本极高）。
+- 每次部署前 `git log 对比上次部署点→HEAD`，超过个位数提交就分批部署或先全量回归。
 - 远端：origin = github-ssh（SSH over 443 通道，见 liu-fen 约定），每 Phase 推送备份。
