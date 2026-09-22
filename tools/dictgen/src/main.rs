@@ -149,7 +149,31 @@ fn main() {
     // 单字读音先验：词组表里逐字统计真实用读音，供多音字消歧。
     let prior = build_reading_prior(&lookup_phrases);
 
-    let core = build_core(&chars, &char_weight, &words, &lookup_phrases, &extras, &prior);
+    // 常用字集合：只把 jieba / 词组表真正用到的字放进核心词库单字表。
+    // pypinyin 单字表有 4.2 万字（含大量扩展区生僻字），全量入库会让每个音节的
+    // 单字候选暴增（char_by_syll 8652 -> 50567），拖慢候选生成导致打字卡顿。
+    let mut common_chars: HashSet<char> = HashSet::new();
+    for w in words.keys() {
+        common_chars.extend(w.chars());
+    }
+    for w in phrases.keys() {
+        common_chars.extend(w.chars());
+    }
+    println!(
+        "[dictgen] 常用字集合：{} 字（pypinyin 单字表 {} 字）",
+        common_chars.len(),
+        chars.len()
+    );
+
+    let core = build_core(
+        &chars,
+        &common_chars,
+        &char_weight,
+        &words,
+        &lookup_phrases,
+        &extras,
+        &prior,
+    );
     println!("[dictgen] 核心词库：{} 条", core.len());
 
     if let Err(e) = fs::create_dir_all(&out_dir) {
@@ -354,6 +378,7 @@ fn build_char_weight(
 /// 构建核心词库：单字（多音字展开）+ jieba 词（带词频）+ 补充词（词组表 / mapull）。
 fn build_core(
     chars: &HashMap<char, Vec<String>>,
+    common_chars: &HashSet<char>,
     char_weight: &HashMap<char, u64>,
     words: &HashMap<String, u64>,
     lookup: &HashMap<String, Vec<String>>,
@@ -363,9 +388,16 @@ fn build_core(
     let mut out: Vec<Entry> = Vec::new();
     let mut skipped_no_reading = 0usize;
     let mut added_jieba = 0usize;
+    let mut added_char = 0usize;
 
     // ---- 单字：多音字展开为多行（每个读音一行，权重相同，与旧 8105 字表约定一致）----
+    // 只收「常用字」（jieba/词组表真正用到的字）。pypinyin 单字表含 4.2 万字
+    // （大量扩展区生僻字），全量入库会让每个音节的单字候选暴增
+    // （实测 char_by_syll 8652 -> 50567），每按一键都要遍历全部候选 → 打字卡顿。
     for (c, readings) in chars {
+        if !common_chars.contains(c) {
+            continue;
+        }
         let w = char_weight.get(c).copied().unwrap_or(1);
         for r in readings {
             out.push(Entry {
@@ -373,6 +405,7 @@ fn build_core(
                 pinyin: r.clone(),
                 weight: w,
             });
+            added_char += 1;
         }
     }
 
@@ -418,7 +451,7 @@ fn build_core(
 
     println!(
         "[dictgen] 核心：单字读音 {} 条 / jieba 词 {} 条 / 补充词 {} 条（跳过无注音 {} 条）",
-        chars.values().map(|v| v.len()).sum::<usize>(),
+        added_char,
         added_jieba,
         added_extra,
         skipped_no_reading
