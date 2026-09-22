@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -214,11 +214,14 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
                     let (w, h) = measure_size(&s);
+                    // 屏幕边界钳制：光标靠近右缘/下缘时候选窗整体收回屏内，
+                    // 否则连打长句 caret 到 (2400+,380) 时窗口跑到屏外"消失"
+                    let (x, y) = clamp_to_workarea(s.x, s.y, w, h);
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
-                        s.x,
-                        s.y,
+                        x,
+                        y,
                         w,
                         h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -261,6 +264,50 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 候选窗坐标钳制到光标所在显示器的工作区内（支持多屏负坐标）。
+/// 连打长句时 caret 可逼近屏幕右缘（如 x=2426/屏宽 2560），
+/// 不钳制则整窗跑到屏外，表现为"候选 UI 看不到了"。
+unsafe fn clamp_to_workarea(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let pt = POINT { x, y };
+    let wa = match MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) {
+        m if !m.0.is_null() => {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(m, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            }
+        }
+        _ => RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        },
+    };
+    let mut nx = x;
+    let mut ny = y;
+    if nx + w > wa.right {
+        nx = (wa.right - w).max(wa.left);
+    }
+    if nx < wa.left {
+        nx = wa.left;
+    }
+    if ny + h > wa.bottom {
+        // 下方放不下翻到光标上方（caret y 已是光标底边，粗略上移一个窗高+行距）
+        ny = (y - h - 24).max(wa.top);
+    }
+    (nx, ny)
 }
 
 /// COLORREF 字节序工具：COLORREF = 0x00BBGGRR（与网页 RGB 相反）

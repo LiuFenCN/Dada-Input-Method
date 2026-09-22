@@ -245,6 +245,36 @@ impl DesktopSession {
             self.last_handled = true;
             return self.build_response();
         }
+        // 组词中按符号键：一次性提交「首选词+标点」并吞键。
+        // 若放行给应用：符号按应用光标插入，与异步的组词提交会话竞态 →
+        // 插错位；且拼音缓冲残留导致后续状态错乱（乱码累积根因之一）。
+        // '-'/'=' 是翻页键，交给下面 vkey 分支。
+        if !self.pinyin.is_empty() && ch.is_ascii_punctuation() && ch != '-' && ch != '=' {
+            let mapped = match ch {
+                ',' => '，',
+                '.' => '。',
+                '?' => '？',
+                '!' => '！',
+                ';' => '；',
+                ':' => '：',
+                '(' => '（',
+                ')' => '）',
+                '~' => '…',
+                _ => ch,
+            };
+            let word = if !self.candidates.is_empty() {
+                self.candidates[0].0.clone()
+            } else {
+                self.pinyin.clone()
+            };
+            self.pinyin.clear();
+            self.dec.reset();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.pending_commit = Some(format!("{}{}", word, mapped));
+            self.last_handled = true;
+            return self.build_response();
+        }
         match vkey {
             // 空格：候选选择（无候选则上屏拼音）
             0x20 => {
