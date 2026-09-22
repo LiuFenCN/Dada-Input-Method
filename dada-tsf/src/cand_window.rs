@@ -253,7 +253,7 @@ unsafe extern "system" fn wnd_proc(
 /// 计算候选窗尺寸（像素）
 fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
-    let line_h = s.font_size.max(16) + 12;
+    let line_h = s.font_size.max(13) + 6;
     let hdc = unsafe { CreateCompatibleDC(None) };
     if hdc.0.is_null() {
         return (120, line_h * s.candidates.len().max(1) as i32);
@@ -261,7 +261,7 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
     let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
     let font = unsafe {
         CreateFontW(
-            -s.font_size.max(16),
+            -s.font_size.max(13),
             0,
             0,
             0,
@@ -306,7 +306,7 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
     if s.horizontal {
         (total_w.max(60), line_h)
     } else {
-        (total_w.max(120), line_h * s.candidates.len().max(1) as i32 + 8)
+        (total_w.max(120), line_h * s.candidates.len().max(1) as i32 + 2)
     }
     }
 }
@@ -324,7 +324,7 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
 
     let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
     let font = CreateFontW(
-        -s.font_size.max(16),
+        -s.font_size.max(13),
         0,
         0,
         0,
@@ -373,7 +373,7 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             }
         }
     } else {
-        let line_h = s.font_size.max(16) + 12;
+        let line_h = s.font_size.max(13) + 6;
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
             let y = 4 + i as i32 * line_h;
