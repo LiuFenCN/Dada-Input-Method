@@ -250,6 +250,11 @@ pub struct DadaTsf {
     /// 内部 EndComposition 触发的 OnCompositionTerminated（自杀）不得向 daemon
     /// 发 Reset（否则清掉刚要续用的残余）。1s 内的 terminated 视为自杀跳过。
     pub term_grace_ms: AtomicU64,
+    /// 【v57】OnCompositionTerminated 里需要向 daemon 发 Reset 的标志。
+    /// 绝不能在回调内做同步 TCP——回调由 EndComposition 在编辑会话内同步触发，
+    /// 此刻持有宿主文档锁，阻塞 200ms 直接把宿主冻死（切输入法/切窗口全卡）。
+    /// 置标志，下一次 handle_key（会话外）消费。
+    pub need_daemon_reset: AtomicBool,
 }
 
 impl Default for DadaTsf {
@@ -283,6 +288,7 @@ impl Default for DadaTsf {
             offline: AtomicBool::new(false),
             cand_rebuild_ms: AtomicU64::new(0),
             term_grace_ms: AtomicU64::new(0),
+            need_daemon_reset: AtomicBool::new(false),
         }
     }
 }
@@ -629,16 +635,23 @@ impl DadaTsf {
                     match c.GetRange() {
                         Ok(r) => {
                             dlog("commit1 SetText");
-                            match r.SetText(ec, 0, &text_wide) { Ok(_) => dlog("commit1 SetText ok"), Err(_) => { dlog("commit1 SetText ERR - fallback sel"); let _ = sel_range.SetText(ec, 0, &text_wide); } }
+                            match r.SetText(ec, 0, &text_wide) { Ok(_) => dlog("commit1 SetText ok"), Err(_) => { dlog("commit1 SetText ERR - fallback sel"); let _ = sel_range.SetText(ec, 0, &text_wide); move_caret_end(ec, &ctx, &sel_range); } }
                         }
                         Err(_) => {
                             dlog("commit1 GetRange ERR - fallback sel");
                             let _ = sel_range.SetText(ec, 0, &text_wide);
+                            move_caret_end(ec, &ctx, &sel_range);
                         }
                     }
                 } else {
                     dlog("commit1 comp=None - fallback sel");
                     let _ = sel_range.SetText(ec, 0, &text_wide);
+                    // 【v56 续打光标】comp=None 的续打提交（v53 选词后 150ms 内
+                    // sync 跳过建组词 → 下一次提交走回退路径）：commit2 没有
+                    // EndComposition 就没有光标调整，光标停在插入文本前面 →
+                    // 残余拼音组词插到刚上屏词前面（实测"你|知道"+吗候选乱序）。
+                    // 插入后手动把光标移到文本末尾。
+                    move_caret_end(ec, &ctx, &sel_range);
                 }
             }
             dlog("commit1 edit done");
@@ -718,6 +731,13 @@ impl DadaTsf {
         // daemon offline: release key
         if self.offline.load(Ordering::SeqCst) {
             return false;
+        }
+        // 【v57】消费 OnCompositionTerminated 挂起的 daemon Reset（app 外部杀组词后
+        // 清 daemon 拼音缓冲）。绝不能在回调内做——此处是按键线程、无宿主文档锁，
+        // 最坏 200ms 超时也只是本键降级，不会冻死整个宿主。
+        if self.need_daemon_reset.swap(false, Ordering::SeqCst) {
+            let _ = self.request(TsfRequest::Reset { sid: 0 });
+            dlog("handle_key consumed deferred daemon Reset");
         }
         // 娓告垙妯″紡缁熶竴鐢?OnTestKeyDown 绠＄悊锛堣繘娓告垙鍒囪嫳鏂囥€佺寮€娓告垙鎭㈠涓枃锛?
         // Shift+Space: toggle chinese/english mode锛坈trl+space 鏄郴缁熺儹閿紝瀹屽叏璁╃粰绯荤粺锛?
@@ -1129,14 +1149,18 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         }
         // 【v54 删除后失步】app 杀掉组词（乱打后删除/撤销等）时 daemon 端拼音
         // 缓冲仍残留（日志实录：terminated 后 daemon 留着 "tian ya inidanidwnai"，
-        // 重打首键追加到垃圾上 → 打不出中文）。必须同步 Reset。
+        // 重打首键追加到垃圾上 → 打不出中文）。需要向 daemon 发 Reset。
+        // 【v57 卡死修复】绝不能在回调内做同步 TCP！本回调由 EndComposition 在
+        // 编辑会话内同步触发，此刻持有宿主文档锁；request 最坏阻塞 6s（connect
+        // 失败路径 20×300ms 等 daemon）→ 冻死宿主，表现为"切输入法/切窗口全卡"。
+        // 改为置标志，下一次 handle_key（会话外、无锁）消费。
         // 例外：v53 部分选词续打——commit_text 内部 EndComposition 是"自杀"，
         // 残余拼音正要续用，1s 宽限期内跳过 Reset。
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let grace = self.this.term_grace_ms.swap(0, Ordering::SeqCst);
         if now.saturating_sub(grace) > 1000 {
-            let _ = self.this.request(TsfRequest::Reset { sid: 0 });
-            dlog("terminated -> daemon Reset (external kill)");
+            self.this.need_daemon_reset.store(true, Ordering::SeqCst);
+            dlog("terminated -> mark need_daemon_reset (deferred, external kill)");
         }
         Ok(())
     }
@@ -1375,6 +1399,21 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
 /// CapsLock 是否开启（toggle 键看低位奇偶，非按下态）
 fn caps_lock_on() -> bool {
     unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+}
+
+/// 【v56 续打光标】回退插入（comp=None，SetText 到选区）后把光标移到插入文本末尾。
+/// 正常组词提交靠 commit2 的 EndComposition 收尾移动光标；回退路径没有 composition，
+/// 不手动移动就会把光标留在插入文本前面 → 残余拼音组词插到刚上屏词前面（乱序）。
+unsafe fn move_caret_end(ec: u32, ctx: &ITfContext, range: &ITfRange) {
+    if let Ok(r) = range.Clone() {
+        let _ = r.Collapse(ec, TF_ANCHOR_END);
+        let sel = [TF_SELECTION {
+            range: ManuallyDrop::new(Some(r)),
+            style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: false.into() },
+        }];
+        let _ = ctx.SetSelection(ec, &sel);
+        dlog("commit1 fallback caret -> end");
+    }
 }
 
 fn vkey_to_char(vkey: u32, shift: bool) -> char {

@@ -38,9 +38,6 @@ pub struct CandidateState {
 
 const WM_UPDATE: u32 = WM_APP + 1;
 
-/// ERROR_CLASS_ALREADY_EXISTS（winerror.h 1415）
-const CLASS_ALREADY_EXISTS: u32 = 1415;
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -198,14 +195,13 @@ unsafe fn window_thread(
     // 【v45 根因修复】同类第二次 RegisterClassExW 返回 0（ERROR_CLASS_ALREADY_EXISTS）。
     // 旧代码把 atom==0 一律当失败 → 同进程多个 DadaTsf 实例（Firefox 多标签/多窗口）
     // 第二个起的窗口线程"创建即死"，表现为候选窗消失 + v44 自愈每键重建卡 2s。
-    // 类已存在 = 可以直接建窗，视为成功。
+    // 【v57】实测 err 并非恒为 1415（日志见 err=1410 等），精确匹配错误码不可靠 →
+    // 一律"尝试建窗"：类若已存在（前一线程注册过、进程内共享）则 CreateWindow 成功；
+    // 类若真不存在则 CreateWindow 失败并记日志退出。不再因错误码不匹配而直接 return 死掉。
     let atom = RegisterClassExW(&wc);
     if atom == 0 {
         let err = GetLastError();
-        if err.0 != CLASS_ALREADY_EXISTS {
-            dlog_exit(&format!("RegisterClass failed err={}", err.0));
-            return;
-        }
+        dlog_exit(&format!("RegisterClass atom=0 err={} (try CreateWindow anyway)", err.0));
     }
 
     let hwnd = match CreateWindowExW(
