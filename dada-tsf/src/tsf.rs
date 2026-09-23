@@ -24,6 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 
 const DAEMON_ADDR: &str = "127.0.0.1:5557";
 
+/// 启动设置程序（语言栏右键 / ITfFnConfigure 属性入口共用）
+pub fn launch_settings() {
+    // CREATE_NO_WINDOW：设置程序是 GUI，标志无害；spawn 不阻塞调用线程
+    let _ = std::process::Command::new(r"D:\Program Files\DadaIME\ime_settings.exe")
+        .creation_flags(0x08000000)
+        .spawn();
+}
+
 static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// 进程内设置一次 panic hook：任何 Rust panic 都写入 dada_tsf.log，
@@ -38,8 +46,8 @@ fn init_panic_hook() {
     });
 }
 
-/// 绠€鏄撴枃浠舵棩蹇楋紙DLL 澶氳繘绋嬫敞鍏ワ紝甯?PID锛?
-fn dlog(msg: &str) {
+/// 简易文件日志（DLL 多进程注入，带 PID）
+pub fn dlog(msg: &str) {
 
 
     // 【v48 回退】v47 的内存队列+后台刷盘线程，在首次 dlog（发生在文本服务
@@ -204,6 +212,9 @@ impl ITfEditSession_Impl for EditSession_Impl {
     ITfThreadFocusSink,
     ITfCompositionSink,
     ITfTextLayoutSink,
+    ITfFunctionProvider,
+    ITfFunction,
+    ITfFnConfigure,
 )]
 pub struct DadaTsf {
     pub thread_mgr: Mutex<Option<ITfThreadMgr>>,
@@ -255,6 +266,8 @@ pub struct DadaTsf {
     /// 此刻持有宿主文档锁，阻塞 200ms 直接把宿主冻死（切输入法/切窗口全卡）。
     /// 置标志，下一次 handle_key（会话外）消费。
     pub need_daemon_reset: AtomicBool,
+    /// 语言栏「中/英」按钮对象（Activate 时 AddItem，保活到进程退出）
+    pub lang_bar: Mutex<Option<windows::core::ComObject<crate::lang_bar::LangBarButton>>>,
 }
 
 impl Default for DadaTsf {
@@ -289,6 +302,7 @@ impl Default for DadaTsf {
             cand_rebuild_ms: AtomicU64::new(0),
             term_grace_ms: AtomicU64::new(0),
             need_daemon_reset: AtomicBool::new(false),
+            lang_bar: Mutex::new(None),
         }
     }
 }
@@ -397,7 +411,34 @@ impl DadaTsf {
         }
     }
 
-    /// 璇锋眰鍐欎細璇濓紙鍚屾锛?
+    /// 语言栏按钮：本地翻转中英 + 刷新按钮文字（回调线程安全：无阻塞 I/O）
+    pub fn set_ascii(&self, ascii: bool) {
+        let changed = self.ascii_mode.swap(ascii, Ordering::SeqCst) != ascii;
+        if changed {
+            if let Some(btn) = self.lang_bar.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                btn.update_text();
+            }
+        }
+    }
+
+    /// 语言栏左键切换：fire-and-forget 通知 daemon（独立后台连接，绝不动
+    /// self.conn——按键线程可能正持锁读写；也绝不阻塞回调线程，v57 铁律）。
+    /// 失败静默：下一次按键 request 会把 ascii_mode 同步回 daemon 真值。
+    pub fn send_ascii_fire_and_forget(&self, ascii: bool) {
+        let payload = encode_request(&TsfRequest::SetAsciiMode { sid: 0, ascii });
+        std::thread::spawn(move || {
+            if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
+                let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                let _ = s.write_all(&payload);
+                // 读掉响应避免 daemon 侧写阻塞（不关心内容）
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = [0u8; 64];
+                let _ = s.read(&mut buf);
+            }
+        });
+    }
+
+    /// 璇锋眰鍐欎細璇濓紙鍚屾锛?
     fn request_edit_session<F: FnMut(u32) + 'static>(&self, f: F) {
     unsafe {
         let ctx = self.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -745,7 +786,7 @@ impl DadaTsf {
             let st = self.request(TsfRequest::GetState { sid: 0 });
             let new_ascii = !st.ascii_mode;
             let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: new_ascii });
-            self.ascii_mode.store(new_ascii, Ordering::SeqCst);
+            self.set_ascii(new_ascii);
             // 鐢ㄦ埛鎵嬪姩鍒囨崲锛氭竻闄ゆ父鎴忓己鍒舵爣蹇楋紙鐢ㄦ埛鎰忓浘浼樺厛锛?
             self.game_forced_ascii.store(false, Ordering::SeqCst);
             self.clear_composition();
@@ -760,8 +801,8 @@ impl DadaTsf {
             shift,
             alt,
         });
-        // 鍚屾 daemon 妯″紡鍒版湰鍦扮紦瀛橈紙閲嶈繛/澶栭儴鍒囨崲鍚庢仮澶嶄竴鑷达級
-        self.ascii_mode.store(resp.ascii_mode, Ordering::SeqCst);
+        // 同步 daemon 模式到本地缓存（重连/外部切换后恢复一致）+ 语言栏文字
+        self.set_ascii(resp.ascii_mode);
         if !resp.handled {
             // 【关键】超时/离线（offline=true）时 resp 是 default，其 committing_ended()
             // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
@@ -951,9 +992,44 @@ impl DadaTsf_Impl {
                 Err(e) => dlog(&format!("advise ThreadFocusSink FAIL {:?}", e)),
             }
         }
-        // 褰撳墠鐒︾偣 context
+        // 当前焦点 context
         let _ = self._init_context();
+        // 语言栏「中/英」按钮：ITfLangBarItemMgr::AddItem（每实例一次，幂等）
+        self._register_lang_bar();
         Ok(())
+    }
+    }
+
+    /// 注册语言栏按钮（AddItem 后系统持有引用；本对象同时保活按钮，
+    /// 按钮内 keepalive 强引用宿主 DadaTsf，owner 指针永不悬垂）
+    fn _register_lang_bar(&self) {
+    unsafe {
+        let mut guard = self.this.lang_bar.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return;
+        }
+        let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tm) = tm else { return };
+        let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
+            dlog("cast ITfLangBarItemMgr FAIL");
+            return;
+        };
+        let keepalive: IUnknown = self.to_object().to_interface();
+        let btn: windows::core::ComObject<crate::lang_bar::LangBarButton> =
+            crate::lang_bar::LangBarButton {
+                owner: self as *const DadaTsf_Impl,
+                keepalive,
+                sink: Mutex::new(None),
+            }
+            .into();
+        let item: ITfLangBarItem = btn.to_interface();
+        match mgr.AddItem(&item) {
+            Ok(()) => {
+                dlog("lang bar button AddItem ok");
+                *guard = Some(btn);
+            }
+            Err(e) => dlog(&format!("lang bar AddItem FAIL {:?}", e)),
+        }
     }
     }
 
@@ -1245,12 +1321,12 @@ fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
             let st = owner.this.request(TsfRequest::GetState { sid: 0 });
             if !st.ascii_mode {
                 let _ = owner.this.request(TsfRequest::SetAsciiMode { sid: 0, ascii: true });
-                owner.this.ascii_mode.store(true, Ordering::SeqCst);
+                owner.this.set_ascii(true);
                 owner.this.game_forced_ascii.store(true, Ordering::SeqCst);
                 owner.this.clear_composition();
                 dlog("game mode: ascii on");
             } else {
-                owner.this.ascii_mode.store(true, Ordering::SeqCst);
+                owner.this.set_ascii(true);
                 owner.this.game_forced_ascii.store(true, Ordering::SeqCst);
             }
         }
@@ -1263,7 +1339,7 @@ fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
             let _ = owner.this.request(TsfRequest::SetAsciiMode { sid: 0, ascii: false });
             dlog("game mode: ascii off (left game)");
         }
-        owner.this.ascii_mode.store(false, Ordering::SeqCst);
+        owner.this.set_ascii(false);
         owner.this.game_forced_ascii.store(false, Ordering::SeqCst);
         owner.this.clear_composition();
         // 缁х画寰€涓嬭蛋锛氬綋鍓嶉敭鎸変腑鏂囧鐞嗭紙鎷︽埅缁勮瘝锛?
