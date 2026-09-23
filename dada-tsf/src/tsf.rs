@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v63-proc-langbar";
+pub const DLL_VERSION: &str = "v65-noreg";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -996,12 +996,13 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 语言栏「中/英」按钮：进程级单例（v63）。蓝图 weasel 同样在 Activate
-        // 栈内 AddItem 且长期稳定。v60-v62 把按钮对象挂在 DadaTsf 实例上 +
-        // keepalive 强引用造成生命周期耦合，反复激活/失活行为不可控。
-        if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            crate::lang_bar::register(&tm);
-        }
+        // 【v65 决定性实验】彻底禁用语言栏注册，回到 v59 纯净运行时。
+        // v64 已证明：进程级单例注册成功（AddItem ok）但打字问题依旧，
+        // 说明回归来自语言栏机制本身（注册调用或 ShowStatus=3 桌面语言栏），
+        // 而非 keepalive 循环/三接口。打字恢复正常后再逐项恢复定位。
+        // if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        //     crate::lang_bar::register(&tm);
+        // }
         Ok(())
     }
     }
