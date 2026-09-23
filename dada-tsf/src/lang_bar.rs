@@ -171,50 +171,8 @@ impl ITfSource_Impl for LangBarButton_Impl {
     }
 }
 
-// ============ ITfFnConfigure（控制面板/设置里「属性」入口，蓝图 weasel ctffunc） ============
-// 挂在 DadaTsf 上：系统经 ITfThreadMgr::GetFunctionProvider(CLSID) →
-// ITfFunctionProvider::GetFunction(GUID_ITfFnConfigure) → ITfFnConfigure::Show
-
-impl ITfFunctionProvider_Impl for DadaTsf_Impl {
-    fn GetType(&self) -> Result<GUID> {
-        Ok(GUID_ITF_FN_CONFIGURE)
-    }
-
-    fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from("哒哒输入法配置"))
-    }
-
-    fn GetFunction(&self, rguid: *const GUID, riid: *const GUID) -> Result<IUnknown> {
-        if rguid.is_null() || riid.is_null() {
-            return Err(E_POINTER.into());
-        }
-        if unsafe { *rguid } != GUID_ITF_FN_CONFIGURE {
-            return Err(E_NOINTERFACE.into());
-        }
-        // 本对象实现了 ITfFnConfigure，直接按 riid QI 返回
-        let unk: IUnknown = self.to_object().to_interface();
-        let mut pv: *mut core::ffi::c_void = core::ptr::null_mut();
-        unsafe {
-            let hr = unk.query(riid, &mut pv);
-            if hr.is_ok() && !pv.is_null() {
-                Ok(Interface::from_raw(pv))
-            } else {
-                Err(hr.into())
-            }
-        }
-    }
-}
-
-impl ITfFunction_Impl for DadaTsf_Impl {
-    fn GetDisplayName(&self) -> Result<BSTR> {
-        Ok(BSTR::from("哒哒输入法设置"))
-    }
-}
-
-impl ITfFnConfigure_Impl for DadaTsf_Impl {
-    fn Show(&self, _hwndparent: HWND, _langid: u16, _rguidprofile: *const GUID) -> Result<()> {
-        dlog("ITfFnConfigure::Show -> launch settings");
-        crate::tsf::launch_settings();
-        Ok(())
-    }
-}
+// ============ ITfFnConfigure 暂缓接入（v62） ============
+// v60 曾把 ITfFunctionProvider/ITfFunction/ITfFnConfigure 挂到 DadaTsf 上，
+// 实测改变主对象 vtable 后"切换输入法后打不出中文"（系统对文本服务 QI 到
+// ITfFunctionProvider 会改变 msctf 激活路径行为）。后续如需属性入口，
+// 用独立 ComObject 实现，不再动 DadaTsf 的接口列表。

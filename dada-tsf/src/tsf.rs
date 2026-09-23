@@ -212,9 +212,6 @@ impl ITfEditSession_Impl for EditSession_Impl {
     ITfThreadFocusSink,
     ITfCompositionSink,
     ITfTextLayoutSink,
-    ITfFunctionProvider,
-    ITfFunction,
-    ITfFnConfigure,
 )]
 pub struct DadaTsf {
     pub thread_mgr: Mutex<Option<ITfThreadMgr>>,
@@ -994,9 +991,11 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 语言栏按钮不在 ActivateEx 栈内注册（AddItem 内部 msctf 跨进程注册语言栏项，
-        // Electron/Chromium 宿主在激活栈里被卡住：v60 实测 Trae 打字卡+候选窗消失）。
-        // 移到 OnSetFocus 异步回调——与 _register_key_sink 同模式。
+        // 语言栏「中/英」按钮：ITfLangBarItemMgr::AddItem（每实例一次，幂等）。
+        // 蓝图 weasel 同样在 Activate 栈内注册且长期稳定——v60 的 Trae 卡顿
+        // 根因不是 AddItem 位置，而是 DadaTsf 多挂了 ITfFunctionProvider 三接口
+        // （v62 已移除，见 lang_bar.rs 注释）。
+        self._register_lang_bar();
         Ok(())
     }
     }
@@ -1153,9 +1152,6 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
         let _ = new_ctx;
         // KeyEventSink 鍦ㄦ寮傛鍥炶皟娉ㄥ唽锛圓ctivateEx 鍐呮敞鍐屼細 TF_E_LOCKED锛?
         self._register_key_sink();
-        // 语言栏按钮同样在此异步注册（v60 实测：ActivateEx 栈内 AddItem 会卡死
-        // Electron 宿主打字+候选窗。OnSetFocus 与 key_sink 同模式，已验证安全）
-        self._register_lang_bar();
         // 鐒︾偣鍒囨崲鏃堕噸缃?daemon 浼氳瘽锛堥伩鍏嶈緭鍏ユ鍒囨崲鍚庢畫鐣欐嫾闊筹級
         // (切换瞬间同步 daemon 通信已移除：避免阻塞 msctf 回调导致宿主崩溃)
         // 娓告垙妯″紡锛氫笉鍦?UI 绾跨▼鍋氳繘绋嬫煡璇紙OpenProcess 鍙兘闃诲瀵艰嚧鍗℃锛夛紝
