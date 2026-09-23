@@ -438,22 +438,15 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
         )
     };
     let font = mk_font(s.font_size.max(13));
-    let small = mk_font(10);
     let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
     // 【v58】选入主字体后取真实行高（覆盖前面 font_size+10 的估算）
     let line_h = real_line_h(hdc, s.font_size.max(13));
     let mut total_w = 20i32;
     if s.horizontal {
+        // 【v59】横排不再绘制拼音注释，宽度也不按注释加算
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            total_w += text_width(hdc, &label) + 2;
-            if i < s.comments.len() && !s.comments[i].is_empty() {
-                let _ = SelectObject(hdc, HGDIOBJ(small.0));
-                total_w += text_width(hdc, &s.comments[i]) + 10;
-                let _ = SelectObject(hdc, HGDIOBJ(font.0));
-            } else {
-                total_w += 10;
-            }
+            total_w += text_width(hdc, &label) + 12;
         }
     } else {
         let mut max_w = 0;
@@ -469,13 +462,13 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteObject(HGDIOBJ(small.0));
         let _ = DeleteDC(hdc);
     }
     if s.horizontal {
         (total_w.max(60), line_h)
     } else {
-        (total_w.max(120), line_h * s.candidates.len().max(1) as i32 + 2)
+        // 行起点 4 + i*line_h，末行底 = 4 + n*line_h → 高度 +8 留底边距
+        (total_w.max(120), line_h * s.candidates.len().max(1) as i32 + 8)
     }
     }
 }
@@ -509,21 +502,27 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
         PCWSTR(font_name.as_ptr()),
     );
     let font = mk_font(s.font_size.max(13));
-    let small = mk_font(10);
     let old = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
 
     if s.horizontal {
         let line_h = real_line_h(hdc, s.font_size.max(13));
-        let y = (line_h - s.font_size.max(13)) / 2 + 1;
+        // 【v59】文字按字体真实行框垂直居中（旧版 (line_h-fs)/2+1 是估算偏移，
+        // 且 v58 加高后文字贴顶）。高亮块上下各留 3px，不与 1px 窗口边框重叠。
+        let mut tm = TEXTMETRICW::default();
+        let text_h = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+            tm.tmHeight + tm.tmExternalLeading
+        } else {
+            s.font_size.max(13)
+        };
+        let y = ((line_h - text_h) / 2).max(0);
+        let hy = 3i32;
+        let hl_h = (line_h - 6).max(8);
         let mut x = 10i32;
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
             let w = text_width(hdc, &label);
             if i == s.highlight {
-                // 圆角高亮块：高度对齐行高（旧实现 30px 超出行高 19px，溢出突兀）
-                let hl_h = line_h - 2;
-                let hy = (line_h - hl_h) / 2;
                 let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
                 let op = SelectObject(hdc, HGDIOBJ(pen.0));
@@ -537,32 +536,29 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, x, y, &wide);
-            x += w + 2;
-            if i < s.comments.len() && !s.comments[i].is_empty() {
-                let osf = SelectObject(hdc, HGDIOBJ(small.0));
-                let cw = text_width(hdc, &s.comments[i]);
-                let _ = SetTextColor(hdc, COLORREF(rgb(0x96, 0x9A, 0xA2)));
-                let cw2: Vec<u16> = s.comments[i].encode_utf16().collect();
-                let _ = TextOutW(hdc, x, y + 3, &cw2);
-                x += cw + 10;
-                let _ = SelectObject(hdc, osf);
-            } else {
-                x += 10;
-            }
+            // 【v59】不再绘制右侧拼音注释（用户：候选不需要显示拼音）
+            x += w + 12;
         }
     } else {
         let line_h = real_line_h(hdc, s.font_size.max(13));
+        let mut tm = TEXTMETRICW::default();
+        let text_h = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+            tm.tmHeight + tm.tmExternalLeading
+        } else {
+            s.font_size.max(13)
+        };
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let y = 5 + i as i32 * line_h;
+            let row_top = 4 + i as i32 * line_h;
+            let y = row_top + ((line_h - text_h) / 2).max(0);
             if i == s.highlight {
                 let w = text_width(hdc, &label);
-                let hl_h = line_h - 2;
+                let hl_h = (line_h - 6).max(8);
                 let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
                 let op = SelectObject(hdc, HGDIOBJ(pen.0));
                 let ob = SelectObject(hdc, HGDIOBJ(hl.0));
-                let _ = RoundRect(hdc, 4, y - 1, w + 16, y - 1 + hl_h, 10, 10);
+                let _ = RoundRect(hdc, 4, row_top + 2, w + 16, row_top + 2 + hl_h, 10, 10);
                 let _ = SelectObject(hdc, op);
                 let _ = SelectObject(hdc, ob);
                 let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -580,5 +576,4 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
 
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
-    let _ = DeleteObject(HGDIOBJ(small.0));
 }
