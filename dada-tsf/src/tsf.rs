@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v66-keysink-rearm";
+pub const DLL_VERSION: &str = "v67-langbar";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -1002,13 +1002,11 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 【v65 决定性实验】彻底禁用语言栏注册，回到 v59 纯净运行时。
-        // v64 已证明：进程级单例注册成功（AddItem ok）但打字问题依旧，
-        // 说明回归来自语言栏机制本身（注册调用或 ShowStatus=3 桌面语言栏），
-        // 而非 keepalive 循环/三接口。打字恢复正常后再逐项恢复定位。
-        // if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        //     crate::lang_bar::register(&tm);
-        // }
+        // 【v67】恢复语言栏按钮注册。v66 已修复切换后打不出中文的根因
+        // （key sink 重挂），语言栏注册与打字回归无关，此处恢复进程级单例注册。
+        if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            crate::lang_bar::register(&tm);
+        }
         Ok(())
     }
     }
