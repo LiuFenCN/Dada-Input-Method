@@ -263,8 +263,6 @@ pub struct DadaTsf {
     /// 此刻持有宿主文档锁，阻塞 200ms 直接把宿主冻死（切输入法/切窗口全卡）。
     /// 置标志，下一次 handle_key（会话外）消费。
     pub need_daemon_reset: AtomicBool,
-    /// 语言栏「中/英」按钮对象（Activate 时 AddItem，保活到进程退出）
-    pub lang_bar: Mutex<Option<windows::core::ComObject<crate::lang_bar::LangBarButton>>>,
 }
 
 impl Default for DadaTsf {
@@ -299,7 +297,6 @@ impl Default for DadaTsf {
             cand_rebuild_ms: AtomicU64::new(0),
             term_grace_ms: AtomicU64::new(0),
             need_daemon_reset: AtomicBool::new(false),
-            lang_bar: Mutex::new(None),
         }
     }
 }
@@ -408,33 +405,38 @@ impl DadaTsf {
         }
     }
 
-    /// 语言栏按钮：本地翻转中英 + 刷新按钮文字（回调线程安全：无阻塞 I/O）
+    /// 语言栏按钮：本地翻转中英 + 刷新按钮文字（回调线程安全：无阻塞 I/O）。
+    /// v63：中英状态镜像到进程级 SHARED_ASCII（语言栏按钮为进程单例，
+    /// 不依赖任何 DadaTsf 实例）。
     pub fn set_ascii(&self, ascii: bool) {
         let changed = self.ascii_mode.swap(ascii, Ordering::SeqCst) != ascii;
+        crate::lang_bar::SHARED_ASCII.store(ascii, Ordering::SeqCst);
         if changed {
-            if let Some(btn) = self.lang_bar.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                btn.update_text();
-            }
+            crate::lang_bar::refresh_text();
         }
     }
 
-    /// 语言栏左键切换：fire-and-forget 通知 daemon（独立后台连接，绝不动
-    /// self.conn——按键线程可能正持锁读写；也绝不阻塞回调线程，v57 铁律）。
-    /// 失败静默：下一次按键 request 会把 ascii_mode 同步回 daemon 真值。
-    pub fn send_ascii_fire_and_forget(&self, ascii: bool) {
-        let payload = encode_request(&TsfRequest::SetAsciiMode { sid: 0, ascii });
-        std::thread::spawn(move || {
-            if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
-                let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-                let _ = s.write_all(&payload);
-                // 读掉响应避免 daemon 侧写阻塞（不关心内容）
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                let mut buf = [0u8; 64];
-                let _ = s.read(&mut buf);
-            }
-        });
-    }
+}
 
+/// 语言栏左键切换：fire-and-forget 通知 daemon（独立后台连接，绝不动
+/// 任何实例的 self.conn——按键线程可能正持锁读写；也绝不阻塞回调线程，v57 铁律）。
+/// 失败静默：下一次按键 request 会把 ascii_mode 同步回 daemon 真值。
+/// v63：自由函数，供进程级语言栏按钮调用。
+pub fn send_ascii_fire_and_forget(ascii: bool) {
+    let payload = encode_request(&TsfRequest::SetAsciiMode { sid: 0, ascii });
+    std::thread::spawn(move || {
+        if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            let _ = s.write_all(&payload);
+            // 读掉响应避免 daemon 侧写阻塞（不关心内容）
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+        }
+    });
+}
+
+impl DadaTsf {
     /// 璇锋眰鍐欎細璇濓紙鍚屾锛?
     fn request_edit_session<F: FnMut(u32) + 'static>(&self, f: F) {
     unsafe {
@@ -883,9 +885,12 @@ impl RespExt for TsfResponse {
 }
 
 // ============ ITfTextInputProcessorEx ============
+/// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
+pub const DLL_VERSION: &str = "v63-proc-langbar";
+
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
-        dlog(&format!("ActivateEx client_id={}", tid));
+        dlog(&format!("ActivateEx client_id={} ver={}", tid, DLL_VERSION));
         // SearchHost(系统搜索框)在 msctf 0x33733 反复崩：该进程内零 TSF 集成(直通)
         let sh = current_proc_name().map(|n| n.contains("searchhost")).unwrap_or(false);
         self.this.searchhost.store(sh, Ordering::SeqCst);
@@ -991,45 +996,13 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 语言栏「中/英」按钮：ITfLangBarItemMgr::AddItem（每实例一次，幂等）。
-        // 蓝图 weasel 同样在 Activate 栈内注册且长期稳定——v60 的 Trae 卡顿
-        // 根因不是 AddItem 位置，而是 DadaTsf 多挂了 ITfFunctionProvider 三接口
-        // （v62 已移除，见 lang_bar.rs 注释）。
-        self._register_lang_bar();
+        // 语言栏「中/英」按钮：进程级单例（v63）。蓝图 weasel 同样在 Activate
+        // 栈内 AddItem 且长期稳定。v60-v62 把按钮对象挂在 DadaTsf 实例上 +
+        // keepalive 强引用造成生命周期耦合，反复激活/失活行为不可控。
+        if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            crate::lang_bar::register(&tm);
+        }
         Ok(())
-    }
-    }
-
-    /// 注册语言栏按钮（AddItem 后系统持有引用；本对象同时保活按钮，
-    /// 按钮内 keepalive 强引用宿主 DadaTsf，owner 指针永不悬垂）
-    fn _register_lang_bar(&self) {
-    unsafe {
-        let mut guard = self.this.lang_bar.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return;
-        }
-        let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let Some(tm) = tm else { return };
-        let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
-            dlog("cast ITfLangBarItemMgr FAIL");
-            return;
-        };
-        let keepalive: IUnknown = self.to_object().to_interface();
-        let btn: windows::core::ComObject<crate::lang_bar::LangBarButton> =
-            crate::lang_bar::LangBarButton {
-                owner: self as *const DadaTsf_Impl,
-                keepalive,
-                sink: Mutex::new(None),
-            }
-            .into();
-        let item: ITfLangBarItem = btn.to_interface();
-        match mgr.AddItem(&item) {
-            Ok(()) => {
-                dlog("lang bar button AddItem ok");
-                *guard = Some(btn);
-            }
-            Err(e) => dlog(&format!("lang bar AddItem FAIL {:?}", e)),
-        }
     }
     }
 

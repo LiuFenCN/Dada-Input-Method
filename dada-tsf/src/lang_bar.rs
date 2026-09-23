@@ -1,57 +1,94 @@
-//! 系统语言栏「中/英」状态按钮（ITfLangBarItemButton）
+//! 系统语言栏「中/英」状态按钮（ITfLangBarItemButton）— v63 重构
 //!
-//! 走 TSF 语言栏集成（ITfLangBarItemMgr::AddItem），显示在系统语言栏/任务栏
+//! 走 TSF 语言栏集成（ITfLangBarItemMgr::AddItem），显示在桌面语言栏/任务栏
 //! 输入法指示区，与候选窗完全无关。
-//! - 左键：切换中英（fire-and-forget 后台连接发 daemon，回调内零阻塞——v57 铁律）
+//! - 左键：切换中英——翻转进程级 SHARED_ASCII + fire-and-forget 通知 daemon
+//!   （v57 铁律：回调线程内零阻塞 I/O）
 //! - 右键：ITfMenu 弹「设置…」→ 启动 ime_settings.exe
 //! - 文字：纯「中」/「英」，无图标（用户偏好）
 //!
-//! 生命周期：按钮被系统持有（AddItem 后不 RemoveItem，与 sink 保留策略一致），
-//! 因此按钮内保存对 DadaTsf 的强引用 keepalive（IUnknown），保证 owner 指针
-//! 永不悬垂（蓝图 weasel CLangBarItemButton::_pTextService）。
+//! 【v63 架构】进程级单例：首次激活 AddItem 一次、ComObject 泄漏（与 sink 保留
+//! 到进程退出的策略一致）。v60-v62 的 owner 裸指针 + keepalive 强引用造成
+//! 按钮↔宿主生命周期耦合，反复激活/失活下行为不可控；现在按钮不依赖任何
+//! DadaTsf 实例，中英状态走 SHARED_ASCII（所有实例的 set_ascii 都会镜像写入）。
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use windows::core::{implement, BSTR, GUID, HRESULT, IUnknown, IUnknownImpl, Interface, Ref, Result};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, POINT, RECT};
+use windows::core::{implement, BSTR, GUID, HRESULT, IUnknown, Interface, Ref, Result};
+use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, POINT, RECT};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::UI::TextServices::*;
 
 use crate::register::{CLSID_TEXT_SERVICE, GUID_LANG_BAR_BUTTON};
-use crate::tsf::{dlog, DadaTsf_Impl};
+use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// ITfFnConfigure 函数 GUID（= IID_ITfFnConfigure，ctffunc.h）
-const GUID_ITF_FN_CONFIGURE: GUID = GUID::from_u128(0x88f567c6_1757_49f8_a1b2_89234c1eeff9);
-/// CONNECT_E_CANNOTCONNECT (0x80040202)
-const CONNECT_E_CANNOTCONNECT: HRESULT = HRESULT(-2147220990);
-/// CONNECT_E_ADVISELIMIT (0x80040154)
-const CONNECT_E_ADVISELIMIT: HRESULT = HRESULT(-2147221164);
-/// CONNECT_E_NOCONNECTION (0x80040155)
-const CONNECT_E_NOCONNECTION: HRESULT = HRESULT(-2147221163);
 /// AdviseSink 固定 cookie（蓝图 weasel LANGBARITEMSINK_COOKIE）
 const LBI_SINK_COOKIE: u32 = 0xDADA0001;
 /// 右键菜单项 id
 const MENU_ID_SETTINGS: u32 = 1;
+/// CONNECT_E_* 系列 HRESULT
+const CONNECT_E_CANNOTCONNECT: HRESULT = HRESULT(-2147220990); // 0x80040202
+const CONNECT_E_ADVISELIMIT: HRESULT = HRESULT(-2147221164); // 0x80040154
+const CONNECT_E_NOCONNECTION: HRESULT = HRESULT(-2147221163); // 0x80040155
 
-/// 语言栏按钮对象（每个 DadaTsf 实例一个，生命周期一致）
-#[implement(ITfLangBarItem, ITfLangBarItemButton, ITfSource)]
-pub struct LangBarButton {
-    /// 指向宿主 DadaTsf_Impl（同进程，keepalive 保证对象存活）
-    pub owner: *const DadaTsf_Impl,
-    /// 对 DadaTsf 的强引用：防宿主先于按钮释放导致 owner 悬垂
-    pub keepalive: IUnknown,
-    /// 系统注册的语言栏刷新回调（AdviseSink 存入）
-    pub sink: Mutex<Option<ITfLangBarItemSink>>,
-}
+/// 进程级中英状态（True=英文直通）。所有 DadaTsf 实例的 set_ascii 镜像写入，
+/// 按钮 GetText 读它，OnClick 翻转它；daemon 是真值源，按键响应会持续同步。
+pub static SHARED_ASCII: AtomicBool = AtomicBool::new(false);
+/// 本进程是否已注册按钮（进程级幂等，失败可重试）
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// 系统刷新回调（AdviseSink 泄漏存储，refresh_text 用）
+static SINK_RAW: AtomicUsize = AtomicUsize::new(0);
 
-impl LangBarButton {
-    /// 通知系统重取 GetText/GetStatus（文字「中/英」变化时调用）
-    pub fn update_text(&self) {
-        unsafe {
-            if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                let _ = sink.OnUpdate(TF_LBI_TEXT | TF_LBI_STATUS);
+/// 首次激活时注册语言栏按钮（进程级单例；ITfThreadMgr 各实例等价）
+pub fn register(tm: &ITfThreadMgr) {
+    unsafe {
+        if REGISTERED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mgr: ITfLangBarItemMgr = match tm.cast() {
+            Ok(m) => m,
+            Err(e) => {
+                REGISTERED.store(false, Ordering::SeqCst);
+                dlog(&format!("cast ITfLangBarItemMgr FAIL {:?}", e));
+                return;
+            }
+        };
+        let btn: windows::core::ComObject<LangBarButton> = LangBarButton {
+            sink: Mutex::new(None),
+        }
+        .into();
+        let item: ITfLangBarItem = btn.to_interface();
+        match mgr.AddItem(&item) {
+            Ok(()) => {
+                // 泄漏：按钮与进程同寿命（系统语言栏持有其 COM 引用）
+                std::mem::forget(btn);
+                dlog("lang bar button AddItem ok (process singleton)");
+            }
+            Err(e) => {
+                REGISTERED.store(false, Ordering::SeqCst);
+                dlog(&format!("lang bar AddItem FAIL {:?}", e));
             }
         }
     }
+}
+
+/// 通知系统重取 GetText（「中/英」文字变化时调用）。无 sink（未注册/已注销）
+/// 时静默跳过。
+pub fn refresh_text() {
+    let p = SINK_RAW.load(Ordering::SeqCst);
+    if p != 0 {
+        unsafe {
+            let sink = &*(p as *const ITfLangBarItemSink);
+            let _ = sink.OnUpdate(TF_LBI_TEXT | TF_LBI_STATUS);
+        }
+    }
+}
+
+/// 语言栏按钮对象（进程级单例，见 register）
+#[implement(ITfLangBarItem, ITfLangBarItemButton, ITfSource)]
+pub struct LangBarButton {
+    /// 系统注册的语言栏刷新回调（AdviseSink 存入）
+    pub sink: Mutex<Option<ITfLangBarItemSink>>,
 }
 
 impl ITfLangBarItem_Impl for LangBarButton_Impl {
@@ -90,22 +127,17 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
 
 impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     fn OnClick(&self, click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
-        if self.owner.is_null() {
-            return Ok(());
+        if click.0 == TF_LBI_CLK_LEFT.0 {
+            // 左键切换中英：翻转进程级状态+刷新文字（同步、零阻塞），
+            // daemon 通知走后台线程（v57 铁律）。下一次按键 daemon 响应会把
+            // 各窗口实例的本地缓存同步回真值。
+            let new_ascii = !SHARED_ASCII.load(Ordering::SeqCst);
+            SHARED_ASCII.store(new_ascii, Ordering::SeqCst);
+            refresh_text();
+            send_ascii_fire_and_forget(new_ascii);
+            dlog(&format!("langbar left-click: ascii -> {}", new_ascii));
         }
-        unsafe {
-            let tsf = &*self.owner;
-            if click.0 == TF_LBI_CLK_LEFT.0 {
-                // 左键切换中英：本地缓存立即翻转+刷新文字，daemon 走后台线程
-                // （绝不在回调里同步 TCP——v57 教训）
-                let new_ascii = !tsf.ascii_mode.load(std::sync::atomic::Ordering::SeqCst);
-                tsf.game_forced_ascii.store(false, std::sync::atomic::Ordering::SeqCst);
-                tsf.set_ascii(new_ascii);
-                tsf.send_ascii_fire_and_forget(new_ascii);
-                dlog(&format!("langbar left-click: ascii -> {}", new_ascii));
-            }
-            // 右键：系统自动调 InitMenu，无需处理
-        }
+        // 右键：系统自动调 InitMenu，无需处理
         Ok(())
     }
 
@@ -140,12 +172,7 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     }
 
     fn GetText(&self) -> Result<BSTR> {
-        let mut ascii = false;
-        if !self.owner.is_null() {
-            let tsf: &DadaTsf_Impl = unsafe { &*self.owner };
-            ascii = tsf.ascii_mode.load(std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(BSTR::from(if ascii { "英" } else { "中" }))
+        Ok(BSTR::from(if SHARED_ASCII.load(Ordering::SeqCst) { "英" } else { "中" }))
     }
 }
 
@@ -158,8 +185,17 @@ impl ITfSource_Impl for LangBarButton_Impl {
         if guard.is_some() {
             return Err(CONNECT_E_ADVISELIMIT.into());
         }
-        *guard = punk.cloned().and_then(|u| u.cast::<ITfLangBarItemSink>().ok());
-        Ok(LBI_SINK_COOKIE)
+        let sink = punk.cloned().and_then(|u| u.cast::<ITfLangBarItemSink>().ok());
+        match sink {
+            Some(s) => {
+                // 泄漏一份给 refresh_text（进程级单例按钮，与进程同寿命）
+                let leaked: &'static mut ITfLangBarItemSink = Box::leak(Box::new(s.clone()));
+                SINK_RAW.store(leaked as *mut ITfLangBarItemSink as usize, Ordering::SeqCst);
+                *guard = Some(s);
+                Ok(LBI_SINK_COOKIE)
+            }
+            None => Err(HRESULT(-2147467262).into()), // E_NOINTERFACE 0x80004002
+        }
     }
 
     fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
@@ -167,12 +203,11 @@ impl ITfSource_Impl for LangBarButton_Impl {
             return Err(CONNECT_E_NOCONNECTION.into());
         }
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        SINK_RAW.store(0, Ordering::SeqCst);
         Ok(())
     }
 }
 
-// ============ ITfFnConfigure 暂缓接入（v62） ============
-// v60 曾把 ITfFunctionProvider/ITfFunction/ITfFnConfigure 挂到 DadaTsf 上，
-// 实测改变主对象 vtable 后"切换输入法后打不出中文"（系统对文本服务 QI 到
-// ITfFunctionProvider 会改变 msctf 激活路径行为）。后续如需属性入口，
-// 用独立 ComObject 实现，不再动 DadaTsf 的接口列表。
+// ============ ITfFnConfigure 暂缓接入（v62 起） ============
+// v60 曾把 ITfFunctionProvider/ITfFunction/ITfFnConfigure 挂到 DadaTsf 上。
+// 后续如需「属性→设置」入口，用独立 ComObject 实现，不再动主对象接口列表。
