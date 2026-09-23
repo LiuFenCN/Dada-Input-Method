@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v67-langbar";
+pub const DLL_VERSION: &str = "v68-keyheal";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -1062,13 +1062,30 @@ impl DadaTsf_Impl {
         match tm.cast::<ITfKeystrokeMgr>() {
             Ok(ksm) => {
                 let sink: ITfKeyEventSink = ks.to_interface();
-                match ksm.AdviseKeyEventSink(self.this.client_id.load(Ordering::SeqCst), &sink, true) {
+                let cid = self.this.client_id.load(Ordering::SeqCst);
+                match ksm.AdviseKeyEventSink(cid, &sink, true) {
                     Ok(()) => {
                         *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
                         self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
                         dlog(&format!("advise KeyEventSink ok (tid={})", cur_tid));
                     }
-                    Err(e) => dlog(&format!("AdviseKeyEventSink FAIL {:?}", e)),
+                    Err(e) => {
+                        // 【v68 自愈】msctf 侧残留旧注册占坑（Deactivate 不做
+                        // UnadviseKeyEventSink——规避 Chromium 重入崩溃），重 Advise
+                        // 撞 CONNECT_E_ADVISELIMIT 0x80040201 → 按键永久透传。
+                        // 此处处于焦点回调栈（非 Activate/Deactivate 栈），先
+                        // Unadvise 清坑再重试一次，无 Chromium 重入风险。
+                        dlog(&format!("AdviseKeyEventSink FAIL {:?}, heal: Unadvise+retry", e));
+                        let _ = ksm.UnadviseKeyEventSink(cid);
+                        match ksm.AdviseKeyEventSink(cid, &sink, true) {
+                            Ok(()) => {
+                                *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
+                                self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
+                                dlog(&format!("advise KeyEventSink ok after heal (tid={})", cur_tid));
+                            }
+                            Err(e2) => dlog(&format!("AdviseKeyEventSink FAIL2 {:?}", e2)),
+                        }
+                    }
                 }
             }
             Err(e) => dlog(&format!("cast ITfKeystrokeMgr FAIL {:?}", e)),
