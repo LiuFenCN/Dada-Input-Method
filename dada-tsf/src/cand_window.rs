@@ -393,6 +393,23 @@ fn text_on(c: u32) -> u32 {
     }
 }
 
+/// 【v58 高度】真实行高：GetTextMetricsW 取字体 ascent+descent+leading，
+/// 再留 emoji/下伸余量。旧版硬编码 font_size+10（≈23px）把 emoji😀和下伸笔画
+/// （蛤 hǎ 的声调、g/p 下沿）裁掉——用户多次反馈"候选窗高度太低"。
+/// 需传入已 SelectObject 主字体的 hdc。
+fn real_line_h(hdc: HDC, font_size: i32) -> i32 {
+    unsafe {
+        let mut tm = TEXTMETRICW::default();
+        let base = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+            (tm.tmHeight + tm.tmExternalLeading).max(font_size + 12)
+        } else {
+            font_size + 12
+        };
+        // emoji 走 Segoe UI Emoji 回退，字形比正文高约 30%；+8 保证不被裁
+        base + 8
+    }
+}
+
 /// 计算候选窗尺寸（像素）
 fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
@@ -423,6 +440,8 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
     let font = mk_font(s.font_size.max(13));
     let small = mk_font(10);
     let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+    // 【v58】选入主字体后取真实行高（覆盖前面 font_size+10 的估算）
+    let line_h = real_line_h(hdc, s.font_size.max(13));
     let mut total_w = 20i32;
     if s.horizontal {
         for (i, c) in s.candidates.iter().enumerate() {
@@ -495,7 +514,7 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
     let _ = SetBkMode(hdc, TRANSPARENT);
 
     if s.horizontal {
-        let line_h = s.font_size.max(13) + 10;
+        let line_h = real_line_h(hdc, s.font_size.max(13));
         let y = (line_h - s.font_size.max(13)) / 2 + 1;
         let mut x = 10i32;
         for (i, c) in s.candidates.iter().enumerate() {
@@ -532,7 +551,7 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             }
         }
     } else {
-        let line_h = s.font_size.max(13) + 10;
+        let line_h = real_line_h(hdc, s.font_size.max(13));
         for (i, c) in s.candidates.iter().enumerate() {
             let label = format!("{}.{}", (i % 10 + 1) % 10, c);
             let y = 5 + i as i32 * line_h;

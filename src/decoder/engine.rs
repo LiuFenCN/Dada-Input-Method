@@ -870,12 +870,13 @@ fn repeated_syll_candidates(sylls: &[String], remainder: &str, dict: &Dict) -> V
     }
     let chs: Vec<char> = remainder.chars().collect();
     let first = chs[0];
-    if chs.len() < 2 || !chs.iter().all(|&c| c == first) {
+    if chs.len() < 2 {
         return Vec::new();
     }
+    let all_same = chs.iter().all(|&c| c == first);
     // 纯单声母重复输入（sylls 空，如 "hhhhh"）：用该首字母的首位单字重复。
     if sylls.is_empty() {
-        if chs.len() < 3 {
+        if !all_same || chs.len() < 3 {
             return Vec::new();
         }
         let pc = prefix_syll_candidates(&first.to_string(), dict);
@@ -900,7 +901,22 @@ fn repeated_syll_candidates(sylls: &[String], remainder: &str, dict: &Dict) -> V
     let Some((c, _)) = dict.char_by_syll.get(last).and_then(|l| l.first()) else {
         return Vec::new();
     };
-    let total = sylls.len() + chs.len();
+    // 【v58 候选冻结修复】旧版要求 remainder 是"纯单字符重复"（chs.all(c==first)），
+    // 但连打 ha 时手滑多按一个 h → remainder="hhahaha…" 混了 h/a → 直接返回空 →
+    // DP 已切到第 4 个 ha 就冻结（"hh"切不出 ha、单 h 非音节），候选永远停在
+    // 「哈哈哈哈」不随后续键更新（用户实测）。
+    // 放宽：remainder 字符集 ⊆ 末音节字符集（ha→{h,a}）即视为"在重复末音节"，
+    // 额外重复数取 max(末音节不重叠出现次数, 纯单字符时的 remainder 长度)。
+    let last_chars: std::collections::HashSet<char> = last.chars().collect();
+    if !chs.iter().all(|ch| last_chars.contains(ch)) {
+        return Vec::new();
+    }
+    let extra_by_match = remainder.matches(last.as_str()).count();
+    let extra = if all_same { chs.len().max(extra_by_match) } else { extra_by_match };
+    let total = sylls.len() + extra;
+    if total < 2 {
+        return Vec::new();
+    }
     let rw = u64::MAX / 2 + u64::MAX / 4;
     let mut out = vec![(c.repeat(total), rw)];
     if total > 2 {
