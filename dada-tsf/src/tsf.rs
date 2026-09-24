@@ -323,19 +323,19 @@ impl DadaTsf {
                 static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SPAWNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     // CREATE_NO_WINDOW=0x08000000锛歞aemon 鏄帶鍒跺彴绋嬪簭锛屼笉寮归粦绐?
+                    // 【v81】spawn+等待全部移入后台线程，杜绝 UI 线程 sleep 卡死宿主
+                    std::thread::spawn(|| {
                     let _ = std::process::Command::new(r"D:\Program Files\DadaIME\dada_engine.exe")
                         .creation_flags(0x08000000)
                         .spawn();
                     // 绛夊緟 daemon 灏辩华鍚庨噸杩?
-                    for _ in 0..20 {
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
-                            let _ = s.set_nodelay(true);
-                            *conn = Some(s);
-                            self.offline.store(false, Ordering::SeqCst);
-                            return true;
+                    for _ in 0..40 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        if TcpStream::connect(DAEMON_ADDR).is_ok() {
+                            return;
                         }
                     }
+                    });
                 }
                 false
             }
@@ -838,6 +838,9 @@ impl DadaTsf {
         // 【v77】发 daemon 请求前，在本主线程探测系统插入符矩形写入 caret_pos：
         // 首键 update 候选窗时异步 edit-session 闭包还没执行（要等本函数返回
         // 后消息循环才跑），缓存为空会导致窗口定位到鼠标位置甚至 (0,0)。
+        // 【v80/v81 卡顿诊断】入口时间戳 + 每次请求耗时
+        let hk_t0 = std::time::Instant::now();
+        dlog(&format!("handle_key ENTER vk=0x{vkey:X}"));
         self.probe_system_caret();
         // 【v57】消费 OnCompositionTerminated 挂起的 daemon Reset（app 外部杀组词后
         // 清 daemon 拼音缓冲）。绝不能在回调内做——此处是按键线程、无宿主文档锁，
@@ -859,6 +862,7 @@ impl DadaTsf {
             dlog(&format!("ascii_mode -> {} (manual)", new_ascii));
             return true;
         }
+        let hk_t1 = std::time::Instant::now();
         let resp = self.request(TsfRequest::KeyDown {
             sid: 0,
             vkey,
@@ -867,8 +871,16 @@ impl DadaTsf {
             shift,
             alt,
         });
+        dlog(&format!(
+            "request KeyDown {}ms, total {}ms, handled={} ascii={}",
+            hk_t1.elapsed().as_millis(),
+            hk_t0.elapsed().as_millis(),
+            resp.handled,
+            resp.ascii_mode
+        ));
         // 同步 daemon 模式到本地缓存（重连/外部切换后恢复一致）+ 语言栏文字
         self.set_ascii(resp.ascii_mode);
+        dlog(&format!("after set_ascii total {}ms", hk_t0.elapsed().as_millis()));
         if !resp.handled {
             // 【关键】超时/离线（offline=true）时 resp 是 default，其 committing_ended()
             // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
@@ -953,7 +965,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v79-single-profile";
+pub const DLL_VERSION: &str = "v81-freeze-trace";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
