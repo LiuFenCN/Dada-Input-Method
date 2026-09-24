@@ -234,8 +234,9 @@ pub struct DadaTsf {
     pub focus_hwnd: AtomicI64,
     /// KeyEventSink 瀵硅薄锛堢敓鍛藉懆鏈熶笌 DadaTsf 涓€鑷达級
     pub key_sink: Mutex<Option<windows::core::ComObject<KeyEventSink>>>,
-    /// 【v73】weasel 式语言栏按钮（实例级 AddItem，guidItem=GUID_LBI_INPUTMODE）
-    pub langbar_btn: Mutex<Option<windows::core::ComObject<crate::lang_bar::LangBarButton>>>,
+    /// 【v73】weasel 式语言栏按钮（v77 起改为进程级引用计数，无实例字段，
+    /// 按钮对象由 lang_bar 模块泄漏持有）
+    // langbar_btn 字段已删除
     /// 宸叉敞鍐?KeyEventSink 鐨勭嚎绋?id锛堣法绾跨▼鐒︾偣鍒囨崲鏃堕渶鍦ㄦ柊绾跨▼閲嶆柊娉ㄥ唽锛?
     pub key_sink_thread: AtomicU32,
     /// OnLayoutChange throttle timestamp (ms)
@@ -286,7 +287,6 @@ impl Default for DadaTsf {
             cand_horizontal: AtomicBool::new(true),
             focus_hwnd: AtomicI64::new(0),
             key_sink: Mutex::new(None),
-            langbar_btn: Mutex::new(None),
             key_sink_thread: AtomicU32::new(0),
             layout_last_ms: AtomicU64::new(0),
             last_commit_ms: AtomicU64::new(0),
@@ -445,7 +445,29 @@ pub fn send_ascii_fire_and_forget(ascii: bool) {
 }
 
 impl DadaTsf {
-    /// 璇锋眰鍐欎細璇濓紙鍚屾锛?
+    /// 发 daemon 请求前（主线程、按键栈内）探测系统插入符矩形写入 caret_pos。
+    /// 纯 Win32 调用（非 TSF API），TSF 回调栈内安全；首键候选窗直接用它定位，
+    /// 不必等异步 edit-session 的 GetTextExt。
+    fn probe_system_caret(&self) {
+        unsafe {
+            let mut g = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+                cbSize: core::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
+                    as u32,
+                ..Default::default()
+            };
+            if windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(0, &mut g).is_ok()
+                && g.flags.0 & 1 != 0
+            {
+                let r = g.rcCaret;
+                if r.right > r.left || r.bottom > r.top {
+                    *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (r.right, r.bottom);
+                }
+            }
+        }
+    }
+
+    /// 请求编辑会话（异步；Chromium 重入安全）
     fn request_edit_session<F: FnMut(u32) + 'static>(&self, f: F) {
     unsafe {
         let ctx = self.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -577,6 +599,12 @@ impl DadaTsf {
                 },
             }];
             let _ = ctx.SetSelection(ec, &new_sel);
+            // 【v77 关键】闭包在主线程消息循环内执行，此刻 GetTextExt 的真实
+            // caret 坐标已写入。主动重刷候选窗——否则窗口永远停在 request 前
+            // 探测的位置（第二键 UI 停在鼠标处的根因）。
+            if let Some(tsf) = current_tsf() {
+                tsf.update_candidate_window(&resp2);
+            }
         });
         // v10: 候选窗更新移回闭包外（闭包内跨线程交互在提交时死锁卡死闪退）
         current_tsf().map(|t| t.update_candidate_window(resp));
@@ -640,10 +668,7 @@ impl DadaTsf {
             return (x, y);
         }
     unsafe {
-        // 【v76】兜底 1：系统插入符矩形（标准 EDIT 控件的 caret 由系统维护，
-        // 记事本等场景可靠；纯 Win32 调用，不涉及 TSF 重入）。GetTextExt 对
-        // 空组词/未布局完的范围可能失败，旧代码直接回退鼠标位置——用户明确
-        // 要求候选窗跟输入光标、不跟鼠标。
+        // 兜底 1：系统插入符矩形（标准 EDIT 控件，记事本等可靠；纯 Win32）
         let mut gui = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
             cbSize: core::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
                 as u32,
@@ -654,11 +679,12 @@ impl DadaTsf {
         {
             let rc = gui.rcCaret;
             if rc.right > rc.left || rc.bottom > rc.top {
+                dlog("cand pos fallback -> system caret");
                 return (rc.right, rc.bottom);
             }
         }
-        // 兜底 2：系统 caret 也没有（Chromium 自绘光标等）才用鼠标位置
-        // （不在 TSF 回调内调用 TSF API，纯 Win32，安全）。
+        // 兜底 2：鼠标位置
+        dlog("cand pos fallback -> mouse");
         cursor_pos()
     }
     }
@@ -796,6 +822,10 @@ impl DadaTsf {
         if self.offline.load(Ordering::SeqCst) {
             return false;
         }
+        // 【v77】发 daemon 请求前，在本主线程探测系统插入符矩形写入 caret_pos：
+        // 首键 update 候选窗时异步 edit-session 闭包还没执行（要等本函数返回
+        // 后消息循环才跑），缓存为空会导致窗口定位到鼠标位置甚至 (0,0)。
+        self.probe_system_caret();
         // 【v57】消费 OnCompositionTerminated 挂起的 daemon Reset（app 外部杀组词后
         // 清 daemon 拼音缓冲）。绝不能在回调内做——此处是按键线程、无宿主文档锁，
         // 最坏 200ms 超时也只是本键降级，不会冻死整个宿主。
@@ -910,7 +940,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v76-langbar-idem";
+pub const DLL_VERSION: &str = "v77-langbar-refcount";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -981,13 +1011,11 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.key_sink_thread.store(0, Ordering::SeqCst);
-        // 【v73】weasel 式：Deactivate 时 RemoveItem 语言栏按钮（实例级生命周期）。
-        // Chromium 宿主同 key sink 理由跳过：回调内调 TSF API 有重入 fail fast 风险。
+        // 【v77】语言栏 deactivate 走进程级引用计数，归 0 才真正 RemoveItem。
         if !chromium {
             let tm_lb = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let btn = self.this.langbar_btn.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let (Some(tm_lb), Some(btn)) = (tm_lb, btn) {
-                crate::lang_bar::deactivate(&btn, &tm_lb);
+            if let Some(tm_lb) = tm_lb {
+                crate::lang_bar::deactivate(&tm_lb);
             }
         }
         Ok(())
@@ -1061,40 +1089,13 @@ impl DadaTsf_Impl {
                 *g = Some(CandidateWindow::new());
             }
         }
-        // 【v76 weasel 式语言栏·幂等】Store/UWP 宿主窗口重新可见时会在没有
-        // Deactivate 的情况下再次调用 ActivateEx；已有按钮只 Show(TRUE)+刷新，
-        // 绝不重复 AddItem（同 GUID 重复 AddItem 会使 ctfmon 不再显示按钮）。
+        // 【v77】语言栏进程级引用计数（模块内部判断首实例/末实例）：
+        // 多实例对同一 GUID 的 AddItem/RemoveItem 互相打架是按钮消失根因。
         {
             let cid = self.this.client_id.load(Ordering::SeqCst);
             let tm_cur = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(tm_cur) = tm_cur {
-                let already = self
-                    .this
-                    .langbar_btn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
-                if already {
-                    dlog("langbar already registered -> Show only (idempotent ActivateEx)");
-                    if let Some(btn) = self
-                        .this
-                        .langbar_btn
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                    {
-                        let item: ITfLangBarItem = btn.to_interface();
-                        unsafe { let _ = item.Show(true); }
-                    }
-                    crate::lang_bar::set_conversion_compartment(
-                        &tm_cur,
-                        cid,
-                        crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst),
-                    );
-                    crate::lang_bar::refresh_text();
-                } else if let Some(btn) = crate::lang_bar::activate(&tm_cur, cid) {
-                    *self.this.langbar_btn.lock().unwrap_or_else(|e| e.into_inner()) = Some(btn);
-                }
+                crate::lang_bar::activate(&tm_cur, cid);
             }
         }
         // 【v72 weasel 式内联注册】ActivateEx 栈内直接 AdviseKeyEventSink。

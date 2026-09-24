@@ -14,7 +14,7 @@
 //! - 左键翻转 SHARED_ASCII + fire-and-forget 通知 daemon（v57 铁律：回调线程零阻塞 I/O）
 //! - 右键 ITfMenu「设置…」→ 启动 ime_settings.exe
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{implement, BSTR, ComObject, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_POINTER, POINT, RECT};
@@ -53,53 +53,95 @@ static ACTIVE_SINKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static ICON_ZH: OnceLock<usize> = OnceLock::new();
 static ICON_EN: OnceLock<usize> = OnceLock::new();
 
-/// Activate 期调用（weasel _InitLanguageBar）：创建按钮实例、AddItem、
-/// 写 conversion compartment。按钮对象交调用方存入 DadaTsf 字段（实例级生命周期）。
-pub fn activate(tm: &ITfThreadMgr, cid: u32) -> Option<ComObject<LangBarButton>> {
-    let mgr: ITfLangBarItemMgr = match tm.cast() {
-        Ok(m) => m,
-        Err(e) => {
-            dlog(&format!("langbar cast ITfLangBarItemMgr FAIL {e:?}"));
-            return None;
+/// 【v77】进程级激活引用计数：TSF 对不同焦点会创建不同 DadaTsf 实例，
+/// 但 GUID_LBI_INPUTMODE 是全进程唯一的语言栏 item——多实例各自
+/// AddItem/RemoveItem 同一 GUID 会互相打架（按钮切一次就消失）。
+/// 只有首个激活实例真正 AddItem，最后一个 Deactivate 才 RemoveItem。
+static ACTIVE_COUNT: AtomicI32 = AtomicI32::new(0);
+/// 进程级按钮 ITfLangBarItem 泄漏指针（AddItem 后供 Show/RemoveItem）
+static PROC_ITEM: AtomicUsize = AtomicUsize::new(0);
+
+/// Activate 期调用：引用计数 +1。首个实例创建按钮并 AddItem（weasel
+/// _InitLanguageBar），其余实例只 Show 已有按钮 + 写 conversion compartment。
+pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
+    let n = ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
+    if n == 0 {
+        activate_first(tm, cid)
+    } else {
+        unsafe {
+            if let Some(item) = proc_item() {
+                let _ = item.Show(true);
+            }
         }
-    };
-    let btn: ComObject<LangBarButton> = LangBarButton {
-        sink: Mutex::new(None),
-        leaked_raw: AtomicUsize::new(0),
-        tm: Mutex::new(Some(tm.clone())),
-        cid: AtomicU32::new(cid),
-        status: AtomicU32::new(0),
+        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+        refresh_text();
+        dlog("langbar count>0 -> Show existing process item (no re-AddItem)");
+        true
     }
-    .into();
-    let item: ITfLangBarItem = btn.to_interface();
-    match unsafe { mgr.AddItem(&item) } {
-        Ok(()) => {
-            // 【v75 关键】AddItem 后必须显式 Show(TRUE)（weasel _InitLanguageBar
-            // 同款）：新 item 尤其是该 GUID 曾被隐藏/Remove 过时，ctfmon 默认不
-            // 恢复显示——这正是「切换一次输入法后中按钮不再出现」的原因。
-            unsafe { let _ = item.Show(true); }
-            // AddItem 期间系统会同步回调 AdviseSink；随后刷新一次 + 写中英 compartment
-            let ascii = SHARED_ASCII.load(Ordering::SeqCst);
-            set_conversion_compartment(tm, cid, ascii);
-            refresh_text();
-            dlog("langbar v75 AddItem ok + Show(TRUE) (GUID_LBI_INPUTMODE)");
-            Some(btn)
-        }
-        Err(e) => {
-            dlog(&format!("langbar AddItem FAIL {e:?}"));
-            None
+}
+
+/// Deactivate 期调用：引用计数 -1，归 0 才真正 RemoveItem（weasel _UninitLanguageBar）。
+pub fn deactivate(tm: &ITfThreadMgr) {
+    let remain = ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
+    if remain > 0 {
+        return;
+    }
+    // 最后一个实例退出：RemoveItem 进程按钮
+    unsafe {
+        let (Some(item), Ok(mgr)) = (proc_item(), tm.cast::<ITfLangBarItemMgr>()) else {
+            return;
+        };
+        match mgr.RemoveItem(item) {
+            Ok(()) => dlog("langbar RemoveItem ok (refcount hit 0)"),
+            Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
         }
     }
 }
 
-/// Deactivate 期调用（weasel _UninitLanguageBar）：RemoveItem。
-pub fn deactivate(btn: &ComObject<LangBarButton>, tm: &ITfThreadMgr) {
-    if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
+/// 取进程级按钮接口引用
+unsafe fn proc_item() -> Option<&'static ITfLangBarItem> {
+    let raw = PROC_ITEM.load(Ordering::SeqCst);
+    if raw == 0 {
+        None
+    } else {
+        Some(&*(raw as *const ITfLangBarItem))
+    }
+}
+
+/// 首个激活实例：创建按钮对象、AddItem、Show(TRUE)、写 compartment。
+fn activate_first(tm: &ITfThreadMgr, cid: u32) -> bool {
+    unsafe {
+        let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
+            dlog("langbar cast ITfLangBarItemMgr FAIL");
+            ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        };
+        let btn: ComObject<LangBarButton> = LangBarButton {
+            sink: Mutex::new(None),
+            leaked_raw: AtomicUsize::new(0),
+            tm: Mutex::new(Some(tm.clone())),
+            cid: AtomicU32::new(cid),
+            status: AtomicU32::new(0),
+        }
+        .into();
         let item: ITfLangBarItem = btn.to_interface();
-        unsafe {
-            match mgr.RemoveItem(&item) {
-                Ok(()) => dlog("langbar RemoveItem ok"),
-                Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
+        match mgr.AddItem(&item) {
+            Ok(()) => {
+                // AddItem 后显式 Show(TRUE)（weasel 同款）
+                let _ = item.Show(true);
+                // 泄漏按钮接口与对象，与进程同寿命（引用计数归 0 RemoveItem 用）
+                let leaked: &'static ITfLangBarItem = Box::leak(Box::new(item));
+                PROC_ITEM.store(leaked as *const _ as usize, Ordering::SeqCst);
+                std::mem::forget(btn);
+                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+                refresh_text();
+                dlog("langbar FIRST AddItem ok + Show (process singleton, refcount)");
+                true
+            }
+            Err(e) => {
+                ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+                dlog(&format!("langbar AddItem FAIL {e:?}"));
+                false
             }
         }
     }
