@@ -27,7 +27,9 @@ use crate::tsf::DadaTsf;
 // 【哒哒输入法】独立 CLSID/Profile GUID（与 weasel 版一致）
 pub const CLSID_TEXT_SERVICE: GUID = GUID::from_u128(0xf9a5d8c2_e8b3_4d71_9f2a_1c6b5e4d3f2a);
 pub const GUID_PROFILE: GUID = GUID::from_u128(0xb7c3e4f1_92d8_4a6b_85e2_7f1a3c5d9e6b);
-pub const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
+/// 【v73】系统保留的语言栏 item GUID（weasel Globals.cpp 同款）：Win8+ 任务栏
+/// 「输入指示」只渲染该 GUID 的按钮；自定义 GUID 只进默认隐藏的旧浮动语言栏。
+pub const GUID_LBI_INPUTMODE: GUID = GUID::from_u128(0x2c77a81e_41cc_4178_a3a7_5f8a987568e6);
 pub const GUID_DISPLAY_ATTR_INPUT: GUID = GUID::from_u128(0x2ac87e79_3260_4b32_9dea_f8390976c20b);
 
 const TEXT_SERVICE_DESC: &str = "哒哒输入法";

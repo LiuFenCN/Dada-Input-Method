@@ -234,6 +234,8 @@ pub struct DadaTsf {
     pub focus_hwnd: AtomicI64,
     /// KeyEventSink 瀵硅薄锛堢敓鍛藉懆鏈熶笌 DadaTsf 涓€鑷达級
     pub key_sink: Mutex<Option<windows::core::ComObject<KeyEventSink>>>,
+    /// 【v73】weasel 式语言栏按钮（实例级 AddItem，guidItem=GUID_LBI_INPUTMODE）
+    pub langbar_btn: Mutex<Option<windows::core::ComObject<crate::lang_bar::LangBarButton>>>,
     /// 宸叉敞鍐?KeyEventSink 鐨勭嚎绋?id锛堣法绾跨▼鐒︾偣鍒囨崲鏃堕渶鍦ㄦ柊绾跨▼閲嶆柊娉ㄥ唽锛?
     pub key_sink_thread: AtomicU32,
     /// OnLayoutChange throttle timestamp (ms)
@@ -284,6 +286,7 @@ impl Default for DadaTsf {
             cand_horizontal: AtomicBool::new(true),
             focus_hwnd: AtomicI64::new(0),
             key_sink: Mutex::new(None),
+            langbar_btn: Mutex::new(None),
             key_sink_thread: AtomicU32::new(0),
             layout_last_ms: AtomicU64::new(0),
             last_commit_ms: AtomicU64::new(0),
@@ -405,13 +408,18 @@ impl DadaTsf {
         }
     }
 
-    /// 语言栏按钮：本地翻转中英 + 刷新按钮文字（回调线程安全：无阻塞 I/O）。
-    /// v63：中英状态镜像到进程级 SHARED_ASCII（语言栏按钮为进程单例，
-    /// 不依赖任何 DadaTsf 实例）。
+    /// 语言栏按钮：本地镜像中英 + 写 conversion compartment + 刷新按钮图标
+    ///（回调线程安全：无阻塞 I/O；daemon 通知由按键路径/按钮回调另行 fire-and-forget）。
     pub fn set_ascii(&self, ascii: bool) {
         let changed = self.ascii_mode.swap(ascii, Ordering::SeqCst) != ascii;
         crate::lang_bar::SHARED_ASCII.store(ascii, Ordering::SeqCst);
         if changed {
+            // 【v73】同步 conversion compartment（任务栏「中/英」状态源）+ 刷新语言栏按钮
+            let tm = self.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cid = self.client_id.load(Ordering::SeqCst);
+            if let Some(tm) = tm {
+                crate::lang_bar::set_conversion_compartment(&tm, cid, ascii);
+            }
             crate::lang_bar::refresh_text();
         }
     }
@@ -886,7 +894,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v72-inline-advise";
+pub const DLL_VERSION: &str = "v73-langbar-inputmode";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -957,6 +965,15 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.key_sink_thread.store(0, Ordering::SeqCst);
+        // 【v73】weasel 式：Deactivate 时 RemoveItem 语言栏按钮（实例级生命周期）。
+        // Chromium 宿主同 key sink 理由跳过：回调内调 TSF API 有重入 fail fast 风险。
+        if !chromium {
+            let tm_lb = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let btn = self.this.langbar_btn.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let (Some(tm_lb), Some(btn)) = (tm_lb, btn) {
+                crate::lang_bar::deactivate(&btn, &tm_lb);
+            }
+        }
         Ok(())
     }
 }
@@ -1020,10 +1037,17 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 【v67】恢复语言栏按钮注册。v66 已修复切换后打不出中文的根因
-        // （key sink 重挂），语言栏注册与打字回归无关，此处恢复进程级单例注册。
-        if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            crate::lang_bar::register(&tm);
+        // 【v73 weasel 式语言栏】实例级 AddItem，guidItem=系统保留 GUID_LBI_INPUTMODE
+        // （任务栏「输入指示」只渲染该 GUID 的 item），AddItem 后写 conversion
+        // compartment 显示当前中英状态。v63 进程单例导致只有首个宿主线程注册过按钮。
+        {
+            let cid = self.this.client_id.load(Ordering::SeqCst);
+            let tm_cur = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(tm_cur) = tm_cur {
+                if let Some(btn) = crate::lang_bar::activate(&tm_cur, cid) {
+                    *self.this.langbar_btn.lock().unwrap_or_else(|e| e.into_inner()) = Some(btn);
+                }
+            }
         }
         // 【v72 weasel 式内联注册】ActivateEx 栈内直接 AdviseKeyEventSink。
         // v71 实测：切换回来后即使 Deactivate 注销 + 焦点回调干净重 Advise（ok），
