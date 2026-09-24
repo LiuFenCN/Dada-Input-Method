@@ -34,6 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::register::{CLSID_TEXT_SERVICE, GUID_LBI_INPUTMODE};
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
+/// 【v85 实验】自定义语言栏项 GUID（非系统保留），用于对照判别渲染失败点。
+const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
+
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
 const LBI_SINK_COOKIE: u32 = 0x42424242;
 /// 右键菜单项 id
@@ -59,66 +62,84 @@ static ICON_EN: OnceLock<usize> = OnceLock::new();
 /// 同名 GUID 时判定"该 GUID 对象仍存在"，把回调绑到已移除的旧对象，
 /// 新按钮视觉永不建立（GetInfo/GetIcon 照调、画面不回显）。
 /// 接口非 Send，但只在 TSF 回调线程被 Activate/Deactivate 触碰，断言安全。
-struct SendItem(Option<ITfLangBarItem>);
-unsafe impl Send for SendItem {}
-static CURRENT: Mutex<SendItem> = Mutex::new(SendItem(None));
+struct SendItems(Vec<ITfLangBarItem>);
+unsafe impl Send for SendItems {}
+static CURRENT: Mutex<SendItems> = Mutex::new(SendItems(Vec::new()));
 
 /// Activate 期调用：新建按钮对象 + AddItem + Show(TRUE)。
+///
+/// 【v85 判别实验】同时注册两枚按钮：
+///   1. guidItem = GUID_LBI_INPUTMODE（系统保留「输入模式」槽位，任务栏指示器用）
+///   2. guidItem = GUID_LANG_BAR_BUTTON（自定义 GUID）
+/// 观察结果即可判定失败点：
+///   - 两枚都渲染 → 渲染链路正常，问题在别处
+///   - 只有自定义那枚渲染 → 系统保留 GUID 被微软拼音抢占
+///   - 两枚都不渲染 → 语言栏整体未接纳本 TIP
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
             dlog("langbar cast ITfLangBarItemMgr FAIL");
             return false;
         };
-        // 上一周期无 Deactivate（Chromium 特判跳过）时，先移除并【彻底丢弃】
-        // 旧对象，保证同 GUID 无残留活对象。
+        // 上一周期无 Deactivate（Chromium 特判跳过）时，先移除并彻底丢弃旧对象
         {
             let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = g.0.take() {
+            for old in g.0.drain(..) {
                 let _ = mgr.RemoveItem(&old);
-                drop(old); // 释放我方引用 → 对象销毁
-                dlog("langbar removed+released stale item before AddItem");
             }
         }
-        let btn: ComObject<LangBarButton> = LangBarButton {
-            sink: Mutex::new(None),
-            leaked_raw: AtomicUsize::new(0),
-            tm: Mutex::new(Some(tm.clone())),
-            cid: AtomicU32::new(cid),
-            status: AtomicU32::new(0),
-        }
-        .into();
-        let item: ITfLangBarItem = btn.to_interface();
-        match mgr.AddItem(&item) {
-            Ok(()) => {
-                let _ = item.Show(true);
-                // 持有接口（强引用）到周期末；不再泄漏对象本体
-                *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = SendItem(Some(item));
-                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
-                refresh_text();
-                dlog("langbar AddItem ok + Show (object dies after RemoveItem)");
-                true
+        let mut added: Vec<ITfLangBarItem> = Vec::new();
+        for (guid, tag) in [
+            (GUID_LBI_INPUTMODE, "INPUTMODE"),
+            (GUID_LANG_BAR_BUTTON, "CUSTOM"),
+        ] {
+            let btn: ComObject<LangBarButton> = LangBarButton {
+                sink: Mutex::new(None),
+                leaked_raw: AtomicUsize::new(0),
+                tm: Mutex::new(Some(tm.clone())),
+                cid: AtomicU32::new(cid),
+                status: AtomicU32::new(0),
+                guid,
+                tag,
             }
-            Err(e) => {
-                dlog(&format!("langbar AddItem FAIL {e:?}"));
-                false
+            .into();
+            let item: ITfLangBarItem = btn.to_interface();
+            match mgr.AddItem(&item) {
+                Ok(()) => {
+                    let _ = item.Show(true);
+                    dlog(&format!("langbar[{tag}] AddItem ok + Show"));
+                    added.push(item);
+                }
+                Err(e) => dlog(&format!("langbar[{tag}] AddItem FAIL {e:?}")),
             }
         }
+        let ok = !added.is_empty();
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = SendItems(added);
+        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+        refresh_text();
+        ok
     }
 }
 
-/// Deactivate 期调用：RemoveItem 并释放我方引用（旧对象销毁），见 CURRENT 注释。
+/// Deactivate 期调用：RemoveItem 并释放引用（旧对象销毁），见 CURRENT 注释。
 pub fn deactivate(tm: &ITfThreadMgr) {
     unsafe {
-        let item = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-        let Some(item) = item else { return };
+        let items = {
+            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut g.0)
+        };
+        if items.is_empty() {
+            return;
+        }
         if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            match mgr.RemoveItem(&item) {
-                Ok(()) => dlog("langbar RemoveItem ok, releasing our ref"),
-                Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
+            for it in &items {
+                match mgr.RemoveItem(it) {
+                    Ok(()) => dlog("langbar RemoveItem ok, releasing our ref"),
+                    Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
+                }
             }
         }
-        drop(item); // 引用计数归零 → 旧按钮对象彻底销毁
+        drop(items); // 引用计数归零 → 旧按钮对象彻底销毁
     }
 }
 
@@ -343,17 +364,21 @@ pub struct LangBarButton {
     cid: AtomicU32,
     /// TF_LBI_STATUS_* 位（HIDDEN 等）
     status: AtomicU32,
+    /// 【v85 实验】本按钮使用的 guidItem（系统保留 INPUTMODE 或自定义）
+    guid: GUID,
+    /// 日志标签（区分两枚按钮）
+    tag: &'static str,
 }
 
 impl ITfLangBarItem_Impl for LangBarButton_Impl {
     fn GetInfo(&self, pinfo: *mut TF_LANGBARITEMINFO) -> Result<()> {
-        dlog("CB GetInfo CALLED");
+        dlog(&format!("CB[{}] GetInfo CALLED", self.tag));
         if pinfo.is_null() {
             return Err(E_POINTER.into());
         }
         let mut info = TF_LANGBARITEMINFO {
             clsidService: CLSID_TEXT_SERVICE,
-            guidItem: GUID_LBI_INPUTMODE,
+            guidItem: self.guid,
             dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY,
             ulSort: 1,
             szDescription: [0u16; 32],
@@ -368,11 +393,12 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
 
     fn GetStatus(&self) -> Result<u32> {
         let s = self.status.load(Ordering::SeqCst);
-        dlog(&format!("CB GetStatus -> {s}"));
+        dlog(&format!("CB[{}] GetStatus -> {s}", self.tag));
         Ok(s)
     }
 
     fn Show(&self, fshow: BOOL) -> Result<()> {
+        dlog(&format!("CB[{}] Show({}) CALLED", self.tag, fshow.as_bool()));
         let cur = self.status.load(Ordering::SeqCst);
         let next = if fshow.as_bool() {
             cur & !TF_LBI_STATUS_HIDDEN
@@ -387,12 +413,14 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
+        dlog(&format!("CB[{}] GetTooltip CALLED", self.tag));
         Ok(BSTR::from("哒哒输入法：点击切换中/英，右键打开设置"))
     }
 }
 
 impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     fn OnClick(&self, click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
+        dlog(&format!("CB[{}] OnClick click={}", self.tag, click.0));
         if click.0 == TF_LBI_CLK_LEFT.0 {
             // 左键切换中英：翻转进程级状态 + 写 compartment + 刷新图标（同步、零阻塞），
             // daemon 通知走后台线程（v57 铁律）。下一次按键 daemon 响应会把
@@ -412,6 +440,7 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     }
 
     fn InitMenu(&self, pmenu: Ref<'_, ITfMenu>) -> Result<()> {
+        dlog(&format!("CB[{}] InitMenu CALLED", self.tag));
         let Some(menu) = pmenu.as_ref() else { return Ok(()) };
         let label: Vec<u16> = "设置哒哒输入法...".encode_utf16().collect();
         unsafe {
@@ -441,17 +470,18 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
         let ascii = SHARED_ASCII.load(Ordering::SeqCst);
         match icon_for(ascii) {
             Some(h) => {
-                dlog(&format!("CB GetIcon ok ascii={ascii} hicon={}", h.0 as usize));
+                dlog(&format!("CB[{}] GetIcon ok ascii={ascii} hicon={}", self.tag, h.0 as usize));
                 Ok(h)
             }
             None => {
-                dlog(&format!("CB GetIcon FAIL ascii={ascii} -> E_FAIL"));
+                dlog(&format!("CB[{}] GetIcon FAIL ascii={ascii} -> E_FAIL", self.tag));
                 Err(E_FAIL.into())
             }
         }
     }
 
     fn GetText(&self) -> Result<BSTR> {
+        dlog(&format!("CB[{}] GetText CALLED", self.tag));
         Ok(BSTR::from(if SHARED_ASCII.load(Ordering::SeqCst) {
             "英"
         } else {
