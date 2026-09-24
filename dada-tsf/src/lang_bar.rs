@@ -306,7 +306,18 @@ unsafe fn build_text_icon(text: &mut [u16]) -> Option<HICON> {
                 *p.add(i) = if rgb == 0x00FF00FF { 0 } else { rgb | 0xFF000000 };
             }
         }
+        // mask 必须全黑（0）：32bpp 图标靠 hbmColor 的 alpha 通道定透明。
+        // CreateBitmap 不初始化内容，垃圾 mask 会让图标随机透明/反色
+        //（v82：中按钮渲染异常的嫌疑根因）。显式填 0。
         let mask = CreateBitmap(cx, cy, 1, 1, None);
+        // GDI 单色扫描行按 WORD 对齐
+        let mask_stride = (((cx as usize) + 15) / 16) * 2;
+        let zeroes = vec![0u8; mask_stride * cy as usize];
+        let _ = windows::Win32::Graphics::Gdi::SetBitmapBits(
+            mask,
+            zeroes.len() as u32,
+            zeroes.as_ptr() as *const core::ffi::c_void,
+        );
         let ii = ICONINFO {
             fIcon: BOOL(1),
             xHotspot: 0,
@@ -351,6 +362,7 @@ pub struct LangBarButton {
 
 impl ITfLangBarItem_Impl for LangBarButton_Impl {
     fn GetInfo(&self, pinfo: *mut TF_LANGBARITEMINFO) -> Result<()> {
+        dlog("CB GetInfo CALLED");
         if pinfo.is_null() {
             return Err(E_POINTER.into());
         }
@@ -370,7 +382,9 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
     }
 
     fn GetStatus(&self) -> Result<u32> {
-        Ok(self.status.load(Ordering::SeqCst))
+        let s = self.status.load(Ordering::SeqCst);
+        dlog(&format!("CB GetStatus -> {s}"));
+        Ok(s)
     }
 
     fn Show(&self, fshow: BOOL) -> Result<()> {
@@ -439,9 +453,16 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
 
     fn GetIcon(&self) -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
         // 纯文字图标：「中」/「英」（用户偏好：只文字，无其他图片）
-        match icon_for(SHARED_ASCII.load(Ordering::SeqCst)) {
-            Some(h) => Ok(h),
-            None => Err(E_FAIL.into()),
+        let ascii = SHARED_ASCII.load(Ordering::SeqCst);
+        match icon_for(ascii) {
+            Some(h) => {
+                dlog(&format!("CB GetIcon ok ascii={ascii} hicon={}", h.0 as usize));
+                Ok(h)
+            }
+            None => {
+                dlog(&format!("CB GetIcon FAIL ascii={ascii} -> E_FAIL"));
+                Err(E_FAIL.into())
+            }
         }
     }
 
@@ -456,7 +477,9 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
 
 impl ITfSource_Impl for LangBarButton_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<'_, IUnknown>) -> Result<u32> {
+        dlog("CB AdviseSink CALLED");
         if riid.is_null() || unsafe { *riid } != ITfLangBarItemSink::IID {
+            dlog("CB AdviseSink wrong riid -> CANNOTCONNECT");
             return Err(CONNECT_E_CANNOTCONNECT.into());
         }
         let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());

@@ -450,18 +450,40 @@ impl DadaTsf {
     /// 不必等异步 edit-session 的 GetTextExt。
     fn probe_system_caret(&self) {
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetGUIThreadInfo};
             let mut g = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
                 cbSize: core::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
                     as u32,
                 ..Default::default()
             };
-            if windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(0, &mut g).is_ok()
+            if GetGUIThreadInfo(0, &mut g).is_ok()
                 && g.flags.0 & 1 != 0
             {
                 let r = g.rcCaret;
                 if r.right > r.left || r.bottom > r.top {
-                    *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
-                        (r.right, r.bottom);
+                    // 【v82】防客户区坐标冒充屏幕坐标：rcCaret 必须落在当前焦点
+                    // 窗口的屏幕矩形内。不支持 caret 通知的应用会返回小的客户区
+                    // 值（如 1,16），直接用会把候选窗钉到屏幕左上角。
+                    let ok = if !g.hwndFocus.is_invalid() {
+                        let mut wr = core::mem::zeroed();
+                        GetWindowRect(g.hwndFocus, &mut wr)
+                            .map(|_| {
+                                r.right >= wr.left && r.right <= wr.right
+                                    && r.bottom >= wr.top && r.bottom <= wr.bottom
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if ok {
+                        *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (r.right, r.bottom);
+                    } else {
+                        dlog(&format!(
+                            "probe caret ({},{}) outside focus window rect -> rejected",
+                            r.right, r.bottom
+                        ));
+                    }
                 }
             }
         }
@@ -965,7 +987,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v81-freeze-trace";
+pub const DLL_VERSION: &str = "v82-mask-rect";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
