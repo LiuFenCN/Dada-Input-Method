@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::register::{CLSID_TEXT_SERVICE, GUID_LBI_INPUTMODE};
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// 【v85 实验】自定义语言栏项 GUID（非系统保留），用于对照判别渲染失败点。
+/// 【v85 实验】自定义语言栏项 GUID（非系统保留）。v86 起暂不注册，保留备用。
+#[allow(dead_code)]
 const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
 
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
@@ -89,10 +90,9 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
             }
         }
         let mut added: Vec<ITfLangBarItem> = Vec::new();
-        for (guid, tag) in [
-            (GUID_LBI_INPUTMODE, "INPUTMODE"),
-            (GUID_LANG_BAR_BUTTON, "CUSTOM"),
-        ] {
+        // 【v86 判别】只注册 INPUTMODE 一枚：若用户仍能看到「中」→ 可见项就是它；
+        // 若完全看不到 → 之前可见的是 CUSTOM（自定义 GUID 反而能渲染）。
+        for (guid, tag) in [(GUID_LBI_INPUTMODE, "INPUTMODE")] {
             let btn: ComObject<LangBarButton> = LangBarButton {
                 sink: Mutex::new(None),
                 leaked_raw: AtomicUsize::new(0),
