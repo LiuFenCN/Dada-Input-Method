@@ -204,6 +204,9 @@ unsafe fn window_thread(
         dlog_exit(&format!("RegisterClass atom=0 err={} (try CreateWindow anyway)", err.0));
     }
 
+    // CreateWindowEx 会把 state 的 Arc 移入 Box 泄漏给 wndProc，提前留一份
+    // 供 hwnd 就绪后的补渲染检查使用。
+    let state_for_check: Arc<Mutex<CandidateState>> = Arc::clone(&state);
     let hwnd = match CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         PCWSTR(class_name.as_ptr()),
@@ -225,6 +228,16 @@ unsafe fn window_thread(
         }
     };
     hwnd_out.store(hwnd.0 as isize, Ordering::SeqCst);
+
+    // 【v76】hwnd 就绪后主动补渲染：候选窗在 ActivateEx 时预创建，但用户
+    // 可能激活后立即打字，首键的 WM_UPDATE 仍可能早于 hwnd 被丢弃。state
+    // 已持有最新内容，可见就同步走一遍渲染，杜绝丢首键候选。
+    unsafe {
+        let s0 = state_for_check.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if s0.visible {
+            let _ = SendMessageW(hwnd, WM_UPDATE, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
 
     // Win11：系统级窗口圆角 + 轻阴影（Win10 无此 API，失败静默忽略）
     let pref = DWM_WINDOW_CORNER_PREFERENCE(DWMWCP_ROUND.0);

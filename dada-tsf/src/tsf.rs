@@ -640,9 +640,25 @@ impl DadaTsf {
             return (x, y);
         }
     unsafe {
-        // 不在 TSF 回调内调用 GetActiveView/GetScreenExt（TSF API）：
-        // Chromium 对 TSF 回调内重入 TSF API 有硬检查 → fail fast 0xc0000409。
-        // 候选窗定位只用光标缓存或鼠标位置（纯 Win32，安全）。
+        // 【v76】兜底 1：系统插入符矩形（标准 EDIT 控件的 caret 由系统维护，
+        // 记事本等场景可靠；纯 Win32 调用，不涉及 TSF 重入）。GetTextExt 对
+        // 空组词/未布局完的范围可能失败，旧代码直接回退鼠标位置——用户明确
+        // 要求候选窗跟输入光标、不跟鼠标。
+        let mut gui = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+            cbSize: core::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
+                as u32,
+            ..Default::default()
+        };
+        if windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(0, &mut gui).is_ok()
+            && gui.flags.0 & 1 != 0
+        {
+            let rc = gui.rcCaret;
+            if rc.right > rc.left || rc.bottom > rc.top {
+                return (rc.right, rc.bottom);
+            }
+        }
+        // 兜底 2：系统 caret 也没有（Chromium 自绘光标等）才用鼠标位置
+        // （不在 TSF 回调内调用 TSF API，纯 Win32，安全）。
         cursor_pos()
     }
     }
@@ -894,7 +910,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v75-langbar-show";
+pub const DLL_VERSION: &str = "v76-langbar-idem";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -1037,14 +1053,46 @@ impl DadaTsf_Impl {
         }
         // 当前焦点 context
         let _ = self._init_context();
-        // 【v73 weasel 式语言栏】实例级 AddItem，guidItem=系统保留 GUID_LBI_INPUTMODE
-        // （任务栏「输入指示」只渲染该 GUID 的 item），AddItem 后写 conversion
-        // compartment 显示当前中英状态。v63 进程单例导致只有首个宿主线程注册过按钮。
+        // 【v76】预创建候选窗：首键前让窗口线程就绪。首键 update 时若 hwnd
+        // 未发布，WM_UPDATE 被直接丢弃（"第一次按键无候选窗"根因）。
+        {
+            let mut g = self.this.cand.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(CandidateWindow::new());
+            }
+        }
+        // 【v76 weasel 式语言栏·幂等】Store/UWP 宿主窗口重新可见时会在没有
+        // Deactivate 的情况下再次调用 ActivateEx；已有按钮只 Show(TRUE)+刷新，
+        // 绝不重复 AddItem（同 GUID 重复 AddItem 会使 ctfmon 不再显示按钮）。
         {
             let cid = self.this.client_id.load(Ordering::SeqCst);
             let tm_cur = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(tm_cur) = tm_cur {
-                if let Some(btn) = crate::lang_bar::activate(&tm_cur, cid) {
+                let already = self
+                    .this
+                    .langbar_btn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if already {
+                    dlog("langbar already registered -> Show only (idempotent ActivateEx)");
+                    if let Some(btn) = self
+                        .this
+                        .langbar_btn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let item: ITfLangBarItem = btn.to_interface();
+                        unsafe { let _ = item.Show(true); }
+                    }
+                    crate::lang_bar::set_conversion_compartment(
+                        &tm_cur,
+                        cid,
+                        crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst),
+                    );
+                    crate::lang_bar::refresh_text();
+                } else if let Some(btn) = crate::lang_bar::activate(&tm_cur, cid) {
                     *self.this.langbar_btn.lock().unwrap_or_else(|e| e.into_inner()) = Some(btn);
                 }
             }
