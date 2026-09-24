@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v69-keyheal";
+pub const DLL_VERSION: &str = "v70-restoresink";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -933,12 +933,10 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
-        // 【v66 关键修复】重置 key sink 本地状态（纯状态操作，无 TSF 调用）。
-        // 实测（豆包 v64/v65 日志）：Deactivate→Activate 循环后按键不再进 sink
-        // （无 OnKeyDown 日志），而 _register_key_sink 因 key_sink.is_some() 拦截
-        // 永不重 Advise → 按键永久透传英文。清状态让下次焦点回调重新注册。
-        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.this.key_sink_thread.store(0, Ordering::SeqCst);
+        // 【v70 回滚 v66】v66 在此清 key_sink 状态触发重 Advise——实测 v66-v69
+        // 全线打字坏（重 Advise 撞 ADVISELIMIT；Unadvise+重挂后 Advise ok 但
+        // msctf 前台路由失效，按键仍不进 sink）。v65 的「不清状态、is_some()
+        // 拦截、msctf 侧旧注册持续服务」才是稳定模式，恢复之。
         Ok(())
     }
 }
@@ -1199,11 +1197,8 @@ impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
         // daemon 会话同步复位：TSF 侧组词已清，daemon 端拼音缓冲若残留，
         // 切回窗口继续打字会在旧缓冲上追加（状态错乱 / 候选窗不恢复）
         let _ = self.this.request(TsfRequest::Reset { sid: 0 });
-        self.this.key_sink_thread.store(0, Ordering::SeqCst);
-        // 【v66 关键修复】与 key_sink_thread=0 配对清 sink 持有。msctf 侧失焦/失活
-        // 会撤销 KeyEventSink 注册；本地 key_sink 若仍 Some，_register_key_sink 的
-        // 幂等检查会拦住重注册 → 按键永久透传（"切换输入法后打不出中文"的回归真因）。
-        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // 【v70 回滚 v66】不清 key_sink_thread / key_sink——msctf 侧注册持续有效，
+        // _register_key_sink 的 thread/idempotent 检查会跳过重 Advise（v65 稳定模式）。
         Ok(())
     }
 }
