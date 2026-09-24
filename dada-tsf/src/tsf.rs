@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v71-deact-unadvise";
+pub const DLL_VERSION: &str = "v72-inline-advise";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -1024,6 +1024,32 @@ impl DadaTsf_Impl {
         // （key sink 重挂），语言栏注册与打字回归无关，此处恢复进程级单例注册。
         if let Some(tm) = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             crate::lang_bar::register(&tm);
+        }
+        // 【v72 weasel 式内联注册】ActivateEx 栈内直接 AdviseKeyEventSink。
+        // v71 实测：切换回来后即使 Deactivate 注销 + 焦点回调干净重 Advise（ok），
+        // msctf 仍不路由按键——路由在 ActivateEx 时定型，晚注册无效。
+        // weasel 即在 ActivateEx 内 AdviseKeyEventSink（TF_E_LOCKED 说法对
+        // ITfKeystrokeMgr 不适用，那是 edit session 锁）。
+        let cur_tid = GetCurrentThreadId();
+        if self.this.key_sink_thread.load(Ordering::SeqCst) != cur_tid
+            && self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
+            let ks: windows::core::ComObject<KeyEventSink> = KeyEventSink {
+                owner: self as *const DadaTsf_Impl,
+            }
+            .into();
+            if let Ok(ksm) = tm.cast::<ITfKeystrokeMgr>() {
+                let sink: ITfKeyEventSink = ks.to_interface();
+                let cid = self.this.client_id.load(Ordering::SeqCst);
+                match ksm.AdviseKeyEventSink(cid, &sink, true) {
+                    Ok(()) => {
+                        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
+                        self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
+                        dlog(&format!("ActivateEx inline advise KeyEventSink ok (tid={})", cur_tid));
+                    }
+                    Err(e) => dlog(&format!("ActivateEx inline advise KeyEventSink FAIL {:?}", e)),
+                }
+            }
         }
         Ok(())
     }
