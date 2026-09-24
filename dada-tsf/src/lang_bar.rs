@@ -74,11 +74,15 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> Option<ComObject<LangBarButton>>
     let item: ITfLangBarItem = btn.to_interface();
     match unsafe { mgr.AddItem(&item) } {
         Ok(()) => {
+            // 【v75 关键】AddItem 后必须显式 Show(TRUE)（weasel _InitLanguageBar
+            // 同款）：新 item 尤其是该 GUID 曾被隐藏/Remove 过时，ctfmon 默认不
+            // 恢复显示——这正是「切换一次输入法后中按钮不再出现」的原因。
+            unsafe { let _ = item.Show(true); }
             // AddItem 期间系统会同步回调 AdviseSink；随后刷新一次 + 写中英 compartment
             let ascii = SHARED_ASCII.load(Ordering::SeqCst);
             set_conversion_compartment(tm, cid, ascii);
             refresh_text();
-            dlog("langbar v73 AddItem ok (GUID_LBI_INPUTMODE)");
+            dlog("langbar v75 AddItem ok + Show(TRUE) (GUID_LBI_INPUTMODE)");
             Some(btn)
         }
         Err(e) => {
@@ -129,8 +133,8 @@ pub fn set_conversion_compartment(tm: &ITfThreadMgr, cid: u32, ascii: bool) {
         };
         let mut v = VARIANT::default();
         unsafe {
-            v.Anonymous.Anonymous.vt = VT_I4;
-            v.Anonymous.Anonymous.Anonymous.lVal = next as i32;
+            (*v.Anonymous.Anonymous).vt = VT_I4;
+            (*v.Anonymous.Anonymous).Anonymous.lVal = next as i32;
         }
         match comp.SetValue(cid, &v) {
             Ok(()) => dlog(&format!(
