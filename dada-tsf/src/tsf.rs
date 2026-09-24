@@ -638,7 +638,20 @@ impl DadaTsf {
         let cand = self.cand.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cand) = cand.as_ref() else { return };
 
-        let (x, y) = self.caret_screen_pos();
+        let mut pos = self.caret_screen_pos();
+        // 【v78】定位全失败（caret=0,0；系统插入符/鼠标都拿不到，如某些
+        // 焦点切换瞬间）时，复用窗口上次位置——绝不能显示到屏幕左上角。
+        if pos == (0, 0) {
+            let last = cand.state.lock().unwrap_or_else(|e| e.into_inner());
+            if last.x != 0 || last.y != 0 {
+                pos = (last.x, last.y);
+            } else {
+                // 连上次位置都没有：本次先不显示，等下一键真实位置
+                dlog("cand no usable pos -> skip update (avoid 0,0)");
+                return;
+            }
+        }
+        let (x, y) = pos;
 
         let st = CandidateState {
             visible: resp.show_candidates && resp.composing,
@@ -940,7 +953,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v77-langbar-refcount";
+pub const DLL_VERSION: &str = "v78-langbar-lifetime";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

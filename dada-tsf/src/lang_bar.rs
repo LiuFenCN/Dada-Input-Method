@@ -14,7 +14,7 @@
 //! - 左键翻转 SHARED_ASCII + fire-and-forget 通知 daemon（v57 铁律：回调线程零阻塞 I/O）
 //! - 右键 ITfMenu「设置…」→ 启动 ime_settings.exe
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{implement, BSTR, ComObject, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_POINTER, POINT, RECT};
@@ -53,19 +53,17 @@ static ACTIVE_SINKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static ICON_ZH: OnceLock<usize> = OnceLock::new();
 static ICON_EN: OnceLock<usize> = OnceLock::new();
 
-/// 【v77】进程级激活引用计数：TSF 对不同焦点会创建不同 DadaTsf 实例，
-/// 但 GUID_LBI_INPUTMODE 是全进程唯一的语言栏 item——多实例各自
-/// AddItem/RemoveItem 同一 GUID 会互相打架（按钮切一次就消失）。
-/// 只有首个激活实例真正 AddItem，最后一个 Deactivate 才 RemoveItem。
-static ACTIVE_COUNT: AtomicI32 = AtomicI32::new(0);
-/// 进程级按钮 ITfLangBarItem 泄漏指针（AddItem 后供 Show/RemoveItem）
+/// 【v78】进程级按钮注册状态：全进程只 AddItem 一次。
+/// 实测铁证：Deactivate 时 RemoveItem、再 Activate 重新 AddItem 同一 GUID，
+/// ctfmon 不会恢复渲染（v75/v77 多轮验证 AddItem 返回 S_OK 但按钮不回显）。
+/// 按钮注册后与进程同寿命，可见性完全由 Show(true/false) 控制。
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// 进程级按钮 ITfLangBarItem 泄漏指针（AddItem 后供 Show）
 static PROC_ITEM: AtomicUsize = AtomicUsize::new(0);
 
-/// Activate 期调用：引用计数 +1。首个实例创建按钮并 AddItem（weasel
-/// _InitLanguageBar），其余实例只 Show 已有按钮 + 写 conversion compartment。
+/// Activate 期调用：首次 AddItem + Show(TRUE)；之后只 Show（绝不重复 AddItem）。
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
-    let n = ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
-    if n == 0 {
+    if !REGISTERED.load(Ordering::SeqCst) {
         activate_first(tm, cid)
     } else {
         unsafe {
@@ -75,25 +73,18 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
         }
         set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
         refresh_text();
-        dlog("langbar count>0 -> Show existing process item (no re-AddItem)");
+        dlog("langbar registered -> Show(true) only");
         true
     }
 }
 
-/// Deactivate 期调用：引用计数 -1，归 0 才真正 RemoveItem（weasel _UninitLanguageBar）。
+/// Deactivate 期调用：仅隐藏 Show(false)，绝不 RemoveItem（见 REGISTERED 注释）。
 pub fn deactivate(tm: &ITfThreadMgr) {
-    let remain = ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
-    if remain > 0 {
-        return;
-    }
-    // 最后一个实例退出：RemoveItem 进程按钮
+    let _ = tm;
     unsafe {
-        let (Some(item), Ok(mgr)) = (proc_item(), tm.cast::<ITfLangBarItemMgr>()) else {
-            return;
-        };
-        match mgr.RemoveItem(item) {
-            Ok(()) => dlog("langbar RemoveItem ok (refcount hit 0)"),
-            Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
+        if let Some(item) = proc_item() {
+            let _ = item.Show(false);
+            dlog("langbar Show(false) (item kept for process lifetime)");
         }
     }
 }
@@ -113,7 +104,6 @@ fn activate_first(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
             dlog("langbar cast ITfLangBarItemMgr FAIL");
-            ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
             return false;
         };
         let btn: ComObject<LangBarButton> = LangBarButton {
@@ -129,17 +119,17 @@ fn activate_first(tm: &ITfThreadMgr, cid: u32) -> bool {
             Ok(()) => {
                 // AddItem 后显式 Show(TRUE)（weasel 同款）
                 let _ = item.Show(true);
-                // 泄漏按钮接口与对象，与进程同寿命（引用计数归 0 RemoveItem 用）
+                // 泄漏按钮接口与对象，与进程同寿命（只 AddItem 一次）
                 let leaked: &'static ITfLangBarItem = Box::leak(Box::new(item));
                 PROC_ITEM.store(leaked as *const _ as usize, Ordering::SeqCst);
                 std::mem::forget(btn);
+                REGISTERED.store(true, Ordering::SeqCst);
                 set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
                 refresh_text();
-                dlog("langbar FIRST AddItem ok + Show (process singleton, refcount)");
+                dlog("langbar FIRST/ONLY AddItem ok + Show (process lifetime)");
                 true
             }
             Err(e) => {
-                ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
                 dlog(&format!("langbar AddItem FAIL {e:?}"));
                 false
             }
