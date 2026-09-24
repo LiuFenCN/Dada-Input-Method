@@ -886,7 +886,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v70-restoresink";
+pub const DLL_VERSION: &str = "v71-deact-unadvise";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -933,10 +933,30 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
-        // 【v70 回滚 v66】v66 在此清 key_sink 状态触发重 Advise——实测 v66-v69
-        // 全线打字坏（重 Advise 撞 ADVISELIMIT；Unadvise+重挂后 Advise ok 但
-        // msctf 前台路由失效，按键仍不进 sink）。v65 的「不清状态、is_some()
-        // 拦截、msctf 侧旧注册持续服务」才是稳定模式，恢复之。
+        // 【v71 weasel 式停用】Deactivate 时主动 UnadviseKeyEventSink 清掉 msctf
+        // 侧注册，下次激活由焦点回调干净重 Advise。v70 实测：三种策略（不重挂/
+        // 重挂 FAIL/heal 重挂 ok）下 msctf 在 Deactivate→Activate 循环后都停止
+        // 路由按键——必须走标准生命周期注销。Chromium 宿主（含豆包）回调内调
+        // TSF API 触发重入 fail fast 0xc0000409，跳过。
+        let pn = current_proc_name().unwrap_or_default().to_ascii_lowercase();
+        let chromium = pn.contains("chrome") || pn.contains("msedge")
+            || pn.contains("doubao") || pn.contains("aimao") || pn.contains("coze");
+        if !chromium {
+            unsafe {
+                let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(tm) = tm {
+                    if let Ok(ksm) = tm.cast::<ITfKeystrokeMgr>() {
+                        let cid = self.this.client_id.load(Ordering::SeqCst);
+                        match ksm.UnadviseKeyEventSink(cid) {
+                            Ok(()) => dlog("Deactivate UnadviseKeyEventSink ok"),
+                            Err(e) => dlog(&format!("Deactivate UnadviseKeyEventSink FAIL {:?}", e)),
+                        }
+                    }
+                }
+            }
+        }
+        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.this.key_sink_thread.store(0, Ordering::SeqCst);
         Ok(())
     }
 }
