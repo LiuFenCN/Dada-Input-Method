@@ -53,59 +53,27 @@ static ACTIVE_SINKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static ICON_ZH: OnceLock<usize> = OnceLock::new();
 static ICON_EN: OnceLock<usize> = OnceLock::new();
 
-/// 【v78】进程级按钮注册状态：全进程只 AddItem 一次。
-/// 实测铁证：Deactivate 时 RemoveItem、再 Activate 重新 AddItem 同一 GUID，
-/// ctfmon 不会恢复渲染（v75/v77 多轮验证 AddItem 返回 S_OK 但按钮不回显）。
-/// 按钮注册后与进程同寿命，可见性完全由 Show(true/false) 控制。
-static REGISTERED: AtomicBool = AtomicBool::new(false);
-/// 进程级按钮 ITfLangBarItem 泄漏指针（AddItem 后供 Show）
-static PROC_ITEM: AtomicUsize = AtomicUsize::new(0);
+/// 【v83】当前激活周期的按钮裸指针（weasel 精确模式）。
+/// 铁律：Deactivate 必须 RemoveItem；Activate 必须创建【全新 COM 对象】再
+/// AddItem——复用旧对象重新 AddItem，ctfmon 不恢复渲染（v77 已证）；
+/// 只 Show(true/false) 而不移除，Show(true) 同样唤不回（v78 已证）。
+static CURRENT_ITEM: AtomicUsize = AtomicUsize::new(0);
 
-/// Activate 期调用：首次 AddItem + Show(TRUE)；之后只 Show（绝不重复 AddItem）。
+/// Activate 期调用：新建按钮对象 + AddItem + Show(TRUE)。
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
-    if !REGISTERED.load(Ordering::SeqCst) {
-        activate_first(tm, cid)
-    } else {
-        unsafe {
-            if let Some(item) = proc_item() {
-                let _ = item.Show(true);
-            }
-        }
-        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
-        refresh_text();
-        dlog("langbar registered -> Show(true) only");
-        true
-    }
-}
-
-/// Deactivate 期调用：仅隐藏 Show(false)，绝不 RemoveItem（见 REGISTERED 注释）。
-pub fn deactivate(tm: &ITfThreadMgr) {
-    let _ = tm;
-    unsafe {
-        if let Some(item) = proc_item() {
-            let _ = item.Show(false);
-            dlog("langbar Show(false) (item kept for process lifetime)");
-        }
-    }
-}
-
-/// 取进程级按钮接口引用
-unsafe fn proc_item() -> Option<&'static ITfLangBarItem> {
-    let raw = PROC_ITEM.load(Ordering::SeqCst);
-    if raw == 0 {
-        None
-    } else {
-        Some(&*(raw as *const ITfLangBarItem))
-    }
-}
-
-/// 首个激活实例：创建按钮对象、AddItem、Show(TRUE)、写 compartment。
-fn activate_first(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
             dlog("langbar cast ITfLangBarItemMgr FAIL");
             return false;
         };
+        // 保护：上一周期无 Deactivate（Chromium 特判跳过）时，先移除残留按钮，
+        // 否则同 GUID 新旧对象并存会导致新按钮不渲染。
+        let stale = CURRENT_ITEM.swap(0, Ordering::SeqCst);
+        if stale != 0 {
+            let old = &*(stale as *const ITfLangBarItem);
+            let _ = mgr.RemoveItem(old);
+            dlog("langbar removed stale item before AddItem");
+        }
         let btn: ComObject<LangBarButton> = LangBarButton {
             sink: Mutex::new(None),
             leaked_raw: AtomicUsize::new(0),
@@ -117,21 +85,37 @@ fn activate_first(tm: &ITfThreadMgr, cid: u32) -> bool {
         let item: ITfLangBarItem = btn.to_interface();
         match mgr.AddItem(&item) {
             Ok(()) => {
-                // AddItem 后显式 Show(TRUE)（weasel 同款）
                 let _ = item.Show(true);
-                // 泄漏按钮接口与对象，与进程同寿命（只 AddItem 一次）
-                let leaked: &'static ITfLangBarItem = Box::leak(Box::new(item));
-                PROC_ITEM.store(leaked as *const _ as usize, Ordering::SeqCst);
+                // 泄漏对象（每激活周期一枚，与 weasel 不主动 Release 的实际效果一致；
+                // 系统 RemoveItem 后语言栏释放其引用）。存裸指针对周期末 RemoveItem。
+                let leaked: &'static ITfLangBarItem = Box::leak(Box::new(item.clone()));
+                CURRENT_ITEM.store(leaked as *const _ as usize, Ordering::SeqCst);
                 std::mem::forget(btn);
-                REGISTERED.store(true, Ordering::SeqCst);
                 set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
                 refresh_text();
-                dlog("langbar FIRST/ONLY AddItem ok + Show (process lifetime)");
+                dlog("langbar AddItem ok + Show (new object per activation)");
                 true
             }
             Err(e) => {
                 dlog(&format!("langbar AddItem FAIL {e:?}"));
                 false
+            }
+        }
+    }
+}
+
+/// Deactivate 期调用：RemoveItem（weasel 精确模式，见 CURRENT_ITEM 注释）。
+pub fn deactivate(tm: &ITfThreadMgr) {
+    unsafe {
+        let raw = CURRENT_ITEM.swap(0, Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        let item = &*(raw as *const ITfLangBarItem);
+        if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
+            match mgr.RemoveItem(item) {
+                Ok(()) => dlog("langbar RemoveItem ok (end of activation)"),
+                Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
             }
         }
     }
