@@ -410,13 +410,8 @@ unsafe fn register_profiles() -> bool {
     let icon_wide = wide(&dll_path());
     let desc_wide = wide(TEXT_SERVICE_DESC);
 
-    let langs: [(u16, bool); 5] = [
-        (LANGID_HANS, true),
-        (LANGID_HANT, true),
-        (LANGID_HONGKONG, false),
-        (LANGID_MACAU, false),
-        (LANGID_SINGAPORE, false),
-    ];
+    // 【v79】只注册简体一个 profile（繁体/港澳新不再单独出现输入法条目）
+    let langs: [(u16, bool); 1] = [(LANGID_HANS, true)];
     for (lang, enable) in langs {
         let r = mgr.RegisterProfile(
             &CLSID_TEXT_SERVICE,
