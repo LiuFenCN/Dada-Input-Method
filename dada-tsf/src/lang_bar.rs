@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{implement, BSTR, ComObject, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_POINTER, POINT, RECT};
+use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::Graphics::Gdi::{
     self, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
@@ -34,14 +35,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::register::CLSID_TEXT_SERVICE;
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// 语言栏按钮 guidItem 计数器（v88：每次激活生成全新 GUID，见 activate 注释）。
-static GUID_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// 生成本进程内唯一的语言栏项 GUID（前缀固定 341f9e3a-b8ad-499d-936c，
-/// 后 48 位填入递增序号，保证每激活周期 GUID 都不同）。
-fn fresh_item_guid(seq: u32) -> GUID {
-    GUID::from_u128(0x341f9e3a_b8ad_499d_936c_000000000000 | (seq as u128))
+/// 生成全局唯一的语言栏项 guidItem（v89）。
+///
+/// 【v89 铁律（16 版排查的最终结论）】语言栏项由 ctfmon 按 (CLSID, guidItem)
+/// **跨进程**聚合。v63-v88 全部失败，是因为多进程驻留不同版本 DLL 时用
+/// 固定 GUID（或 v88 的进程内序号 GUID——每个进程的第一个激活都是 #0，
+/// 跨进程同样撞车）同时注册同一 (CLSID, guidItem)，聚合层冲突导致：
+/// 首次能显示、切走再切回后永不显示。guidItem 必须每次激活全局唯一。
+unsafe fn fresh_item_guid() -> GUID {
+    match CoCreateGuid() {
+        Ok(g) => g,
+        Err(_) => {
+            // 兜底：pid 混入高位（CoCreateGuid 失败极罕见）
+            GUID::from_u128(
+                0x341f9e3a_b8ad_499d_936c_000000000000
+                    | ((std::process::id() as u128) << 16 | (GUID_SEQ.fetch_add(1, Ordering::SeqCst) as u128)),
+            )
+        }
+    }
 }
+
+/// guidItem 兜底序号（仅 CoCreateGuid 失败时使用）
+static GUID_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
 const LBI_SINK_COOKIE: u32 = 0x42424242;
@@ -91,8 +106,8 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
                 let _ = mgr.RemoveItem(&old);
             }
         }
-        let seq = GUID_SEQ.fetch_add(1, Ordering::SeqCst);
-        let guid = fresh_item_guid(seq);
+        let guid = fresh_item_guid();
+        let guid_str = format!("{:?}", guid);
         let btn: ComObject<LangBarButton> = LangBarButton {
             sink: Mutex::new(None),
             leaked_raw: AtomicUsize::new(0),
@@ -107,7 +122,7 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
         match mgr.AddItem(&item) {
             Ok(()) => {
                 let _ = item.Show(true);
-                dlog(&format!("langbar[CUSTOM] AddItem ok guid=#{seq} tid={cid}"));
+                dlog(&format!("langbar[CUSTOM] AddItem ok guid={guid_str} tid={cid}"));
                 CURRENT
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
