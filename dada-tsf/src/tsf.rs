@@ -987,7 +987,7 @@ impl RespExt for TsfResponse {
 
 // ============ ITfTextInputProcessorEx ============
 /// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v87-custom-guid-persist";
+pub const DLL_VERSION: &str = "v88-fresh-guid-per-activation";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

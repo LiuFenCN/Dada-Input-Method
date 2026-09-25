@@ -34,9 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::register::CLSID_TEXT_SERVICE;
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// 语言栏按钮 guidItem：**必须用自定义 GUID**（v86 判别实验结论：
-/// 系统保留的 GUID_LBI_INPUTMODE 在本机 Win11 上完全不渲染）。
-const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
+/// 语言栏按钮 guidItem 计数器（v88：每次激活生成全新 GUID，见 activate 注释）。
+static GUID_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 生成本进程内唯一的语言栏项 GUID（前缀固定 341f9e3a-b8ad-499d-936c，
+/// 后 48 位填入递增序号，保证每激活周期 GUID 都不同）。
+fn fresh_item_guid(seq: u32) -> GUID {
+    GUID::from_u128(0x341f9e3a_b8ad_499d_936c_000000000000 | (seq as u128))
+}
 
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
 const LBI_SINK_COOKIE: u32 = 0x42424242;
@@ -66,38 +71,35 @@ static CURRENT: Mutex<SendItems> = Mutex::new(SendItems(Vec::new()));
 
 /// Activate 期调用。
 ///
-/// 【v87 铁律（v86 判别实验结论）】
-/// 1. guidItem 只能用**自定义 GUID**。v85/v86 对照已证：系统保留的
-///    GUID_LBI_INPUTMODE 在本机 Win11 上**完全不渲染**（被微软拼音/系统
-///    自身指示器占用），自定义 GUID 才会被任务栏绘制。
-/// 2. **永不 RemoveItem**。RemoveItem→重新 AddItem 同 GUID 会让 ctfmon 的
-///    UI 元素缓存失效，按钮此后再也不绘制（v75/v83/v84/v85 均如此）。
-///    因此按钮注册一次后活到进程退出，激活只 Show(TRUE)。
+/// 【v88 铁律】ctfmon 按 (CLSID, guidItem) 缓存托盘 UI 元素，Deactivate 时
+/// 元素被销毁；同一 GUID 的重新 AddItem 命中已死缓存，永不重建（v73-v87
+/// 十三版共同症状：首次激活系统完整调 GetInfo/GetIcon 却画不出来）。
+/// 因此**每次激活周期生成全新 guidItem**——ctfmon 把它当作全新项，
+/// 走与「首次激活」完全相同的建元素路径。Deactivate 正常 RemoveItem
+/// 清理旧项。GUID_LBI_INPUTMODE 保留值在本机不渲染（v86 判别实验定案），
+/// 只能用自定义 GUID。
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
             dlog("langbar cast ITfLangBarItemMgr FAIL");
             return false;
         };
-        // 本线程已有按钮：只 Show(TRUE)，绝不重复 AddItem
+        // 上一周期无 Deactivate（Chromium 特判跳过）时，移除旧项并彻底丢弃
         {
-            let g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, item)) = g.0.iter().find(|(t, _)| *t == cid) {
-                let _ = item.Show(true);
-                dlog(&format!("langbar[CUSTOM] reuse tid={cid} Show(true)"));
-                drop(g);
-                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
-                refresh_text();
-                return true;
+            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, old) in g.0.drain(..) {
+                let _ = mgr.RemoveItem(&old);
             }
         }
+        let seq = GUID_SEQ.fetch_add(1, Ordering::SeqCst);
+        let guid = fresh_item_guid(seq);
         let btn: ComObject<LangBarButton> = LangBarButton {
             sink: Mutex::new(None),
             leaked_raw: AtomicUsize::new(0),
             tm: Mutex::new(Some(tm.clone())),
             cid: AtomicU32::new(cid),
             status: AtomicU32::new(0),
-            guid: GUID_LANG_BAR_BUTTON,
+            guid,
             tag: "CUSTOM",
         }
         .into();
@@ -105,7 +107,7 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
         match mgr.AddItem(&item) {
             Ok(()) => {
                 let _ = item.Show(true);
-                dlog(&format!("langbar[CUSTOM] AddItem ok + Show tid={cid} (kept for process life)"));
+                dlog(&format!("langbar[CUSTOM] AddItem ok guid=#{seq} tid={cid}"));
                 CURRENT
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -123,14 +125,26 @@ pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
     }
 }
 
-/// Deactivate 期调用：**只置隐藏状态，绝不 RemoveItem**（见 activate 铁律 2）。
-pub fn deactivate(_tm: &ITfThreadMgr) {
-    let g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    for (tid, item) in g.0.iter() {
-        unsafe {
-            let _ = item.Show(false);
+/// Deactivate 期调用：RemoveItem 并释放引用（旧对象销毁），让 ctfmon
+/// 彻底清掉本周期的托盘元素；下一周期 activate 用全新 GUID 重建。
+pub fn deactivate(tm: &ITfThreadMgr) {
+    unsafe {
+        let items = {
+            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut g.0)
+        };
+        if items.is_empty() {
+            return;
         }
-        dlog(&format!("langbar[CUSTOM] Deactivate -> Show(false) tid={tid} (no RemoveItem)"));
+        if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
+            for (tid, it) in &items {
+                match mgr.RemoveItem(it) {
+                    Ok(()) => dlog(&format!("langbar[CUSTOM] RemoveItem ok tid={tid}")),
+                    Err(e) => dlog(&format!("langbar[CUSTOM] RemoveItem FAIL {e:?}")),
+                }
+            }
+        }
+        drop(items);
     }
 }
 
