@@ -31,11 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON, SM_CYSMICON,
 };
 
-use crate::register::{CLSID_TEXT_SERVICE, GUID_LBI_INPUTMODE};
+use crate::register::CLSID_TEXT_SERVICE;
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// 【v85 实验】自定义语言栏项 GUID（非系统保留）。v86 起暂不注册，保留备用。
-#[allow(dead_code)]
+/// 语言栏按钮 guidItem：**必须用自定义 GUID**（v86 判别实验结论：
+/// 系统保留的 GUID_LBI_INPUTMODE 在本机 Win11 上完全不渲染）。
 const GUID_LANG_BAR_BUTTON: GUID = GUID::from_u128(0x341f9e3a_b8ad_499d_936c_48701e329fb2);
 
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
@@ -57,89 +57,80 @@ static ACTIVE_SINKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static ICON_ZH: OnceLock<usize> = OnceLock::new();
 static ICON_EN: OnceLock<usize> = OnceLock::new();
 
-/// 【v84】当前激活周期持有的按钮接口（weasel 精确模式）。
-/// 铁律（v83 教训）：RemoveItem 后必须【释放我们的全部引用，让旧 COM 对象
-/// 彻底销毁】。v83 用 Box::leak/forget 让旧对象永生，ctfmon 重新 AddItem
-/// 同名 GUID 时判定"该 GUID 对象仍存在"，把回调绑到已移除的旧对象，
-/// 新按钮视觉永不建立（GetInfo/GetIcon 照调、画面不回显）。
-/// 接口非 Send，但只在 TSF 回调线程被 Activate/Deactivate 触碰，断言安全。
-struct SendItems(Vec<ITfLangBarItem>);
+/// 【v87】进程内长期持有的按钮接口。接口非 Send，但只在 TSF 回调线程被
+/// Activate/Deactivate 触碰，断言安全。
+/// 元素为 (线程 id, 语言栏项)：同一线程复用同一枚，绝不重复 AddItem。
+struct SendItems(Vec<(u32, ITfLangBarItem)>);
 unsafe impl Send for SendItems {}
 static CURRENT: Mutex<SendItems> = Mutex::new(SendItems(Vec::new()));
 
-/// Activate 期调用：新建按钮对象 + AddItem + Show(TRUE)。
+/// Activate 期调用。
 ///
-/// 【v85 判别实验】同时注册两枚按钮：
-///   1. guidItem = GUID_LBI_INPUTMODE（系统保留「输入模式」槽位，任务栏指示器用）
-///   2. guidItem = GUID_LANG_BAR_BUTTON（自定义 GUID）
-/// 观察结果即可判定失败点：
-///   - 两枚都渲染 → 渲染链路正常，问题在别处
-///   - 只有自定义那枚渲染 → 系统保留 GUID 被微软拼音抢占
-///   - 两枚都不渲染 → 语言栏整体未接纳本 TIP
+/// 【v87 铁律（v86 判别实验结论）】
+/// 1. guidItem 只能用**自定义 GUID**。v85/v86 对照已证：系统保留的
+///    GUID_LBI_INPUTMODE 在本机 Win11 上**完全不渲染**（被微软拼音/系统
+///    自身指示器占用），自定义 GUID 才会被任务栏绘制。
+/// 2. **永不 RemoveItem**。RemoveItem→重新 AddItem 同 GUID 会让 ctfmon 的
+///    UI 元素缓存失效，按钮此后再也不绘制（v75/v83/v84/v85 均如此）。
+///    因此按钮注册一次后活到进程退出，激活只 Show(TRUE)。
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
             dlog("langbar cast ITfLangBarItemMgr FAIL");
             return false;
         };
-        // 上一周期无 Deactivate（Chromium 特判跳过）时，先移除并彻底丢弃旧对象
+        // 本线程已有按钮：只 Show(TRUE)，绝不重复 AddItem
         {
-            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            for old in g.0.drain(..) {
-                let _ = mgr.RemoveItem(&old);
+            let g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, item)) = g.0.iter().find(|(t, _)| *t == cid) {
+                let _ = item.Show(true);
+                dlog(&format!("langbar[CUSTOM] reuse tid={cid} Show(true)"));
+                drop(g);
+                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+                refresh_text();
+                return true;
             }
         }
-        let mut added: Vec<ITfLangBarItem> = Vec::new();
-        // 【v86 判别】只注册 INPUTMODE 一枚：若用户仍能看到「中」→ 可见项就是它；
-        // 若完全看不到 → 之前可见的是 CUSTOM（自定义 GUID 反而能渲染）。
-        for (guid, tag) in [(GUID_LBI_INPUTMODE, "INPUTMODE")] {
-            let btn: ComObject<LangBarButton> = LangBarButton {
-                sink: Mutex::new(None),
-                leaked_raw: AtomicUsize::new(0),
-                tm: Mutex::new(Some(tm.clone())),
-                cid: AtomicU32::new(cid),
-                status: AtomicU32::new(0),
-                guid,
-                tag,
+        let btn: ComObject<LangBarButton> = LangBarButton {
+            sink: Mutex::new(None),
+            leaked_raw: AtomicUsize::new(0),
+            tm: Mutex::new(Some(tm.clone())),
+            cid: AtomicU32::new(cid),
+            status: AtomicU32::new(0),
+            guid: GUID_LANG_BAR_BUTTON,
+            tag: "CUSTOM",
+        }
+        .into();
+        let item: ITfLangBarItem = btn.to_interface();
+        match mgr.AddItem(&item) {
+            Ok(()) => {
+                let _ = item.Show(true);
+                dlog(&format!("langbar[CUSTOM] AddItem ok + Show tid={cid} (kept for process life)"));
+                CURRENT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .push((cid, item));
+                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+                refresh_text();
+                true
             }
-            .into();
-            let item: ITfLangBarItem = btn.to_interface();
-            match mgr.AddItem(&item) {
-                Ok(()) => {
-                    let _ = item.Show(true);
-                    dlog(&format!("langbar[{tag}] AddItem ok + Show"));
-                    added.push(item);
-                }
-                Err(e) => dlog(&format!("langbar[{tag}] AddItem FAIL {e:?}")),
+            Err(e) => {
+                dlog(&format!("langbar[CUSTOM] AddItem FAIL {e:?}"));
+                false
             }
         }
-        let ok = !added.is_empty();
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = SendItems(added);
-        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
-        refresh_text();
-        ok
     }
 }
 
-/// Deactivate 期调用：RemoveItem 并释放引用（旧对象销毁），见 CURRENT 注释。
-pub fn deactivate(tm: &ITfThreadMgr) {
-    unsafe {
-        let items = {
-            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut g.0)
-        };
-        if items.is_empty() {
-            return;
+/// Deactivate 期调用：**只置隐藏状态，绝不 RemoveItem**（见 activate 铁律 2）。
+pub fn deactivate(_tm: &ITfThreadMgr) {
+    let g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    for (tid, item) in g.0.iter() {
+        unsafe {
+            let _ = item.Show(false);
         }
-        if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            for it in &items {
-                match mgr.RemoveItem(it) {
-                    Ok(()) => dlog("langbar RemoveItem ok, releasing our ref"),
-                    Err(e) => dlog(&format!("langbar RemoveItem FAIL {e:?}")),
-                }
-            }
-        }
-        drop(items); // 引用计数归零 → 旧按钮对象彻底销毁
+        dlog(&format!("langbar[CUSTOM] Deactivate -> Show(false) tid={tid} (no RemoveItem)"));
     }
 }
 
