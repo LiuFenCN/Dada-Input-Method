@@ -2,7 +2,7 @@
 
 一款**自研解码核**的跨平台中文输入法，覆盖 **Windows** 与 **Android** 双端。
 
-哒哒输入法基于成熟的 Rime/Weasel（Windows）与 YuyanIME（Android）框架，将核心解码引擎替换为**自研 Rust 解码核**（`ime-core`），词库生态沿用 Rime 词库，在保持轻量、离线、安全的同时，提供更快的候选响应与更符合个人习惯的定制能力。
+哒哒输入法为 **Windows TSF + 自研 Rust 解码核**（`ime-core` / `dada_tsf` / `dada_engine`）实现的离线拼音输入法。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
 
 > 全离线运行：输入数据不采集、不记录、不上传云端，只为输入而存在。
 
@@ -76,7 +76,7 @@
 
 ## 🖥️ Windows 端
 
-- **架构**：TSF 框架（Weasel fork）+ 自研 Rust 解码核（`ime_core.dll`）+ Rust/WebView2 设置程序（`ime-settings`）
+- **架构**：自研 TSF 壳（`dada_tsf`）+ 自研 Rust 解码核（`ime_core` / `dada_engine`）+ 设置程序（`ime-settings`）
 - **输入方案**：全拼 / 双拼（小鹤、自然码、ABC、微软、搜狗、紫光等）/ 英文 / 笔画 / 五笔
 - **设置程序**：现代化 Web 界面（WebView2），涵盖外观配色、常用语、剪贴板、快捷键、词库、输入方案等
 - **隐藏窗口**：后端服务以隐藏窗口运行，打开设置不再弹出 cmd 黑框
@@ -98,10 +98,10 @@ dadashurufa/
 ├── ime-android/          # Android JNI 解码器
 ├── ime-settings/         # Windows 设置程序（Rust + tao/wry WebView2 + 内嵌前端）
 │   └── frontend/         # 设置程序前端（React + Vite）
-├── weasel/               # Windows TSF 输入法框架（Weasel fork，解码核替换为 ime-core）
+├── dada-tsf/             # 自研 Windows TSF 壳（发行组件）
 ├── yuyanime/             # Android 应用（app + yuyansdk）
 │   └── yuyansdk/         # Android 输入法 SDK
-└── rime-ice/             # Rime 词库
+└── tools/dictgen/        # 词库生成（MIT 数据源，发行词库来源）
 ```
 
 ---
@@ -135,5 +135,8 @@ gradlew assembleRelease
 
 ## 📄 协议与致谢
 
-- 本项目基于 [Rime/Weasel](https://github.com/rime/weasel)、[YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause License）与 Rime 词库生态构建，解码核为自研实现。
-- 详见各子目录 LICENSE。
+- **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（个人/非商业免费，**商用需书面授权**）。
+- **发行组件**（`dada-tsf` / `dada_engine` / `ime_core` 解码核 / 自建词库）适用上述许可证。
+- 词库生成数据源：THUOCL（MIT）、jieba（MIT）、pinyin-data / phrase-pinyin-data（MIT）等，详见 `docs/THIRD_PARTY.md`。
+- Android 参考 [YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause）。
+- 仓库内 `weasel/`、`rime-ice/`、`_keyviz_ref*/` 等为**开发对照用 GPL 资料，不得随产品分发**；打包请用 `scripts/package_exclude_gpl.ps1`。
