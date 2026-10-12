@@ -132,6 +132,9 @@ export default function AppearancePage({
   // 游戏模式
   const [gameOn, setGameOn] = useState(state.game_mode);
   const [gameList, setGameList] = useState(state.game_process_list);
+  const [bgStyle, setBgStyle] = useState(state.bg_style);
+  // 默认全拼：不预选任何双拼方案（仅用户点击后高亮）
+  const [dpScheme, setDpScheme] = useState<number | null>(null);
   // 日间/夜间自动切换
   const [autoSwitch, setAutoSwitch] = useState(state.theme_auto_switch);
   const [dayScheme, setDayScheme] = useState(state.day_scheme);
@@ -147,7 +150,17 @@ export default function AppearancePage({
   const saveTheme = (m: number) => {
     setMode(m);
     onThemeChange(m);
-    api.theme(m).then(flash).catch(() => flash());
+    api.theme(m, autoSwitch).then(flash).catch(() => flash());
+  };
+
+  const saveBgStyle = (v: number) => {
+    setBgStyle(v);
+    api.bgStyle(v).then(flash).catch(() => flash());
+  };
+
+  const saveDpScheme = (v: number) => {
+    setDpScheme(v);
+    api.schema(v).then(flash).catch(() => flash());
   };
 
   const saveAppearance = (a: Parameters<typeof api.appearance>[0]) => {
@@ -209,6 +222,69 @@ export default function AppearancePage({
                 )}
               >
                 {t.label}
+              </button>
+            ))}
+          </div>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'候选窗背景样式'} desc={'纯色 / 毛玻璃 / 流光 / 星点'}>
+        <CardContent>
+          <div className="flex flex-wrap gap-2">
+            {[
+              { v: 0, label: "纯色" },
+              { v: 1, label: "毛玻璃" },
+              { v: 2, label: "流光" },
+              { v: 3, label: "星点" },
+            ].map((x) => (
+              <button
+                key={x.v}
+                onClick={() => saveBgStyle(x.v)}
+                className={cn(
+                  "rounded-md border px-4 py-2 text-sm font-medium",
+                  bgStyle === x.v
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-input text-muted-foreground",
+                )}
+              >
+                {x.label}
+              </button>
+            ))}
+          </div>
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard title={'输入方案'} desc={'单选：默认全拼；选双拼则按该键位拆音节'}>
+        <CardContent>
+          <div className="flex flex-wrap gap-2">
+            {[
+              { v: -1, label: "全拼" },
+              { v: 0, label: "小鹤双拼" },
+              { v: 1, label: "自然码" },
+              { v: 2, label: "智能ABC" },
+              { v: 3, label: "微软双拼" },
+              { v: 4, label: "搜狗双拼" },
+              { v: 5, label: "紫光双拼" },
+              { v: 6, label: "星空双拼" },
+            ].map((x) => (
+              <button
+                key={x.v}
+                onClick={() => {
+                  if (x.v < 0) {
+                    setDpScheme(null);
+                    api.schema(-1).then(flash).catch(() => flash());
+                  } else {
+                    saveDpScheme(x.v);
+                  }
+                }}
+                className={cn(
+                  "rounded-full border px-3 py-1.5 text-xs font-medium",
+                  (x.v < 0 ? dpScheme === null : dpScheme === x.v)
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-input text-muted-foreground",
+                )}
+              >
+                {x.label}
               </button>
             ))}
           </div>

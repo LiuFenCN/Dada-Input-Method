@@ -47,10 +47,17 @@ pub struct Phrase {
 /// 自学习词库词条（user_dict.txt）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserDictEntry {
-    pub mode: String, // P 全拼 / T 九键 / A 字间关联
+    pub mode: String, // P 全拼 / T 九键 / A 字间关联 / E 英文
     pub key: String,  // 拼音或九键数字串（A 行为前字）
     pub word: String, // 词（A 行为后字）
     pub count: String,
+    /// 第 5 列：带空格拼音（daemon 的 `pinyin_spaced`，仅 P 行可能有）。
+    /// 【v191】此前结构体只有 4 个字段，写回时会**丢掉这一列**。
+    /// 实测当前库里第 5 列恒为空，丢掉暂无损失；但 daemon 的解析器明确支持
+    /// `f.len() >= 5 && !f[4].is_empty() -> pinyin_spaced`，一旦将来填充了，
+    /// 任何「删除词条/清空」都会静默抹掉拼音数据。保留该列可根除这个隐患。
+    #[serde(default)]
+    pub pinyin: String,
 }
 
 /// 自定义词库（注册表 CustomDicts）
@@ -61,7 +68,7 @@ pub struct CustomDict {
     pub enabled: bool,
 }
 
-/// 词条浏览结果（自学习 / 雾凇拼音 / 可选词库 / 自定义词库）
+/// 词条浏览结果（自学习 / 自研词库 / 可选词库 / 自定义词库）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DictBrowse {
     pub entries: Vec<UserDictEntry>,
@@ -93,6 +100,10 @@ pub struct AppState {
     pub fuzzy_bits: u32,
     pub fuzzy_names: Vec<String>,
     pub candidate_follow: i32,
+    /// 候选窗背景样式 0 纯色 1 毛玻璃 2 流光 3 星点
+    pub bg_style: i32,
+    /// 双拼方案 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空
+    pub double_pinyin_scheme: i32,
     // 拼音注释
     pub show_comments: bool,
     pub comment_on_top: bool,
@@ -155,8 +166,12 @@ pub struct AppState {
     pub dict_opt_names: Vec<String>,
     pub custom_dicts: Vec<CustomDict>,
     pub dict_dir: String,
-    /// 词条数，顺序与词库列表一致：[自学习, base, ...可选(6), ...自定义]
+    /// 词条数，顺序与词库列表一致：
+    /// [自学习, 常用(core.dict), 生僻(core_rare.dict), ...可选(6), ...自定义]
     pub dict_counts: Vec<i32>,
+    /// 【v195】生僻字词库是否启用（注册表 LoadRareDict）。
+    /// 关掉可省下 45.7 万条对应的内存，代价是生僻词打不出。
+    pub rare_dict_enabled: bool,
     pub dict_prompt_template: String,
     // 路径
     pub data_dir: String,
@@ -286,14 +301,35 @@ fn custom_phrases_path() -> PathBuf {
     dict_dir().join("custom_phrases.dict.yaml")
 }
 
-/// 自学习词库：%APPDATA%\DadaIME\user_dict.txt（与后端一致）
+/// 自学习词库文件路径。
+///
+/// 【v191 关键修复】必须与 **daemon(dada_engine) 实际写入的文件**一致。
+///
+/// daemon 侧写死在 `src/bin/dada_engine.rs`：
+///   `const USER_DICT: &str = r"D:\Program Files\DadaIME\data\user_dict.yaml";`
+/// 而本函数原先返回 `%APPDATA%\DadaIME\user_dict.txt` —— 那是**早期版本残留**，
+/// 自 2026-09-27 起再无任何写入。后果：
+///   1) 设置页「自学习词条数」永远是那个陈废文件的 18920，用户打字再多也不变；
+///   2) 「浏览词条 / 删除词条 / 清空自学习词库」全部作用在错文件上，删了等于没删。
+///
+/// 现优先返回 daemon 的真实文件（`<安装目录>\data\user_dict.yaml`）。
+/// 由于设置程序与 daemon 同目录部署，`data_dir()` 解析结果一致。
+/// 仅在 daemon 文件尚不存在时，才回退到旧的 APPDATA 路径（兼容未升级的老安装）。
 pub fn user_dict_path() -> PathBuf {
+    let primary = data_dir().join("user_dict.yaml");
+    if primary.exists() {
+        return primary;
+    }
+    // 兜底：老安装可能还没有 yaml，只有 APPDATA 下的旧 txt
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("DadaIME").join("user_dict.txt");
+            let legacy = PathBuf::from(appdata).join("DadaIME").join("user_dict.txt");
+            if legacy.exists() {
+                return legacy;
+            }
         }
     }
-    exe_dir().join("user_dict.txt")
+    primary
 }
 
 // ============ YAML 工具 ============
@@ -728,6 +764,38 @@ pub fn keyviz_indicator_size() -> i32 {
 pub fn candidate_follow() -> i32 {
     reg_read_dword("CandidateFollow", 0) as i32
 }
+pub fn bg_style() -> i32 {
+    let v = reg_read_dword("BgStyle", 0) as i32;
+    if (0..=3).contains(&v) {
+        v
+    } else {
+        0
+    }
+}
+
+pub fn double_pinyin_scheme() -> i32 {
+    let v = reg_read_dword("DoublePinyinScheme", 0) as i32;
+    if (0..=6).contains(&v) {
+        v
+    } else {
+        0
+    }
+}
+
+pub fn apply_bg_style(v: i32) -> bool {
+    let x = v.clamp(0, 3) as u32;
+    reg_write_dword("BgStyle", x)
+}
+
+pub fn apply_double_pinyin_scheme(v: i32) -> bool {
+    // -1 = 全拼（默认），0–6 = 双拼方案
+    let x = if v < 0 { 0 } else { v.clamp(0, 6) as u32 };
+    let ok = reg_write_dword("DoublePinyinScheme", x);
+    // Schema: 0 全拼 1 双拼
+    let ok2 = reg_write_dword("Schema", if v < 0 { 0 } else { 1 });
+    ok && ok2
+}
+
 pub fn apply_candidate_follow(v: i32) -> bool {
     reg_write_dword("CandidateFollow", v as u32)
 }
@@ -1119,13 +1187,30 @@ fn read_text_file(p: &Path) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// 写文本文件（**原子写**：临时文件 + rename）。
+///
+/// 【为何必须原子】原实现用 `fs::write`，即"截断 + 写入"。而 daemon 会同时读这些
+/// 文件（用户词库/自定义词库），撞进写入窗口就会读到**空文件**或半截内容。
+/// 用户报「自学习词库变成 0」即此类竞态。写入一律走 temp + rename，
+/// 读者永远只会看到「旧版完整」或「新版完整」。
 fn write_text_file(p: &Path, s: &str) -> bool {
     if let Some(parent) = p.parent() {
         if !parent.exists() && std::fs::create_dir_all(parent).is_err() {
             return false;
         }
     }
-    std::fs::write(p, s).is_ok()
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, s).is_err() {
+        return false;
+    }
+    // rename 可能因目标被 daemon 打开而短暂失败，退避重试
+    for attempt in 0..5 {
+        if std::fs::rename(&tmp, p).is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+    }
+    false
 }
 
 pub fn user_dict_entries() -> Vec<UserDictEntry> {
@@ -1148,6 +1233,8 @@ pub fn user_dict_entries() -> Vec<UserDictEntry> {
             key: cols[1].into(),
             word: cols[2].into(),
             count: cols[3].into(),
+            // 保第 5 列（拼音），缺失时为空串
+            pinyin: cols.get(4).copied().unwrap_or("").into(),
         });
     }
     out
@@ -1161,9 +1248,29 @@ pub fn write_user_dict_entries(entries: &[UserDictEntry]) -> bool {
         if e.mode.is_empty() || e.key.is_empty() || e.word.is_empty() {
             continue;
         }
-        s.push_str(&format!("{}\t{}\t{}\t{}\n", e.mode, e.key, e.word, e.count));
+        // P 行恒带第 5 列（即使为空），与 daemon 的序列化形态保持一致；
+        // 非 P 行不带，避免给 A/T/E 行凭空加一列。
+        if e.mode == "P" {
+            s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", e.mode, e.key, e.word, e.count, e.pinyin));
+        } else {
+            s.push_str(&format!("{}\t{}\t{}\t{}\n", e.mode, e.key, e.word, e.count));
+        }
     }
     write_text_file(&user_dict_path(), &s)
+}
+
+/// 【v195】生僻字词库是否启用。
+/// 与 daemon 侧 `src/bin/dada_engine.rs::reg_dword("LoadRareDict", 1)` 同源 ——
+/// 默认 1（启用）。这里只读注册表原始值，不做文件存在性判断。
+pub fn rare_dict_enabled() -> bool {
+    reg_read_dword("LoadRareDict", 1) != 0
+}
+
+/// 【v195】写入生僻字词库开关。
+/// ⚠️ daemon **只在启动时**读这个值，所以调用方改完必须重启引擎才会生效
+/// （httpd 的 /api/dict/rare 会做这件事）。
+pub fn set_rare_dict(on: bool) -> bool {
+    reg_write_dword("LoadRareDict", if on { 1 } else { 0 })
 }
 
 // ============ 可选分类词库（EnabledDicts） ============
@@ -1323,7 +1430,7 @@ pub fn remove_custom_dict(id: &str) -> bool {
     apply_custom_dicts(&keep)
 }
 
-// ============ 词条浏览（雾凇拼音/可选/自定义 .dict.yaml） ============
+// ============ 词条浏览（自研词库/可选/自定义 .dict.yaml） ============
 
 /// 解析 .dict.yaml 内容 → 词条列表（跳过 YAML 头/注释/键）
 fn parse_dict_yaml(content: &str) -> Vec<UserDictEntry> {
@@ -1352,9 +1459,11 @@ fn parse_dict_yaml(content: &str) -> Vec<UserDictEntry> {
         let pinyin = parts[1..py_end].join(" ");
         out.push(UserDictEntry {
             mode: String::new(),
-            key: pinyin,
+            key: pinyin.clone(),
             word: word.to_string(),
             count: freq,
+            // 静态词库为只读浏览（不会写回），拼音直接透出即可
+            pinyin,
         });
     }
     out
@@ -1371,7 +1480,7 @@ pub fn browse_dict(browse_id: &str) -> DictBrowse {
             name: "自学习词条".into(),
         };
     }
-    // 雾凇拼音 base 与可选分类：只读；自定义：custom_<id>.dict.yaml
+    // 自研词库 base 与可选分类：只读；自定义：custom_<id>.dict.yaml
     let readonly = browse_id == "base" || DICT_OPT_IDS.contains(&browse_id);
     let fname = if readonly {
         format!("{browse_id}.dict.yaml")
@@ -1380,7 +1489,7 @@ pub fn browse_dict(browse_id: &str) -> DictBrowse {
     };
     let path = dict_dir().join(&fname);
     let name = if browse_id == "base" {
-        "雾凇拼音".to_string()
+        "自研词库".to_string()
     } else if let Some(i) = DICT_OPT_IDS.iter().position(|&x| x == browse_id) {
         DICT_OPT_NAMES[i].to_string()
     } else {
@@ -1511,13 +1620,27 @@ pub fn apply_comments(show: bool, on_top: bool, position: Option<i32>) -> bool {
 
 pub fn dict_counts() -> Vec<i32> {
     let mut out = Vec::new();
-    // 自学习词库（user_dict.txt）
+    // 自学习词库
     out.push(count_dict_lines(&user_dict_path()));
-    // 固定雾凇拼音 base
-    out.push(count_dict_lines(&dict_dir().join("base.dict.yaml")));
-    // 可选分类词库
+    // 核心词库：优先 core.dict（dictgen），回退 base.dict.yaml
+    let core = {
+        let a = dict_dir().join("core.dict");
+        if a.exists() {
+            a
+        } else {
+            dict_dir().join("base.dict.yaml")
+        }
+    };
+    out.push(count_dict_lines(&core));
+    // 【v195】生僻字词库（core_rare.dict）—— 与 core.dict 配对存在（dictgen 分层产出）。
+    // 索引位置固定为 2，前端 buildItems/itemIndexOf 必须与之一致。
+    out.push(count_dict_lines(&dict_dir().join("core_rare.dict")));
+    // 可选分类词库：*.dict 优先
     for id in DICT_OPT_IDS {
-        out.push(count_dict_lines(&dict_dir().join(format!("{id}.dict.yaml"))));
+        let p1 = dict_dir().join(format!("{id}.dict"));
+        let p2 = dict_dir().join(format!("{id}.dict.yaml"));
+        let p = if p1.exists() { p1 } else { p2 };
+        out.push(count_dict_lines(&p));
     }
     // 自定义词库
     for cd in custom_dicts() {
@@ -1605,6 +1728,10 @@ pub fn apply_extra(
     ok
 }
 
+pub fn apply_theme_auto_switch(on: bool) -> bool {
+    reg_write_dword("ThemeAutoSwitch", if on { 1 } else { 0 })
+}
+
 pub fn apply_theme_mode(mode: i32) -> bool {
     let m = if mode < 0 || mode > 2 { 2 } else { mode };
     reg_write_dword("ThemeMode", m as u32)
@@ -1644,6 +1771,104 @@ pub fn deploy() -> bool {
         return false;
     }
     run_detached(&dep, &[])
+}
+
+// ============ 【v195】解码引擎生命周期（设置页改词库的前置条件） ============
+
+/// 终止自研解码引擎 `dada_engine.exe`，并等待它真正退出。
+///
+/// **为什么设置页必须自己停引擎**（这是一个真实 bug 的修复）：
+///   `dada_engine` 在内存里持有 `user_dict`，并在两处把内存态**覆盖写回文件**：
+///     ① `Reset`（输入框失焦）       —— `src/bin/dada_engine.rs`
+///     ② 新连接且空闲 > 5s           —— `src/bin/dada_engine.rs`
+///   而 `restart_server()` 重启的是 `WeaselServer.exe`（C++ 前端），**完全不碰 daemon**。
+///   于是设置页写完「删除词条 / 清空词库」之后，用户只要切走一次输入框（触发 Reset），
+///   daemon 就把内存里的**旧词库**写回文件 ——
+///   表现为「在设置页删了词条，打字时又回来了」「清空后词条全部复活」。
+///
+/// 因此正确顺序恒为：**停 daemon → 改文件 → 起 daemon**（后者启动时加载新词库）。
+/// 返回是否确实终止了至少一个进程。
+pub fn stop_engine() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject};
+    let mut killed = false;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut pe = windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W>() as u32,
+                ..std::mem::zeroed()
+            };
+            let mut first = true;
+            loop {
+                let ok = if first {
+                    Process32FirstW(snap, &mut pe)
+                } else {
+                    Process32NextW(snap, &mut pe)
+                };
+                first = false;
+                if ok == 0 {
+                    break;
+                }
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("dada_engine.exe") {
+                    // PROCESS_TERMINATE(0x0001) | SYNCHRONIZE(0x00100000)
+                    let h = OpenProcess(0x0010_0001u32, 0, pe.th32ProcessID);
+                    if !h.is_null() {
+                        if TerminateProcess(h, 0) != 0 {
+                            // 必须等它真的退出：否则改文件时它可能还在 flush，
+                            // 或者立刻被 TSF 探活拉起，两边抢写同一个文件。
+                            WaitForSingleObject(h, 3000);
+                            killed = true;
+                        }
+                        windows_sys::Win32::Foundation::CloseHandle(h);
+                    }
+                }
+            }
+            windows_sys::Win32::Foundation::CloseHandle(snap);
+        }
+    }
+    killed
+}
+
+/// 重新拉起自研解码引擎（启动时加载最新词库）。
+/// exe 不存在时返回 false —— 此时靠 TSF 在下次按键时自动拉起（`dada-tsf/src/tsf.rs`）。
+pub fn start_engine() -> bool {
+    let exe = exe_dir().join("dada_engine.exe");
+    if !exe.exists() {
+        return false;
+    }
+    run_detached(&exe, &[])
+}
+
+/// 【v195】按**内容**删除一条自学习词条（而不是按索引）。
+///
+/// 为什么不能用索引：
+///   · 前端的浏览列表是「打开该词库那一刻」读到的**文件快照**；daemon 随时可能
+///     flush 进新学条目 → 索引错位 → 删掉的是**别的词**。
+///   · 更要命的是「读快照 → 改一条 → 整表写回」会把快照之后 daemon 新学的条目
+///     **全部抹掉**（这是一条真实的数据损失路径）。
+///
+/// 这里改为：重新读**当前文件** → 定位第一处 `(mode, key, word)` 完全匹配 → 只删这一条 → 写回。
+/// 并发新增的条目一条不动。找不到匹配时**不写文件**（宁可不删，也不把整表写坏）。
+pub fn delete_user_dict_entry(mode: &str, key: &str, word: &str) -> bool {
+    let mut entries = user_dict_entries();
+    let Some(pos) = entries
+        .iter()
+        .position(|e| e.mode == mode && e.key == key && e.word == word)
+    else {
+        return false;
+    };
+    entries.remove(pos);
+    write_user_dict_entries(&entries)
 }
 
 /// 结束并重启同目录 WeaselServer.exe（Toolhelp32 枚举，禁用外部命令）。
@@ -1824,6 +2049,8 @@ pub fn state() -> AppState {
         keyviz_mouse_follow: keyviz_mouse_follow(),
         keyviz_indicator_size: keyviz_indicator_size(),
         candidate_follow: candidate_follow(),
+        bg_style: bg_style(),
+        double_pinyin_scheme: double_pinyin_scheme(),
         phrases: custom_phrases(),
         shortcut_cn_en: shortcut_cn_en(),
         shortcut_full_half: shortcut_full_half(),
@@ -1840,6 +2067,7 @@ pub fn state() -> AppState {
         custom_dicts: custom_dicts(),
         dict_dir: dict_dir().to_string_lossy().into_owned(),
         dict_counts: dict_counts(),
+        rare_dict_enabled: rare_dict_enabled(),
         dict_prompt_template: DICT_PROMPT_TEMPLATE.to_string(),
         data_dir: data_dir().to_string_lossy().into_owned(),
     }

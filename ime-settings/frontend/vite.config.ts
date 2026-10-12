@@ -14,6 +14,12 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
-    emptyOutDir: true,
+    // 【沙箱注意】本机沙箱把删除操作改写到 safe-delete shim，偶发
+    // `genie-trash ETIMEDOUT`，导致 vite 在「清空 outDir」这一步失败 ——
+    // 更坑的是此时 dist 可能已被清空一半（实测 assets 被清空、构建失败、旧产物全丢）。
+    // 设 VITE_NO_EMPTY=1 可跳过清空。
+    // ⚠️ 跳过前务必确认 dist 本身是干净的，否则旧资源残留会让
+    // `_deploy_settings.py` 的内嵌一致性校验直接拒绝部署。
+    emptyOutDir: process.env.VITE_NO_EMPTY !== "1",
   },
 });

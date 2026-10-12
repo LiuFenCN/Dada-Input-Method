@@ -49,8 +49,18 @@ export const api = {
     comment_position?: number;
   }) =>
     request<void>("/api/comments", { method: "PUT", body: JSON.stringify(c) }),
-  theme: (mode: number) =>
-    request<void>("/api/theme", { method: "PUT", body: JSON.stringify({ mode }) }),
+  theme: (mode: number, auto_switch?: boolean) =>
+    request<void>("/api/theme", {
+      method: "PUT",
+      body: JSON.stringify({ mode, auto_switch }),
+    }),
+  bgStyle: (bg_style: number) =>
+    request<void>("/api/bgstyle", { method: "PUT", body: JSON.stringify({ bg_style }) }),
+  schema: (double_pinyin_scheme: number) =>
+    request<void>("/api/schema", {
+      method: "PUT",
+      body: JSON.stringify({ double_pinyin_scheme }),
+    }),
   extra: (x: {
     enter_selects?: boolean;
     fuzzy_bits?: number;
@@ -123,10 +133,28 @@ export const api = {
     request<DictBrowse>(
       `/api/dict/browse?browse_id=${encodeURIComponent(browseId)}`,
     ),
-  dictEntryDelete: (browseId: string, index: number) =>
+  /** 删除词条。entry 用于后端**按内容删除**（避免快照索引错位删错词，
+   *  也避免抹掉 daemon 在快照之后新学的条目）；不传时后端回退按索引删。 */
+  dictEntryDelete: (
+    browseId: string,
+    index: number,
+    entry?: { mode: string; key: string; word: string },
+  ) =>
     request<void>("/api/dict/entry_delete", {
       method: "POST",
-      body: JSON.stringify({ browse_id: browseId, index }),
+      body: JSON.stringify({
+        browse_id: browseId,
+        index,
+        mode: entry?.mode,
+        key: entry?.key,
+        word: entry?.word,
+      }),
+    }),
+  /** 【v195】切换生僻字词库（会重启解码引擎，约 3 秒内生效） */
+  dictRare: (enabled: boolean) =>
+    request<void>("/api/dict/rare", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
     }),
   dictClear: () =>
     request<void>("/api/dict/clear", { method: "POST", body: "{}" }),

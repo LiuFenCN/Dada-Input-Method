@@ -7,7 +7,10 @@ const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElemen
     <div
       ref={ref}
       className={cn(
-        "rounded-xl border bg-card text-card-foreground shadow-sm",
+        // 液态玻璃卡片：半透明渐变 + backdrop-filter 模糊背后的装饰光斑。
+        // 具体参数（模糊半径、高光强度、圆角）都在 index.css 的 .glass-card 里，
+        // 便于统一调整，也避免在 Tailwind 任意值里写 rgba/hsl 的转义坑。
+        "glass-card text-card-foreground",
         className,
       )}
       {...props}

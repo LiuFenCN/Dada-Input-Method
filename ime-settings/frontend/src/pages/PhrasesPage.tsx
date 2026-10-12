@@ -203,7 +203,7 @@ export default function PhrasesPage({ state }: { state: AppState }) {
                   常用语文本
                 </div>
                 <textarea
-                  className="min-h-16 w-full flex-1 resize-y rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  className="glass-field min-h-16 w-full flex-1 resize-y rounded-lg px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   placeholder={"每行一条词条，例如：\nqq.com\n163.com"}
                   value={g.texts}
                   onChange={(e) => update(i, "texts", e.target.value)}

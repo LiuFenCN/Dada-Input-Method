@@ -22,7 +22,24 @@
   --border: 220 13% 91%;
   --input: 220 13% 91%;
   --ring: 175 78% 44%;
-  --radius: 0.625rem;
+  --radius: 1rem;
+
+  /* ============ 液态玻璃（Liquid Glass）令牌 ============
+   * 【为什么需要】玻璃要「透出背后的东西」才有质感。设置窗背后没有真实内容，
+   * 所以在 App 里铺了一层装饰光斑（.glass-bg），玻璃卡片用 backdrop-filter 模糊它
+   * —— 这是 web 上还原 Apple 液态玻璃的标准做法。
+   * 令牌分浅/深两套：深色下若沿用浅色参数，会「白玻璃发灰、字看不清」。
+   * 基色写成「空格分隔的 RGB 三元组」，便于 rgb(var(--x) / <alpha>) 调透明度。
+   */
+  --glass-tint: 255 255 255;
+  --glass-a-top: 0.74;
+  --glass-a-bot: 0.52;
+  --glass-edge: 255 255 255;
+  --glass-edge-a: 0.6;
+  --glass-hi: 0.95; /* 顶部内高光 = 玻璃的「厚度」 */
+  --glass-shadow: 0.16;
+  --glass-blur: 26px;
+  --glass-blob-a: 0.5; /* 装饰光斑强度 */
 }
 
 .dark {
@@ -45,6 +62,15 @@
   --border: 224 10% 20%;
   --input: 224 10% 20%;
   --ring: 175 78% 46%;
+
+  --glass-tint: 34 38 50;
+  --glass-a-top: 0.68;
+  --glass-a-bot: 0.46;
+  --glass-edge: 255 255 255;
+  --glass-edge-a: 0.14;
+  --glass-hi: 0.12;
+  --glass-shadow: 0.6;
+  --glass-blob-a: 0.45;
 }
 
 @theme inline {
@@ -70,13 +96,19 @@
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  /* 液态玻璃用更大圆角；比 base 半径多 8px */
+  --radius-xl: calc(var(--radius) + 8px);
 }
 
 @layer base {
   * {
     border-color: hsl(var(--border));
     outline-color: hsl(var(--ring) / 0.5);
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
   }
   body {
     background-color: hsl(var(--background));
@@ -89,22 +121,170 @@
       "Segoe UI",
       sans-serif;
     -webkit-font-smoothing: antialiased;
+    /* 玻璃需要一点基础色温，纯黑/纯白上玻璃会显得「脏」 */
+    background-image:
+      radial-gradient(120% 90% at 50% -10%, hsl(var(--primary) / 0.05), transparent 70%);
+    background-attachment: fixed;
   }
 }
 
-/* 自定义滚动条（贴合主题） */
+/* ============================================================
+ * 液态玻璃组件层
+ * ============================================================ */
+@layer components {
+  /* ---------- 装饰背景：给 backdrop-filter 提供可模糊的素材 ---------- */
+  .glass-bg {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .glass-bg span {
+    position: absolute;
+    border-radius: 9999px;
+    filter: blur(72px);
+    opacity: var(--glass-blob-a);
+  }
+  .glass-bg .blob-1 {
+    width: 42rem;
+    height: 42rem;
+    top: -15rem;
+    left: -12rem;
+    background: radial-gradient(circle, hsl(var(--primary)), transparent 68%);
+  }
+  .glass-bg .blob-2 {
+    width: 38rem;
+    height: 38rem;
+    top: 22%;
+    right: -14rem;
+    background: radial-gradient(circle, hsl(268 85% 62%), transparent 68%);
+  }
+  .glass-bg .blob-3 {
+    width: 40rem;
+    height: 40rem;
+    bottom: -18rem;
+    left: 24%;
+    background: radial-gradient(circle, hsl(199 92% 56%), transparent 68%);
+  }
+
+  /* ---------- 玻璃卡片 ---------- */
+  .glass-card {
+    position: relative;
+    border-radius: var(--radius-xl);
+    background: linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / var(--glass-a-top)) 0%,
+      rgb(var(--glass-tint) / var(--glass-a-bot)) 100%
+    );
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+    backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+    border: 1px solid rgb(var(--glass-edge) / var(--glass-edge-a));
+    /* 三层阴影：内顶高光（厚度）+ 内侧暗边（折射）+ 外部悬浮投影 */
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / var(--glass-hi)),
+      inset 0 -1px 0 rgb(0 0 0 / 0.05),
+      0 14px 36px -16px rgb(0 0 0 / var(--glass-shadow)),
+      0 2px 8px -4px rgb(0 0 0 / calc(var(--glass-shadow) * 0.55));
+    transition:
+      box-shadow 0.28s ease,
+      border-color 0.28s ease,
+      transform 0.28s ease;
+  }
+
+  /* ---------- 侧边栏 / 大面积面板 ---------- */
+  .glass-panel {
+    background: linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / calc(var(--glass-a-top) + 0.04)) 0%,
+      rgb(var(--glass-tint) / calc(var(--glass-a-bot) - 0.04)) 100%
+    );
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    border-right: 1px solid rgb(var(--glass-edge) / var(--glass-edge-a));
+    box-shadow: inset -1px 0 0 rgb(0 0 0 / 0.04);
+  }
+
+  /* ---------- 玻璃按钮基座（所有 variant 共用） ---------- */
+  .btn-glass {
+    -webkit-backdrop-filter: blur(12px) saturate(170%);
+    backdrop-filter: blur(12px) saturate(170%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.85)),
+      0 1px 2px rgb(0 0 0 / 0.06);
+    transition:
+      background-color 0.18s ease,
+      color 0.18s ease,
+      box-shadow 0.18s ease,
+      transform 0.1s ease,
+      border-color 0.18s ease;
+  }
+  .btn-glass:active:not(:disabled) {
+    transform: translateY(0.5px) scale(0.985);
+    box-shadow:
+      inset 0 2px 4px rgb(0 0 0 / 0.12),
+      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.4));
+  }
+
+  /* ---------- 玻璃输入框 / 下拉 ---------- */
+  .glass-field {
+    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.78));
+    -webkit-backdrop-filter: blur(14px) saturate(160%);
+    backdrop-filter: blur(14px) saturate(160%);
+    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 0.9));
+    box-shadow:
+      inset 0 1px 2px rgb(0 0 0 / 0.07),
+      inset 0 -1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.5));
+    transition:
+      border-color 0.18s ease,
+      box-shadow 0.18s ease,
+      background-color 0.18s ease;
+  }
+  .glass-field:focus-visible,
+  .glass-field:focus-within {
+    border-color: hsl(var(--ring) / 0.7);
+    box-shadow:
+      inset 0 1px 2px rgb(0 0 0 / 0.07),
+      0 0 0 3px hsl(var(--ring) / 0.18);
+  }
+
+  /* ---------- 列表项（不用 backdrop-filter：几十上百项会明显掉帧） ---------- */
+  .glass-row {
+    border-radius: var(--radius);
+    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 0.7));
+    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.42));
+    transition:
+      background-color 0.18s ease,
+      border-color 0.18s ease,
+      transform 0.18s ease,
+      box-shadow 0.18s ease;
+  }
+  .glass-row:hover {
+    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.72));
+    border-color: rgb(var(--glass-edge) / var(--glass-edge-a));
+    box-shadow: 0 6px 18px -10px rgb(0 0 0 / calc(var(--glass-shadow) * 0.8));
+  }
+  .glass-row[data-selected="true"] {
+    border-color: hsl(var(--primary) / 0.65);
+    background: hsl(var(--primary) / 0.12);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.5)),
+      0 6px 20px -12px hsl(var(--primary) / 0.6);
+  }
+}
+
+/* 自定义滚动条（玻璃风） */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 ::-webkit-scrollbar-thumb {
-  background: hsl(var(--muted-foreground) / 0.35);
+  background: rgb(var(--glass-edge) / 0.28);
   border-radius: 6px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground) / 0.55);
+  background: rgb(var(--glass-edge) / 0.45);
   background-clip: content-box;
   border: 2px solid transparent;
 }
@@ -112,13 +292,14 @@
   background: transparent;
 }
 
-/* range 滑块：主题化 */
+/* range 滑块：玻璃风 */
 input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
   height: 6px;
   border-radius: 3px;
-  background: hsl(var(--input));
+  background: rgb(var(--glass-tint) / 0.5);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.14);
   outline: none;
 }
 input[type="range"]::-webkit-slider-thumb {
@@ -128,9 +309,15 @@ input[type="range"]::-webkit-slider-thumb {
   height: 18px;
   border-radius: 50%;
   background: hsl(var(--primary));
-  border: 3px solid hsl(var(--background));
-  box-shadow: 0 1px 3px hsl(var(--foreground) / 0.3);
+  border: 1px solid rgb(255 255 255 / 0.4);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.5),
+    0 2px 6px rgb(0 0 0 / 0.3);
   cursor: pointer;
+  transition: transform 0.12s ease;
+}
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.08);
 }
 input[type="range"]:disabled {
   opacity: 0.5;

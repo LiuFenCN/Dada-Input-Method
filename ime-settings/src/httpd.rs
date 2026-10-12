@@ -54,6 +54,18 @@ struct CommentsReq {
 #[derive(Deserialize)]
 struct ThemeReq {
     mode: Option<i32>,
+    #[serde(default)]
+    auto_switch: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct BgStyleReq {
+    bg_style: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct SchemaReq {
+    double_pinyin_scheme: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +132,12 @@ struct ColorSchemeReq {
     colors: std::collections::BTreeMap<String, String>,
 }
 
+/// 【v195】生僻字词库开关请求
+#[derive(Deserialize)]
+struct RareDictReq {
+    enabled: bool,
+}
+
 #[derive(Deserialize)]
 struct EnabledDictsReq {
     ids: String,
@@ -134,6 +152,15 @@ struct CustomDictsReq {
 struct DictEntryDeleteReq {
     browse_id: String,
     index: usize,
+    /// 【v195】条目内容。新版前端会带上，用于**按内容删除**，
+    /// 避免「快照索引错位」删错词、并保留 daemon 在快照之后新学的条目。
+    /// 旧前端不带时回退按索引删除。
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    word: String,
 }
 
 #[derive(Deserialize)]
@@ -323,7 +350,35 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             let body = read_body(req, 1 << 16);
             match body.and_then(|b| serde_json::from_str::<ThemeReq>(&b).ok()) {
                 Some(t) => {
+                    let _ = t.auto_switch.map(|a| config::apply_theme_auto_switch(a));
                     if config::apply_theme_mode(t.mode.unwrap_or(2)) {
+                        ok_resp(WriteOut { deployed: false, restarted: false })
+                    } else {
+                        fail_resp(200, "写入失败")
+                    }
+                }
+                None => fail_resp(400, "JSON 解析失败"),
+            }
+        }
+        (Method::Put, "/api/bgstyle") => {
+            let body = read_body(req, 1 << 12);
+            match body.and_then(|b| serde_json::from_str::<BgStyleReq>(&b).ok()) {
+                Some(x) => {
+                    if config::apply_bg_style(x.bg_style.unwrap_or(0)) {
+                        ok_resp(WriteOut { deployed: false, restarted: false })
+                    } else {
+                        fail_resp(200, "写入失败")
+                    }
+                }
+                None => fail_resp(400, "JSON 解析失败"),
+            }
+        }
+        (Method::Put, "/api/schema") => {
+            let body = read_body(req, 1 << 12);
+            match body.and_then(|b| serde_json::from_str::<SchemaReq>(&b).ok()) {
+                Some(x) => {
+                    if config::apply_double_pinyin_scheme(x.double_pinyin_scheme.unwrap_or(0))
+                    {
                         ok_resp(WriteOut { deployed: false, restarted: false })
                     } else {
                         fail_resp(200, "写入失败")
@@ -478,13 +533,29 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             match body.and_then(|b| serde_json::from_str::<DictEntryDeleteReq>(&b).ok()) {
                 Some(d) => {
                     if d.browse_id.is_empty() {
-                        // 自学习词条：从全量列表删除再写回
-                        let mut entries = config::user_dict_entries();
-                        if d.index >= entries.len() {
-                            return fail_resp(200, "词条不存在");
-                        }
-                        entries.remove(d.index);
-                        write_and_apply(config::write_user_dict_entries(&entries))
+                        // 【v195】自学习词条删除。
+                        // 必须先停掉 dada_engine：它内存里持有 user_dict，
+                        // 失焦(Reset) 或空闲>5s 会把内存态 flush 回文件 ——
+                        // 不停它，这次删除会被写回来（「删了等于没删」）。
+                        // 详见 config::stop_engine 的注释。
+                        let _ = config::stop_engine();
+                        let ok = if !d.mode.is_empty() && !d.key.is_empty() && !d.word.is_empty() {
+                            // 新版前端：按内容精确删除（抗索引错位，且不抹掉新学条目）
+                            config::delete_user_dict_entry(&d.mode, &d.key, &d.word)
+                        } else {
+                            // 旧版前端：回退按索引删除（读的是当前文件内容）
+                            let mut entries = config::user_dict_entries();
+                            if d.index >= entries.len() {
+                                // 即使失败也要把引擎起回来，不能让它一直停着
+                                let _ = config::start_engine();
+                                return fail_resp(200, "词条不存在");
+                            }
+                            entries.remove(d.index);
+                            config::write_user_dict_entries(&entries)
+                        };
+                        // 起回引擎，让它加载改后的词库
+                        let _ = config::start_engine();
+                        write_and_apply(ok)
                     } else {
                         match config::delete_custom_dict_entry(&d.browse_id, d.index) {
                             Ok(()) => write_and_apply(true),
@@ -496,8 +567,13 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             }
         }
         (Method::Post, "/api/dict/clear") => {
-            // 清空自学习词库
-            write_and_apply(config::write_user_dict_entries(&[]))
+            // 清空自学习词库。
+            // 【v195】必须先停 dada_engine：否则它会在下次 flush 把内存里的旧词库
+            // **整个写回**，用户看到的就是「清空后词条全部复活」。
+            let _ = config::stop_engine();
+            let ok = config::write_user_dict_entries(&[]);
+            let _ = config::start_engine();
+            write_and_apply(ok)
         }
         (Method::Post, "/api/dict/import") => {
             let body = read_body(req, 1 << 24);
@@ -513,6 +589,23 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             let body = read_body(req, 1 << 16);
             match body.and_then(|b| serde_json::from_str::<DictRemoveReq>(&b).ok()) {
                 Some(d) => write_and_apply(config::remove_custom_dict(&d.id)),
+                None => fail_resp(400, "JSON 解析失败"),
+            }
+        }
+        (Method::Put, "/api/dict/rare") => {
+            // 【v195】切换生僻字词库（core_rare.dict）。
+            // daemon 只在**启动时**读注册表 LoadRareDict（src/bin/dada_engine.rs），
+            // 所以这里必须重启引擎，否则用户点了开关但行为不变。
+            let body = read_body(req, 1 << 16);
+            match body.and_then(|b| serde_json::from_str::<RareDictReq>(&b).ok()) {
+                Some(d) => {
+                    let ok = config::set_rare_dict(d.enabled);
+                    if ok {
+                        let _ = config::stop_engine();
+                        let _ = config::start_engine();
+                    }
+                    write_and_apply(ok)
+                }
                 None => fail_resp(400, "JSON 解析失败"),
             }
         }

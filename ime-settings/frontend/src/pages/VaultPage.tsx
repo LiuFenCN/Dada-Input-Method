@@ -386,7 +386,7 @@ export default function VaultPage() {
                   <label className="space-y-1">
                     <span className="text-xs text-muted-foreground">所属分组</span>
                     <select
-                      className="w-full rounded-md border bg-background px-3 py-2 text-sm"
+                      className="glass-field w-full rounded-lg px-3 py-2 text-sm"
                       value={JSON.stringify(form.group_path)}
                       onChange={(e) =>
                         setForm({ ...form, group_path: JSON.parse(e.target.value) })

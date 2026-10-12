@@ -10,6 +10,8 @@ export interface UserDictEntry {
   key: string;
   word: string;
   count: string;
+  /** 第 5 列带空格拼音（仅 P 行可能有，daemon 的 pinyin_spaced）。可选。 */
+  pinyin?: string;
 }
 
 export interface CustomDict {
@@ -73,6 +75,8 @@ export interface AppState {
   fuzzy_bits: number;
   fuzzy_names: string[];
   candidate_follow: number; // 候选窗位置：0=跟随输入光标 1=跟随鼠标光标
+  bg_style: number; // 0 纯色 1 毛玻璃 2 流光 3 星点
+  double_pinyin_scheme: number; // 0-6 双拼方案
   // 拼音注释
   show_comments: boolean;
   comment_on_top: boolean;
@@ -134,6 +138,8 @@ export interface AppState {
   dict_opt_names: string[];
   custom_dicts: CustomDict[];
   dict_counts: number[];
+  /** 【v195】生僻字词库是否启用（对应注册表 LoadRareDict） */
+  rare_dict_enabled: boolean;
   dict_dir: string;
   dict_prompt_template: string;
   // 路径

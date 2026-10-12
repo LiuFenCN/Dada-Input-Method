@@ -71,10 +71,17 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background text-foreground">
-      <aside className="flex w-56 shrink-0 flex-col border-r bg-card">
+    <div className="relative flex h-screen overflow-hidden text-foreground">
+      {/* 液态玻璃装饰层：玻璃卡片的 backdrop-filter 就靠模糊这三团光斑产生质感。
+          没有它，玻璃只会模糊到「一片纯色」，看着像半透明塑料。 */}
+      <div className="glass-bg" aria-hidden="true">
+        <span className="blob-1" />
+        <span className="blob-2" />
+        <span className="blob-3" />
+      </div>
+      <aside className="glass-panel relative z-10 flex w-56 shrink-0 flex-col">
         <div className="flex h-16 items-center gap-2.5 px-5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-sm font-bold text-primary-foreground">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary/90 text-sm font-bold text-primary-foreground shadow-[inset_0_1px_0_rgba(255,255,255,.35),0_4px_14px_-6px_hsl(var(--primary))]">
             哒
           </div>
           <div>
@@ -90,10 +97,10 @@ export default function App() {
                 key={item.key}
                 onClick={() => setPage(item.key)}
                 className={cn(
-                  "relative flex w-full items-center rounded-md px-3 py-2 text-left text-sm transition-colors",
+                  "relative flex w-full items-center rounded-lg px-3 py-2 text-left text-sm transition-all",
                   active
-                    ? "bg-accent font-medium text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                    ? "bg-primary/15 font-medium text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,.12)]"
+                    : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
                 )}
               >
                 {active && (
@@ -111,7 +118,7 @@ export default function App() {
           </div>
         </div>
       </aside>
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="relative z-10 flex flex-1 flex-col overflow-hidden">
         <div className="flex flex-1 overflow-y-auto p-6">
           {page === "appearance" && (
             <AppearancePage

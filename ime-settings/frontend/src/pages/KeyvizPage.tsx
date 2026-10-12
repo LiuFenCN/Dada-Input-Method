@@ -84,7 +84,7 @@ function Select({
 }) {
   return (
     <select
-      className="h-9 rounded-md border bg-background px-3 text-sm outline-none"
+      className="glass-field h-9 rounded-lg px-3 text-sm outline-none"
       value={value}
       onChange={(e) => onChange(Number(e.target.value))}
     >
