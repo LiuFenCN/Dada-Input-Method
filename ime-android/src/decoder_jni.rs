@@ -7,7 +7,7 @@
 //! 不再持有任何解码/状态机逻辑（M0：与 Windows C-ABI 共用同一份，避免漂移）。
 //! 全局 `SESSION` 保存唯一的 `DecoderSession`，跨 JNI 调用保持存活。
 
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JObject, JString};
 use jni::sys::{jarray, jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::path::Path;
@@ -16,6 +16,21 @@ use std::sync::{Mutex, OnceLock};
 use ime_core::decoder::{
     DecoderSession, Dict, DoublePinyinScheme, expand_double_pinyin, FuzzyConfig, UserDictEntry,
 };
+use ime_core::decoder::handwriting::{HwTemplates, TEMPLATE_AUG};
+use ime_core::decoder::hw_nn::HwNet;
+
+/// 【部署取证】自研解码核版本串 —— 每次改动核心必须递增。
+///
+/// 与 Windows 侧 `dada-tsf/src/tsf.rs::DLL_VERSION` 同一做法：**每次部署必须能
+/// 证明"跑的是哪一版"**。踩过的坑：「部署了」≠「测到了」——只看到"文件已更新"
+/// 或"端口能连上"都不足以证明新代码在跑（Windows 侧曾因旧进程占端口、新进程按
+/// 守卫自杀，连续两轮都在测旧代码，得出"修复无效"的错误结论）。
+///
+/// 校验三处（都应 grep 到同一串）：
+///   1. 构建产物 `target/aarch64-linux-android/release/libime_android.so`
+///   2. APK 内 `lib/arm64-v8a/libime_android.so`
+///   3. 运行时 `adb logcat -s DadashurufaIME`（init 日志会打印）
+pub const CORE_VERSION: &str = "core-2026-10-09-nn-udcounts";
 
 /// 【哒哒输入法】安卓单键热路径候选上限。
 /// 解码核心（Windows 共用）会为多音节整串/分词层生成几百条候选（实测可达 600+），
@@ -32,13 +47,81 @@ fn get_session() -> Option<&'static Mutex<DecoderSession>> {
     SESSION.get()
 }
 
+/// 【PC → 安卓 移植】生僻字词库（`core_rare.dict`）**后台**加载。
+///
+/// `Dict::from_rime_dict_dir()` 只读 `core.dict`（常用层）。生僻词那 45.7 万条在
+/// `core_rare.dict` 里，不加载则生僻词全部打不出 —— PC 端当初拆分词库时也补了这一步
+/// （对照 `src/bin/dada_engine.rs::spawn_rare_loader`）。
+///
+/// 分块解析、**每块之间释放会话锁**：整表同步解析需 1.3~1.8s，压在主线程会让首启卡住；
+/// 分块后按键请求可穿插，最坏只给某次按键加约 40ms。
+fn spawn_rare_loader(dir: String) {
+    std::thread::spawn(move || {
+        let path = Path::new(&dir).join("core_rare.dict");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => {
+                log::info!("[DecoderJNI] 未发现 core_rare.dict，生僻字词库跳过");
+                return;
+            }
+        };
+        let t0 = std::time::Instant::now();
+        // 取词池反查索引（短暂持锁）；parse_dict_lines 靠它做 O(1) 入池
+        let mut idx = match get_session() {
+            Some(g) => match g.lock() {
+                Ok(s) => s.dict.word_pool_index(),
+                Err(_) => return,
+            },
+            None => return,
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let total = lines.len();
+        const CHUNK_LINES: usize = 20_000;
+        for chunk in lines.chunks(CHUNK_LINES) {
+            let mut block = String::with_capacity(chunk.iter().map(|l| l.len() + 1).sum());
+            for l in chunk {
+                block.push_str(l);
+                block.push('\n');
+            }
+            {
+                let mut g = match get_session() {
+                    Some(g) => g,
+                    None => return,
+                };
+                if let Ok(mut s) = g.lock() {
+                    ime_core::decoder::dict::parse_dict_lines(&mut s.dict, &mut idx, &block);
+                }
+            } // 立即释放锁：按键请求可穿插
+            // 【按键跟手】块间让出 CPU 给按键。原先只 sleep 1ms，后台线程几乎独占一核，
+            // 真机上表现为打字偶发卡顿（按键耗时 P90 71ms、最坏 666ms）。
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        // 【按键跟手】`reap_after_append` 要对几十万条的表做 sort+truncate，**全程持锁**，
+        // 若正好撞上打字，那一次按键会被阻塞到几百毫秒（上面的长尾由此而来）。
+        // 这里先让出一下，尽量让它落在用户还没开始打字的空窗期。
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        // 追加后必须重新排序，否则生僻词按文件顺序排、词频权重不生效
+        if let Some(g) = get_session() {
+            if let Ok(mut s) = g.lock() {
+                let t_reap = std::time::Instant::now();
+                s.dict.reap_after_append();
+                log::info!("[DecoderJNI] 生僻库 reap_after_append = {:?}", t_reap.elapsed());
+            }
+        }
+        log::info!(
+            "[DecoderJNI] 生僻字词库后台加载完成: {} 行, 耗时 {:?}",
+            total,
+            t0.elapsed()
+        );
+    });
+}
+
 fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(|x| x.into()).unwrap_or_default()
 }
 
 /// 把 &[String] 编组为 Java String[]
-fn to_jstring_array(env: &mut JNIEnv, items: &[String]) -> jarray {
-    let cls = match env.find_class("java/lang/String") {
+fn to_jstring_array(env: &mut JNIEnv, items: &[String]) -> jarray {    let cls = match env.find_class("java/lang/String") {
         Ok(c) => c,
         Err(_) => return std::ptr::null_mut(),
     };
@@ -90,7 +173,10 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_init(
     session.set_fuzzy_config(FuzzyConfig::all());
     match SESSION.set(Mutex::new(session)) {
         Ok(()) => {
-            log::info!("[DecoderJNI] init ok");
+            log::info!("[DecoderJNI] init ok (core {})", CORE_VERSION);
+            // 【PC → 安卓 移植】会话就绪后，后台补加载生僻字词库（core_rare.dict）。
+            // 放在 SESSION.set 之后：解析时要对该会话加锁，必须先存在。
+            spawn_rare_loader(dir.clone());
             JNI_TRUE
         }
         Err(_) => JNI_TRUE, // 已初始化，视为成功（幂等）
@@ -681,6 +767,26 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_reset(
     }
 }
 
+/// Java: DecoderNative.associate(text: String, limit: Int): String[]
+///
+/// 上屏后联想：给定已上屏文本，返回"接下来可能要打的内容"。
+/// 两条互补召回（见 `DecoderSession::associate`）：
+///   ① 词库前缀扩展（短词匹配长句，主力）② 字间关联度兜底。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_associate(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    limit: jint,
+) -> jarray {
+    let t = jstr(&mut env, &text);
+    let limit = (limit as usize).clamp(1, 200);
+    let items = get_session()
+        .map(|g| g.lock().unwrap().associate(&t, limit))
+        .unwrap_or_default();
+    to_jstring_array(&mut env, &items)
+}
+
 /// Java: DecoderNative.initUserDict(path: String): void
 ///
 /// 设置个人词库文件路径并加载（Kotlin 传入 app 私有目录下的 user_dict.txt）。
@@ -811,6 +917,100 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_resetUserDict(
     }
 }
 
+/// Java: `DecoderNative.dictFileCounts(dir: String): String`
+///
+/// 统计词库目录下各词库文件的**条目数**，供设置页「词库管理」的词库列表展示
+/// （对应 PC 端 `config.rs::dict_counts`）。返回 JSON 数组：`[{id,name,count}]`。
+///
+/// 直接用**数有效行**的方式估算（跳过注释/`---`/空行/`DADADICT` 魔数头），
+/// 而不是把库加载起来统计 —— 生僻库 45.7 万行，加载一次要 3.4s，
+/// 而设置页只想显示个数字。数行 ~50ms，且**不需要引擎就绪**。
+///
+/// 词库顺序与 PC 端一致：常用 → 生僻 → 可选（成语/地名/人名/网络/诗词/专业）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_dictFileCounts(
+    mut env: JNIEnv,
+    _class: JClass,
+    dir: JString,
+) -> jstring {
+    let d = jstr(&mut env, &dir);
+    let out = dict_file_counts_json(&d);
+    env.new_string(&out)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// 词库清单：`(文件主干名, 展示名, 是否生僻层)`。顺序即展示顺序。
+const DICT_FILES: &[(&str, &str, bool)] = &[
+    ("core", "常用词库", false),
+    ("core_rare", "生僻字词库", true),
+    ("idiom", "成语俗语", false),
+    ("place", "地名", false),
+    ("name", "人名", false),
+    ("net", "网络用语", false),
+    ("poem", "诗词名句", false),
+    ("tech", "专业术语", false),
+];
+
+fn dict_file_counts_json(dir: &str) -> String {
+    let base = std::path::Path::new(dir);
+    let mut items: Vec<String> = Vec::new();
+    for (stem, name, rare) in DICT_FILES {
+        // 优先自有紧凑格式 `{stem}.dict`，回退 `{stem}.dict.yaml`
+        let mut path = base.join(format!("{stem}.dict"));
+        if !path.exists() {
+            path = base.join(format!("{stem}.dict.yaml"));
+        }
+        let count = match std::fs::read_to_string(&path) {
+            Ok(txt) => txt
+                .lines()
+                .filter(|l| {
+                    let l = l.trim();
+                    !l.is_empty()
+                        && !l.starts_with('#')
+                        && !l.starts_with("---")
+                        && !l.starts_with("DADADICT")
+                })
+                .count(),
+            Err(_) => 0,
+        };
+        items.push(format!(
+            "{{\"id\":\"{stem}\",\"name\":\"{name}\",\"count\":{count},\"rare\":{rare},\"present\":{}}}",
+            path.exists()
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
+/// Java: `DecoderNative.removeUserDictEntry(mode: Int, key: String, word: String): Boolean`
+///
+/// 删除一条个人词条并让工作词典立即反映（词库管理页逐条纠错）。
+/// `mode`：0=全拼 1=九键 2=字间关联 3=英文。返回是否真的删掉了。
+///
+/// 注意这是**低频人工操作**，内部会重建工作词典（约 0.7s），不要在打字路径上调。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_removeUserDictEntry(
+    mut env: JNIEnv,
+    _class: JClass,
+    mode: jint,
+    key: JString,
+    word: JString,
+) -> jboolean {
+    let k = jstr(&mut env, &key);
+    let w = jstr(&mut env, &word);
+    let m = mode.clamp(0, 3) as u8;
+    match get_session() {
+        Some(g) => {
+            if g.lock().unwrap().remove_user_dict_entry(m, &k, &w) {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }
+        None => JNI_FALSE,
+    }
+}
+
 /// Java: DecoderNative.importRimeDict(path: String): Int
 ///
 /// 运行时导入 rime 标准 `词\t拼音\t权重` 词库，合并进当前索引。返回新增词条数（失败 -1）。
@@ -865,4 +1065,303 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setFuzzyConfig(
     if let Some(g) = get_session() {
         g.lock().unwrap().set_fuzzy_config(cfg);
     }
+}
+
+// ============ 【许可替换】pinyin4j（GPL-2.0）的自研等效替代 ============
+//
+// 原实现 `yuyansdk/.../libs/pinyin4j/` 是 **GPL-2.0**（`ResourceHelper.java` 带
+// GNU GPL v2 头），却随 APK 分发且被 `EditPhrasesView`（常用语简拼）与
+// `HWEngine`（手写候选注音）实际调用 —— GPL-2 要求整体开源，与"闭源商用"直接冲突。
+//
+// 这两个 JNI 用 `ime_core::decoder::pinyin_text` 等效复刻其行为，数据来自
+// `tone_pinyin.rs`（pypinyin，**MIT**），因此：
+//   ① 无第三方运行库（原 pinyin4j 9 个 .java 全删）；
+//   ② 无需 assets 数据（原 `assets/pinyindb/*.txt` 604KB 全删）；
+//   ③ 常量表编进 `.so`，零额外体积、零文件 IO。
+//
+// ⚠️ 与解码会话**无关**：常用语编辑页在设置进程里跑，不保证 `SESSION` 已初始化，
+// 故这里刻意不碰 `SESSION`，纯静态表计算，任何时刻调用都能正确返回。
+
+/// Java: DecoderNative.pinyinHead(text: String, max: Int): String
+///
+/// 汉字串 → 拼音首字母简拼（替代 `PinyinHelper.getPinYinHeadChar`）。
+/// 有读音的汉字取读音首字母；无读音但是字母的字符原样保留；其余丢弃；截断到 `max`。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinHead(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    max: jint,
+) -> jstring {
+    let s = jstr(&mut env, &text);
+    let out = ime_core::decoder::pinyin_text::head_chars(&s, max.max(0) as usize);
+    env.new_string(&out)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Java: DecoderNative.pinyinToned(text: String): String
+///
+/// 汉字串 → 带声调拼音，`'` 分隔（替代 `PinyinHelper.toHanYuPinyin(fmt, "'")`，
+/// fmt = LOWERCASE + WITH_TONE_MARK + WITH_U_UNICODE）。无法注音返回空串。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinToned(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) -> jstring {
+    let s = jstr(&mut env, &text);
+    let out = ime_core::decoder::pinyin_text::toned(&s, "'");
+    env.new_string(&out)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+// ============ 【许可替换】自研手写识别（替代搜狗手写 SDK） ============
+//
+// 见 `ime-core/src/decoder/handwriting.rs` 顶部说明。这里只做编组：
+//   Kotlin：系统字体渲染常用字 -> grid×grid 灰度位图 -> hwLoadTemplates()
+//   Kotlin：笔迹 [x,y,...,-1,0,...]                        -> hwRecognize()
+// Rust 侧持有模板（进程内单例），识别走形状特征余弦相似度。
+//
+// 与搜索狗方案的接口对照：原来 `HandWriting` 是 8 个方法的原生对象
+// （init/setProperties/selectInputMode/inputHWPoints/getCandidatesPyComposition/reset/release），
+// 现在由 Kotlin `HandWriting` 用这 3 个 JNI 重新实现，**对外签名不变** ⇒
+// `HWEngine` / `HandwritingKeyboard` 不需要改。
+
+/// 全局字形模板（进程内单例）。`None` = 尚未载入（识别返回空候选）。
+static HW_TEMPLATES: OnceLock<Mutex<Option<HwTemplates>>> = OnceLock::new();
+
+fn hw_slot() -> &'static Mutex<Option<HwTemplates>> {
+    HW_TEMPLATES.get_or_init(|| Mutex::new(None))
+}
+
+/// 手写神经网络（MobileNetV2 int8）单例。**载入后识别优先走它** ——
+/// 合成评测同口径下它比字形模板匹配高约 20~35 个点（潦草档 62.9% → 93%+），
+/// 未命中/生僻字仍回退 `HW_TEMPLATES`。
+static HW_NN: OnceLock<Mutex<Option<HwNet>>> = OnceLock::new();
+
+fn hw_nn_slot() -> &'static Mutex<Option<HwNet>> {
+    HW_NN.get_or_init(|| Mutex::new(None))
+}
+
+/// Java: `DecoderNative.hwLoadModel(modelJson: String, bin: ByteArray, charsetJson: String): Boolean`
+///
+/// 三个参数都由 Kotlin 侧从 `assets/decoder/hw/` 读入（模型 4.1MB）。
+/// 载入耗时只在读文件 + 解析 JSON（权重保持 int8 不展开），毫秒级；
+/// **比渲染 3500 个字形模板（1~3s）快一个量级**，因此优先走这条路。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadModel(
+    mut env: JNIEnv,
+    _class: JClass,
+    model_json: JString,
+    bin: JByteArray,
+    charset_json: JString,
+) -> jboolean {
+    let mj = jstr(&mut env, &model_json);
+    let bytes = env.convert_byte_array(&bin).unwrap_or_default();
+    let cj = jstr(&mut env, &charset_json);
+    match HwNet::new(&mj, bytes, &cj) {
+        Some(net) => {
+            log::info!("[HwNN] 模型载入成功: {} 类", net.num_classes());
+            if let Ok(mut slot) = hw_nn_slot().lock() {
+                *slot = Some(net);
+            }
+            JNI_TRUE
+        }
+        None => {
+            log::warn!("[HwNN] 模型载入失败（JSON/bin 不匹配或越界），回退字形模板");
+            JNI_FALSE
+        }
+    }
+}
+
+/// 读 Java `IntArray` → `Vec<i32>`（失败返回空表，调用方按"无输入"处理）。
+fn jint_vec(env: &mut JNIEnv, arr: &JIntArray) -> Vec<i32> {
+    let n = env.get_array_length(arr).unwrap_or(0);
+    if n <= 0 {
+        return Vec::new();
+    }
+    let mut v = vec![0i32; n as usize];
+    if env.get_int_array_region(arr, 0, &mut v).is_err() {
+        return Vec::new();
+    }
+    v
+}
+
+/// Java: DecoderNative.hwLoadTemplates(chars: String, bitmaps: ByteArray, grid: Int, freqRank: IntArray): Boolean
+///
+/// `chars` 与 `bitmaps`（每字 `grid*grid` 字节灰度，行优先）必须一一对应；
+/// `freqRank` 为 0..=255 的字频档（同分重排用），长度不足按 0 处理。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadTemplates(
+    mut env: JNIEnv,
+    _class: JClass,
+    chars: JString,
+    bitmaps: JByteArray,
+    grid: jint,
+    freq_rank: JIntArray,
+) -> jboolean {
+    let cs = jstr(&mut env, &chars);
+    let bm = env.convert_byte_array(&bitmaps).unwrap_or_default();
+    let fq = jint_vec(&mut env, &freq_rank);
+    let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
+    // 模板侧增强：每个字取 TEMPLATE_AUG 多张仿射变体取均值 ⇒ 容忍手写整体歪/方圆不一。
+    // 特征提取变 7×，但增强后的特征只算一次就被 Kotlin 端缓存（见 hwExportFeatures / hwLoadFeatures）。
+    let augs: Vec<&[f32; 6]> = TEMPLATE_AUG.iter().collect();
+    match HwTemplates::new_augmented(&cs, &bm, g, &fq, &augs) {
+        Some(t) => {
+            log::info!(
+                "[HwJNI] augmented templates loaded: chars={} grid={} bytes={}",
+                t.len(),
+                g,
+                bm.len()
+            );
+            if let Ok(mut slot) = hw_slot().lock() {
+                *slot = Some(t);
+            }
+            JNI_TRUE
+        }
+        None => {
+            log::warn!(
+                "[HwJNI] hwLoadTemplates 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*grid*grid)",
+                cs.chars().count(),
+                bm.len(),
+                g
+            );
+            JNI_FALSE
+        }
+    }
+}
+
+/// Java: DecoderNative.hwLoadFeatures(chars: String, feats: ByteArray, grid: Int, freqRank: IntArray): Boolean
+///
+/// 由**已算好的增强特征**（[`HwTemplates::export_features`] 的输出）直接热启动，
+/// 跳过 NLM + 骨架化 + HOG 提取，避免每次冷启动重跑 7× 特征提取（见 `hwLoadTemplates`）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadFeatures(
+    mut env: JNIEnv,
+    _class: JClass,
+    chars: JString,
+    feats: JByteArray,
+    grid: jint,
+    freq_rank: JIntArray,
+) -> jboolean {
+    let cs = jstr(&mut env, &chars);
+    let fb = env.convert_byte_array(&feats).unwrap_or_default();
+    let fq = jint_vec(&mut env, &freq_rank);
+    let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
+    match HwTemplates::from_features(&cs, &fb, g, &fq) {
+        Some(t) => {
+            log::info!("[HwJNI] features hot-loaded: chars={} grid={}", t.len(), g);
+            if let Ok(mut slot) = hw_slot().lock() {
+                *slot = Some(t);
+            }
+            JNI_TRUE
+        }
+        None => {
+            log::warn!(
+                "[HwJNI] hwLoadFeatures 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*FEAT_DIM)",
+                cs.chars().count(),
+                fb.len(),
+                g
+            );
+            JNI_FALSE
+        }
+    }
+}
+
+/// Java: DecoderNative.hwExportFeatures(): byte[]
+///
+/// 返回当前模板的扁平特征字节（`chars × FEAT_DIM`），供 Kotlin 端缓存到磁盘。
+/// 仅在模板已构建（[`hwLoadTemplates`]）后调用有效，否则返回空数组。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwExportFeatures(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jarray {
+    let bytes = match hw_slot().lock() {
+        Ok(slot) => slot.as_ref().map(|t| t.export_features()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    // jni 0.21：`byte_array_from_slice` 返回 `JByteArray`；极端失败时退化为空数组（Java 侧按长度 0 判空）
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or_else(|_| {
+            env.new_byte_array(0)
+                .map(|a| a.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        })
+}
+
+/// Java: DecoderNative.hwRecognize(points: IntArray, topK: Int): String[]
+///
+/// `points` = 扁平 `[x0,y0,x1,y1,...,-1,0]`，`-1` 为笔画分隔（抬手标记）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwRecognize(
+    mut env: JNIEnv,
+    _class: JClass,
+    points: JIntArray,
+    top_k: jint,
+) -> jarray {
+    let pts = jint_vec(&mut env, &points);
+    let k = if top_k > 0 { top_k as usize } else { 20 };
+    let strokes = ime_core::decoder::handwriting::split_strokes(&pts);
+    // 优先神经网络（准确率远高于模板匹配）；未载入/推理异常时回退模板。
+    let nn: Option<Vec<char>> = match hw_nn_slot().lock() {
+        Ok(g) => g.as_ref().map(|net| net.recognize(&strokes, k)),
+        Err(_) => None,
+    };
+    let out: Vec<String> = match nn.filter(|v| !v.is_empty()) {
+        Some(v) => v.into_iter().map(|c| c.to_string()).collect(),
+        None => match hw_slot().lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(t) => t.recognize(&strokes, k).into_iter().map(|c| c.to_string()).collect(),
+                None => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        },
+    };
+    log::debug!("[HwJNI] hwRecognize strokes={} -> {}", strokes.len(), out.len());
+    to_jstring_array(&mut env, &out)
+}
+
+/// Java: DecoderNative.hwReady(): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwReady(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    // 神经网络（主路径）或字形模板（兜底）任一就绪即视为手写可用 ——
+    // 只载入 NN 时不会再建模板，若这里只看 `hw_slot` 会误判为"未就绪"。
+    if let Ok(g) = hw_nn_slot().lock() {
+        if g.is_some() {
+            return JNI_TRUE;
+        }
+    }
+    match hw_slot().lock() {
+        Ok(slot) if slot.is_some() => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// Java: DecoderNative.hwCharSet(topN: Int): String
+///
+/// 按字频降序返回前 `topN` 个单字，供 Kotlin 侧渲染字形模板（`hwLoadTemplates` 的 `chars`）。
+/// 取自语库单字词频 ⇒ 模板集合与引擎可上屏的字完全一致，不会"识别得出却打不出"。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwCharSet(
+    mut env: JNIEnv,
+    _class: JClass,
+    top_n: jint,
+) -> jstring {
+    let n = if top_n > 0 { top_n as usize } else { 3500 };
+    let out = match get_session() {
+        Some(g) => g.lock().unwrap().hw_char_set(n),
+        None => String::new(),
+    };
+    log::info!("[HwJNI] hwCharSet top_n={} -> {} chars", n, out.chars().count());
+    env.new_string(&out)
+        .map(|x| x.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
