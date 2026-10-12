@@ -55,8 +55,24 @@ for f in "$DICT_SRC"/*.dict.yaml; do
       echo "   跳过（GPL 黑名单）: $base"
       continue
       ;;
+    stroke.dict.yaml)
+      # PC 端不做笔画输入（2026-10-12 定），与 Windows 安装器一致
+      # （DadaIME_setup.nsi 里就 Delete 了 stroke.dict.yaml 与 t9/stroke 两个 schema）。
+      # 顺带把这份来源不明的 3.5 MB 数据挡在桌面发行包之外。
+      echo "   跳过（PC 不用笔画）: $base"
+      continue
+      ;;
   esac
   install -m 644 "$f" "$PREFIX/decoder/$base"
+done
+
+# 清掉**旧版本装进去的**排除项（否则升级后残留，等于排除没生效）
+for stale in wubi86.dict wubi86.dict.yaml base.dict base.dict.yaml \
+             en_ext.dict en_ext.dict.yaml stroke.dict.yaml; do
+  if [ -e "$PREFIX/decoder/$stale" ]; then
+    rm -f "$PREFIX/decoder/$stale"
+    echo "   清理旧安装残留: $stale"
+  fi
 done
 
 # 3) desktop 入口（路径按实际前缀改写）

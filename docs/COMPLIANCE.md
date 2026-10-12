@@ -152,10 +152,10 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 | 1 | 移除 `libyuyanime.so`（librime，死代码） | ✅ **已完成** 2026-10-07，移至 `yuyansdk/libs-removed/`，重建验证不在 APK 内 |
 | 2 | 搜狗手写（4 so + `assets/hw` ≈11.3 MB + 伪装包名） | ✅ **已完成** 2026-10-08：自研手写替代（`handwriting.rs` + `hw_nn.rs`），4 个 `.so` 与 `assets/hw` 已移至 `yuyanime/third-party-removed/sogou-handwriting/`；复现脚本 `scripts/gpl/remove_sogou_handwriting.py` |
 | 4 | 英文联想候选（移除 rime-ice `en`/`en_ext` 的代价） | ⏳ **待做**：英文模式仍可输入（字母直通）但**无英文候选词**。补回要用宽松许可词表（SCOWL / dwyl-english-words 之类）生成同格式 `en.dict.yaml` 放回 `assets/decoder/` |
-| 5 | 五笔码表 | ⏸ **方向已定、数据源仍缺**：rime-ice/Rime 官方 `wubi86.dict.yaml` 属 GPL 系，不入发行包；改由 `tools/dictgen` 用许可清晰的源自建。**当前卡在没有干净的「字→码」来源**（全库搜寻无 MIT/Apache/CC0 的 86 码表）。实测 Fedora 安装目录 `dadashurufa-install/decoder/` 里没有五笔表 ⇒ **Linux 端五笔模式现在是空的**（安卓维持 `set_skip_wubi(true)` 本就不加载） |
+| 5 | 五笔码表 | ⏹ **2026-10-12 决定：PC 端不做**（用户判断：五笔只是小部分需求）。同一决定覆盖 PC 端的**笔画**与**九键**。Windows 安装器（`DadaIME_setup.nsi`）本就在 Delete `stroke.dict.yaml` + t9/stroke 两个 schema；Linux `install_dev.sh` 同日对齐。五笔/笔画能力**只保留在安卓**。⚠️ 遗留小项：Linux 模式环里仍有「五笔」档位（无表 ⇒ 按进去打不出字），待定是否摘掉 |
 | 3 | `pinyin4j`（GPL-2）替换 | ✅ **已完成** 2026-10-07，`ime-core/src/decoder/pinyin_text.rs` + 2 个 JNI；源码与数据移至 `yuyanime/third-party-removed/` |
 | 6 | `mapull` 词表来源（`core.dict`/`core_rare.dict` 的补充词输入） | ⚠️ **已缓解，留一条存疑**：`tools/dictgen/scripts/fetch_raw.py` 只取该库的**词表**（`word` 字段），拼音由 MIT 的 pypinyin 重生成，库自带的释义/带调拼音从未使用。仓库自称 MIT；有第三方文章称其源自 CC-CEDICT（CC BY-SA），**分歧未证实**。触发条件：若将来要用它的释义或带调拼音，先解决此分歧 |
-| 7 | `stroke.dict.yaml`（3.5 MB，笔画输入依赖） | ⏸ **2026-10-12 决定：暂保留 + 文档留证**。主码表（CNS11643 全字库）为台湾政府开放数据可用（**署名已写入随包 `third_party_license.txt` 第 4 条**）；附码表 / Rime stroke 方案整理 / Ext J 扩充三部分无许可声明，其全部来源与原文头部已照抄留档在 `THIRD_PARTY.md`。**对外商用发行前必须落定**：取得授权 / 只用 CNS 部分自建其余 / 换源。**无替代品前不能删**（删了就丢笔画输入） |
+| 7 | `stroke.dict.yaml`（3.5 MB） | ⏸ **2026-10-12：暂保留 + 文档留证；且桌面端不装**。Windows 安装器早已 Delete 它，Linux `install_dev.sh` 同日对齐（跳过 + 清理旧安装残留）⇒ 该文件**现在只随安卓包发行**，故许可落定的必要性只针对**安卓对外发行**。主码表（CNS11643 全字库）为台湾政府开放数据可用（**署名已进随包 `third_party_license.txt` 第 4 条**）；附码表 / Rime stroke 方案整理 / Ext J 扩充三部分无许可声明，来源与**原文头部已照抄留档**在 `THIRD_PARTY.md`。**无替代品前不能删**（安卓笔画输入依赖） |
 | 8 | `core_rare.dict` 来源 | ✅ **2026-10-12 已澄清**：不是独立数据源，就是 dictgen 把同一批词按词频阈值切出的低频分层，许可随 `core.dict` 的输入（见 `THIRD_PARTY.md`） |
 
 移出物存放位置（**只 `os.rename`，未删除，可随时挪回**；三处均已 `.gitignore`）：
