@@ -333,10 +333,26 @@ impl UserDict {
             .map(|(i, s)| (s.clone(), i as u32))
             .collect();
         log::info!("[Startup]     apply_to 建索引 = {:?}", t_all.elapsed());
+        // 【非确定性修复】self.pinyin / self.t9 / self.english 都是 HashMap，
+        // 迭代序每进程随机（RandomState 种子不同）。等权条目（同 count 的不同词）
+        // 进入 word_by_pinyin / char_by_syll / word_by_t9 / user_substr 等列表的
+        // **推送序**随之随机，而各列表的 sort_by 只按权重（Rust 稳定排序保序）
+        // ⇒ 等权候选的相对顺序跨进程不同——这是「时好时坏」类 bug 的深层来源。
+        // 改为先按键、再按词名定序后应用：推送序完全确定，等权次序=字典序。
+        // 语义不受影响：已有条目更新都是 max（幂等），唯一定序敏感的是
+        // insert_word_pinyin 的等权首写者与各列表的等权相邻次序。
+        // 词条定序遍历助手：键内按词名排序，消除内层 HashMap 迭代序。
+        fn sorted_words<'a>(words: &'a HashMap<String, u64>) -> Vec<(&'a String, &'a u64)> {
+            let mut wk: Vec<(&'a String, &'a u64)> = words.iter().collect();
+            wk.sort_by(|a, b| a.0.cmp(b.0));
+            wk
+        }
         let mut t = std::time::Instant::now();
         let mut n_p = 0usize;
-        for (key, words) in &self.pinyin {
-            for (word, count) in words {
+        let mut pkeys: Vec<&String> = self.pinyin.keys().collect();
+        pkeys.sort();
+        for key in pkeys {
+            for (word, count) in sorted_words(&self.pinyin[key]) {
                 Self::apply_pinyin(
                     dict,
                     key,
@@ -351,8 +367,10 @@ impl UserDict {
         log::info!("[Startup]     apply_to pinyin({n_p} 条) = {:?}", t.elapsed());
         t = std::time::Instant::now();
         let mut n_t = 0usize;
-        for (key, words) in &self.t9 {
-            for (word, count) in words {
+        let mut tkeys: Vec<&String> = self.t9.keys().collect();
+        tkeys.sort();
+        for key in tkeys {
+            for (word, count) in sorted_words(&self.t9[key]) {
                 Self::apply_t9_entry(dict, key, word, *count, Some(&mut pool_idx));
                 n_t += 1;
             }
@@ -360,8 +378,10 @@ impl UserDict {
         log::info!("[Startup]     apply_to t9({n_t} 条) = {:?}", t.elapsed());
         t = std::time::Instant::now();
         let mut n_e = 0usize;
-        for (key, words) in &self.english {
-            for (word, count) in words {
+        let mut ekeys: Vec<&String> = self.english.keys().collect();
+        ekeys.sort();
+        for key in ekeys {
+            for (word, count) in sorted_words(&self.english[key]) {
                 Self::apply_english(dict, key, word, *count, Some(&mut pool_idx));
                 n_e += 1;
             }
@@ -376,9 +396,14 @@ impl UserDict {
         );
         t = std::time::Instant::now();
         // 自学习词字串索引：由 pinyin_spaced 全量重建（幂等，可反复 apply）。
+        // 【非确定性修复】同样按键/词定序遍历（user_substr 列表推送序确定）。
         dict.user_substr.clear();
-        for (_key, words) in &self.pinyin {
-            for (word, count) in words {
+        let mut uskeys: Vec<&String> = self.pinyin.keys().collect();
+        uskeys.sort();
+        for key in uskeys {
+            let mut wk: Vec<(&String, &u64)> = self.pinyin[key].iter().collect();
+            wk.sort_by(|a, b| a.0.cmp(b.0));
+            for (word, count) in wk {
                 if let Some(spaced) = self.pinyin_spaced.get(word) {
                     Self::add_user_substr(dict, word, spaced, *count);
                 }
@@ -670,9 +695,19 @@ impl UserDict {
         // word_to_pinyin（apply_pinyin 在无拼音列时兜底了无空格 key "xingne"，
         // 会污染 top_pinyin/组词使 comp 错乱）。
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
+        // 【非确定性修复】word_to_pinyin 必须走权重守卫的 insert_word_pinyin，
+        // 不能用裸 insert。裸 insert 的危害实录（单键 l 首位 来/了 时好时坏）：
+        //   P le 了 653 → 权重 1_000_653_000，word_to_pinyin[了]="le"
+        //   T 5426468 了 1 → 经 liao 读音匹配（"liao"→54268 是 key 5426468 前缀）
+        //     返回 "liao"，裸 insert 把 了 的读音覆写成 "liao"（权重反而降到 1_000_001_000）
+        //   T9 各键在 apply_to 里按 HashMap 迭代序（每进程随机种子）竞争，
+        //     最后写入者胜出 ⇒ word_to_pinyin[了] 随机 = "le"/"liao"。
+        //   tsf_proto 的 pylen 过滤（单键 max_py=3）把 "liao"(4 字母) 的「了」当
+        //   "拼音长于输入"删掉 ⇒ boost 精确键加分无从施加 ⇒ 「来」借尾部补字居首。
+        // 加了守卫后 T9 低权重条目再也压不过 P 条目，读音恢复确定性。
         match word_t9_matching_reading(dict, word, key) {
             Some(spaced) => {
-                dict.word_to_pinyin.insert(word.to_string(), (spaced, w));
+                insert_word_pinyin(&mut dict.word_to_pinyin, word, spaced, w);
             }
             None => {
                 // 多字词读音键与 key 不一致（如打 96894=you xi 选「哟西」yo xi=9694）
@@ -683,7 +718,7 @@ impl UserDict {
                 // 悠西读音键恰=96894 有拼音能排前、哟西 9694 没拼音被压后。
                 if word.chars().count() >= 2 {
                     if let Some(sp) = split_pinyin_sylls(dict, key) {
-                        dict.word_to_pinyin.insert(word.to_string(), (sp, w));
+                        insert_word_pinyin(&mut dict.word_to_pinyin, word, sp, w);
                     }
                 }
             }

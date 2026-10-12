@@ -482,7 +482,23 @@ impl DesktopSession {
         {
             let pylen = self.pinyin.replace(' ', "").len();
             let max_py = if pylen <= 4 { pylen * 3 } else { pylen + 1 };
+            // 【单字读音前缀豁免】多音字长读音曾是单键候选的隐形杀手：
+            // 「了」有 le/liao 两读，word_to_pinyin 一旦是 "liao"（4 字母），单键 l
+            // （max_py=3）就把它当"拼音长于输入"删掉——可输入 "l" 本就是 "liao"
+            // 的前缀，是合法候选。x→行(xing)/星(xing)/小(xiao)、h→行(hang)/
+            // 还(hai) 等同理。只豁免单字（读音以输入开头 = 前缀候选语义），
+            // 多字词仍按原长度规则，「知道亮」这类照杀。
+            let input = self.pinyin.replace(' ', "");
             self.candidates.retain(|(w, _)| {
+                if w.chars().count() == 1 {
+                    if let Some((sp, _)) = self.dec.dict.word_to_pinyin.get(w) {
+                        let reading: String =
+                            sp.chars().filter(|c| !c.is_whitespace()).collect();
+                        if reading.starts_with(&input) {
+                            return true;
+                        }
+                    }
+                }
                 let n = self
                     .dec
                     .dict
@@ -752,7 +768,10 @@ impl DesktopSession {
                 }
             }
         }
-        tail_chars.sort_by(|a, b| b.1.cmp(&a.1));
+        // 【非确定性修复】char_by_syll 是 HashMap，迭代序每次进程都不同；
+        // 原 sort 只按权重，等权时顺序=迭代序 ⇒ 同一输入两次运行尾部补字顺序不同
+        // （历史「时好时坏」bug 的最后一个非确定性源）。等权按字符定序，完全确定。
+        tail_chars.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         tail_chars.sort_by_key(|(c, _)| {
             if c.chars()
                 .next()

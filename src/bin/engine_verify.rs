@@ -1,0 +1,85 @@
+//! 端到端验证【已部署的引擎】：连 127.0.0.1:5557，打 l / meil 读候选。
+//! 用于部署后确认新代码真在跑（端口能连上 ≠ 新代码在跑，必须看候选内容）。
+//! 用法：engine_verify [轮数]
+use ime_core::tsf_proto::*;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+fn send(stream: &mut TcpStream, req: &TsfRequest) -> TsfResponse {
+    let frame = encode_request(req);
+    stream.write_all(&frame).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 65536];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if buf.len() >= 12 {
+            let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+            if buf.len() >= 12 + len && magic == PROTO_MAGIC {
+                let (resp, _) = decode_response(&buf).unwrap();
+                return resp;
+            }
+        }
+        if deadline < std::time::Instant::now() {
+            panic!("timeout waiting response");
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        if n == 0 {
+            panic!("connection closed");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn type_input(stream: &mut TcpStream, input: &str) -> Vec<String> {
+    let _ = send(stream, &TsfRequest::Reset { sid: 0 });
+    for ch in input.chars() {
+        let _ = send(
+            stream,
+            &TsfRequest::KeyDown {
+                sid: 0,
+                vkey: ch.to_ascii_uppercase() as u32,
+                ch,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+        );
+    }
+    let r = send(stream, &TsfRequest::GetState { sid: 0 });
+    let _ = send(stream, &TsfRequest::Reset { sid: 0 });
+    r.candidates
+}
+
+fn main() {
+    let rounds: u32 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let mut stream = TcpStream::connect("127.0.0.1:5557").expect("connect engine");
+    stream.set_nodelay(true).unwrap();
+    let mut fail = 0u32;
+    for i in 1..=rounds {
+        let l = type_input(&mut stream, "l");
+        let meil = type_input(&mut stream, "meil");
+        println!("[round {i}] l    -> {:?}", &l[..l.len().min(6)]);
+        println!("[round {i}] meil -> {:?}", &meil[..meil.len().min(6)]);
+        let ok_l = l.first().map(String::as_str) == Some("了");
+        let ok_meil = meil.first().map(String::as_str) != Some("没来")
+            && meil
+                .iter()
+                .position(|w| w == "没了")
+                .zip(meil.iter().position(|w| w == "没来"))
+                .map_or(true, |(a, b)| a < b);
+        if !ok_l || !ok_meil {
+            fail += 1;
+            println!("[round {i}] FAIL l_first={:?} meil_ok={}", l.first(), ok_meil);
+        }
+    }
+    if fail == 0 {
+        println!("ALL OK ({} rounds)", rounds);
+    } else {
+        println!("FAILED {}/{}", fail, rounds);
+        std::process::exit(1);
+    }
+}

@@ -244,7 +244,9 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
     if cands.is_empty() {
         return None;
     }
-    cands.sort_by(|a, b| b.1.cmp(&a.1));
+    // 【非确定性修复】等权候选（同静态词频的单字）若只按权重排，相对顺序
+    // 取决于各来源列表的推送序；补字定序保证跨进程一致。
+    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Some((comp, unique_chars(cands)))
 }
 
@@ -471,8 +473,17 @@ pub fn sentence_candidates(
     // 尾部半截前缀字
     if n >= 2 {
         let tail: String = b[n.saturating_sub(2)..].iter().collect();
-        for (k, chars) in dict.char_by_syll.iter() {
-            if k.starts_with(&tail) {
+        // 【非确定性修复】char_by_syll 是 HashMap，迭代序每进程随机 ⇒ 等权
+        // 尾部前缀字的露出顺序跨进程不同（exact_dp 不足 3 条时直接进候选列表）。
+        // 收集后按键典序遍历，完全确定。
+        let mut tails: Vec<&String> = dict
+            .char_by_syll
+            .keys()
+            .filter(|k| k.starts_with(&tail))
+            .collect();
+        tails.sort();
+        for k in tails {
+            if let Some(chars) = dict.char_by_syll.get(k) {
                 for (c, _) in chars.iter().take(2) {
                     push(&mut exact, &mut seen, c);
                 }
@@ -484,7 +495,12 @@ pub fn sentence_candidates(
     let mut fuzzy: Vec<String> = Vec::new();
     let mut fseen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let head: String = b.iter().take(3).collect();
-    for (syl, alts) in dict.fuzzy_syll_map.iter() {
+    // 【非确定性修复】fuzzy_syll_map 迭代序随机 + 下方攒够 6 个就 break ⇒
+    // 「留哪 6 个模糊候选」每进程不同。按键典序遍历，完全确定。
+    let mut fkeys: Vec<&String> = dict.fuzzy_syll_map.keys().collect();
+    fkeys.sort();
+    for syl in fkeys {
+        let alts = &dict.fuzzy_syll_map[syl];
         if syl.starts_with(&head) || head.starts_with(syl.as_str()) {
             for a in alts.iter().chain(std::iter::once(syl)) {
                 if let Some(chars) = dict.char_by_syll.get(a) {
@@ -1682,9 +1698,12 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             }
         }
     }
-    direct.sort_by(|a, b| b.1.cmp(&a.1));
+    // 【非确定性修复】char_by_syll 是 HashMap，迭代序每进程随机；等权汉字
+    // （连/老 这类同静态词频）的相对顺序=迭代序 ⇒ 单键候选第 7/8 位跨进程跳。
+    // 等权按字定序，完全确定。
+    direct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     direct = unique_chars(direct);
-    fuzzy.sort_by(|a, b| b.1.cmp(&a.1));
+    fuzzy.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     fuzzy = unique_chars(fuzzy);
     direct.extend(fuzzy);
     direct
@@ -1749,7 +1768,9 @@ fn initials_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
             break;
         }
     }
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    // 【非确定性修复】syll_set 是 HashSet ⇒ 桶序/组合枚举序每进程随机；
+    // 等权整词的相对顺序随之随机。等权按词定序。
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     // 首字母简拼也给出"第一个首字母"的单字兜底（如 wh -> 我/无/五/物），
     // 保证至少能出字；排在整词之后。
     for (c, w) in prefix_syll_candidates(&letters[0].to_string(), dict) {
@@ -1884,7 +1905,10 @@ fn tolerant_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
             if list.is_empty() {
                 return Vec::new();
             }
-            list.sort_by(|a, b| b.1.cmp(&a.1));
+            // 【非确定性修复】syll_set 是 HashSet，迭代序每进程随机；只按权重排，
+            // 等权音节的相对顺序=迭代序 ⇒ 展开列表每次进程不同（束搜索路径会
+            // 把等权前缀的先后随机化）。等权按音节字典序，完全确定。
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             list.truncate(EXPAND_K);
             expansions.push(list);
         } else {
@@ -2014,7 +2038,14 @@ fn tolerant_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
                     (score(&path, &composed), p)
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            // 【非确定性修复】等分前缀若只按分数排，顺序取自 next（由 beam
+            // 拼接顺序决定，而 beam 初序来自 syll_set 迭代序=随机）⇒ 截断到
+            // BEAM 时保留哪些前缀每次进程不同。等分按音节序列字典序定序。
+            scored.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             scored.truncate(BEAM);
             beam = scored.into_iter().map(|(_, p)| p).collect();
         }
@@ -2027,13 +2058,24 @@ fn tolerant_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
     if cfg!(debug_assertions) && matches!(input, "nzbc" | "nzhniua") {
         eprintln!("DEBUG {input} segs={segs:?} expansions_lens={:?}", expansions.iter().map(|e| e.len()).collect::<Vec<_>>());
         let mut dbg = out.clone();
-        dbg.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        dbg.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         for (i, (w, s)) in dbg.iter().enumerate().take(15) {
             eprintln!("  best[{i}] {w} score={s:.2}");
         }
     }
     // 自然度越高越靠前（最自然的简拼读法）
-    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // 【非确定性修复】best 是 HashMap，into_iter 顺序每进程随机；只按分数排时
+    // 等分词（如 meil 容错出的 梅脸/梅梁/梅岭/梅龙，分数相同）相对顺序随机——
+    // 实测同一输入两次运行第 6 位在四个词间跳。等分按词字典序，完全确定。
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     out.truncate(12);
     out.into_iter().map(|(w, _)| (w, 1)).collect()
 }
