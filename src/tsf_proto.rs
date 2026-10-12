@@ -115,6 +115,44 @@ impl Default for TsfResponse {
     }
 }
 
+/// 判定一串「无候选」的字母是否疑似用户故意输入的英文。
+///
+/// 背景：v51 防乱码规则把「无候选 + 长度>=5」的字母串一律丢弃
+/// （防乱按串原样上屏，见 52778d0）。但真实英文单词（comfyui /
+/// photoshop 这类切不出音节的专有名词）同样无候选，会被误杀
+/// ——中文态打英文按 Enter/空格/标点什么都不上屏（用户 2026-10-13 报）。
+///
+/// 英文单词特征（2026-10-13 实测：所有乱按无候选串均不满足，所有
+/// 英文单词无候选串均满足）：
+/// - 元音（aeiou，y 在英文里常作元音如 comfy/happy，故计入）>= 2：
+///   zxcvbnm / mnbvcxz / zzzzzzzz / jjjjjjjjjj 全是 0 元音
+/// - 无 3+ 连续辅音：qazwsxedc 的 zwsx 是 4 连辅；gjangjgangj 的 jgj 是 3 连辅
+/// - 长度 < 16：超长串几乎必为乱按（真实英文单词极少 16+ 字母；
+///   且 internationalization 这类长词有候选，走不到丢弃分支）
+fn looks_like_english(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() >= 16 {
+        return false;
+    }
+    let is_vowel = |c: char| "aeiouy".contains(c);
+    let vowels = chars.iter().filter(|c| is_vowel(**c)).count();
+    if vowels < 2 {
+        return false;
+    }
+    let mut run = 0usize;
+    for c in &chars {
+        if is_vowel(*c) {
+            run = 0;
+        } else {
+            run += 1;
+            if run >= 3 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 编码请求为帧（magic + version + len + json）
 pub fn encode_request(req: &TsfRequest) -> Vec<u8> {
     let body = serde_json::to_vec(req).unwrap_or_default();
@@ -940,8 +978,9 @@ impl DesktopSession {
             };
             let word = if !self.candidates.is_empty() {
                 self.candidates[0].0.clone()
-            } else if self.pinyin.chars().count() >= 5 {
-                // 【v51 乱码】无候选 + 长串 = 乱码：只上屏标点，丢弃乱码缓冲
+            } else if self.pinyin.chars().count() >= 5 && !looks_like_english(&self.pinyin) {
+                // 【v51 乱码】无候选 + 长串 = 乱码：只上屏标点，丢弃乱码缓冲。
+                // 英文单词（looks_like_english）不丢，原文+标点一起上屏。
                 String::new()
             } else {
                 self.pinyin.clone()
@@ -964,11 +1003,14 @@ impl DesktopSession {
                 if !self.candidates.is_empty() {
                     self.select_candidate(self.page_offset + self.highlight);
                     self.build_response()
-                } else if self.pinyin.chars().count() >= 5 {
+                } else if self.pinyin.chars().count() >= 5
+                    && !looks_like_english(&self.pinyin)
+                {
                     // 【v51 乱码】无候选 + 长串 = v50 乱码清理判定（整串切不出音节）。
                     // 旧版把乱码原文整个上屏 = "下一次打字出现一堆英文"（实测
                     // commit="gjangjgangjgajgjagajgjag"）。改为丢弃缓冲并吞掉空格，
-                    // 乱按后回到干净状态；短串（w/zh 等英文输入场景）仍走原文上屏。
+                    // 乱按后回到干净状态；短串（w/zh 等英文输入场景）与英文单词
+                    // （comfyui/photoshop 等，looks_like_english）仍走原文上屏。
                     self.pinyin.clear();
                     self.dec.reset();
                     self.last_handled = true;
@@ -997,7 +1039,10 @@ impl DesktopSession {
                 if self.pinyin.is_empty() && !self.phrase_active {
                     return self.build_response();
                 }
-                if self.candidates.is_empty() && self.pinyin.chars().count() >= 5 {
+                if self.candidates.is_empty()
+                    && self.pinyin.chars().count() >= 5
+                    && !looks_like_english(&self.pinyin)
+                {
                     // 【v51 乱码】无候选 + 长串 = 乱码：丢弃缓冲（吞 Enter），不上屏英文
                     self.pinyin.clear();
                     self.dec.reset();

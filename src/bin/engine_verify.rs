@@ -1,4 +1,6 @@
-//! 端到端验证【已部署的引擎】：连 127.0.0.1:5557，打 l / meil 读候选。
+//! 端到端验证【已部署的引擎】：连 127.0.0.1:5557。
+//! ① 打 l / meil 读候选（l→了 首位 / meil→没来非首位）
+//! ② 中文态打 comfyui/photoshop 按 Enter 原文上屏；乱按串继续丢弃
 //! 用于部署后确认新代码真在跑（端口能连上 ≠ 新代码在跑，必须看候选内容）。
 //! 用法：engine_verify [轮数]
 use ime_core::tsf_proto::*;
@@ -51,6 +53,37 @@ fn type_input(stream: &mut TcpStream, input: &str) -> Vec<String> {
     r.candidates
 }
 
+/// 打一串字母后按终止键，返回上屏文本（commit_text）
+fn type_then_key(stream: &mut TcpStream, input: &str, vkey: u32, ch: char) -> String {
+    let _ = send(stream, &TsfRequest::Reset { sid: 0 });
+    for c in input.chars() {
+        let _ = send(
+            stream,
+            &TsfRequest::KeyDown {
+                sid: 0,
+                vkey: c.to_ascii_uppercase() as u32,
+                ch: c,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+        );
+    }
+    let r = send(
+        stream,
+        &TsfRequest::KeyDown {
+            sid: 0,
+            vkey,
+            ch,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        },
+    );
+    let _ = send(stream, &TsfRequest::Reset { sid: 0 });
+    r.commit_text
+}
+
 fn main() {
     let rounds: u32 = std::env::args()
         .nth(1)
@@ -74,6 +107,23 @@ fn main() {
         if !ok_l || !ok_meil {
             fail += 1;
             println!("[round {i}] FAIL l_first={:?} meil_ok={}", l.first(), ok_meil);
+        }
+        // 英文上屏：中文态打 comfyui/photoshop 按 Enter 必须原文上屏（用户 2026-10-13 报）
+        for (word, vk, ch) in [("comfyui", 0x0Du32, '\r'), ("photoshop", 0x0Du32, '\r')] {
+            let commit = type_then_key(&mut stream, word, vk, ch);
+            println!("[round {i}] {word} +Enter -> {:?}", commit);
+            if commit != word {
+                fail += 1;
+                println!("[round {i}] FAIL {word} 未上屏原文");
+            }
+        }
+        // 乱按串必须继续丢弃（v51 保护）
+        for junk in ["zxcvbnm", "qazwsxedc"] {
+            let commit = type_then_key(&mut stream, junk, 0x0D, '\r');
+            if !commit.is_empty() {
+                fail += 1;
+                println!("[round {i}] FAIL 乱码 {junk} 上屏了 {:?}", commit);
+            }
         }
     }
     if fail == 0 {
