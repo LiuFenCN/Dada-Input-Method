@@ -34,9 +34,38 @@ pub struct CandidateState {
     pub fg: u32,
     pub hl_bg: u32,
     pub font_size: i32,
+    /// 字体名（设置 FontFace）
+    pub font_face: String,
+    /// 注释色 / 标签色 / 边框
+    pub comment_fg: u32,
+    pub label_fg: u32,
+    pub border: u32,
+    /// 是否画注释
+    pub show_comments: bool,
+    /// 注释在上（true）或在词下（false）
+    pub comment_on_top: bool,
+    /// 0=下 1=上 2=右 3=左
+    pub comment_position: u32,
+    /// 每页候选数（页码指示）
+    pub page_size: usize,
+    /// 当前页起始索引（0-based），用于 "1/3" 指示
+    pub page_start: usize,
+    /// 候选总数
+    pub total: usize,
+    /// 0 纯色 1 毛玻璃 2 流光 3 星点
+    pub bg_style: u32,
+    /// 动画相位（流光用）
+    pub anim: f32,
+    /// false=一行 9 个；true=五行展开（按 +/- 后）
+    pub expanded: bool,
+    /// 展开时的「当前行」0..4（数键选当前行）
+    pub row_focus: usize,
 }
 
 const WM_UPDATE: u32 = WM_APP + 1;
+
+/// 鼠标滚轮翻页请求：+1 下一页 / -1 上一页 / 0 无。TSF 每次 UI 更新时消费。
+pub static WHEEL_PAGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -128,6 +157,17 @@ impl CandidateWindow {
             return now_ms().saturating_sub(self.created_ms) < 3000;
         }
         unsafe { IsWindow(Some(h)).as_bool() }
+    }
+
+    /// 仅重绘（不改 visible）：方向键移高亮用
+    pub fn refresh_paint(&self) {
+        let h = self.hwnd_val();
+        if h.is_invalid() {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_UPDATE, WPARAM(0), LPARAM(0));
+        }
     }
 
     pub fn hide(&self) {
@@ -277,8 +317,20 @@ unsafe extern "system" fn wnd_proc(
         WM_NCCREATE => {
             let cs = lparam.0 as *const CREATESTRUCTW;
             let state = (*cs).lpCreateParams as *const Arc<Mutex<CandidateState>>;
-            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            // 【32 位移植】SetWindowLongPtrW 的第三参类型随平台变：
+            // x64 下是 isize，x86 下是 i32（LONG_PTR 宽度不同）。
+            // 用 "as isize as _" 让编译器按平台推断目标类型：
+            // 先转 isize 保证不丢信息（x86 的 isize 本就是 32 位），再按签名收窄。
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize as _);
             LRESULT(1)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            if delta != 0 {
+                let d = if delta > 0 { -1 } else { 1 }; // wheel up = prev page
+                WHEEL_PAGE.fetch_add(d, std::sync::atomic::Ordering::SeqCst);
+            }
+            LRESULT(0)
         }
         WM_UPDATE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
@@ -410,6 +462,19 @@ fn text_on(c: u32) -> u32 {
 /// 再留 emoji/下伸余量。旧版硬编码 font_size+10（≈23px）把 emoji😀和下伸笔画
 /// （蛤 hǎ 的声调、g/p 下沿）裁掉——用户多次反馈"候选窗高度太低"。
 /// 需传入已 SelectObject 主字体的 hdc。
+/// 候选行高：文字高 + 少量边距（不再加 emoji 大尾巴，避免行高虚高）
+fn compact_line_h(hdc: HDC, font_size: i32) -> i32 {
+    unsafe {
+        let mut tm = TEXTMETRICW::default();
+        let th = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+            tm.tmHeight
+        } else {
+            font_size
+        };
+        th + 6
+    }
+}
+
 fn real_line_h(hdc: HDC, font_size: i32) -> i32 {
     unsafe {
         let mut tm = TEXTMETRICW::default();
@@ -423,18 +488,101 @@ fn real_line_h(hdc: HDC, font_size: i32) -> i32 {
     }
 }
 
-/// 计算候选窗尺寸（像素）
+/// 布局几何：measure / paint 共用，避免尺寸与绘制不一致导致叠行
+#[derive(Clone)]
+struct Layout {
+    cols: usize,
+    rows: usize,
+    line_h: i32,
+    pad_x: i32,
+    pad_y: i32,
+    cell_w: i32,
+    /// 展开态每列左边界（序号对齐用）
+    col_x: Vec<i32>,
+    width: i32,
+    height: i32,
+}
+
+fn make_layout(hdc: HDC, s: &CandidateState) -> Layout {
+    unsafe {
+    let line_h = compact_line_h(hdc, s.font_size.max(13));
+    let cols = s.page_size.clamp(3, 9).max(1) as usize;
+    let pad_x = 10i32;
+    let pad_y = 6i32;
+    let n = s.candidates.len();
+    if s.expanded {
+        // 列宽 = 该列最宽标签；各行列起点相同 → 序号左对齐
+        let rows = ((n + cols - 1) / cols).clamp(1, 5);
+        let mut col_w = vec![0i32; cols];
+        for (i, c) in s.candidates.iter().take(cols * 5).enumerate() {
+            let col = i % cols;
+            let label = item_label(s, i, col, c);
+            let w = text_width(hdc, &label);
+            if w > col_w[col] {
+                col_w[col] = w;
+            }
+        }
+        for w in col_w.iter_mut() {
+            *w = (*w).max(24);
+        }
+        let mut col_x = Vec::with_capacity(cols);
+        let mut x = 0i32;
+        for (ci, w) in col_w.iter().enumerate() {
+            if ci > 0 {
+                x += 12;
+            }
+            col_x.push(x);
+            x += *w;
+        }
+        Layout {
+            cols,
+            rows,
+            line_h,
+            pad_x,
+            pad_y,
+            cell_w: 0,
+            col_x,
+            width: pad_x * 2 + x.max(80),
+            height: pad_y * 2 + line_h * rows as i32,
+        }
+    } else {
+        let mut content_w = 0i32;
+        for (i, c) in s.candidates.iter().enumerate() {
+            let label = item_label(s, i, i, c);
+            if i > 0 {
+                content_w += 12;
+            }
+            content_w += text_width(hdc, &label);
+        }
+        Layout {
+            cols: n.max(1),
+            rows: 1,
+            line_h,
+            pad_x,
+            pad_y,
+            cell_w: 0,
+            col_x: Vec::new(),
+            width: pad_x * 2 + content_w.max(80),
+            height: pad_y * 2 + line_h,
+        }
+    }
+    }
+}
+
 fn measure_size(s: &CandidateState) -> (i32, i32) {
     unsafe {
-    let line_h = s.font_size.max(13) + 10;
-    let hdc = unsafe { CreateCompatibleDC(None) };
-    if hdc.0.is_null() {
-        return (120, line_h * s.candidates.len().max(1) as i32);
-    }
-    let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
-    let mk_font = |h: i32| unsafe {
-        CreateFontW(
-            -h,
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return (240, 80);
+        }
+        let face = if s.font_face.is_empty() {
+            "Microsoft YaHei UI".to_string()
+        } else {
+            s.font_face.clone()
+        };
+        let font_name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+        let font = CreateFontW(
+            -(s.font_size.max(13)),
             0,
             0,
             0,
@@ -448,41 +596,23 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
             CLEARTYPE_QUALITY,
             (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
             PCWSTR(font_name.as_ptr()),
-        )
-    };
-    let font = mk_font(s.font_size.max(13));
-    let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
-    // 【v58】选入主字体后取真实行高（覆盖前面 font_size+10 的估算）
-    let line_h = real_line_h(hdc, s.font_size.max(13));
-    let mut total_w = 20i32;
-    if s.horizontal {
-        // 【v59】横排不再绘制拼音注释，宽度也不按注释加算
-        for (i, c) in s.candidates.iter().enumerate() {
-            let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            total_w += text_width(hdc, &label) + 12;
-        }
-    } else {
-        let mut max_w = 0;
-        for (i, c) in s.candidates.iter().enumerate() {
-            let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let w = text_width(hdc, &label);
-            if w > max_w {
-                max_w = w;
-            }
-        }
-        total_w = max_w + 24;
-    }
-    unsafe {
+        );
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let L = make_layout(hdc, s);
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteDC(hdc);
+        (L.width.max(120), L.height.max(32))
     }
-    if s.horizontal {
-        (total_w.max(60), line_h)
+}
+
+/// 显示标签：每行 1..=9；译文项「N.译:xxx」
+fn item_label(s: &CandidateState, i: usize, col: usize, word: &str) -> String {
+    let n = (col % 9) + 1;
+    if s.comments.get(i).map(|c| c == "译").unwrap_or(false) {
+        format!("{n}.译:{word}")
     } else {
-        // 行起点 4 + i*line_h，末行底 = 4 + n*line_h → 高度 +8 留底边距
-        (total_w.max(120), line_h * s.candidates.len().max(1) as i32 + 8)
-    }
+        format!("{n}.{word}")
     }
 }
 
@@ -492,14 +622,72 @@ unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
     let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
     sz.cx
 }
-unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
-    let bg_brush = CreateSolidBrush(COLORREF(s.bg));
-    let _ = FillRect(hdc, rect, bg_brush);
-    let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+fn blend_rgb(bg: u32, delta: i32) -> u32 {
+    let r = ((bg & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    let g = (((bg >> 8) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    let b = (((bg >> 16) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    r | (g << 8) | (b << 16)
+}
 
-    let font_name: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
-    let mk_font = |h: i32| CreateFontW(
-        -h,
+unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    let anim = (now_ms() % 8000) as f32 / 1000.0;
+    let _ = anim;
+    // 背景样式：0 纯色 1 毛玻璃 2 流光 3 星点（强对比，便于辨认）
+    match s.bg_style {
+        1 => {
+            let g = CreateSolidBrush(COLORREF(blend_rgb(s.bg, 18)));
+            let _ = FillRect(hdc, rect, g);
+            let _ = DeleteObject(HGDIOBJ(g.0));
+            let mut hi = *rect;
+            hi.bottom = hi.top + (h * 2 / 3).max(8);
+            let gl = CreateSolidBrush(COLORREF(blend_rgb(s.bg, 50)));
+            let _ = FillRect(hdc, &hi, gl);
+            let _ = DeleteObject(HGDIOBJ(gl.0));
+        }
+        2 => {
+            let g = CreateSolidBrush(COLORREF(0x00402038));
+            let _ = FillRect(hdc, rect, g);
+            let _ = DeleteObject(HGDIOBJ(g.0));
+            let phase = ((anim * 60.0) as i32) % (w + 60) - 30;
+            let band = CreateSolidBrush(COLORREF(0x00F0C060));
+            let br = RECT {
+                left: rect.left + phase,
+                top: rect.top,
+                right: rect.left + phase + 36,
+                bottom: rect.bottom,
+            };
+            let _ = FillRect(hdc, &br, band);
+            let _ = DeleteObject(HGDIOBJ(band.0));
+        }
+        3 => {
+            let g = CreateSolidBrush(COLORREF(0x00202028));
+            let _ = FillRect(hdc, rect, g);
+            let _ = DeleteObject(HGDIOBJ(g.0));
+            for i in 0..16u32 {
+                let x = ((i.wrapping_mul(67) + 3) % (w.max(1) as u32)) as i32 + rect.left + 6;
+                let y = ((i.wrapping_mul(37) + 9) % (h.max(1) as u32)) as i32 + rect.top + 4;
+                let colb = CreateSolidBrush(COLORREF(0x00F0F0FF));
+                let _ = FillRect(hdc, &RECT { left: x, top: y, right: x + 3, bottom: y + 3 }, colb);
+                let _ = DeleteObject(HGDIOBJ(colb.0));
+            }
+        }
+        _ => {
+            let bg_brush = CreateSolidBrush(COLORREF(s.bg));
+            let _ = FillRect(hdc, rect, bg_brush);
+            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+        }
+    }
+
+    let face = if s.font_face.is_empty() {
+        "Microsoft YaHei UI".to_string()
+    } else {
+        s.font_face.clone()
+    };
+    let font_name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+    let font = CreateFontW(
+        -(s.font_size.max(13)),
         0,
         0,
         0,
@@ -514,33 +702,45 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
         (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
         PCWSTR(font_name.as_ptr()),
     );
-    let font = mk_font(s.font_size.max(13));
     let old = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
+    let L = make_layout(hdc, s);
+    let mut tm = TEXTMETRICW::default();
+    let text_h = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+        tm.tmHeight
+    } else {
+        s.font_size.max(13)
+    };
 
-    if s.horizontal {
-        let line_h = real_line_h(hdc, s.font_size.max(13));
-        // 【v59】文字按字体真实行框垂直居中（旧版 (line_h-fs)/2+1 是估算偏移，
-        // 且 v58 加高后文字贴顶）。高亮块上下各留 3px，不与 1px 窗口边框重叠。
-        let mut tm = TEXTMETRICW::default();
-        let text_h = if GetTextMetricsW(hdc, &mut tm).as_bool() {
-            tm.tmHeight + tm.tmExternalLeading
-        } else {
-            s.font_size.max(13)
-        };
-        let y = ((line_h - text_h) / 2).max(0);
-        let hy = 3i32;
-        let hl_h = (line_h - 6).max(8);
-        let mut x = 10i32;
-        for (i, c) in s.candidates.iter().enumerate() {
-            let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let w = text_width(hdc, &label);
+    if s.expanded {
+        let max_n = L.cols * 5;
+        for row in 0..5 {
+            let row_y = rect.top + L.pad_y + row as i32 * L.line_h;
+            for col in 0..L.cols {
+                let i = row * L.cols + col;
+                if i >= max_n || i >= s.candidates.len() {
+                    break;
+                }
+                let c = &s.candidates[i];
+            let x = rect.left + L.pad_x + L.col_x.get(col).copied().unwrap_or(0);
+            let y = row_y + ((L.line_h - text_h) / 2).max(0);
+            let label = item_label(s, i, col, c);
+            let tw = text_width(hdc, &label);
+
             if i == s.highlight {
                 let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
                 let op = SelectObject(hdc, HGDIOBJ(pen.0));
                 let ob = SelectObject(hdc, HGDIOBJ(hl.0));
-                let _ = RoundRect(hdc, x - 5, hy, x + w + 5, hy + hl_h, 10, 10);
+                let _ = RoundRect(
+                    hdc,
+                    x - 4,
+                    row_y + 2,
+                    x + tw + 10,
+                    row_y + L.line_h - 2,
+                    8,
+                    8,
+                );
                 let _ = SelectObject(hdc, op);
                 let _ = SelectObject(hdc, ob);
                 let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -549,29 +749,21 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, x, y, &wide);
-            // 【v59】不再绘制右侧拼音注释（用户：候选不需要显示拼音）
-            x += w + 12;
+            }
         }
     } else {
-        let line_h = real_line_h(hdc, s.font_size.max(13));
-        let mut tm = TEXTMETRICW::default();
-        let text_h = if GetTextMetricsW(hdc, &mut tm).as_bool() {
-            tm.tmHeight + tm.tmExternalLeading
-        } else {
-            s.font_size.max(13)
-        };
+        let mut x = rect.left + L.pad_x;
+        let row_y = rect.top + L.pad_y;
+        let y = row_y + ((L.line_h - text_h) / 2).max(0);
         for (i, c) in s.candidates.iter().enumerate() {
-            let label = format!("{}.{}", (i % 10 + 1) % 10, c);
-            let row_top = 4 + i as i32 * line_h;
-            let y = row_top + ((line_h - text_h) / 2).max(0);
+            let label = item_label(s, i, i, c);
+            let tw = text_width(hdc, &label);
             if i == s.highlight {
-                let w = text_width(hdc, &label);
-                let hl_h = (line_h - 6).max(8);
                 let pen = CreatePen(PS_NULL, 0, COLORREF(0));
                 let hl = CreateSolidBrush(COLORREF(s.hl_bg));
                 let op = SelectObject(hdc, HGDIOBJ(pen.0));
                 let ob = SelectObject(hdc, HGDIOBJ(hl.0));
-                let _ = RoundRect(hdc, 4, row_top + 2, w + 16, row_top + 2 + hl_h, 10, 10);
+                let _ = RoundRect(hdc, x - 5, row_y + 1, x + tw + 8, row_y + L.line_h - 1, 10, 10);
                 let _ = SelectObject(hdc, op);
                 let _ = SelectObject(hdc, ob);
                 let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -579,14 +771,15 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             }
             let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
-            let _ = TextOutW(hdc, 8, y, &wide);
+            let _ = TextOutW(hdc, x, y, &wide);
+            x += tw + 12;
         }
     }
-    // 1px 柔和边框：浅色文档背景上勾勒窗口轮廓（DWM 圆角会自动裁剪四角）
-    let edge = CreateSolidBrush(COLORREF(rgb(0xD2, 0xD6, 0xDE)));
+
+    let edge_col = if s.border != 0 { s.border } else { rgb(0xD2, 0xD6, 0xDE) };
+    let edge = CreateSolidBrush(COLORREF(edge_col));
     let _ = FrameRect(hdc, rect, edge);
     let _ = DeleteObject(HGDIOBJ(edge.0));
-
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
 }

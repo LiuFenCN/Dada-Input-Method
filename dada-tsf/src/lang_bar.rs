@@ -4,21 +4,28 @@
 //! {2C77A81E-41CC-4178-A3A7-5F8A987568E6}（weasel Globals.cpp 同款）：
 //! Win8+ 任务栏「输入指示」只渲染该 GUID 的 item；自定义 GUID 只进
 //! Win10/11 默认隐藏的旧式浮动语言栏（v63-v72 按钮不可见的根因）。
-//! 对照 weasel LanguageBar.cpp 复刻：
-//! - dwStyle = BTN_BUTTON | BTN_MENU | SHOWNINTRAY
-//! - GetIcon 返回真 HICON（此处 GDI 动态绘制纯文字「中/英」图标，无其他图片）
-//! - Activate 实例级 AddItem / Deactivate RemoveItem（v63 进程单例导致只有
-//!   第一个宿主线程注册过按钮，其余线程语言栏为空）
+//! 对照 PIME/LibIME2 复刻（Win11 实测稳定；weasel 同写法自身也消失 issue #1682）：
+//! - dwStyle = BTN_BUTTON（无 BTN_MENU/SHOWNINTRAY，v94）
+//! - GetIcon 返回真 HICON，且每次 CopyIcon（MSDN：调用方负责 DestroyIcon；
+//!   weasel 用 LR_SHARED 让 DestroyIcon 变 no-op。v104：缓存原句柄直接返回
+//!   会被系统销毁 → 后续 GetIcon 悬空 → 按钮图标渲染失败被任务栏丢掉）
+//! - Activate 新建+AddItem / Deactivate RemoveItem（v95 正统生命周期，
+//!   重新 AddItem 才能重建 ctfmon 订阅；reuse Show 翻转有死缓存不渲染）
 //! - 中英状态写 GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION 的 NATIVE 位
 //!   （weasel _UpdateLanguageBar 同款，任务栏状态显示的另一半真相）
+//! - v104: weasel _InitCompartment 同款 —— 常驻 OPENCLOSE / CONVERSION
+//!   compartment sink。切走再切回时微软拼音/英文会把共享 OPENCLOSE 写成 0，
+//!   任务栏输入指示器随即隐藏 INPUTMODE 项；sink 收到变更立刻强写回 1
+//!   并 OnUpdate，是「按钮能保持」的另一半真相（仅 Activate 期写一次不够）。
 //! - 左键翻转 SHARED_ASCII + fire-and-forget 通知 daemon（v57 铁律：回调线程零阻塞 I/O）
 //! - 右键 ITfMenu「设置…」→ 启动 ime_settings.exe
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{implement, BSTR, ComObject, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
+use windows::core::{implement, BSTR, ComObject, ComObjectInterface, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_POINTER, POINT, RECT};
-use windows::Win32::System::Com::CoCreateGuid;
+// 【修复切窗口变英文】需要 GetAsyncKeyState 判断 Ctrl 是否物理按住
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::Graphics::Gdi::{
     self, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
@@ -26,37 +33,30 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC,
     NONANTIALIASED_QUALITY, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON, SM_CYSMICON,
+    CopyIcon, CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_LOADFROMFILE, LoadImageW, SM_CXSMICON, SM_CYSMICON,
 };
 
 use crate::register::CLSID_TEXT_SERVICE;
 use crate::tsf::{dlog, send_ascii_fire_and_forget};
 
-/// 生成全局唯一的语言栏项 guidItem（v89）。
+/// 语言栏项 guidItem（v91：回归 weasel 正统 GUID_LBI_INPUTMODE）。
 ///
-/// 【v89 铁律（16 版排查的最终结论）】语言栏项由 ctfmon 按 (CLSID, guidItem)
-/// **跨进程**聚合。v63-v88 全部失败，是因为多进程驻留不同版本 DLL 时用
-/// 固定 GUID（或 v88 的进程内序号 GUID——每个进程的第一个激活都是 #0，
-/// 跨进程同样撞车）同时注册同一 (CLSID, guidItem)，聚合层冲突导致：
-/// 首次能显示、切走再切回后永不显示。guidItem 必须每次激活全局唯一。
+/// 【v91 铁律（推翻 v86/v89 假说）】任务栏「输入指示」对声明
+/// SYSTRAYSUPPORT 的 TIP，只渲染 guidItem == GUID_LBI_INPUTMODE 的
+/// 语言栏项（微软拼音/weasel 同款，动态中英图标靠它）。v86「INPUTMODE
+/// 不渲染」是在脏环境（十几进程驻留 8 版旧 DLL、全部注册同一
+/// (CLSID, INPUTMODE)，ctfmon 跨进程聚合冲突）下的误判；v89 随机
+/// GUID + 干净环境仍不显示，恰证系统只认 INPUTMODE——「干净环境 +
+/// 固定 INPUTMODE」此前从未测过，v91 补测。多进程各自 AddItem 同一
+/// (CLSID, INPUTMODE) 由 ctfmon 聚合，与 weasel 实际行为一致。
 unsafe fn fresh_item_guid() -> GUID {
-    match CoCreateGuid() {
-        Ok(g) => g,
-        Err(_) => {
-            // 兜底：pid 混入高位（CoCreateGuid 失败极罕见）
-            GUID::from_u128(
-                0x341f9e3a_b8ad_499d_936c_000000000000
-                    | ((std::process::id() as u128) << 16 | (GUID_SEQ.fetch_add(1, Ordering::SeqCst) as u128)),
-            )
-        }
-    }
+    GUID_LBI_INPUTMODE
 }
-
-/// guidItem 兜底序号（仅 CoCreateGuid 失败时使用）
-static GUID_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// AdviseSink 固定 cookie（weasel LANGBARITEMSINK_COOKIE 同款）
 const LBI_SINK_COOKIE: u32 = 0x42424242;
@@ -70,12 +70,16 @@ const CONNECT_E_NOCONNECTION: HRESULT = HRESULT(-2147221163); // 0x80040155
 /// 进程级中英状态（True=英文直通）。所有 DadaTsf 实例的 set_ascii 镜像写入，
 /// 按钮 GetIcon/GetText 读它，OnClick 翻转它；daemon 是真值源，按键响应会持续同步。
 pub static SHARED_ASCII: AtomicBool = AtomicBool::new(false);
+/// OPENCLOSE 强制写失败后的待重试标志（见 ensure_keyboard_open 的说明）
+pub static OPENCLOSE_PENDING: AtomicBool = AtomicBool::new(false);
+/// OPENCLOSE 写失败累计次数（仅用于日志去重）
+pub static OPENCLOSE_FAIL_LOG: AtomicU32 = AtomicU32::new(0);
 /// 所有活跃实例的系统刷新回调（AdviseSink 存入 / UnadviseSink 移除）。
 /// ITfLangBarItemSink 非 Send，存泄漏副本的裸指针（v63 同款防悬挂策略）。
 static ACTIVE_SINKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// 纯文字图标缓存（进程级，「中」/「英」各一枚；HICON 非 Send 存裸值）
-static ICON_ZH: OnceLock<usize> = OnceLock::new();
-static ICON_EN: OnceLock<usize> = OnceLock::new();
+// 【v187】图标缓存移入 icon_for 内部（4 槽 = 中/英 × 深/浅），此处不再需要
+// 原来的 ICON_ZH/ICON_EN 两枚 OnceLock —— 它们无法区分主题，且切主题后
+// 缓存也不会失效。
 
 /// 【v87】进程内长期持有的按钮接口。接口非 Send，但只在 TSF 回调线程被
 /// Activate/Deactivate 触碰，断言安全。
@@ -86,80 +90,95 @@ static CURRENT: Mutex<SendItems> = Mutex::new(SendItems(Vec::new()));
 
 /// Activate 期调用。
 ///
-/// 【v88 铁律】ctfmon 按 (CLSID, guidItem) 缓存托盘 UI 元素，Deactivate 时
-/// 元素被销毁；同一 GUID 的重新 AddItem 命中已死缓存，永不重建（v73-v87
-/// 十三版共同症状：首次激活系统完整调 GetInfo/GetIcon 却画不出来）。
-/// 因此**每次激活周期生成全新 guidItem**——ctfmon 把它当作全新项，
-/// 走与「首次激活」完全相同的建元素路径。Deactivate 正常 RemoveItem
-/// 清理旧项。GUID_LBI_INPUTMODE 保留值在本机不渲染（v86 判别实验定案），
-/// 只能用自定义 GUID。
+/// 【v95 生命周期：weasel/PIME 正统 Add/Remove】
+///
+/// v94 日志实证 reuse 路径死因：切回时 Show(true) + 系统完整查询
+/// GetInfo/GetIcon/GetText 且 GetStatus=0 却不渲染——ctfmon 对
+/// Show(false)→Show(true) 翻转有死缓存，且不再重新 AdviseSink（首次
+/// AddItem 才订阅）。重新 AddItem 才能重建订阅与渲染状态。
+/// v91 的 Add/Remove「失败」结论系多版本驻留污染（未重启电脑，旧版
+/// DLL 驻留其他进程同名项干扰聚合），作废；weasel/PIME 正统即此路径。
+/// 失活时 RemoveItem + 主动 UnadviseSink（系统 RemoveItem 不调它，
+/// 需自行清理，否则 refresh_text 广播到死 sink）。
 pub fn activate(tm: &ITfThreadMgr, cid: u32) -> bool {
+    // 【v103 weasel 忠实复刻 _InitLanguageBar】
+    // 用户实证：weasel（同为 in-proc DLL）在本机该功能是正常的 → in-proc
+    // langbar button 路径在 Win11 是通的，此前 v89-v102 全部测试均在
+    // 九版旧 DLL 驻留的污染环境下进行，结论作废。本版回到 weasel 原版
+    // 生命周期：每激活 new 按钮 + AddItem + Show(TRUE)，失活 RemoveItem。
     unsafe {
+        let tid = GetCurrentThreadId();
+        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+        ensure_keyboard_open(tm, cid);
+        // 同线程已有残留项（理论上 deactivate 已清，防御）：先移除
+        deactivate(tm);
         let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
-            dlog("langbar cast ITfLangBarItemMgr FAIL");
+            dlog("langbar activate: cast ITfLangBarItemMgr FAIL");
             return false;
         };
-        // 上一周期无 Deactivate（Chromium 特判跳过）时，移除旧项并彻底丢弃
-        {
-            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, old) in g.0.drain(..) {
-                let _ = mgr.RemoveItem(&old);
-            }
-        }
-        let guid = fresh_item_guid();
-        let guid_str = format!("{:?}", guid);
-        let btn: ComObject<LangBarButton> = LangBarButton {
+        let obj: ComObject<LangBarButton> = LangBarButton {
             sink: Mutex::new(None),
             leaked_raw: AtomicUsize::new(0),
             tm: Mutex::new(Some(tm.clone())),
             cid: AtomicU32::new(cid),
             status: AtomicU32::new(0),
-            guid,
-            tag: "CUSTOM",
+            guid: fresh_item_guid(),
+            tag: "哒哒",
         }
         .into();
-        let item: ITfLangBarItem = btn.to_interface();
-        match mgr.AddItem(&item) {
+        let com: ITfLangBarItem = obj.to_interface();
+        match mgr.AddItem(&com) {
             Ok(()) => {
-                let _ = item.Show(true);
-                dlog(&format!("langbar[CUSTOM] AddItem ok guid={guid_str} tid={cid}"));
+                // weasel: _pLangBarButton->Show(TRUE) —— 清 HIDDEN 位
+                let _ = com.Show(true);
                 CURRENT
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .0
-                    .push((cid, item));
-                set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
-                refresh_text();
+                    .push((tid, com.clone()));
+                // weasel _InitCompartment：挂 OPENCLOSE/CONVERSION 常驻 sink
+                advise_compartment_sinks(tm, cid);
+                dlog(&format!("langbar[v104 weasel-faithful] AddItem ok tid={tid}"));
                 true
             }
             Err(e) => {
-                dlog(&format!("langbar[CUSTOM] AddItem FAIL {e:?}"));
+                dlog(&format!("langbar[v103] AddItem FAIL {e:?} tid={tid}"));
                 false
             }
         }
     }
 }
 
-/// Deactivate 期调用：RemoveItem 并释放引用（旧对象销毁），让 ctfmon
-/// 彻底清掉本周期的托盘元素；下一周期 activate 用全新 GUID 重建。
+/// Deactivate 期调用：weasel _UninitLanguageBar 同款 —— RemoveItem + 释放对象。
 pub fn deactivate(tm: &ITfThreadMgr) {
     unsafe {
-        let items = {
-            let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut g.0)
-        };
-        if items.is_empty() {
+        let tid = GetCurrentThreadId();
+        let mut items = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mine: Vec<ITfLangBarItem> = items
+            .0
+            .iter()
+            .filter(|(t, _)| *t == tid)
+            .map(|(_, i)| i.clone())
+            .collect();
+        items.0.retain(|(t, _)| *t != tid);
+        drop(items);
+        // 先摘 compartment sink（与按钮项独立，空列表也要摘，防重复 Advise 泄漏）
+        unadvise_compartment_sinks(tm);
+        if mine.is_empty() {
             return;
         }
-        if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            for (tid, it) in &items {
-                match mgr.RemoveItem(it) {
-                    Ok(()) => dlog(&format!("langbar[CUSTOM] RemoveItem ok tid={tid}")),
-                    Err(e) => dlog(&format!("langbar[CUSTOM] RemoveItem FAIL {e:?}")),
-                }
+        let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() else {
+            return;
+        };
+        for it in mine {
+            let _ = mgr.RemoveItem(&it);
+            // v95 实证：系统 RemoveItem 时不调 UnadviseSink，需自行清理，
+            // 否则 refresh_text 广播到死 sink。
+            if let Ok(src) = it.cast::<ITfSource>() {
+                let _ = src.UnadviseSink(LBI_SINK_COOKIE);
             }
         }
-        drop(items);
+        dlog(&format!("langbar[v104] RemoveItem tid={tid}"));
     }
 }
 
@@ -189,6 +208,9 @@ pub fn set_conversion_compartment(tm: &ITfThreadMgr, cid: u32, ascii: bool) {
         } else {
             flags | TF_CONVERSIONMODE_NATIVE
         };
+        if next == flags {
+            return; // 值未变：不写，防 OnChange 自激
+        }
         let mut v = VARIANT::default();
         unsafe {
             (*v.Anonymous.Anonymous).vt = VT_I4;
@@ -204,6 +226,87 @@ pub fn set_conversion_compartment(tm: &ITfThreadMgr, cid: u32, ascii: bool) {
     }
 }
 
+/// v92: 强制键盘「打开」状态（weasel Activate 的 _SetKeyboardOpen(TRUE) 同款）。
+///
+/// 【根因】任务栏输入指示器在线程 OPENCLOSE=0（键盘关闭）时隐藏
+/// INPUTMODE 语言栏项。切走再切回时途经微软拼音/英文键盘会改写共享
+/// compartment 把它写成 0 —— 首次激活（默认 1）能看到按钮，切走再
+/// 切回后永不恢复。weasel 在 Activate 期强制写 1（WeaselTSF.cpp L156）
+/// 并用 compartment sink 长期监视；此处先补 Activate 期强制打开。
+pub fn ensure_keyboard_open(tm: &ITfThreadMgr, cid: u32) {
+    unsafe {
+        let Ok(cmgr) = tm.cast::<ITfCompartmentMgr>() else {
+            return;
+        };
+        let Ok(comp) = cmgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) else {
+            return;
+        };
+        let mut cur: i32 = -1;
+        if let Ok(v) = comp.GetValue() {
+            unsafe {
+                if v.Anonymous.Anonymous.vt == VT_I4 {
+                    cur = v.Anonymous.Anonymous.Anonymous.lVal;
+                }
+            }
+        }
+        if cur == 1 {
+            // 已是打开状态：无需写，顺带清掉待重试标志
+            OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut v = VARIANT::default();
+        unsafe {
+            (*v.Anonymous.Anonymous).vt = VT_I4;
+            (*v.Anonymous.Anonymous).Anonymous.lVal = 1;
+        }
+        match comp.SetValue(cid, &v) {
+            Ok(()) => {
+                OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
+                dlog(&format!("openclose compartment forced open (was {cur})"));
+            }
+            Err(e) => {
+                // 【v192 附】此处 SetValue 会偶发 E_UNEXPECTED(0x8000FFFF)。
+                // 实测成功 1867 次 / 失败 81 次（约 4%），且集中于**焦点切换附近**
+                // —— 系统自己正在改写 OPENCLOSE，我们的写与之竞争被拒。
+                //
+                // 影响面很小：只是任务栏输入指示器可能隐藏 INPUTMODE 项（外观）。
+                // 旧版本里这个失败还会带来额外的 OnChange 事件、放大「切窗口就变英文」；
+                // 该 bug 已在 v192 通过「必须 Ctrl 物理按下才翻转中英」根除，
+                // 故失败不再有放大效应（见 handle_change 里 ctrl_down 的说明）。
+                //
+                // 不在此处重试：本函数可能正跑在 OPENCLOSE 的 OnChange 回调里，
+                // 且 TSF 回调线程禁止阻塞（不能 sleep 后再写）。
+                // 改为置待重试标志 —— 下一次 ensure_keyboard_open
+                // （初始化 / reshow_for_focus / 回调之外的场合）会自然补写一次。
+                OPENCLOSE_PENDING.store(true, Ordering::SeqCst);
+                let n = OPENCLOSE_FAIL_LOG.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 || n % 50 == 0 {
+                    dlog(&format!(
+                        "openclose compartment write FAIL (第 {n} 次，已置待重试) {e:?}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 焦点回到本 TIP 窗口时：强制 Show+刷新（修复中英图标点走再点回消失）。
+pub fn reshow_for_focus(tm: &ITfThreadMgr, cid: u32) {
+    unsafe {
+        let tid = GetCurrentThreadId();
+        ensure_keyboard_open(tm, cid);
+        set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+        let items = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+        for (t, it) in items.iter() {
+            if *t == tid {
+                let _ = it.Show(true);
+            }
+        }
+        refresh_text();
+        dlog(&format!("langbar reshow_for_focus tid={tid}"));
+    }
+}
+
 /// 通知系统重取图标/文字/状态（中英变化、Show 变化时调用）。
 pub fn refresh_text() {
     let sinks = ACTIVE_SINKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,21 +316,204 @@ pub fn refresh_text() {
         }
         unsafe {
             let s = &*(raw as *const ITfLangBarItemSink);
-            let _ = s.OnUpdate(TF_LBI_STATUS | TF_LBI_ICON | TF_LBI_TEXT);
+            // weasel OnUpdate 同款 flags：STATUS|ICON（不用 TEXT，任务栏输入
+            // 指示器不读 GetText 当标签，多带 TEXT 无收益）
+            let _ = s.OnUpdate(TF_LBI_STATUS | TF_LBI_ICON);
         }
     }
 }
 
-/// 纯文字图标（进程级缓存）：透明底 + 白描边黑字，深浅色任务栏均可见。
+// ============ weasel _InitCompartment 同款：OPENCLOSE / CONVERSION 常驻 sink ============
+/// 防 OnChange → SetValue → OnChange 重入（只在值真正变化时写）
+static COMPARTMENT_REENTER: AtomicBool = AtomicBool::new(false);
+/// 持有 compartment sink：(线程 id, (ITfSource, cookie, 对象))。
+/// 按线程隔离（ITfThreadMgr 线程私有），与 CURRENT 同款；接口非 Send 存裸指针。
+struct SendPtrs(Vec<(u32, usize)>);
+unsafe impl Send for SendPtrs {}
+static COMP_SINKS: Mutex<SendPtrs> = Mutex::new(SendPtrs(Vec::new()));
+type CompSinkRec = (ITfSource, u32, ComObject<CompartmentSink>);
+
+/// weasel CCompartmentEventSink：ITfCompartmentEventSink 单方法。
+/// tm/cid 存对象自身（多线程各挂各的，不共用全局）。
+#[implement(ITfCompartmentEventSink)]
+struct CompartmentSink {
+    tm: Mutex<Option<ITfThreadMgr>>,
+    cid: AtomicU32,
+}
+
+impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
+    fn OnChange(&self, rguid: *const GUID) -> Result<()> {
+        if rguid.is_null() {
+            return Ok(());
+        }
+        let g = unsafe { *rguid };
+        if COMPARTMENT_REENTER.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let result = self.handle_change(g);
+        COMPARTMENT_REENTER.store(false, Ordering::SeqCst);
+        result
+    }
+}
+
+impl CompartmentSink_Impl {
+    fn handle_change(&self, g: GUID) -> Result<()> {
+        let tm = self.tm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tm) = tm else { return Ok(()) };
+        let cid = self.cid.load(Ordering::SeqCst);
+        if g == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+            // 任务栏输入指示器在 OPENCLOSE=0 时隐藏 INPUTMODE 项。
+            // 切走再切回途经微软拼音/英文会把它写成 0 —— weasel 在此强写回 1
+            //（Compartment.cpp _HandleCompartment 默认分支 _SetKeyboardOpen(true)）。
+            //
+            // 【v105】weasel 默认路径还把 OPENCLOSE 变化当成中英切换（Ctrl+Space
+            // 系统热键改 OPENCLOSE，TIP 键钩子可能根本收不到）。设置 ShortcutCnEn
+            // 开启时翻转 SHARED_ASCII；若 800ms 内键路径刚处理过 Ctrl/Shift+Space，
+            // 跳过翻转防双触发切回去。
+            // Windows 把 Ctrl+Space 做成 OPENCLOSE，键钩子收不到 Space。
+            // 仅在「非组词」时切换中英；组词中只保键盘打开，避免打断输入。
+            let shortcut_on = crate::tsf::setting_on("ShortcutCnEn");
+            let last = crate::tsf::LAST_CSPACE_MS.load(Ordering::SeqCst);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let suppressed = now.saturating_sub(last) < 500;
+            let composing = crate::tsf::is_any_composing();
+            // 【修复「切换窗口就变英文」】原实现把**任何** OPENCLOSE 变化都当成
+            // 用户按了 Ctrl+Space 而翻转中英。但 Windows/TSF 在**焦点与线程切换**
+            // 时同样会改写 OPENCLOSE 隔间，于是每次离开再回到窗口就白翻一次。
+            // 日志实测：每条 `clear_composition`（失焦清组词）之后必跟一条
+            // `OPENCLOSE -> toggle_ascii_via_openclose`，来回震荡。
+            //
+            // 判别办法：Ctrl+Space 触发时 **Ctrl 一定还物理按着**，而焦点切换时没有。
+            // `GetAsyncKeyState` 读的是**系统全局**按键状态（不同于 GetKeyState 的
+            // 线程快照，故不受"TSF 回调线程状态陈旧"问题影响），正合此用途。
+            let ctrl_down = unsafe {
+                GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0
+            };
+            if shortcut_on && ctrl_down && !suppressed && !composing {
+                crate::tsf::toggle_ascii_via_openclose();
+                dlog("OPENCLOSE(Ctrl held) -> toggle_ascii_via_openclose");
+            }
+            ensure_keyboard_open(&tm, cid);
+            // 顺手把 conversion 也钉回当前中英状态（weasel _UpdateLanguageBar）
+            set_conversion_compartment(&tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+            refresh_text();
+        } else if g == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
+            // 外部改写 conversion（输入指示器切换等）→ 钉回 SHARED_ASCII 并刷新
+            set_conversion_compartment(&tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
+            refresh_text();
+            dlog("compartment CONVERSION -> resync + refresh");
+        }
+        Ok(())
+    }
+}
+
+/// Activate 期：挂 OPENCLOSE / CONVERSION 两个 compartment sink（weasel _InitCompartment）。
+fn advise_compartment_sinks(tm: &ITfThreadMgr, cid: u32) {
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let Ok(cmgr) = tm.cast::<ITfCompartmentMgr>() else {
+            dlog("compartment sink: cast ITfCompartmentMgr FAIL");
+            return;
+        };
+        // 同线程残留先清（防御，与 activate 的 deactivate 对齐）
+        unadvise_compartment_sinks(tm);
+        for guid in [
+            GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+            GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+        ] {
+            let Ok(comp) = cmgr.GetCompartment(&guid) else {
+                dlog("compartment sink: GetCompartment FAIL");
+                continue;
+            };
+            let Ok(src) = comp.cast::<ITfSource>() else {
+                dlog("compartment sink: cast ITfSource FAIL");
+                continue;
+            };
+            let obj: ComObject<CompartmentSink> = CompartmentSink {
+                tm: Mutex::new(Some(tm.clone())),
+                cid: AtomicU32::new(cid),
+            }
+            .into();
+            let sink: ITfCompartmentEventSink = obj.to_interface();
+            match src.AdviseSink(&ITfCompartmentEventSink::IID, &sink) {
+                Ok(cookie) => {
+                    let rec: CompSinkRec = (src.clone(), cookie, obj);
+                    let raw = Box::leak(Box::new(rec)) as *mut CompSinkRec as usize;
+                    COMP_SINKS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                        .push((tid, raw));
+                    dlog(&format!("compartment sink advise ok tid={tid} cookie={cookie}"));
+                }
+                Err(e) => dlog(&format!("compartment sink AdviseSink FAIL {e:?}")),
+            }
+        }
+    }
+}
+
+/// Deactivate 期：Unadvise 本线程的 compartment sink（weasel _UninitCompartment）。
+fn unadvise_compartment_sinks(_tm: &ITfThreadMgr) {
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let raws: Vec<usize> = {
+            let mut g = COMP_SINKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mine: Vec<usize> = g.0.iter().filter(|(t, _)| *t == tid).map(|(_, r)| *r).collect();
+            g.0.retain(|(t, _)| *t != tid);
+            mine
+        };
+        if raws.is_empty() {
+            return;
+        }
+        for raw in raws {
+            let boxed: Box<CompSinkRec> = Box::from_raw(raw as *mut CompSinkRec);
+            let (src, cookie, _obj) = *boxed;
+            let _ = src.UnadviseSink(cookie);
+        }
+        dlog(&format!("compartment sinks unadvised tid={tid}"));
+    }
+}
+
+/// v94: 图标优先从 DLL 同目录 .ico 文件加载（PIME LoadImageW 同款），
+/// 失败回退 GDI 自绘纯文字图标。
+///
+/// 【v187 主题适配】原先固定加载 `dada_zh.ico` / `dada_en.ico`，安装目录里
+/// 明明备好了 `_light` / `_dark` 两套却从不用 —— 且实测这 6 个 .ico 像素完全
+/// 相同（RGB 三色方块占位图，不是"中/英"字），深色任务栏上直接看不清。
+/// 现按当前主题挑对应的一套，并缺省回退到无后缀版本，保证任何环境下都有图可显。
 fn icon_for(ascii: bool) -> Option<HICON> {
-    let cell = if ascii { &ICON_EN } else { &ICON_ZH };
-    let raw = *cell.get_or_init(|| {
+    // 每个 (中/英 × 深/浅) 组合独立缓存：主题切换后仍能取到对应那套
+    static ICON_CACHE: std::sync::OnceLock<
+        [std::sync::atomic::AtomicUsize; 4],
+    > = std::sync::OnceLock::new();
+    let cache = ICON_CACHE.get_or_init(Default::default);
+    // 索引：bit0=ascii, bit1=dark
+    let dark = crate::config::is_dark_theme();
+    let idx = (ascii as usize) | ((dark as usize) << 1);
+    let cached = cache[idx].load(Ordering::SeqCst);
+    if cached != 0 {
+        return Some(HICON(cached as *mut core::ffi::c_void));
+    }
+    let base = if ascii { "dada_en" } else { "dada_zh" };
+    let themed = if dark { format!("{base}_dark.ico") } else { format!("{base}_light.ico") };
+    let plain = format!("{base}.ico");
+    // 先试主题版，再退回无后缀版
+    let mut raw = unsafe { load_icon(&themed) };
+    if raw == 0 {
+        raw = unsafe { load_icon(&plain) };
+    }
+    if raw == 0 {
+        // 回退：GDI 自绘纯文字图标
         let mut text: Vec<u16> = if ascii { "英" } else { "中" }.encode_utf16().collect();
-        match unsafe { build_text_icon(&mut text) } {
+        raw = match unsafe { build_text_icon(&mut text) } {
             Some(h) => h.0 as usize,
             None => 0,
-        }
-    });
+        };
+    }
+    cache[idx].store(raw, Ordering::SeqCst);
     if raw == 0 {
         None
     } else {
@@ -235,11 +521,65 @@ fn icon_for(ascii: bool) -> Option<HICON> {
     }
 }
 
+/// v94: 从 DLL 同目录加载 .ico 文件（PIME LangBarButton::LoadIcon 同款
+/// LR_LOADFROMFILE）。返回 HICON 原始值（0=失败）。
+unsafe fn load_icon(file_name: &str) -> usize {
+    unsafe {
+        let dll = crate::register::dll_path();
+        let Some(pos) = dll.rfind('\\') else {
+            return 0;
+        };
+        let full = format!("{}{file_name}", &dll[..=pos]);
+        let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+        // 【v187】按系统实际需要的小图标尺寸加载，而不是写死 48。
+        // 托盘语言栏在 100% DPI 下只要 16px，200% 下 32px；写死 48 会让
+        // 系统把大图缩到 16/32，缩放后发虚（"图标样式有问题"的另一半原因）。
+        // .ico 已内置 16/20/24/32/40/48/64/128/256 全套尺寸，
+        // LoadImageW 会挑最接近且不低于请求值的条目，等于拿到原始像素。
+        let (cx, cy) = small_icon_size();
+        match LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR | LR_LOADFROMFILE,
+        ) {
+            Ok(h) => {
+                dlog(&format!("langbar load_icon ok: {full} @{cx}x{cy}"));
+                h.0 as usize
+            }
+            Err(e) => {
+                dlog(&format!("langbar load_icon FAIL {e:?}: {full} @{cx}x{cy}"));
+                0
+            }
+        }
+    }
+}
+
+/// 当前进程的小图标尺寸（随 DPI/主题缩放，100% DPI 通常 16×16）。
+/// 优先用系统 small icon metric（宿主已按其缩放设置好）；取不到则退回 32。
+fn small_icon_size() -> (i32, i32) {
+    unsafe {
+        let cx = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON,
+        );
+        let cy = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows::Win32::UI::WindowsAndMessaging::SM_CYSMICON,
+        );
+        if cx > 0 && cy > 0 {
+            (cx, cy)
+        } else {
+            (32, 32)
+        }
+    }
+}
+
 /// GDI 绘制文字图标：32bpp DIB（洋红做色键抠透明）→ CreateIconIndirect。
 unsafe fn build_text_icon(text: &mut [u16]) -> Option<HICON> {
     unsafe {
-        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        // 【v187】同 load_icon：按系统实际小图标尺寸绘制，避免先画大再缩小发虚
+        let (cx, cy) = small_icon_size();
         let hdc_screen: HDC = GetDC(None);
         if hdc_screen.is_invalid() {
             return None;
@@ -399,7 +739,14 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
         let mut info = TF_LANGBARITEMINFO {
             clsidService: CLSID_TEXT_SERVICE,
             guidItem: self.guid,
-            dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY,
+            // 【v96 恢复 weasel 原版 style】BTN_MENU+SHOWNINTRAY 是传统桌面
+            // 语言栏渲染所需（SHOWNINTRAY=可在语言栏托盘区显示；BTN_MENU=
+            // 右键 InitMenu）。v94 去掉它们是为对齐 PIME 适配 Win11 新指示
+            // 器，但七个版本实证新指示器切回死缓存无解（weasel 官方同病
+            // issue #1682），故恢复原版 style 转投桌面语言栏载体。
+            dwStyle: TF_LBI_STYLE_BTN_BUTTON
+                | TF_LBI_STYLE_BTN_MENU
+                | TF_LBI_STYLE_SHOWNINTRAY,
             ulSort: 1,
             szDescription: [0u16; 32],
         };
@@ -433,8 +780,15 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
+        // 【v190】tooltip 里带上 DLL 版本：鼠标悬停即可确认当前进程加载的是哪一版，
+        // 不必再去翻注册表或 grep 日志。曾因加载了旧 DLL 导致多轮修复"看似无效"，
+        // 版本可见是防止再次踩坑的最小成本手段。
+        let tip = format!(
+            "哒哒输入法 {}：点击切换中/英，右键打开设置",
+            crate::tsf::DLL_VERSION
+        );
         dlog(&format!("CB[{}] GetTooltip CALLED", self.tag));
-        Ok(BSTR::from("哒哒输入法：点击切换中/英，右键打开设置"))
+        Ok(BSTR::from(tip))
     }
 }
 
@@ -454,8 +808,12 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
             refresh_text();
             send_ascii_fire_and_forget(new_ascii);
             dlog(&format!("langbar left-click: ascii -> {}", new_ascii));
+        } else if click.0 == TF_LBI_CLK_RIGHT.0 {
+            // 【v94】去掉 BTN_MENU 后系统不再调 InitMenu，右键直接进 OnClick
+            //（PIME 同款）：打开设置
+            dlog("langbar right-click: settings");
+            crate::tsf::launch_settings();
         }
-        // 右键：系统自动调 InitMenu，无需处理
         Ok(())
     }
 
@@ -487,12 +845,26 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
 
     fn GetIcon(&self) -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
         // 纯文字图标：「中」/「英」（用户偏好：只文字，无其他图片）
+        // 【v104】必须 CopyIcon：MSDN 规定调用方（ctfmon）负责 DestroyIcon。
+        // 缓存原句柄直接返回会在首次 GetIcon 后被销毁，后续 GetIcon 悬空
+        // → 任务栏丢图标/丢按钮。weasel 用 LR_SHARED 规避同一问题。
         let ascii = SHARED_ASCII.load(Ordering::SeqCst);
         match icon_for(ascii) {
-            Some(h) => {
-                dlog(&format!("CB[{}] GetIcon ok ascii={ascii} hicon={}", self.tag, h.0 as usize));
-                Ok(h)
-            }
+            Some(h) => match unsafe { CopyIcon(h) } {
+                Ok(copy) => {
+                    dlog(&format!(
+                        "CB[{}] GetIcon ok ascii={ascii} src={} copy={}",
+                        self.tag,
+                        h.0 as usize,
+                        copy.0 as usize
+                    ));
+                    Ok(copy)
+                }
+                Err(e) => {
+                    dlog(&format!("CB[{}] CopyIcon FAIL {e:?} -> E_FAIL", self.tag));
+                    Err(E_FAIL.into())
+                }
+            },
             None => {
                 dlog(&format!("CB[{}] GetIcon FAIL ascii={ascii} -> E_FAIL", self.tag));
                 Err(E_FAIL.into())

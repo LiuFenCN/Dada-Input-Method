@@ -287,7 +287,7 @@ unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
 /// 避免 DLL 已卸载后线程仍执行已释放代码 → 0xC0000005 宿主进程闪退。
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
-    _module: *mut core::ffi::c_void,
+    module: *mut core::ffi::c_void,
     reason: u32,
     _reserved: *mut core::ffi::c_void,
 ) -> i32 {
@@ -296,6 +296,10 @@ pub unsafe extern "system" fn DllMain(
         // 候选窗线程 / 游戏检测线程是常驻线程，若 DLL 被 msctf 在输入法切换时 FreeLibrary，
         // 线程会执行已解除映射的代码 → 0xC0000005 宿主闪退。禁止卸载是 TSF 输入法标准做法。
         // 崩溃取证 VEH：抓 c0000005 现场 RIP/寄存器/栈顶，定位 GetIids 桩真实调用方。
+        // 【v180】保存 DLL 自身模块句柄：低级键盘钩子 SetWindowsHookExW 需要 hMod 指向
+        // 回调所在模块（DllMain 的 module 参数 100% 正确，避免运行时反查失败回退 EXE 句柄
+        // 导致 1426 ERROR_INVALID_HOOK_FILTER）。
+        crate::tsf::DLL_MODULE.store(module as usize, Ordering::SeqCst);
         install_failfast_diag();
     }
     if reason == 3 {
@@ -328,7 +332,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// DLL 自身完整路径（GetModuleHandleExW 从代码地址取模块句柄，
 /// 避免 GetModuleFileNameW(None) 返回宿主 exe 路径）
-fn dll_path() -> String {
+pub fn dll_path() -> String {
     unsafe {
         let mut hmod = windows::Win32::Foundation::HMODULE::default();
         let addr = dll_path as *const core::ffi::c_void as *const u16;
@@ -433,7 +437,20 @@ unsafe fn register_profiles() -> bool {
 }
 
 /// TSF 分类（0.61 提供的 TFCAT GUID）
-const CATEGORIES: [GUID; 12] = [
+/// 【v103 回退 DUALMODE】用户证实 weasel 同机曾正常 → in-proc langbar 路径是通的。
+/// v100 的 DUALMODE-only「一闪而过」恰证：DUALMODE 系统指示器对 in-proc TIP 只画
+/// 首帧不持续，反而与 langbar button 路径互斥。weasel 无 DUALMODE，忠实复刻即去掉。
+/// 【v104 对齐 weasel Register.cpp SupportCategories0 共 16 项】补上
+/// PROPSTYLE_CUSTOM / STATICCOMPACT / DISPLAYATTRIBUTE*。对照实验已证明分类
+/// 不是按钮消失的根因（同注册表换 DLL 即翻转），但缺项会让 dada 自注册时
+/// 与 weasel 行为不一致。GUID_TFCAT_PROPSTYLE_CUSTOM/STATICCOMPACT 的
+/// windows crate 未导出，值取自 weaselx64.dll 与 msctf.h 一致的字面量。
+const GUID_TFCAT_PROPSTYLE_CUSTOM: GUID =
+    GUID::from_u128(0x24af3031_852d_40a2_bc09_8992898ce722);
+const GUID_TFCAT_PROPSTYLE_STATICCOMPACT: GUID =
+    GUID::from_u128(0x85f9794b_4d19_40d8_8864_4e747371a66d);
+
+const CATEGORIES: [GUID; 16] = [
     GUID_TFCAT_CATEGORY_OF_TIP,
     GUID_TFCAT_TIP_KEYBOARD,
     GUID_TFCAT_TIPCAP_SECUREMODE,
@@ -445,7 +462,11 @@ const CATEGORIES: [GUID; 12] = [
     GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     GUID_TFCAT_PROP_AUDIODATA,
     GUID_TFCAT_PROP_INKDATA,
+    GUID_TFCAT_PROPSTYLE_CUSTOM,
     GUID_TFCAT_PROPSTYLE_STATIC,
+    GUID_TFCAT_PROPSTYLE_STATICCOMPACT,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROPERTY,
 ];
 
 unsafe fn register_categories() -> bool {

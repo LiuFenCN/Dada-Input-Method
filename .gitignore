@@ -154,3 +154,8 @@ query
 
 # ===== 前端依赖 =====
 node_modules/
+
+# ===== 手工备份副本 / 一次性构建日志 =====
+*.bak_*
+*.was_*
+build_log*.txt

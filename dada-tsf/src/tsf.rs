@@ -10,19 +10,120 @@ use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::os::windows::process::CommandExt;
 use windows::core::{implement, Interface, IUnknown, IUnknownImpl, GUID, Ref, Result, BOOL};
-use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, GetAsyncKeyState, GetKeyboardState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL,
+    VK_MENU, VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
 };
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, GetCurrentThreadId, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId,
+    SetWindowsHookExW, CallNextHookEx, KBDLLHOOKSTRUCT, GetMessageW, TranslateMessage,
+    DispatchMessageW, WINDOWS_HOOK_ID, HHOOK, MSG, HC_ACTION, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
 
 const DAEMON_ADDR: &str = "127.0.0.1:5557";
+/// 【v191】TCP 连接超时。此前 `TcpStream::connect` 无超时，实测最坏 2040ms，
+/// 而它跑在 TSF 回调（宿主 UI 线程）上 → 打不出字 + 应用卡死。压到 60ms 兜住。
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(60);
+/// 最近一次 TCP 连接尝试时刻（ms），用于失败后的退避限频
+static LAST_CONNECT_TRY_MS: AtomicU64 = AtomicU64::new(0);
+/// 连续连接失败次数，用于指数退避（封顶 3 → 1200ms）
+static CONNECT_FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// 【v195】「选字后继续组词」的时间窗口（绝对毫秒时间戳，0 = 无）。
+///
+/// 解决的问题：`after_select()` 的续打分支会置 `composing = true`，但它调用的
+/// `commit_text()` 是 **TF_ES_ASYNC 异步编辑会话** —— 其闭包里的
+/// `composing.store(false)`（提交完成的正常清理）会在 `after_select` **之后**才跑，
+/// 把刚置的 true 覆盖回 false。
+/// 后果（实测日志）：
+///   · 选完字继续打时按 `=`（下一行/翻页）被当成普通符号输出 → 用户看到 "="；
+///   · 退格被放行到应用（删正文）而不是删拼音；
+///   · 方向键同理。
+/// 因此用一个**带时间窗**的标志告诉 commit 闭包：「这次提交后面还要继续组词，
+/// 别清 composing」。用时间戳而非布尔量，是为了避免异常路径下标志残留。
+/// 窗口取 800ms：足够覆盖异步闭包的调度延迟，又远小于用户两次操作间隔。
+static CONTINUING_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 设置程序写入的注册表根（ime-settings / DadaSettings 共用）
+const REG_ROOT: &str = "Software\\Dadashurufa\\DadaIME";
+
+/// 读 HKCU\Software\Dadashurufa\DadaIME 下 DWORD；失败返回 default。
+/// 设置界面「快捷键」等开关落盘到这里，TSF 壳必须读它才能对上开关。
+pub fn reg_dword(name: &str, default: u32) -> u32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let root: Vec<u16> = REG_ROOT.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val: u32 = 0;
+    let mut len = core::mem::size_of::<u32>() as u32;
+    let ret = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(root.as_ptr()),
+            PCWSTR(wide_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+    };
+    if ret.is_ok() {
+        val
+    } else {
+        default
+    }
+}
+
+/// 设置开关是否打开（默认开，与 DadaSettings/ime-settings 缺省一致）
+pub fn setting_on(name: &str) -> bool {
+    reg_dword(name, 1) != 0
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 按键音效（设置 SoundEnabled/SoundWav）。SND_ASYNC 不阻塞按键线程。
+fn play_typing_sound() {
+    let cfg = crate::config::refresh();
+    if !cfg.sound_enabled {
+        return;
+    }
+    let wav = if cfg.sound_wav.is_empty() {
+        r"D:\Program Files\DadaIME\data\key_tick.wav".to_string()
+    } else {
+        cfg.sound_wav.clone()
+    };
+    let wide: Vec<u16> = wav.encode_utf16().chain(std::iter::once(0)).collect();
+    // winmm!PlaySoundW：SND_FILENAME|SND_ASYNC 不阻塞按键线程
+    #[allow(non_snake_case)]
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(psz: *const u16, hmod: *mut core::ffi::c_void, fdw: u32) -> i32;
+    }
+    unsafe {
+        PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), 0x00020000 | 0x00000001);
+    }
+}
+
+/// Ctrl+Space 中英切换时间戳：OPENCLOSE compartment sink 用来抑制双触发
+///（键路径已处理时，系统可能再推一次 OPENCLOSE，不抑制会切回去）。
+pub static LAST_CSPACE_MS: AtomicU64 = AtomicU64::new(0);
+pub static UI_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 启动设置程序（语言栏右键 / ITfFnConfigure 属性入口共用）
 pub fn launch_settings() {
@@ -48,6 +149,18 @@ fn init_panic_hook() {
 
 /// 简易文件日志（DLL 多进程注入，带 PID）
 pub fn dlog(msg: &str) {
+    // 热路径降噪：高频调试日志直接丢弃
+    if msg.starts_with("sync edit")
+        || msg.starts_with("sync StartComp")
+        || msg.starts_with("sync SetText")
+        || msg.starts_with("commit1")
+        || msg.starts_with("commit2")
+        || msg.starts_with("handle_key ENTER")
+        || msg.starts_with("OnKeyDown")
+        || msg.starts_with("OnTestKeyDown")
+    {
+        return;
+    }
 
 
     // 【v48 回退】v47 的内存队列+后台刷盘线程，在首次 dlog（发生在文本服务
@@ -128,6 +241,19 @@ fn current_proc_name() -> Option<String> {
 fn is_game_proc_name(exe: &str) -> bool {
     if exe.is_empty() {
         return false;
+    }
+    // 设置 GameMode=0 时整个游戏检测关闭
+    if !crate::config::setting_on("GameMode") {
+        return false;
+    }
+    // 设置 GameProcessList：分号/换行/逗号分隔进程名
+    if let Some(list) = crate::config::string("GameProcessList") {
+        for line in list.split(|c| c == ';' || c == ',' || c == '\n' || c == '\r') {
+            let line = line.trim().to_lowercase();
+            if !line.is_empty() && line == exe {
+                return true;
+            }
+        }
     }
     let builtin = ["wegame.exe", "wegameclt.exe", "wegamewaiting.exe"];
     if builtin.contains(&exe) {
@@ -266,6 +392,19 @@ pub struct DadaTsf {
     /// 此刻持有宿主文档锁，阻塞 200ms 直接把宿主冻死（切输入法/切窗口全卡）。
     /// 置标志，下一次 handle_key（会话外）消费。
     pub need_daemon_reset: AtomicBool,
+    /// 候选窗：false=一行9；true=五行展开
+    pub cand_expanded: AtomicBool,
+    /// 最近 preedit 字符数（commit 回退时先删掉，防拼音残留）
+    pub preedit_len: AtomicI32,
+    /// 展开态高亮列 0..cols-1
+    pub cand_col: AtomicU32,
+    /// 展开时当前行 0..4
+    pub cand_row: AtomicU32,
+    /// 最近一次 OnKillThreadFocus 时间戳（ms）：QQ 弹窗会短暂失焦，
+    /// 不在此清组词；换文档时用它判断是否刚闪烁过焦点
+    pub focus_lost_ms: AtomicU64,
+    /// 上次焦点 DocumentMgr 裸指针（判真正换窗口/文档；0=未知）
+    pub focus_doc_id: AtomicU64,
 }
 
 impl Default for DadaTsf {
@@ -300,6 +439,12 @@ impl Default for DadaTsf {
             cand_rebuild_ms: AtomicU64::new(0),
             term_grace_ms: AtomicU64::new(0),
             need_daemon_reset: AtomicBool::new(false),
+            cand_expanded: AtomicBool::new(false),
+            preedit_len: AtomicI32::new(0),
+            cand_col: AtomicU32::new(0),
+            cand_row: AtomicU32::new(0),
+            focus_lost_ms: AtomicU64::new(0),
+            focus_doc_id: AtomicU64::new(0),
         }
     }
 }
@@ -310,15 +455,36 @@ impl DadaTsf {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if conn.is_some() {
             self.offline.store(false, Ordering::SeqCst);
+            CONNECT_FAIL_STREAK.store(0, Ordering::SeqCst);
             return true;
         }
-        match TcpStream::connect(DAEMON_ADDR) {
+        // 【v191】限频 + 指数退避：断连期间不在每个按键上都付一次连接尝试的代价。
+        // 实测此前无超时的 connect 最坏 2040ms，而它跑在宿主 UI 线程上 → 打不出字 + 卡死。
+        let now = now_ms();
+        let last = LAST_CONNECT_TRY_MS.load(Ordering::SeqCst);
+        let streak = CONNECT_FAIL_STREAK.load(Ordering::SeqCst).min(3);
+        let backoff = 300u64 << streak;
+        if last != 0 && now.saturating_sub(last) < backoff {
+            self.offline.store(true, Ordering::SeqCst);
+            return false;
+        }
+        LAST_CONNECT_TRY_MS.store(now, Ordering::SeqCst);
+        let addr: std::net::SocketAddr = match DAEMON_ADDR.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                self.offline.store(true, Ordering::SeqCst);
+                return false;
+            }
+        };
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
             Ok(mut s) => {
                 let _ = s.set_nodelay(true);
                 *conn = Some(s);
+                CONNECT_FAIL_STREAK.store(0, Ordering::SeqCst);
                 true
             }
             Err(_) => {
+                CONNECT_FAIL_STREAK.fetch_add(1, Ordering::SeqCst);
                 // daemon 涓嶅湪锛堥娆″惎鍔?鐑洿鏂板悗锛夆啋 鑷姩鎷夎捣锛屾洿鏂板厤閲嶅惎
                 static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SPAWNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -331,8 +497,12 @@ impl DadaTsf {
                     // 绛夊緟 daemon 灏辩华鍚庨噸杩?
                     for _ in 0..40 {
                         std::thread::sleep(std::time::Duration::from_millis(150));
-                        if TcpStream::connect(DAEMON_ADDR).is_ok() {
-                            return;
+                        // 【v191】同样加超时：本线程是后台线程，但超时能避免它长期悬挂
+                        if let Ok(a) = DAEMON_ADDR.parse::<std::net::SocketAddr>() {
+                            if TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).is_ok() {
+                                CONNECT_FAIL_STREAK.store(0, Ordering::SeqCst);
+                                return;
+                            }
                         }
                     }
                     });
@@ -430,6 +600,24 @@ impl DadaTsf {
 /// 任何实例的 self.conn——按键线程可能正持锁读写；也绝不阻塞回调线程，v57 铁律）。
 /// 失败静默：下一次按键 request 会把 ascii_mode 同步回 daemon 真值。
 /// v63：自由函数，供进程级语言栏按钮调用。
+pub static ANY_COMPOSING: AtomicBool = AtomicBool::new(false);
+
+/// OPENCLOSE / Ctrl+Space：统一中英切换（本地 + daemon + 语言栏）
+pub fn toggle_ascii_via_openclose() {
+    let new_ascii = !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
+    crate::lang_bar::SHARED_ASCII.store(new_ascii, Ordering::SeqCst);
+    // 同步所有实例的 ascii_mode
+    // (DadaTsf.ascii_mode 在 handle_key 里读；这里用 SHARED 作为真源)
+    send_ascii_fire_and_forget(new_ascii);
+    LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+    crate::lang_bar::refresh_text();
+    dlog(&format!("toggle_ascii_via_openclose -> {new_ascii}"));
+}
+
+pub fn is_any_composing() -> bool {
+    ANY_COMPOSING.load(Ordering::SeqCst)
+}
+
 pub fn send_ascii_fire_and_forget(ascii: bool) {
     let payload = encode_request(&TsfRequest::SetAsciiMode { sid: 0, ascii });
     std::thread::spawn(move || {
@@ -536,6 +724,7 @@ impl DadaTsf {
                     *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     tsf.comp_len.store(0, Ordering::SeqCst);
                     tsf.composing.store(false, Ordering::SeqCst);
+                    ANY_COMPOSING.store(false, Ordering::SeqCst);
                 }
                 dlog("GetSelection fail: composition cleared");
                 return;
@@ -557,6 +746,7 @@ impl DadaTsf {
                             *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             tsf.comp_len.store(0, Ordering::SeqCst);
                             tsf.composing.store(false, Ordering::SeqCst);
+                            ANY_COMPOSING.store(false, Ordering::SeqCst);
                         }
                         sel_range.clone()
                     }
@@ -567,27 +757,54 @@ impl DadaTsf {
                 }
             };
             let text: Vec<u16> = resp2.preedit.encode_utf16().collect();
-            let sr = write_range.SetText(ec, 0, &text);
-
-            // 棣栨锛氬甫 sink 鍒涘缓缁勮瘝锛坵easel 鍚屾锛?
+            // 先 StartComposition 再 SetText：先写文本会把首字母固化成正文
             if comp.is_none() {
                 if let Ok(ctx_comp) = ctx.cast::<ITfContextComposition>() {
-                    // 必须传 ITfCompositionSink 自身的接口指针（vtable 偏移正确），
-                    // 不能拿 DadaTsf_Impl 外层盒子首指针强转——那是 identity（IInspectable
-                    // 布局）vtable，msctf 调 EndComposition（槽位 3）会命中 GetIids 桩 → c0000005。
                     let sink: Option<ITfCompositionSink> =
                         current_tsf().map(|t| t.this_sink::<ITfCompositionSink>());
                     match ctx_comp.StartComposition(ec, &write_range, sink.as_ref()) {
                         Ok(c) => {
-                            dlog("sync StartComp ok");
+                            dlog("sync StartComp FIRST ok");
+                            let r = c.GetRange().ok();
                             if let Some(tsf) = current_tsf() {
-                                *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                                *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
+                            }
+                            comp = Some(c);
+                            if let Some(r) = r {
+                                // 范围可能只是光标空点：先按旧 preedit 长度左扩，再整段替换
+                                let old_n = current_tsf()
+                                    .map(|t| t.preedit_len.load(Ordering::SeqCst))
+                                    .unwrap_or(0);
+                                if old_n > 0 {
+                                    if r.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                                        let mut moved = 0i32;
+                                        let _ = r.ShiftStart(ec, -(old_n as i32), &mut moved, std::ptr::null());
+                                        let mut moved2 = 0i32;
+                                        let _ = r.ShiftEnd(ec, 0, &mut moved2, std::ptr::null());
+                                    }
+                                }
+                                match r.SetText(ec, 0, &text) {
+                                    Ok(_) => dlog("sync SetText replace ok"),
+                                    Err(e) => dlog(&format!("sync SetText ERR {e:?}")),
+                                }
+                            } else {
+                                let _ = write_range.SetText(ec, 0, &text);
                             }
                         }
-                        Err(e) => dlog(&format!("sync StartComp ERR: {e}")),
+                        Err(e) => {
+                            dlog(&format!("sync StartComp FIRST ERR: {e}"));
+                            // StartComposition 失败：不要把 preedit 写成正文
+                        }
                     }
                 }
+            } else {
+                let _ = write_range.SetText(ec, 0, &text);
             }
+            if let Some(tsf) = current_tsf() {
+                tsf.preedit_len.store(resp2.preedit.chars().count() as i32, Ordering::SeqCst);
+            }
+
+            // 棣栨锛氬甫 sink 鍒涘缓缁勮瘝锛坵easel 鍚屾锛?
             let end = match write_range.Clone() {
                 Ok(r) => r,
                 Err(_) => write_range,
@@ -636,6 +853,7 @@ impl DadaTsf {
 
     /// 鍊欓€夌獥鏇存柊锛堝畾浣?+ 鍐呭锛?
     fn update_candidate_window(&self, resp: &TsfResponse) {
+        let gen = UI_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
         // 自愈：窗口线程异常退出后 hwnd 失效（PostMessage 静默失败 →
         // "候选窗消失但打字照常"）。检测到死窗口就重建。
@@ -675,22 +893,125 @@ impl DadaTsf {
         }
         let (x, y) = pos;
 
+        // 滚轮翻页：消费候选窗累积的 WHEEL_PAGE，翻完重取 resp 再画
+        let resp_owned;
+        let resp: &TsfResponse = {
+            use std::sync::atomic::Ordering;
+            let n = crate::cand_window::WHEEL_PAGE.swap(0, Ordering::SeqCst);
+            if n != 0 {
+                for _ in 0..n.abs().min(5) {
+                    if n > 0 {
+                        let _ = self.request(TsfRequest::PageDown { sid: 0 });
+                    } else {
+                        let _ = self.request(TsfRequest::PageUp { sid: 0 });
+                    }
+                }
+                resp_owned = self.request(TsfRequest::GetState { sid: 0 });
+                dlog(&format!("wheel page n={} -> page_start={}", n, resp_owned.page_start));
+                &resp_owned
+            } else {
+                resp
+            }
+        };
+        let cfg = crate::config::refresh();
         let st = CandidateState {
-            visible: resp.show_candidates && resp.composing,
+            visible: {
+                let has = !resp.candidates.is_empty();
+                // 无候选就不画窗（避免空白圆角框）；有候选或展开态才显示
+                if !has {
+                    false
+                } else if self.cand_expanded.load(Ordering::SeqCst) {
+                    true
+                } else {
+                    resp.show_candidates && (resp.composing || has)
+                }
+            },
             x,
             y: y + 4,
-            horizontal: self.cand_horizontal.load(Ordering::SeqCst),
-            candidates: resp.candidates.clone(),
-            comments: resp.comments.clone(),
-            highlight: 0,
-            bg: 0xF2F2F2,
-            fg: 0x1A1A1A,
-            // 蓝 #3B82F6 的 COLORREF（BGR 序）：原值 0x3B82F6 按 RGB 直填实为橙色
-            hl_bg: 0xF6823B,
-            font_size: 13,
+            horizontal: cfg.horizontal,
+            candidates: {
+                let expanded = self.cand_expanded.load(Ordering::SeqCst);
+                let n = if expanded {
+                    cfg.page_size.clamp(3, 9) * 5
+                } else {
+                    cfg.page_size.clamp(3, 9).max(9)
+                };
+                let mut out: Vec<String> = Vec::new();
+                for (i, w) in resp.candidates.iter().enumerate() {
+                    if out.len() >= n {
+                        break;
+                    }
+                    // 翻页/展开不显示模糊音
+                    if expanded {
+                        let is_fuzzy = resp.comments.get(i).map(|c| c == "模糊").unwrap_or(false);
+                        if is_fuzzy {
+                            continue;
+                        }
+                    }
+                    out.push(w.clone());
+                }
+                out
+            },
+            comments: {
+                let n = if self.cand_expanded.load(Ordering::SeqCst) {
+                    cfg.page_size.clamp(3, 9) * 5
+                } else {
+                    cfg.page_size.clamp(3, 9)
+                };
+                resp.comments.iter().take(n).cloned().collect()
+            },
+            highlight: {
+                let cols = cfg.page_size.clamp(3, 9).max(1) as usize;
+                let col = self.cand_col.load(Ordering::SeqCst) as usize;
+                if self.cand_expanded.load(Ordering::SeqCst) {
+                    let row = self.cand_row.load(Ordering::SeqCst) as usize;
+                    row * cols + col.min(cols.saturating_sub(1))
+                } else {
+                    col.min(resp.candidates.len().saturating_sub(1))
+                }
+            },
+            bg: cfg.palette.back,
+            fg: cfg.palette.text,
+            hl_bg: cfg.palette.hilited_back,
+            font_size: cfg.font_px(),
+            font_face: cfg.font_face.clone(),
+            comment_fg: cfg.palette.comment_text,
+            label_fg: cfg.palette.label_text,
+            border: cfg.palette.border,
+            show_comments: cfg.show_comments,
+            comment_on_top: cfg.comment_on_top,
+            comment_position: cfg.comment_position,
+            page_size: cfg.page_size,
+            page_start: resp.page_start,
+            total: resp.candidates.len(),
+            bg_style: cfg.bg_style,
+            anim: (now_ms() % 10_000) as f32 / 1000.0,
+            expanded: self.cand_expanded.load(Ordering::SeqCst),
+            row_focus: self.cand_row.load(Ordering::SeqCst) as usize,
         };
-        if !st.visible {
+        dlog(&format!(
+            "cand update n={} horiz={} bg=#{:06X} fg=#{:06X} hl=#{:06X} font={} face={} page={} bg_style={}",
+            st.candidates.len(),
+            st.horizontal,
+            st.bg & 0xFFFFFF,
+            st.fg & 0xFFFFFF,
+            st.hl_bg & 0xFFFFFF,
+            st.font_size,
+            st.font_face,
+            st.page_size,
+            st.bg_style
+        ));
+        if st.candidates.is_empty() {
+            // 组词中/展开态一律不藏，避免候选窗自己消失
+            if self.cand_expanded.load(Ordering::SeqCst)
+                || self.composing.load(Ordering::SeqCst)
+                || !resp.preedit.is_empty()
+            {
+                dlog("cand keep (composing/expanded)");
+                return;
+            }
             cand.hide();
+            dlog("cand hide (idle empty)");
             return;
         }
         cand.update(st);
@@ -731,9 +1052,12 @@ impl DadaTsf {
         // 自杀宽限戳：本次提交内部 EndComposition 触发的 OnCompositionTerminated
         // 不得向 daemon 发 Reset（v53 部分选词续打要保留残余拼音续用）。
         self.term_grace_ms.store(now, Ordering::SeqCst);
+        // 宽限拉长，避免续打新建 composition 被当作外部杀组词 Reset
         self.last_commit_ms.store(now, Ordering::SeqCst);
     unsafe {
         let text1 = text.clone();
+        // 捕获本次要结束的 composition，避免 commit2 误 End 掉续打新建的组词
+        let comp_owned = { self.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         // v20 会话1：SetText 替换 composition 内容（composition range）
         self.request_edit_session(move |ec| {
             dlog("commit1 edit start");
@@ -764,12 +1088,31 @@ impl DadaTsf {
                         }
                         Err(_) => {
                             dlog("commit1 GetRange ERR - fallback sel");
+                            let n = current_tsf().map(|t| t.preedit_len.load(Ordering::SeqCst)).unwrap_or(0);
+                            if n > 0 {
+                                if sel_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                                    {
+                                    let mut moved = 0i32;
+                                    let _ = sel_range.ShiftStart(ec, -(n as i32), &mut moved, std::ptr::null());
+                                }
+                                }
+                            }
                             let _ = sel_range.SetText(ec, 0, &text_wide);
                             move_caret_end(ec, &ctx, &sel_range);
                         }
                     }
                 } else {
                     dlog("commit1 comp=None - fallback sel");
+                    // 删掉残留 preedit（如 w）再插入，避免「w湾」
+                    let n = current_tsf().map(|t| t.preedit_len.load(Ordering::SeqCst)).unwrap_or(0);
+                    if n > 0 {
+                        if sel_range.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                            {
+                                    let mut moved = 0i32;
+                                    let _ = sel_range.ShiftStart(ec, -(n as i32), &mut moved, std::ptr::null());
+                                }
+                        }
+                    }
                     let _ = sel_range.SetText(ec, 0, &text_wide);
                     // 【v56 续打光标】comp=None 的续打提交（v53 选词后 150ms 内
                     // sync 跳过建组词 → 下一次提交走回退路径）：commit2 没有
@@ -782,10 +1125,11 @@ impl DadaTsf {
             dlog("commit1 edit done");
         });
         // v20 会话2：EndComposition（单独编辑会话，range 未被本次 SetText 触碰 → 收尾不卡）
+        let comp_end = comp_owned.clone();
         self.request_edit_session(move |ec| {
             dlog("commit2 edit start");
             if let Some(tsf) = current_tsf() {
-                let comp_opt = { tsf.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+                let comp_opt = comp_end.clone();
                 if let Some(c) = comp_opt {
                     dlog("commit2 EndComposition");
                     // 【v37】EndComposition 前取组词范围，结束后把光标塌缩到正文末尾
@@ -814,10 +1158,33 @@ impl DadaTsf {
                 // 被应用固化成正文 = 拼音泄漏根因。
                 {
                     let mut g = tsf.composition.lock().unwrap_or_else(|e| e.into_inner());
-                    *g = None;
+                    // 仅当仍是本次提交的 composition 才清；续打新建的不碰
+                    let same = match (&*g, &comp_end) {
+                        (Some(a), Some(b)) => std::ptr::eq(
+                            windows::core::Interface::as_raw(a),
+                            windows::core::Interface::as_raw(b),
+                        ),
+                        (None, _) => true,
+                        _ => false,
+                    };
+                    if same {
+                        *g = None;
+                        tsf.comp_len.store(0, Ordering::SeqCst);
+                        // 【v195】若刚发生过「选字后继续组词」，**不要**清 composing。
+                        // 本闭包是 TF_ES_ASYNC 异步执行的，会在 after_select 置
+                        // composing=true 之后才跑；照原样清 false 会让紧随其后的
+                        // `=`（翻页）/退格/方向键全部被误判为「没在组词」而放行到应用。
+                        // composition 对象本身仍要清（EndComposition 已发生），
+                        // 只是把 composing 这个「是否在组词」的语义留给 after_select 维护。
+                        if now_ms() < CONTINUING_UNTIL_MS.load(Ordering::SeqCst) {
+                            dlog("commit2: keep composing=true (continuing after select)");
+                        } else {
+                            tsf.composing.store(false, Ordering::SeqCst);
+                            ANY_COMPOSING.store(false, Ordering::SeqCst);
+                        }
+                        tsf.preedit_len.store(0, Ordering::SeqCst);
+                    }
                 }
-                tsf.comp_len.store(0, Ordering::SeqCst);
-                tsf.composing.store(false, Ordering::SeqCst);
                 dlog("commit2 state cleared");
                 // v21: EndComposition 后不锁清理（回调竞争死锁）——残留由下次组词 GetRange 失败分支安全清理
             }
@@ -834,13 +1201,89 @@ impl DadaTsf {
     }
     }
     #[track_caller]
+    /// 【v188】在当前插入点直接写入纯文本（不经 daemon、不建 composition）。
+    ///
+    /// 用途：Shift+字母 = 临时英文模式，直接输出英文（用户需求）。
+    ///
+    /// 【为何必须自己写、不能 return false 直通系统】
+    /// 直通时若当前还有 composition（或刚 EndComposition），系统会把字母插到
+    /// 「composition 起点」而不是「已上屏文本末尾」，导致英文出现在已上屏中文
+    /// **之前**（用户截图 w我|w 即此）。自己走编辑会话写文本 + 显式把选区推到
+    /// 末尾，才能保证顺序正确。
+    ///
+    /// 【与 commit_text 的区别】commit_text 走 daemon 上屏 + composition 收尾；
+    /// 本函数只写纯 ASCII 字母，语义更简单，不需要候选/续打状态。
+    fn insert_plain_text(&self, text: &str) {
+    unsafe {
+        dlog(&format!("insert_plain_text: {text:?}"));
+        let owned = text.to_string();
+        self.request_edit_session(move |ec| {
+            let Some(ctx) = self_ctx() else { dlog("insert_plain no ctx"); return };
+            let mut sel = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            if ctx
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+                .is_err()
+                || fetched == 0
+            {
+                dlog("insert_plain GetSelection failed");
+                return;
+            }
+            let Some(range) = (*sel[0].range).clone() else { return };
+            let wide: Vec<u16> = owned.encode_utf16().collect();
+            // 写入后 range 覆盖新文本；Collapse 到末尾即插入点紧随其后
+            if range.SetText(ec, 0, &wide).is_err() {
+                dlog("insert_plain SetText failed");
+                return;
+            }
+            dlog("insert_plain SetText ok");
+            move_caret_end(ec, &ctx, &range);
+        });
+    }
+    }
+
     fn clear_composition(&self) {
     unsafe {
         dlog(&format!("clear_composition from {}", std::panic::Location::caller()));
+        let comp = { self.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+        if let Some(c) = comp {
+            self.request_edit_session(move |ec| {
+                // 先尽量删光组词文字，再 End；否则 End 会把 wwwwkw… 固化成正文
+                if let Ok(r) = c.GetRange() {
+                    let empty: Vec<u16> = Vec::new();
+                    if r.SetText(ec, 0, &empty).is_err() {
+                        let mut moved = 0i32;
+                        let _ = r.Collapse(ec, TF_ANCHOR_START);
+                        let _ = r.ShiftStart(ec, -256, &mut moved, std::ptr::null());
+                        let _ = r.ShiftEnd(ec, 0, &mut moved, std::ptr::null());
+                        let _ = r.SetText(ec, 0, &empty);
+                    }
+                }
+                let _ = c.EndComposition(ec);
+                // 【v187 光标回正】EndComposition 后把选区塌缩到**插入文本末尾**。
+                //
+                // 【bug 现象】CapsLock 大写态下输入英文后，光标跑到了刚插入的英文
+                // **前面**，再打中文就插到英文之前，顺序全乱。
+                //
+                // 【根因】composition 区间上屏成正文后，TSF 的插入点停在 composition
+                // 的**起点**（= 英文之前）；而上面又用 SetText 清过 range，插入点
+                // 进一步退化。必须显式 Collapse(TF_ANCHOR_END) + SetSelection 把
+                // 插入点推到所有已插入文本之后。
+                //
+                // 【为何以前没暴露】正常组词提交走 commit2 路径，末端已有等价的
+                // caret 收尾（move_caret_end）；唯独 clear_composition 这条
+                // 「放弃组词、放行按键给系统」的路径没有收尾 —— 英文直通后才暴露。
+                if let Some(ctx) = self_ctx() {
+                    if let Ok(r) = c.GetRange() {
+                        move_caret_end(ec, &ctx, &r);
+                    }
+                }
+            });
+        }
         self.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
         *self.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // 光标缓存作废（焦点/窗口已变，旧坐标属于上一个宿主）；
-        // 下一键 sync 闭包内 GetTextExt 会重新填入新位置
+        self.preedit_len.store(0, Ordering::SeqCst);
         *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
@@ -848,14 +1291,113 @@ impl DadaTsf {
     }
     }
 
+    /// 换窗口/换文档：丢弃组词，**禁止**往新文档 SetText/EndComposition。
+    /// 旧文档可能残留 preedit，但绝不能把上个窗口没上屏的项写进新窗口。
+    /// daemon 侧拼音缓冲用 need_daemon_reset 延后到下一次按键再清（回调内不做 TCP）。
+    fn abandon_for_new_doc(&self) {
+        // 【候选窗误消失修复】若此刻仍在组词中，判定为**伪换文档**：
+        // 浏览器 / Electron / QQ 这类宿主在输入元素重绘、焦点在子框架间移动时，
+        // 会换 DocumentMgr 对象但**用户并没有换窗口**。
+        // 旧行为一律 abandon → 把候选窗 hide() 掉、并丢掉本地 composing，
+        // 于是用户"字还没选完候选就消失了"，必须再按一次键（触发 need_daemon_reset
+        // → Reset → 重新拉候选）窗口才回来 —— 与用户描述完全一致。
+        //
+        // 因此：组词中不做丢弃，只标记待 Reset（保留候选窗与本地组词状态）。
+        // 安全性：仍然**不往新文档写任何东西**（不 SetText / 不 EndComposition），
+        // 只是把 Local composition 留着，语义与"根本没发生换文档"一致。
+        if self.composing.load(Ordering::SeqCst) {
+            dlog("abandon_for_new_doc: 组词中(伪换文档) -> 保留候选窗，仅标记待 Reset");
+            self.need_daemon_reset.store(true, Ordering::SeqCst);
+            return;
+        }
+        dlog("abandon_for_new_doc (no write to new ctx)");
+        self.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
+        *self.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.preedit_len.store(0, Ordering::SeqCst);
+        self.comp_len.store(0, Ordering::SeqCst);
+        *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.hide();
+        }
+        // 共享会话里的残余拼音/候选：下一次按键先 Reset 再处理新输入
+        self.need_daemon_reset.store(true, Ordering::SeqCst);
+    }
+
     /// 閿洏涓诲叆鍙ｏ細鍙?daemon 鈫?娓叉煋
+    /// 选词后：整词 Reset；部分选词续打则保留剩余拼音
+    fn after_select(&self, resp: TsfResponse) {
+        if !resp.commit_text.is_empty() {
+            self.commit_text(resp.commit_text.clone());
+        }
+        self.cand_expanded.store(false, Ordering::SeqCst);
+        self.cand_row.store(0, Ordering::SeqCst);
+        self.cand_col.store(0, Ordering::SeqCst);
+        if let Some(cw) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut st = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.highlight = 0;
+        }
+        let mut resp = resp;
+        if !resp.composing && resp.preedit.is_empty() {
+            resp = self.request(TsfRequest::GetState { sid: 0 });
+        }
+        if resp.composing || !resp.preedit.is_empty() {
+            // 【v195】打上「续打」时间窗：本次提交触发的异步编辑会话闭包
+            // 会尝试清 composing，必须让它跳过（详见 CONTINUING_UNTIL_MS 的说明）。
+            CONTINUING_UNTIL_MS.store(now_ms() + 800, Ordering::SeqCst);
+            self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            self.last_commit_ms.store(0, Ordering::SeqCst);
+            self.sync_composition(&resp);
+            self.update_candidate_window(&resp);
+            dlog(&format!("after_select continue preedit={:?}", resp.preedit));
+        } else {
+            // 绝不 Reset：超时/空响应时 Reset 会把剩余分词冲掉
+            dlog("after_select no preedit (leave session as-is)");
+        }
+    }
+
     pub fn handle_key(&self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool) -> bool {
         if self.searchhost.load(Ordering::SeqCst) {
             return false;
         }
         // daemon offline: release key
-        if self.offline.load(Ordering::SeqCst) {
+        // Ctrl/Alt+字母是应用快捷键（Ctrl+A/C/V…），绝不能当拼音吞掉
+        if (ctrl || alt) && ch.is_ascii_alphabetic() {
+            dlog("modifier+letter pass-through to app");
             return false;
+        }
+        // Ctrl+Space 必须在英文态之前处理，否则永远切不回中文
+        if ctrl && !alt && !shift && vkey == 0x20 {
+            let new_ascii = !self.ascii_mode.load(Ordering::SeqCst);
+            if self.composing.load(Ordering::SeqCst) && new_ascii {
+                let r = self.request(TsfRequest::Commit { sid: 0 });
+                if !r.commit_text.is_empty() {
+                    self.commit_text(r.commit_text.clone());
+                } else {
+                    self.clear_composition();
+                }
+            }
+            let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: new_ascii });
+            self.set_ascii(new_ascii);
+            self.composing.store(false, Ordering::SeqCst);
+            ANY_COMPOSING.store(false, Ordering::SeqCst);
+            self.game_forced_ascii.store(false, Ordering::SeqCst);
+            LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+            dlog(&format!("Ctrl+Space -> ascii={new_ascii}"));
+            return true;
+        }
+        // 英文模式：其余键全部放行（以 SHARED_ASCII 为真源）
+        if crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst) {
+            self.ascii_mode.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.ascii_mode.store(false, Ordering::SeqCst);
+        let is_letter = ch.is_ascii_alphabetic() && !ctrl && !alt;
+        // offline 不直接放行：继续走 request 尝试重连，否则中文打不出
+        if self.offline.load(Ordering::SeqCst) {
+            dlog("offline but continue request (reconnect)");
+            self.offline.store(false, Ordering::SeqCst);
         }
         // 【v77】发 daemon 请求前，在本主线程探测系统插入符矩形写入 caret_pos：
         // 首键 update 候选窗时异步 edit-session 闭包还没执行（要等本函数返回
@@ -873,18 +1415,244 @@ impl DadaTsf {
         }
         // 娓告垙妯″紡缁熶竴鐢?OnTestKeyDown 绠＄悊锛堣繘娓告垙鍒囪嫳鏂囥€佺寮€娓告垙鎭㈠涓枃锛?
         // Shift+Space: toggle chinese/english mode锛坈trl+space 鏄郴缁熺儹閿紝瀹屽叏璁╃粰绯荤粺锛?
-        if shift && !ctrl && vkey == 0x20 {
+        // 【v105】Ctrl+Space = 中英切换（设置页「中英文切换」/ ShortcutCnEn，默认开）。
+        // 此前注释写「让给系统」导致设置勾选无效；weasel 经 OPENCLOSE 翻转 ascii，
+        // 此处键路径直吃更稳，并给 OPENCLOSE sink 打时间戳防双触发。
+        // 【v106】快捷键全面对接设置：Ctrl+Space 中英 / Shift+Space 全角半角 /
+        // Ctrl+. 中英标点 / +/- 翻页，均受对应 Shortcut* 开关门控。
+        // 打字类按键收回单行；空格/数字是选词，必须保留 row_focus
+        let is_select_key = vkey == 0x20 || (0x31..=0x39).contains(&vkey);
+        let is_nav_key = matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22); // 方向/Tab/翻页
+        if !is_select_key && !is_nav_key && vkey != 0xBD && vkey != 0xBB {
+            self.cand_expanded.store(false, Ordering::SeqCst);
+            self.cand_row.store(0, Ordering::SeqCst);
+            self.cand_col.store(0, Ordering::SeqCst);
+        }
+        let cfg = crate::config::current();
+        if ctrl && !alt && !shift && vkey == 0x20 && cfg.shortcut_cn_en {
             let st = self.request(TsfRequest::GetState { sid: 0 });
             let new_ascii = !st.ascii_mode;
+            // 组词中切英文：直接上屏当前拼音（状态已变，组词作废）
+            if self.composing.load(Ordering::SeqCst) && new_ascii {
+                let r = self.request(TsfRequest::Commit { sid: 0 });
+                if !r.commit_text.is_empty() {
+                    self.commit_text(r.commit_text.clone());
+                } else {
+                    // daemon 未给出 commit：本地把 preedit 当拼音上屏
+                    self.clear_composition();
+                }
+                let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: true });
+                self.set_ascii(true);
+                self.game_forced_ascii.store(false, Ordering::SeqCst);
+                LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+                dlog("Ctrl+Space -> EN, committed pinyin");
+                return true;
+            }
             let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: new_ascii });
             self.set_ascii(new_ascii);
-            // 鐢ㄦ埛鎵嬪姩鍒囨崲锛氭竻闄ゆ父鎴忓己鍒舵爣蹇楋紙鐢ㄦ埛鎰忓浘浼樺厛锛?
             self.game_forced_ascii.store(false, Ordering::SeqCst);
-            self.clear_composition();
-            dlog(&format!("ascii_mode -> {} (manual)", new_ascii));
+            if self.composing.load(Ordering::SeqCst) {
+                dlog(&format!("ascii_mode -> {} (Ctrl+Space, keep composition)", new_ascii));
+            } else {
+                self.clear_composition();
+                dlog(&format!("ascii_mode -> {} (Ctrl+Space)", new_ascii));
+            }
+            LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
             return true;
         }
+        // Shift+字母不再放行到正文（会漏成 wdwad）；中文态仍进组词
+        // Shift+Space = 全角/半角（设置 ShortcutFullHalf）。此前误绑中英，
+        // 与设置文案不一致；中英归 Ctrl+Space。
+        if shift && !ctrl && vkey == 0x20 && cfg.shortcut_full_half {
+            let _ = self.request(TsfRequest::ToggleFullShape { sid: 0 });
+            LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+            dlog("ToggleFullShape (Shift+Space)");
+            return true;
+        }
+        // Ctrl+. = 中英标点（设置 ShortcutPunct）
+        if ctrl && !alt && vkey == 0xBE && cfg.shortcut_punct {
+            let _ = self.request(TsfRequest::TogglePunctMode { sid: 0 });
+            dlog("TogglePunctMode (Ctrl+.)");
+            return true;
+        }
+        // Ctrl+` = 循环输入方案 全拼→双拼→五笔→笔画
+        if ctrl && !alt && vkey == 0xC0 {
+            let r = self.request(TsfRequest::CycleSchema);
+            self.clear_composition();
+            dlog(&format!("CycleSchema -> {}", r.schema));
+            return true;
+        }
+        // 方向键/Tab/PgUp/PgDn：移动高亮（展开：上下行、左右列）
+        // 【v176】未组词且候选未展开：方向键必须放行给应用移动光标。
+        // 旧版无条件吞做候选导航——中文模式未组词时光标完全无法移动（"方向键无效"），
+        // 用户开 CapsLock 打字母被组词后按方向键尤其明显。
+        if matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22) && !ctrl && !alt {
+            if !self.composing.load(Ordering::SeqCst) && !self.cand_expanded.load(Ordering::SeqCst) {
+                dlog("arrow pass-through (not composing)");
+                return false;
+            }
+            let cols = cfg.page_size.clamp(3, 9).max(1) as usize;
+            let mut row = self.cand_row.load(Ordering::SeqCst) as i32;
+            let mut col = self.cand_col.load(Ordering::SeqCst) as i32;
+            match vkey {
+                0x25 => col = (col - 1).max(0),                 // left
+                0x27 | 0x09 => col = (col + 1).min(cols as i32 - 1), // right / Tab
+                0x26 | 0x21 => row = (row - 1).max(0),          // up / PgUp
+                0x28 | 0x22 => row = (row + 1).min(4),          // down / PgDn
+                _ => {}
+            }
+            if !self.cand_expanded.load(Ordering::SeqCst) {
+                self.cand_col.store(col.max(0) as u32, Ordering::SeqCst);
+            } else {
+                self.cand_row.store(row as u32, Ordering::SeqCst);
+                self.cand_col.store(col as u32, Ordering::SeqCst);
+            }
+            // 只改高亮并重绘，不拉 GetState（空响应会把候选窗误藏掉）
+            {
+                let cols = cols;
+                let hl = if self.cand_expanded.load(Ordering::SeqCst) {
+                    (self.cand_row.load(Ordering::SeqCst) as usize) * cols
+                        + (self.cand_col.load(Ordering::SeqCst) as usize).min(cols.saturating_sub(1))
+                } else {
+                    (self.cand_col.load(Ordering::SeqCst) as usize)
+                };
+                if let Some(cw) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let mut st = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = st.candidates.len();
+                    if n > 0 {
+                        st.highlight = hl.min(n - 1);
+                        if self.cand_expanded.load(Ordering::SeqCst) {
+                            st.row_focus = self.cand_row.load(Ordering::SeqCst) as usize;
+                        }
+                        drop(st);
+                        cw.refresh_paint();
+                    }
+                }
+            }
+            dlog(&format!("arrow row={row} col={col}"));
+            return true;
+        }
+        // +/- 翻页：默认一行9；首次按展开5行，再按换行，5行尽则下一块
+        // 【修复】未组词时必须放行输入 + / - 符号，绝不能无条件吞掉——
+        // 旧版只要 ShortcutPage 开启就把 +/- 全吞做翻页，导致加减号和 Shift+符号打不出来。
+        if cfg.shortcut_page && !ctrl && !alt && (vkey == 0xBD || vkey == 0xBB) {
+            // 【v195 补充判据】候选窗**可见**同样视为「在组词」。
+            // 理由：`composing` 曾因异步提交闭包被误清（见 CONTINUING_UNTIL_MS），
+            // 而候选窗的 `visible` 由 UI 线程单一维护、与实际显示严格一致，
+            // 不受该竞态影响 —— 也正是用户直觉「看得到候选就该能翻页」。
+            // 上屏后 hide() 会把 visible 置 false，所以不会把 `=` 符号吞掉。
+            let cand_visible = self
+                .cand
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|cw| cw.state.lock().unwrap_or_else(|e| e.into_inner()).visible)
+                .unwrap_or(false);
+            if !(self.composing.load(Ordering::SeqCst)
+                || self.cand_expanded.load(Ordering::SeqCst)
+                || cand_visible)
+            {
+                dlog("+/- pass-through (not composing)");
+                return false;
+            }
+            let forward = vkey == 0xBB;
+            if !self.cand_expanded.load(Ordering::SeqCst) {
+                self.cand_expanded.store(true, Ordering::SeqCst);
+                self.cand_row.store(0, Ordering::SeqCst);
+                dlog("page: expand 5 rows");
+            } else {
+                let mut row = self.cand_row.load(Ordering::SeqCst) as i32;
+                row += if forward { 1 } else { -1 };
+                if row > 4 {
+                    // 下一个 5 行块
+                    let _ = self.request(if forward { TsfRequest::PageDown { sid: 0 } } else { TsfRequest::PageUp { sid: 0 } });
+                    row = 0;
+                } else if row < 0 {
+                    let _ = self.request(if forward { TsfRequest::PageDown { sid: 0 } } else { TsfRequest::PageUp { sid: 0 } });
+                    row = 4;
+                }
+                self.cand_row.store(row as u32, Ordering::SeqCst);
+                dlog(&format!("page: row_focus={row}"));
+            }
+            // 立即刷新候选窗
+            let r = self.request(TsfRequest::GetState { sid: 0 });
+            self.update_candidate_window(&r);
+            return true;
+        }
+        // space: use window highlight only
+        if vkey == 0x20 && !ctrl && !alt && !shift {
+            if self.composing.load(Ordering::SeqCst) || self.cand_expanded.load(Ordering::SeqCst) {
+                let mut disp = 0usize;
+                let mut n = 0usize;
+                if let Some(cw) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let st = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+                    n = st.candidates.len();
+                    if n > 0 {
+                        disp = st.highlight.min(n - 1);
+                    }
+                }
+                dlog(&format!("space select hl={} n={}", disp, n));
+                let resp = self.request(TsfRequest::SelectCandidate { sid: 0, index: disp as u32 });
+                self.after_select(resp);
+                dlog(&format!("space select disp={disp}"));
+                return true;
+            }
+        }
+        // 退格：仅组词中吞键；未组词必须放行给应用（否则正文里的字删不掉）
+        if vkey == 0x08 {
+            let has_comp = self.composing.load(Ordering::SeqCst)
+                || self.composition.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if !has_comp {
+                dlog("backspace pass-through (not composing)");
+                return false;
+            }
+            let resp = self.request(TsfRequest::KeyDown {
+                sid: 0,
+                vkey,
+                ch,
+                ctrl,
+                shift,
+                alt,
+            });
+            dlog(&format!(
+                "backspace resp preedit={:?} composing={} handled={}",
+                resp.preedit, resp.composing, resp.handled
+            ));
+            if resp.composing || !resp.preedit.is_empty() {
+                self.composing.store(true, Ordering::SeqCst);
+                ANY_COMPOSING.store(true, Ordering::SeqCst);
+                self.last_commit_ms.store(0, Ordering::SeqCst);
+                self.sync_composition(&resp);
+            } else {
+                self.clear_composition();
+            }
+            return true;
+        }
+        // 数字键 1-9：按下标选显示候选（译文已在候选列表内，无需映射）
+        if (0x31..=0x39).contains(&vkey) && !ctrl && !alt
+            && (self.composing.load(Ordering::SeqCst) || self.cand_expanded.load(Ordering::SeqCst))
+        {
+            let n = (vkey - 0x30) as usize;
+            let disp = if self.cand_expanded.load(Ordering::SeqCst) {
+                let cols = cfg.page_size.clamp(3, 9).max(1) as usize;
+                let row = self.cand_row.load(Ordering::SeqCst) as usize;
+                self.cand_col.store((n - 1) as u32, Ordering::SeqCst);
+                row * cols + (n - 1)
+            } else {
+                self.cand_col.store((n - 1) as u32, Ordering::SeqCst);
+                n - 1
+            };
+            let resp = self.request(TsfRequest::SelectCandidate { sid: 0, index: disp as u32 });
+            self.after_select(resp);
+            dlog(&format!("select disp={disp}"));
+            return true;
+        }
+        // 中文态：仅在本地与 daemon 可能不同步时纠偏（不再每键 GetState）
+        if !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst) {
+            let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: false });
+        }
         let hk_t1 = std::time::Instant::now();
+        play_typing_sound();
         let resp = self.request(TsfRequest::KeyDown {
             sid: 0,
             vkey,
@@ -901,22 +1669,30 @@ impl DadaTsf {
             resp.ascii_mode
         ));
         // 同步 daemon 模式到本地缓存（重连/外部切换后恢复一致）+ 语言栏文字
-        self.set_ascii(resp.ascii_mode);
+        // 不把 daemon 的 ascii_mode 写回本地（否则中文界面会被回写成英文）
+        // 仅在确实不一致时把本地状态推给 daemon
+        if resp.ascii_mode != self.ascii_mode.load(Ordering::SeqCst) {
+            let local = self.ascii_mode.load(Ordering::SeqCst);
+            let _ = self.request(TsfRequest::SetAsciiMode { sid: 0, ascii: local });
+            dlog(&format!("push ascii {local} to daemon (was {})", resp.ascii_mode));
+        }
         dlog(&format!("after set_ascii total {}ms", hk_t0.elapsed().as_millis()));
         if !resp.handled {
             // 【关键】超时/离线（offline=true）时 resp 是 default，其 committing_ended()
             // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
             // 已收到键并在处理），表现为"打字偶尔打不出中文"。离线时保留 composition 引用、
             // 下一键重连后 daemon 状态续接。
+            // 字母绝不放行（含离线）：放行会把 w 漏进正文
+            if is_letter {
+                dlog("letter eaten despite handled=false/offline");
+                return true;
+            }
             if self.offline.load(Ordering::SeqCst) {
-                // 组词中离线：必须吞键（return true）。放行会把拼音字母直接漏进正文
-                // （截图实录：卡顿期间上屏中文失败 → "jklgaklhdlwandlhw" 原始字母入文）。
-                // daemon 已收到该键并在其缓冲里，重连后能续接，吞掉不丢字。
                 if self.composing.load(Ordering::SeqCst) {
                     dlog("offline while composing: swallow key (no pinyin leak)");
                     return true;
                 }
-                dlog("handle_key offline: keep composition, pass key through");
+                dlog("handle_key offline: pass non-letter");
                 return false;
             }
             if resp.committing_ended() {
@@ -932,18 +1708,38 @@ impl DadaTsf {
             // 提交后立即续接残余组词，状态与 daemon 同步。
             if resp.composing || !resp.preedit.is_empty() {
                 self.composing.store(true, Ordering::SeqCst);
+                ANY_COMPOSING.store(true, Ordering::SeqCst);
                 self.sync_composition(&resp);
             }
             return true;
         }
         if resp.composing {
             self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            if resp.candidates.is_empty() && resp.preedit.chars().count() > 40 {
+                self.clear_composition();
+                let _ = self.request(TsfRequest::Reset { sid: 0 });
+                dlog("clear long garbage preedit (no cands)");
+                return true;
+            }
+            // 每键立刻用最新 resp 刷候选窗，避免旧候选「不更新」
+            self.update_candidate_window(&resp);
             self.sync_composition(&resp);
             return true;
         }
         if !resp.preedit.is_empty() {
             self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            self.update_candidate_window(&resp);
             self.sync_composition(&resp);
+            return true;
+        }
+        // 字母键在中文态必须吞掉：超时/空响应时放行会导致 w 漏进正文（ww）
+        let is_letter = ch.is_ascii_alphabetic() && !ctrl && !alt;
+        if is_letter {
+            self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            dlog("letter eaten at end");
             return true;
         }
         self.clear_composition();
@@ -986,8 +1782,15 @@ impl RespExt for TsfResponse {
 }
 
 // ============ ITfTextInputProcessorEx ============
-/// DLL 版本横幅（排查"到底加载了哪版"用，每次部署必改）
-pub const DLL_VERSION: &str = "v89-unique-guid-crossproc";
+/// DLL 版本横幅 —— **每次部署必改**，用于排查"到底加载了哪一版"。
+///
+/// 【为何必须在界面上可见】曾因注册表 HKCU/HKLM 两处指向不同版本，用户实际
+/// 加载的是 4 版之前的旧 DLL，连续几轮修复"看起来无效"。当时只能靠 grep 日志
+/// 反推，代价极大。现在本字符串同时：
+///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
+///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
+/// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
+pub const DLL_VERSION: &str = "v196 2026-10-07 15:40 fix-page-after-select";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -1000,6 +1803,14 @@ impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
             return Ok(());
         }
         spawn_game_checker();
+        // 【v187】输入法激活时用系统键盘状态同步一次 CapsLock 本地 toggle：
+        // 若用户在激活前就已开启 CapsLock，我们没收到过 0x14 事件，toggle 停在
+        // false 会导致大写态不生效。仅初始化这一次，之后一律以事件流为准。
+        init_caps_from_system();
+        // 【v178】输入法激活时立即安装 CapsLock 低级键盘钩子，不等第一次按键：
+        // 若懒安装（按键时才装），用户"先按 CapsLock 再打字母"会错过 CapsLock 事件，
+        // toggle 不翻转 → 大写直通永不生效。
+        ensure_caps_hook();
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -1016,6 +1827,9 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
             dlog("SearchHost 最小模式: skip TSF");
             return Ok(());
         }
+        // 【v187】激活时同步一次系统 CapsLock 态（详见 init_caps_from_system）
+        init_caps_from_system();
+        ensure_caps_hook();
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -1034,6 +1848,7 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
         // 【v71 weasel 式停用】Deactivate 时主动 UnadviseKeyEventSink 清掉 msctf
         // 侧注册，下次激活由焦点回调干净重 Advise。v70 实测：三种策略（不重挂/
         // 重挂 FAIL/heal 重挂 ok）下 msctf 在 Deactivate→Activate 循环后都停止
@@ -1145,6 +1960,11 @@ impl DadaTsf_Impl {
                 crate::lang_bar::activate(&tm_cur, cid);
             }
         }
+        // v106 ReloadConfig
+        {
+            let _ = self.request(TsfRequest::ReloadConfig);
+            dlog("sent ReloadConfig to daemon");
+        }
         // 【v72 weasel 式内联注册】ActivateEx 栈内直接 AdviseKeyEventSink。
         // v71 实测：切换回来后即使 Deactivate 注销 + 焦点回调干净重 Advise（ok），
         // msctf 仍不路由按键——路由在 ActivateEx 时定型，晚注册无效。
@@ -1200,6 +2020,7 @@ impl DadaTsf_Impl {
         *self.this.cand.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
     }
     }
 
@@ -1311,10 +2132,44 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
         let _ = new_ctx;
         // KeyEventSink 鍦ㄦ寮傛鍥炶皟娉ㄥ唽锛圓ctivateEx 鍐呮敞鍐屼細 TF_E_LOCKED锛?
         self._register_key_sink();
+        {
+            let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(tm) = tm {
+                let cid = self.this.client_id.load(Ordering::SeqCst);
+                crate::lang_bar::reshow_for_focus(&tm, cid);
+            }
+        }
         // 鐒︾偣鍒囨崲鏃堕噸缃?daemon 浼氳瘽锛堥伩鍏嶈緭鍏ユ鍒囨崲鍚庢畫鐣欐嫾闊筹級
         // (切换瞬间同步 daemon 通信已移除：避免阻塞 msctf 回调导致宿主崩溃)
         // 娓告垙妯″紡锛氫笉鍦?UI 绾跨▼鍋氳繘绋嬫煡璇紙OpenProcess 鍙兘闃诲瀵艰嚧鍗℃锛夛紝
         // 鐢?handle_key 鍦ㄦ寜閿椂鎯版€ф娴嬶紙甯﹁妭娴佺紦瀛橈級銆?
+        // 【窗口切换残留】用 DocumentMgr 身份判断是否真正换窗/换文档（QQ 弹窗
+        // 往往还是同一文档，300ms 时限不够——Alt+Tab 可以快于 300ms）。
+        // 换文档：丢弃组词 + 下一键 Reset 共享会话，绝不在新窗写入上窗残留。
+        {
+            let new_id = pdimfocus
+                .as_ref()
+                .map(|d| d.as_raw() as usize as u64)
+                .unwrap_or(0);
+            let old_id = self.this.focus_doc_id.swap(new_id, Ordering::SeqCst);
+            let doc_changed = old_id != 0 && new_id != 0 && old_id != new_id;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let lost = self.this.focus_lost_ms.load(Ordering::SeqCst);
+            let flicker = lost > 0 && now.saturating_sub(lost) < 300;
+            if doc_changed {
+                self.this.abandon_for_new_doc();
+                dlog("OnSetFocus doc changed -> abandon");
+            } else if self.this.composing.load(Ordering::SeqCst) && !flicker {
+                // 同文档、失焦较久：也清，避免悬空组词
+                self.this.clear_composition();
+                dlog("OnSetFocus real switch -> clear composition");
+            } else if self.this.composing.load(Ordering::SeqCst) {
+                dlog("OnSetFocus flicker -> keep composition");
+            }
+        }
         Ok(())
     }
 
@@ -1354,15 +2209,40 @@ impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
         // 涓嶅悓 UI 绾跨▼鏈夎嚜宸辩殑 KeystrokeMgr锛岃嫢涓嶉噸鏂版敞鍐岋紝
         // 鐒︾偣绾跨▼鍒囨崲鍚庢寜閿洿閫氱郴缁燂紙琛ㄧ幇涓?鎵撳畬涓€涓瓧鍚庡叏閮ㄥけ鐏?锛夈€?
         self._register_key_sink();
+        {
+            let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(tm) = tm {
+                let cid = self.this.client_id.load(Ordering::SeqCst);
+                crate::lang_bar::reshow_for_focus(&tm, cid);
+            }
+        }
+        // 回到线程焦点：若仍在组词（QQ 弹窗闪过后），重画候选窗
+        if self.this.composing.load(Ordering::SeqCst) {
+            let r = self.this.request(TsfRequest::GetState { sid: 0 });
+            self.this.composing.store(r.composing, Ordering::SeqCst);
+            ANY_COMPOSING.store(r.composing, Ordering::SeqCst);
+            self.this.update_candidate_window(&r);
+            dlog("OnSetThreadFocus -> redraw cand");
+        }
         Ok(())
     }
 
     fn OnKillThreadFocus(&self) -> Result<()> {
         // 澶辩劍锛氭竻闄ょ粍璇嶄笌鍊欓€夛紱娓呮敞鍐岀嚎绋嬫爣璁帮紙涓嬫鑱氱劍閲嶆柊娉ㄥ唽锛?
-        self.clear_composition();
-        // daemon 会话同步复位：TSF 侧组词已清，daemon 端拼音缓冲若残留，
-        // 切回窗口继续打字会在旧缓冲上追加（状态错乱 / 候选窗不恢复）
-        let _ = self.this.request(TsfRequest::Reset { sid: 0 });
+        // 展开/候选可见时不因失焦隐藏；仅丢弃 composition 引用
+        // 弹窗/切焦点打断：立刻收起候选窗，组词上屏拼音（丢中文可接受）
+        // 【QQ 候选窗消失】宿主弹窗/子窗口会频繁 OnKillThreadFocus，旧逻辑在此
+        // 藏窗+清组词 → 打字时候选窗一闪就没。失焦只记时间，组词保持；
+        // 真正换文档 / OnCompositionTerminated / 显式提交 再清。
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.this.focus_lost_ms.store(now, Ordering::SeqCst);
+        dlog(&format!(
+            "OnKillThreadFocus keep cand composing={}",
+            self.this.composing.load(Ordering::SeqCst)
+        ));
         // 【v70 回滚 v66】不清 key_sink_thread / key_sink——msctf 侧注册持续有效，
         // _register_key_sink 的 thread/idempotent 检查会跳过重 Advise（v65 稳定模式）。
         Ok(())
@@ -1380,6 +2260,7 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         // 外部终止组词：清理内部状态
         *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.this.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
         if let Some(c) = self.this.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
         }
@@ -1394,7 +2275,7 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         // 残余拼音正要续用，1s 宽限期内跳过 Reset。
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let grace = self.this.term_grace_ms.swap(0, Ordering::SeqCst);
-        if now.saturating_sub(grace) > 1000 {
+        if now.saturating_sub(grace) > 3000 {
             self.this.need_daemon_reset.store(true, Ordering::SeqCst);
             dlog("terminated -> mark need_daemon_reset (deferred, external kill)");
         }
@@ -1472,6 +2353,85 @@ where
 
 fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
     let vkey = wparam.0 as u32;
+    // 【v186】CapsLock(0x14) 作为普通键事件走进本函数（日志实证 OnTestKeyDown
+    // vkey=0x14）。在这里翻转本地 toggle —— 不读任何键盘 API，纯按用户按下的
+    // 次数计数，与「按几次=开/关几次」严格一致，是最可靠的大写状态来源。
+    // 【必须放在函数最前】：offline/game 分支会提前 return，若在其后才处理，
+    // 这两条路径下的 CapsLock 事件会被吞掉、toggle 永不同步。
+    if vkey == 0x14 {
+        flip_caps_on_capskey();
+        // CapsLock 本身不参与组词，交给系统（返回 false = 不认领）
+        return Ok(BOOL::from(false));
+    }
+    // 【v187 大小写语义修正】两种情况必须区别对待，v186 一律直通是错的：
+    //
+    // ① CapsLock 开启（锁定态，用户没在按 Shift）：字母直通系统输出**大写英文**，
+    //    并且清掉正在组的词 —— 这是标准 IME 行为。
+    //
+    // ② 仅按住 Shift（未开 CapsLock）：**不应该输出英文**。若正在组词，Shift+字母
+    //    应当由 daemon 并入拼音串（tsf_proto.rs:741 `ch.to_ascii_lowercase()` 会把
+    //    字母追加到 self.pinyin），用户要的效果是"拼音那里多个字母"，而不是正文
+    //    里冒出一个英文。**所以此时绝不能 return false 直通**，必须让按键继续
+    //    走下面的组词路径。若当前没在组词，才放行给系统输出大写英文
+    //    （无组词可并入，直通才是唯一合理行为）。
+    //
+    // ③ Shift+符号（!@# 等）始终直通，不并入拼音。
+    if (0x41..=0x5A).contains(&vkey) && !modifier_held(VK_CONTROL) && !modifier_held(VK_MENU) {
+        let caps_on = caps_lock_on();
+        let shift_down = shift_held();
+        let composing = owner.this.composing.load(Ordering::SeqCst);
+        if caps_on {
+            // ① CapsLock 锁定：清组词 + 字母直通系统输出大写英文。
+            //    系统自己维护插入点，无需我们代写。
+            if composing {
+                owner.this.clear_composition();
+                let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
+            }
+            dlog("CapsLock on: letter passthrough");
+            return Ok(BOOL::from(false));
+        }
+        if shift_down {
+            // ② 【v188 需求变更】按住 Shift + 字母 = **临时英文模式，直接输出英文**。
+            //
+            // 【与 v187 的差异】v187 是"并入拼音"（用户当时说"直接在拼音那里加英文"），
+            // 但实测光标位置错乱（英文跑到已上屏中文的前面），用户遂改为：
+            // 「也不要插入到拼音了，直接输出吧，当临时英文模式用吧，不需要大写了」。
+            // 即：不需要并入拼音，也不需要大写，就是当临时英文模式直接出字母。
+            //
+            // 【为何不能靠 return false 直通系统】直通时组词还没结束，系统把字母
+            // 插到「composition 起点」而非「拼音末尾」，于是英文出现在已上屏中文
+            // 之前（用户截图的 w我|w 就是这么来的）。所以这里必须**自己接管**：
+            // 先把当前拼音干净提交/清掉，再由我们把字母写到正确位置。
+            if composing {
+                // 提交当前拼音（若有候选则上首选词，符合"打一半切英文"的直觉），
+                // 让出插入点，再写字母 —— 保证字母在已上屏文本之后。
+                let r = owner.this.request(TsfRequest::Commit { sid: 0 });
+                if !r.commit_text.is_empty() {
+                    owner.this.commit_text(r.commit_text.clone());
+                } else {
+                    owner.this.clear_composition();
+                }
+                let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
+            }
+            // 直接输出小写字母（用户明确"不需要大写了"），
+            // 自己写入以确保插入点在正确位置。
+            let letter = char::from_u32(b'a' as u32 + (vkey - 0x41))
+                .unwrap_or('a');
+            // 打时间戳：OnKeyDown 链据此判断本键已被处理，避免重复插入
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            LAST_SHIFT_LETTER_MS.store(now, Ordering::SeqCst);
+            owner.this.insert_plain_text(&letter.to_string());
+            dlog("Shift held: temporary English, insert letter");
+            // 返回 true = 已认领并自行写入，不能再放行给系统（否则重复插入）
+            return Ok(BOOL::from(true));
+        }
+    }
+    dlog(&format!("testkdown vkey=0x{:X}", vkey));
+    ensure_caps_hook();
+    // 【v177】CapsLock 状态另有 GetKeyboardState 权威读 + 低级钩子兜底（见 caps_lock_on）。
     let ch = vkey_to_char(vkey, false);
     let is_game = is_game_active();
     let ascii = owner.this.ascii_mode.load(Ordering::SeqCst);
@@ -1539,32 +2499,31 @@ fn on_test_key_down_impl(owner: &DadaTsf_Impl, wparam: WPARAM) -> Result<BOOL> {
             owner.this.offline.store(false, Ordering::SeqCst);
             dlog("offline -> online (key probe)");
         } else {
-            // 组词中即使离线也不放行：放行会把拼音字母漏进正文（卡顿期实测
-            // "jklgaklhdlwandlhw" 原始字母入文）。返回 true 交给 OnKeyDown 吞键，
-            // daemon 恢复后从缓冲续接，不丢字、不漏拼音。
-            if owner.this.composing.load(Ordering::SeqCst) {
-                dlog("offline while composing: claim key in TestKeyDown");
+            // 中文态字母必须吞（含首键）：放行会导致 w 漏进正文，退格删不干净
+            let is_letter = ch.is_ascii_alphabetic()
+                && (wparam.0 as u32) != 0
+                && !is_key_down(VK_CONTROL)
+                && !is_key_down(VK_MENU);
+            if owner.this.composing.load(Ordering::SeqCst) || is_letter {
+                dlog("offline claim key (no letter leak)");
                 return Ok(BOOL::from(true));
             }
-            dlog("offline pass-through (daemon unreachable)");
+            dlog("offline pass-through (non-letter)");
             return Ok(BOOL::from(false));
         }
     }
     if owner.this.ascii_mode.load(Ordering::SeqCst) { dlog("OnTestKeyDown ascii=true pass");
         return Ok(BOOL::from(false));
     }
-    // 【v54 大小写】CapsLock 开启：字母直通系统（输入大写英文，标准 IME 行为）。
-    // 旧版忽略 CapsLock，大写状态打字母仍被组词，用户按 Shift 想输大写反而出中文。
-    // 若正在组词先清干净（TSF 侧 + daemon 侧），避免残留组词吞键。
-    if caps_lock_on() && (0x41..=0x5A).contains(&vkey) {
-        if owner.this.composing.load(Ordering::SeqCst) {
-            owner.this.clear_composition();
-            let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
-        }
-        dlog("CapsLock on: letter passthrough");
-        return Ok(BOOL::from(false));
-    }
-    let r = ch != '\0' || matches!(vkey, 0x20 | 0x08 | 0x0D | 0x1B | 0xBD | 0xBB);
+    // 【v186】CapsLock/Shift 字母直通判定已前置到函数入口（offline/game 分支之前），
+    // 此处不再重复判定 —— 见函数开头【v186 大小写直通前置】。
+    // 中文态必须认领字母（含 offline），否则 OnKeyDown 不跑、打不出中文
+    // 功能键：组词中认领 方向键/Tab/PgUp/PgDn（选词导航）；未组词放行给应用
+    let is_nav = matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22);
+    let composing = owner.this.composing.load(Ordering::SeqCst);
+    let r = ch != '\0'
+        || matches!(vkey, 0x20 | 0x08 | 0x0D | 0x1B | 0xBD | 0xBB)
+        || (is_nav && composing);
     dlog(&format!("OnTestKeyDown vkey=0x{:X} ch={:?} -> {}", vkey, ch, r));
     Ok(BOOL::from(r))
 }
@@ -1596,6 +2555,55 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
         }
     }
     let vkey = wparam.0 as u32;
+    // 【v188 双保险 + 防重入】OnTestKeyDown 可能未被 msctf 调用（宿主差异），
+    // 故 OnKeyDown 也做同样判定。但**必须防重入**：OnTestKeyDown 返回 true（已认领）
+    // 时 msctf 仍会接着调 OnKeyDown，若这里再处理一次会插入两个字母。
+    // 用「OnTestKeyDown 是否已处理本次 Shift+字母」的时间戳窗口来去重。
+    if (0x41..=0x5A).contains(&vkey) && !modifier_held(VK_CONTROL) && !modifier_held(VK_MENU) {
+        let caps_on = caps_lock_on();
+        let shift_state = shift_held();
+        let composing = owner.this.composing.load(Ordering::SeqCst);
+        dlog(&format!(
+            "keydowncaps vkey=0x{:X} caps={} shift={} composing={}",
+            vkey, caps_on, shift_state, composing
+        ));
+        if caps_on {
+            if composing {
+                owner.this.clear_composition();
+                let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
+            }
+            dlog("keydown caps letter passthrough");
+            return Ok(BOOL::from(false));
+        }
+        if shift_state {
+            // 【v188 防重入】若 OnTestKeyDown 在本键的紧前时刻已处理过（时间戳
+            // 窗口内），直接返回 false 交还系统，避免同一次按键插入两个字母。
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if now.saturating_sub(LAST_SHIFT_LETTER_MS.load(Ordering::SeqCst)) < 50 {
+                dlog("keydown shift letter already handled by OnTestKeyDown -> skip");
+                return Ok(BOOL::from(false));
+            }
+            // 本链路才是首个处理者（OnTestKeyDown 未被调用）：走与 TestKeyDown
+            // 完全相同的临时英文逻辑。
+            if composing {
+                let r = owner.this.request(TsfRequest::Commit { sid: 0 });
+                if !r.commit_text.is_empty() {
+                    owner.this.commit_text(r.commit_text.clone());
+                } else {
+                    owner.this.clear_composition();
+                }
+                let _ = owner.this.request(TsfRequest::Reset { sid: 0 });
+            }
+            let letter = char::from_u32(b'a' as u32 + (vkey - 0x41)).unwrap_or('a');
+            LAST_SHIFT_LETTER_MS.store(now, Ordering::SeqCst);
+            owner.this.insert_plain_text(&letter.to_string());
+            dlog("keydown shift: temporary English, insert letter");
+            return Ok(BOOL::from(true));
+        }
+    }
     let ctrl = is_key_down(VK_CONTROL);
     let shift = is_key_down(VK_SHIFT);
     let alt = is_key_down(VK_MENU);
@@ -1632,9 +2640,203 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
     }
 }
 
-/// CapsLock 是否开启（toggle 键看低位奇偶，非按下态）
+/// 【v186】左右任一 Shift 是否按下。
+///
+/// 此前只查 VK_SHIFT(0x10)。泛用 VK 码在部分宿主/消息队列下不反映真实按下态
+/// （与 CapsLock 的 GetKeyState 同类问题），导致「按住 Shift 字母仍组词」。
+/// 显式查 VK_LSHIFT/VK_RSHIFT 两个具体键，三者取或，覆盖所有键盘布局
+/// （含自定义布局把左右 Shift 映射到不同虚拟键的情况）。
+fn shift_held() -> bool {
+    unsafe {
+        let down = |vk: VIRTUAL_KEY| (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0;
+        down(VK_LSHIFT) || down(VK_RSHIFT) || down(VK_SHIFT)
+    }
+}
+
+/// 【v186】修饰键是否按下（Ctrl/Alt），用于把 Ctrl+C/Ctrl+V 等应用快捷键
+/// 排除在大写直通之外。
+///
+/// 【为何不用 is_key_down】is_key_down 走 GetKeyState，语义是「**调用线程**输入
+/// 队列」的按键态；TSF 回调常不在该线程的输入队列上，读到的按下态不可信。
+/// GetAsyncKeyState 是全局物理键态，跨线程权威 —— 这正是 CapsLock 判定反复失真
+/// 的同一个坑，这里必须避开，否则 Ctrl+A/C/V 会被误当大写直通放行。
+fn modifier_held(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 }
+}
+
+/// 本地自跟踪 CapsLock toggle —— **唯一真源**。
+/// 由 TSF 键事件流翻转（见 flip_caps_on_capskey）。
+static CAPS_LOCAL_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+/// 【v188】最近一次「Shift+字母已被 OnTestKeyDown 处理」的时刻（ms）。
+/// 用于 OnKeyDown 链防重入：TSF 会先问 OnTestKeyDown 再问 OnKeyDown，
+/// 同一次按键若两条链都执行临时英文插入，会连插两个字母。
+static LAST_SHIFT_LETTER_MS: AtomicU64 = AtomicU64::new(0);
+
+/// CapsLock 是否开启。
+///
+/// 【v187 修正】v186 把 GetKeyboardState 也放进"取或"链里，导致用户**关掉**CapsLock
+/// 后仍判定为大写态：GetKeyboardState 返回的是调用线程的**键盘状态快照**，在 TSF
+/// 回调线程上不会随用户按 CapsLock 而刷新（快照陈旧），于是本地 toggle 虽已翻转为
+/// false，陈旧快照仍把它或成 true → 字母继续直通；而此时系统 CapsLock 已关，
+/// 直通出来的就是**小写英文**（用户报的"关掉后漏出一个小写英文"）。
+///
+/// 结论：**权威 API 只能用于初始化同步，绝不能参与每键判定**。
+/// 每键判定只信本地 toggle —— 它由 TSF 键事件流驱动，与用户实际按下的次数
+/// 严格一致（按一次翻一次），不存在快照陈旧问题。
 fn caps_lock_on() -> bool {
-    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+    CAPS_LOCAL_TOGGLE.load(Ordering::SeqCst)
+}
+
+/// 初始化时用系统键盘状态同步一次本地 toggle。
+///
+/// 【必须调用】输入法可能在用户已开启 CapsLock 之后才被激活，此时我们没收到过
+/// 0x14 事件，本地 toggle 停在 false 会导致大写态不生效。仅在首次调用时生效，
+/// 之后一律以事件流为准（避免每键一次 GetKeyboardState 的开销与陈旧问题）。
+pub fn init_caps_from_system() {
+    static INITED: AtomicBool = AtomicBool::new(false);
+    if INITED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut buf = [0u8; 256];
+    let sys_on = unsafe { GetKeyboardState(&mut buf) }.is_ok()
+        && (buf[VK_CAPITAL.0 as usize] & 0x01) != 0;
+    CAPS_LOCAL_TOGGLE.store(sys_on, Ordering::SeqCst);
+    dlog(&format!("init_caps_from_system: caps_on={sys_on}"));
+}
+
+
+/// TSF 送来 CapsLock(0x14) 键事件时翻转本地 toggle —— **仅作钩子不可用时的兜底**。
+///
+/// 【v190】实测本机 TSF 的 OnTestKeyDown **收不到 0x14**（日志 `caps key 0x14` 恒 0），
+/// 所以正常情况下钩子（flip_caps_toggle_by_hook）才是唯一写入者。若钩子安装失败
+/// （`CAPS_HOOK_OK=false`），才由本函数接管，保证仍有可用的状态来源。
+///
+/// 【单一写入者保证】两个写入点由 CAPS_HOOK_OK 互斥：钩子成功 → 只有钩子写；
+/// 钩子失败 → 只有本函数写。绝不会出现"同一次按键被翻转两次而抵消"。
+fn flip_caps_on_capskey() {
+    if CAPS_HOOK_OK.load(Ordering::SeqCst) {
+        // 钩子已在工作，它才是唯一写入者 —— 此处不写，避免双写抵消
+        return;
+    }
+    let cur = CAPS_LOCAL_TOGGLE.load(Ordering::SeqCst);
+    CAPS_LOCAL_TOGGLE.store(!cur, Ordering::SeqCst);
+    dlog(&format!("caps key 0x14 (hook absent) -> local toggle={}", !cur));
+}
+
+/// 低级键盘钩子是否安装成功。成功则钩子是 CapsLock 状态的唯一写入者。
+static CAPS_HOOK_OK: AtomicBool = AtomicBool::new(false);
+
+
+/// CapsLock 低级键盘钩子线程是否已启动（只启动一次）。
+static CAPS_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+/// 上次 CapsLock 按下态（防 auto-repeat 重复计数）
+static CAPS_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// 低级键盘钩子回调：CapsLock(0x14) 按下边沿翻转本地 toggle。
+/// 低级钩子回调运行在安装线程的消息循环中，键盘事件可靠送达（广播给所有钩子，
+/// 不竞争）。回调只访问静态 AtomicBool + 写日志，无宿主对象依赖，进程退出安全。
+unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let kb = lparam.0 as *const KBDLLHOOKSTRUCT;
+        if !kb.is_null() && (*kb).vkCode == 0x14 {
+            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+            let prev = CAPS_HOOK_DOWN.swap(down, Ordering::SeqCst);
+            if down && !prev {
+                flip_caps_toggle_by_hook();
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 【v190】CapsLock 状态写入点 —— 由低级键盘钩子调用。
+///
+/// 【为何钩子才是真源（实测数据）】dada_tsf.log 里
+/// `caps key 0x14 -> ...`（TSF 键事件流）**出现 0 次**，
+/// 而 `caps hook 0x14 down -> local toggle=...` 在同一时间窗口出现多次 ——
+/// **TSF 的 OnTestKeyDown 根本不收 CapsLock(0x14) 事件**（msctf 把锁定键
+/// 当系统键消化掉了），只有 WH_KEYBOARD_LL 钩子能可靠看到。
+///
+/// v188 曾误判为"双写者互相抵消"，把钩子的翻转删掉、只留 TSF 事件流 ——
+/// 那样在本机上 CapsLock 会**完全失效**（事件流永不触发，toggle 永不翻转）。
+/// 现回退为「钩子是唯一写入者」。
+///
+/// 【时序保证】WH_KEYBOARD_LL 回调由系统在输入**分发之前**同步调用（输入被
+/// 阻塞直到回调返回），因此本翻转必然发生在后续字母键进入 TSF 之前 ——
+/// 这正是日志里 `caps=true/false` 与用户实际操作严格对应的原因。
+fn flip_caps_toggle_by_hook() {
+    let cur = CAPS_LOCAL_TOGGLE.load(Ordering::SeqCst);
+    CAPS_LOCAL_TOGGLE.store(!cur, Ordering::SeqCst);
+    dlog(&format!("caps hook 0x14 down -> local toggle={}", !cur));
+}
+
+/// 惰性启动 CapsLock 低级键盘钩子线程（消息循环常驻）。
+/// 线程只访问静态 AtomicBool/全局 API/写日志，进程退出时随进程消亡，无需显式卸载
+/// （低级钩子与安装线程绑定，线程结束系统自动移除）。
+pub static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
+fn ensure_caps_hook() {
+    if CAPS_HOOK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        use windows::core::PCWSTR;
+        // 【v183】装钩子时先同步系统锁存位：钩子装晚（用户先按 CapsLock 再激活输入法）
+        // 会错过开启事件，本地 toggle 停在 false → 大写直通永不触发。GetAsyncKeyState
+        // 低位是全局锁存位（任何线程可读），直接作为初始值。
+        CAPS_LOCAL_TOGGLE.store(
+            (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 1) != 0,
+            Ordering::SeqCst,
+        );
+        // 【v180】直接用 DllMain 保存的 DLL 自身模块句柄（register.rs 在 DLL_PROCESS_ATTACH 写入），
+        // 低级全局钩子(线程=0)必须带"回调所在模块"的有效句柄：
+        //   - hMod=NULL        → 1426 ERROR_INVALID_HOOK_FILTER(无效的挂接程序类型)
+        //   - hMod=EXE 句柄    → 回调在 DLL 内，模块校验不匹配 → 同样 1426
+        // DllMain 的 module 参数就是本 DLL 句柄，100% 匹配，不再依赖运行时反查。
+        let dll_hmod = DLL_MODULE.load(Ordering::SeqCst);
+        let hook_hmod = if dll_hmod == 0 {
+            // 理论不可达(DllMain 必先于任何 COM 回调)；兜底反查回调地址所在模块
+            let mut hmod = HMODULE::default();
+            let addr = caps_hook_proc as usize as *const u16;
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(addr),
+                &mut hmod,
+            );
+            if hmod.0.is_null() {
+                dlog("caps hook: DLL_MODULE=0 且反查失败, 放弃安装");
+                return;
+            }
+            Some(HINSTANCE(hmod.0))
+        } else {
+            Some(HINSTANCE(dll_hmod as *mut core::ffi::c_void))
+        };
+        match SetWindowsHookExW(
+            WINDOWS_HOOK_ID(13), // WH_KEYBOARD_LL（十进制 13！0x13=19 是无效钩子 ID → 1426）
+            Some(caps_hook_proc),
+            hook_hmod,
+            0,
+        ) {
+            Ok(_hook) => {
+                // 钩子成功 → 它成为 CapsLock 状态的唯一写入者
+                CAPS_HOOK_OK.store(true, Ordering::SeqCst);
+                dlog("caps hook installed ok (sole caps writer)");
+                let mut msg = MSG::default();
+                loop {
+                    let r = GetMessageW(&mut msg, None, 0, 0);
+                    if r == BOOL(0) || r == BOOL(-1) {
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            Err(e) => {
+                dlog(&format!("caps hook install FAILED: {}", e));
+            }
+        }
+    });
 }
 
 /// 【v56 续打光标】回退插入（comp=None，SetText 到选区）后把光标移到插入文本末尾。

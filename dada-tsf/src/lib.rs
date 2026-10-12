@@ -15,3 +15,4 @@ pub mod register;
 pub mod cand_window;
 pub mod bg_threads;
 pub mod lang_bar;
+pub mod config;
