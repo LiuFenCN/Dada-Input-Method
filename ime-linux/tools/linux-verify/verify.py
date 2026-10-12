@@ -386,10 +386,15 @@ def step_build():
         record(FAIL, "S0 cargo build", "编译失败", out)
         return
     record(PASS, "S0 cargo build", "")
+    # 🔴 先停服务再拷二进制：Linux 覆盖**正在运行的可执行文件**会 ETXTBSY
+    # （"文本文件忙"），install_dev.sh 直接失败。这条是踩过记下来的。
+    sh(f"systemctl --user stop {UNIT}", timeout=40)
+    time.sleep(0.5)
     rc, out = sh(f"bash {REPO / 'ime-linux/packaging/install_dev.sh'} "
                  f"{shlex.quote(str(INSTALL_PREFIX))}", timeout=600)
     record(PASS if rc == 0 else FAIL, "S0 install_dev",
            "" if rc == 0 else "部署失败", out)
+    sh(f"systemctl --user start {UNIT}", timeout=40)
 
 
 def step_env():
