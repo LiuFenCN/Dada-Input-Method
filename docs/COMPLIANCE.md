@@ -152,7 +152,7 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 | 1 | 移除 `libyuyanime.so`（librime，死代码） | ✅ **已完成** 2026-10-07，移至 `yuyansdk/libs-removed/`，重建验证不在 APK 内 |
 | 2 | 搜狗手写（4 so + `assets/hw` ≈11.3 MB + 伪装包名） | ✅ **已完成** 2026-10-08：自研手写替代（`handwriting.rs` + `hw_nn.rs`），4 个 `.so` 与 `assets/hw` 已移至 `yuyanime/third-party-removed/sogou-handwriting/`；复现脚本 `scripts/gpl/remove_sogou_handwriting.py` |
 | 4 | 英文联想候选（移除 rime-ice `en`/`en_ext` 的代价） | ⏳ **待做**：英文模式仍可输入（字母直通）但**无英文候选词**。补回要用宽松许可词表（SCOWL / dwyl-english-words 之类）生成同格式 `en.dict.yaml` 放回 `assets/decoder/` |
-| 5 | 五笔码表 | ✅ **2026-10-12 已定方向**：rime-ice/Rime 官方 `wubi86.dict.yaml` 属 GPL 系，不入发行包；五笔改由 `tools/dictgen` 用许可清晰的源自行生成（安卓维持 `set_skip_wubi(true)`） |
+| 5 | 五笔码表 | ⏸ **方向已定、数据源仍缺**：rime-ice/Rime 官方 `wubi86.dict.yaml` 属 GPL 系，不入发行包；改由 `tools/dictgen` 用许可清晰的源自建。**当前卡在没有干净的「字→码」来源**（全库搜寻无 MIT/Apache/CC0 的 86 码表）。实测 Fedora 安装目录 `dadashurufa-install/decoder/` 里没有五笔表 ⇒ **Linux 端五笔模式现在是空的**（安卓维持 `set_skip_wubi(true)` 本就不加载） |
 | 3 | `pinyin4j`（GPL-2）替换 | ✅ **已完成** 2026-10-07，`ime-core/src/decoder/pinyin_text.rs` + 2 个 JNI；源码与数据移至 `yuyanime/third-party-removed/` |
 | 6 | `mapull` 词表来源（`core.dict`/`core_rare.dict` 的补充词输入） | ⚠️ **已缓解，留一条存疑**：`tools/dictgen/scripts/fetch_raw.py` 只取该库的**词表**（`word` 字段），拼音由 MIT 的 pypinyin 重生成，库自带的释义/带调拼音从未使用。仓库自称 MIT；有第三方文章称其源自 CC-CEDICT（CC BY-SA），**分歧未证实**。触发条件：若将来要用它的释义或带调拼音，先解决此分歧 |
 | 7 | `stroke.dict.yaml`（3.5 MB，笔画输入依赖） | 🔴 **未核实**：CNS11643 全字库部分为政府开放数据（可用，需署名），但北大中文论坛附码表与 Rime stroke 方案的整理者未声明许可。**无替代品前不能删**（删了就丢笔画输入）；需要换源或取得授权 |
@@ -167,5 +167,6 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 - 复现脚本：`scripts/gpl/remove_librime_so.py`、`remove_pinyin4j.py`、`remove_sogou_handwriting.py`
 
 Fedora 笔电上那份安卓镜像（手工同步、比仓库旧）同样清过：2026-10-12 把
-`yuyansdk/src/main/assets/decoder/wubi86.dict.yaml` 挪进 `yuyanime/third-party-removed/wubi86-gpl/`。
-仓库内该文件早已移除（`reference-dicts-NOT-SHIPPED/`），APK 断言 `[E] GPL 词库` 亦为绿。
+`yuyansdk/src/main/assets/decoder/wubi86.dict.yaml` 移出。该目录内
+`reference-dicts-NOT-SHIPPED/wubi86.dict.yaml` 已有同一份（md5 一致），故直接删掉重复副本。
+仓库内该文件早已移除，APK 断言 `[E] GPL 词库` 亦为绿。
