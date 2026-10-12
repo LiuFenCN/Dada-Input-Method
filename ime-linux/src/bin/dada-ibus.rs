@@ -122,8 +122,6 @@ enum Mode {
     Pinyin,
     /// 双拼（方案由 `DADA_DP_SCHEME` 决定，默认 flypy小鹤）。
     DoublePinyin,
-    /// 五笔。
-    Wubi,
     /// 英文直输。
     English,
 }
@@ -134,19 +132,20 @@ impl Mode {
         match self {
             Mode::Pinyin => "全拼",
             Mode::DoublePinyin => "双拼",
-            Mode::Wubi => "五笔",
             Mode::English => "英文",
         }
     }
 
-    /// Shift 切换顺序：全拼 → 双拼 → 五笔 → 英文 → 全拼。
+    /// Shift 切换顺序：全拼 → 双拼 → 英文 → 全拼。
     ///
     /// 全拼与双拼相邻，方便习惯双拼的用户少按一次 Shift。
+    ///
+    /// 🔴 没有五笔档位：桌面端不做五笔（2026-10-12 决定，PC 端也不做笔画/九键）。
+    /// 曾经这一档在无码表时是个死档——切进去打不出字，只能再 Shift 一次走开。
     fn next(self) -> Mode {
         match self {
             Mode::Pinyin => Mode::DoublePinyin,
-            Mode::DoublePinyin => Mode::Wubi,
-            Mode::Wubi => Mode::English,
+            Mode::DoublePinyin => Mode::English,
             Mode::English => Mode::Pinyin,
         }
     }
@@ -165,7 +164,7 @@ struct EngineState {
     /// 单独存而不是每次算：`preedit()` 在每个按键都会调，而
     /// `double_pinyin_expand()` 要走一遍查表。
     double_pinyin_display: Option<String>,
-    /// 五笔/英文缓冲区。
+    /// 英文缓冲区。
     other: String,
     /// 当前候选（解码核给出，**完整**列表，可能有几百条）。
     candidates: Vec<String>,
@@ -438,7 +437,7 @@ impl DadaEngine {
                 let next = self.with_state(|st| {
                     st.mode = st.mode.next();
                     // 切模式必须清空组字区：不同输入法的缓冲区语义不同，
-                    // 留着会串（例如从英文切到五笔，`abc` 既可能是英文也可能是字根）。
+                    // 留着会串（例如从英文切到双拼，`abc` 既可能是英文也可能是键码）。
                     st.reset();
                     st.mode
                 });
@@ -523,7 +522,7 @@ impl DadaEngine {
     /// 解码一个缓冲区，返回 `(候选, 组字区展示文本)`。
     ///
     /// on_char 与退格共用（🔴 避免两处各写一遍 —— 双拼就是漏改过的那个）。
-    /// 全拼/五笔/英文的展示就是原始缓冲；双拼要展开成 `ni'hao` 这种可读形式。
+    /// 全拼/英文的展示就是原始缓冲；双拼要展开成 `ni'hao` 这种可读形式。
     fn decode_buffer(&self, mode: Mode, buf: &str) -> (Vec<String>, String) {
         self.with_decode(|s| match mode {
             Mode::Pinyin => {
@@ -534,7 +533,6 @@ impl DadaEngine {
                 s.input_double_pinyin(buf);
                 (s.pinyin_candidates(), s.double_pinyin_expand(buf))
             }
-            Mode::Wubi => (s.input_wubi(buf), buf.to_string()),
             Mode::English => (s.input_english(buf), buf.to_string()),
         })
     }
@@ -978,12 +976,11 @@ fn fuzzy_config() -> (FuzzyConfig, bool) {
     )
 }
 
-/// 启动默认模式（`DADA_MODE`：pinyin / double / wubi / english）。
+/// 启动默认模式（`DADA_MODE`：pinyin / double / english）。
 fn default_mode() -> Mode {
     match std::env::var("DADA_MODE") {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "double" | "dp" => Mode::DoublePinyin,
-            "wubi" | "wb" => Mode::Wubi,
             "english" | "en" => Mode::English,
             _ => Mode::Pinyin,
         },

@@ -132,7 +132,7 @@ cat <<'EOF'
            --method org.freedesktop.IBus.ListEngines | grep -o dada
     4) 切引擎并测试：
          ibus engine dada
-         Shift（无组词时）切换：全拼 → 双拼 → 五笔 → 英文
+         Shift（无组词时）切换：全拼 → 双拼 → 英文
 
   若系统设置 → 键盘 → 虚拟键盘 里看不到「哒哒输入法」，
   说明 desktop 文件没被扫到，检查 ~/.local/share/applications/ 权限。

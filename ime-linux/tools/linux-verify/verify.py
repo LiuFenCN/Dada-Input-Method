@@ -22,7 +22,7 @@
     S5 引擎激活          GlobalEngine 是 dada
     S6 全拼端到端        候选窗出现 + 上屏「你好」
     S7 双拼端到端        上屏「你好」
-    S8 五笔端到端        已知缺词库，报 WARN 而非 FAIL
+    S8 模式环无五笔      连按 3 次 Shift 应回到全拼（旧 4 档环会停在英文）
     S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
     S10 截图存档
 
@@ -59,7 +59,7 @@ ENGINE_BIN = INSTALL_PREFIX / "bin" / "dada-ibus"
 UNIT = "dada-ibus.service"
 
 # 引擎的模式循环顺序，必须与 dada-ibus.rs 的 Mode::next() 一致。
-MODE_ORDER = ["全拼", "双拼", "五笔", "英文"]
+MODE_ORDER = ["全拼", "双拼", "英文"]
 
 # 切模式用的键：**Shift+字母**才切（`handle_key` 判的是
 # `shift && is_ascii_letter(keyval)`），单按 Shift 无效。选 `N` 是因为
@@ -561,9 +561,8 @@ def check_case(title, slug, keys, expect, level_on_fail=FAIL, note=""):
     if got.strip() == expect:
         record(PASS, f"{title.split()[0]} 上屏", repr(got))
     elif got.strip() == keys.strip():
-        # 键原样进了应用 = 这一路 IM 没吃键。S6/S7 里这是铁证级的 FAIL；
-        # 但 S8（五笔**没有码表**时按设计就该直通）里它是预期行为，
-        # 所以级别要跟着调用方给的 level_on_fail 走，否则已知缺口会被说成链路断了。
+        # 键原样进了应用 = 这一路 IM 没吃键。正常情况下这是铁证级的 FAIL；
+        # 级别由调用方用 `level_on_fail` 决定，避免"已知缺口"被说成链路断了。
         record(level_on_fail, f"{title.split()[0]} 上屏",
                f"打出的是原始键码 {got!r} → 这一路 IM 没吃键{note}")
     else:
@@ -630,7 +629,7 @@ def main():
                     help="先 cargo build --release + install_dev.sh 再验证")
     ap.add_argument("--no-restart", action="store_true",
                     help="不重启引擎服务（保留现场排查时用）")
-    ap.add_argument("--case", choices=["pinyin", "dp", "wubi"], help="只跑指定用例")
+    ap.add_argument("--case", choices=["pinyin", "dp", "ring"], help="只跑指定用例")
     args = ap.parse_args()
 
     ART = Path(f"/tmp/dadashurufa-verify-{time.strftime('%Y%m%d-%H%M%S')}")
@@ -680,15 +679,28 @@ def main():
             record(SKIP, "S7 双拼", "没切进双拼")
         inject("<esc>")
 
-    if args.case in (None, "wubi"):
-        # 🔴 已知缺口：GPL 清理后 assets/decoder 里没有五笔码表，
-        # 所以现在**预期失败**。用 WARN 级别跟踪"补词库"这件事，不算链路断。
-        if switch_mode("五笔", cur):
-            cur = "五笔"
-            committed |= check_case("S8 五笔端到端", "wubi", "a", "工", level_on_fail=WARN,
-                                    note="（预期如此：decoder 目录缺五笔码表，见 docs/dict-gpl-replacement.md）")
+    if args.case in (None, "ring"):
+        # 五笔档位已摘掉（2026-10-12：PC 端不做五笔/笔画/九键）。
+        # 判据：环长必须等于 len(MODE_ORDER) —— 从当前模式顺着按 n 次 Shift
+        # 回到原点，且 journal 里不得出现「五笔」。
+        # 旧 4 档环在 n=3 时会落在「英文」，所以这条能真正卡住回归。
+        start = cur
+        i0 = MODE_ORDER.index(start)
+        order = MODE_ORDER[i0:] + MODE_ORDER[:i0]      # 从当前模式起的环形顺序
+        ok = True
+        for want in order[1:] + [start]:
+            if not switch_mode(want, cur):
+                ok = False
+                break
+            cur = want
+        hits = re.findall(r"切换模式 -> (\S+)", J.text())
+        if ok and "五笔" not in hits:
+            record(PASS, "S8 模式环",
+                   f"环长 {len(MODE_ORDER)}：{' → '.join(order)}（无五笔档）")
         else:
-            record(SKIP, "S8 五笔", "没切进五笔")
+            record(FAIL, "S8 模式环",
+                   f"期望轨迹 {order}，实际 journal 尾段 {hits[-len(MODE_ORDER):]}；"
+                   "环里可能还留着五笔档")
         inject("<esc>")
 
     step_key_evidence(committed)

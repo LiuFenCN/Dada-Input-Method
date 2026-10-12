@@ -103,12 +103,12 @@ cat <<EOF
 == 环境变量 ==
   DADA_DICT_DIR   词库目录（默认 /usr/share/dadashurufa/decoder）
   DADA_USER_DICT  个人词库（默认 \$HOME/user_dict.txt）
-  DADA_MODE       启动模式 pinyin|double|wubi|english（默认 pinyin）
+  DADA_MODE       启动模式 pinyin|double|english（默认 pinyin）
   DADA_DP_SCHEME  双拼方案 flypy|natural|abc|mspy|sogou|ziguang|ls17 或 0..6
   DADA_FUZZY      模糊拼音，逗号分隔：zh,ch,sh,ng,h
 
 == 快捷键 ==
-  Shift（无组词时）  切换模式：全拼 → 双拼 → 五笔 → 英文
+  Shift（无组词时）  切换模式：全拼 → 双拼 → 英文
   空格/回车         上屏当前候选
   1..9              组词中直接选词
   -=                翻页
