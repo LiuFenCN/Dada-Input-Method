@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""哒哒输入法 · Linux（KDE Plasma Wayland + IBus）一键端到端验证。
+
+目的只有一个：**一条命令回答「链路通不通、断在哪一环」**。
+
+之前每改一次要在 Fedora 上手动跑构建、装、重启服务、开 KWrite、手打、
+看候选框、翻 journalctl —— 十几步、每步都可能记错，一轮十几分钟，而且
+"这次比上次好还是坏"没有可比对的输出。本脚本把这条回路固化成带编号的
+检查项，每项 PASS/FAIL/WARN/SKIP，外加一份可存档的证据目录。
+
+被验证的链路（KDE Wayland，2026-10-10 从二进制里挖实的）：
+
+    KWin ──zwp_input_method_v2──▶ ibus-ui-gtk3 ──D-Bus──▶ dada-ibus ──▶ ime-core
+
+任何一环断了，症状都是"打不出中文"，但根因完全不同，所以检查项严格按
+链路顺序排 —— **第一个 FAIL 处就是断点**，它之前都是好的：
+
+    S1 环境自检          依赖齐不齐、能不能拿到图形会话环境
+    S2 IBus daemon       私有 socket 能否读到 Address 属性（这台没有 GetVersion）
+    S3 引擎进程          活着、没在崩溃重启循环
+    S4 引擎注册          ActiveEngines 属性含 dada
+    S5 引擎激活          GlobalEngine 是 dada
+    S6 全拼端到端        候选窗出现 + 上屏「你好」
+    S7 双拼端到端        上屏「你好」
+    S8 五笔端到端        已知缺词库，报 WARN 而非 FAIL
+    S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
+    S10 截图存档
+
+用法：
+
+    ./verify.py                 # 只验证（假定已跑过 install_dev.sh）
+    ./verify.py --build         # 先 cargo build --release + install_dev.sh 再验证
+    ./verify.py --no-restart    # 不重启引擎服务（保留现场排查时用）
+    ./verify.py --case pinyin   # 只跑一个用例
+
+**SSH 里也能跑**：`bootstrap_env()` 从 kwin_wayland 的命令行反推
+WAYLAND_DISPLAY / DISPLAY / XAUTHORITY，不靠"必须在桌面终端里跑"。
+
+依赖：python3-evdev、python3-xlib、gdbus(gio)、spectacle 或 import(ImageMagick)。
+uinput 注入要 root（`/dev/uinput` 是 `crw------- root root`），脚本走 `sudo -n`。
+"""
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent.parent            # .../dadashurufa
+INSTALL_PREFIX = Path(os.environ.get("DADA_PREFIX",
+                                     str(Path.home() / "dadashurufa-install")))
+ENGINE_BIN = INSTALL_PREFIX / "bin" / "dada-ibus"
+UNIT = "dada-ibus.service"
+
+# 引擎的模式循环顺序，必须与 dada-ibus.rs 的 Mode::next() 一致。
+MODE_ORDER = ["全拼", "双拼", "五笔", "英文"]
+
+# 切模式用的键：**Shift+字母**才切（`handle_key` 判的是
+# `shift && is_ascii_letter(keyval)`），单按 Shift 无效。选 `N` 是因为
+# 引擎切模式后直接 `return true` 把这一键消费掉，不会往应用里插字符。
+MODE_KEY = "N"
+
+PASS, FAIL, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
+RESULTS = []
+
+
+# ---------------------------------------------------------------- 小工具
+
+def head(s):
+    print(f"\n\033[1m{s}\033[0m", flush=True)
+
+
+def record(status, name, msg="", detail=""):
+    # 外部命令的输出可能极大（IBus 的 Engines 属性一次就 540KB），
+    # 一律截断，只留尾部 —— 报错信息在末尾。
+    detail = (detail or "").replace("\r", "")
+    RESULTS.append((status, name, msg[:400], detail))
+    color = {PASS: "32", FAIL: "31", WARN: "33", SKIP: "36"}[status]
+    print(f"  \033[{color}m{status:<4}\033[0m {name:<24} {msg[:400]}", flush=True)
+    if detail and status in (FAIL, WARN):
+        for ln in detail.strip().splitlines()[-6:]:
+            print(f"        │ {ln[:300]}", flush=True)
+
+
+def run(cmd, timeout=90):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except FileNotFoundError:
+        return 127, f"命令不存在: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"超时 {timeout}s: {' '.join(map(str, cmd))}"
+
+
+def sh(cmd, timeout=120):
+    """跑 shell 命令串。只用于本脚本内部拼好的常量命令（外部输入一律 shlex.quote）。"""
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, f"超时 {timeout}s: {cmd}"
+
+
+def ibus_address():
+    """取 IBus daemon 的私有地址（与引擎里 `ibus_address()` 同一套取法）。
+
+    Wayland 下 session bus 上那个 `org.freedesktop.IBus` 只是 ibus-ui-gtk3 的
+    占位对象，拿它检查会把"daemon 正常"误判成"daemon 死了"。
+    """
+    a = os.environ.get("IBUS_ADDRESS", "").strip()
+    if a:
+        return a
+    busdir = Path.home() / ".config" / "ibus" / "bus"
+    if not busdir.is_dir():
+        return None
+    # `-unix-wayland-0` 才是当前会话；`-unix-0` 常是 X11 时代留下的过期文件，
+    # 里面的 socket 已无人监听。
+    for suffix in ("-unix-wayland-0", "-unix-0"):
+        for p in sorted(busdir.iterdir()):
+            if not p.name.endswith(suffix):
+                continue
+            try:
+                for line in p.read_text(errors="ignore").splitlines():
+                    if line.startswith("IBUS_ADDRESS="):
+                        return line.split("=", 1)[1].strip()
+            except OSError:
+                pass
+    return None
+
+
+def bootstrap_env():
+    """从桌面会话补全环境变量，让**纯 SSH 会话也能跑完整验证**。
+
+    SSH 进来 `XDG_SESSION_TYPE=tty`、没有 WAYLAND_DISPLAY/DISPLAY/XAUTHORITY，
+    直接跑会导致 kwrite/spectacle/uinput 全挂。这些值不用猜：kwin_wayland 的
+    命令行里就写着 `--socket wayland-0 --xwayland-display :0
+    --xwayland-xauthority /run/user/1000/xauth_XXXX`。
+    """
+    got = []
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+        got.append("XDG_RUNTIME_DIR")
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = \
+            f"unix:path={os.environ['XDG_RUNTIME_DIR']}/bus"
+        got.append("DBUS_SESSION_BUS_ADDRESS")
+
+    _rc, cmd = run(["sh", "-c", "tr '\\0' ' ' < /proc/$(pgrep -x kwin_wayland | head -1)/cmdline"])
+    if cmd:
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            m = re.search(r"--socket (\S+)", cmd)
+            if m:
+                os.environ["WAYLAND_DISPLAY"] = m.group(1)
+                got.append("WAYLAND_DISPLAY")
+        if not os.environ.get("DISPLAY"):
+            m = re.search(r"--xwayland-display (\S+)", cmd)
+            if m:
+                os.environ["DISPLAY"] = m.group(1)
+                got.append("DISPLAY")
+        if not os.environ.get("XAUTHORITY"):
+            m = re.search(r"--xwayland-xauthority (\S+)", cmd)
+            if m:
+                os.environ["XAUTHORITY"] = m.group(1)
+                got.append("XAUTHORITY")
+    os.environ.setdefault("XDG_SESSION_TYPE", "wayland")
+    # kwin 的 environ 里有权威的 XDG_SESSION_TYPE，能读就读（需要 sudo，读不到就算了）。
+    _rc, out = run(["sh", "-c",
+                    "sudo -n tr '\\0' '\\n' < /proc/$(pgrep -x kwin_wayland | head -1)/environ "
+                    "2>/dev/null | grep -E '^XDG_CURRENT_DESKTOP=' | head -1"])
+    # ⚠️ 只搬 XDG_CURRENT_DESKTOP。GTK_IM_MODULE / QT_IM_MODULE 在 Wayland 下
+    # **必须不设**（KDE Discuss 官方结论：设了会让应用绕开 Wayland IM 协议），
+    # 从 kwin 的 environ 里把它们抄过来是帮倒忙。
+    for ln in out.splitlines():
+        if "=" not in ln:
+            continue  # 这行是 stderr 混进来的杂音，不是环境变量
+        k, v = ln.split("=", 1)
+        if k not in os.environ:
+            got.append(k)
+        os.environ[k] = v
+    return got
+
+
+def ibus_get(prop):
+    """读 IBus 顶层对象的**属性**。
+
+    🔴 2026-10-12 在 fedora66 实测：这台 ibus-1.5.34 的 `org.freedesktop.IBus`
+    接口上**没有 `GetVersion` 方法**（报 UnknownMethod），只有属性
+    `Address / CurrentInputContext / Engines / GlobalEngine / EmbedPreeditText / ActiveEngines`。
+    所以 `ibus_doctor.sh` 里用 GetVersion 判"daemon 死没死"是**错的**，会把健康的
+    daemon 判成死的。
+    ⚠️ 也**绝不能**用 GetAll —— `Engines` 属性里塞了全部 xkb 引擎描述，一次输出 540KB。
+    """
+    addr = ibus_address()
+    dest = f"--address {shlex.quote(addr)}" if addr else "--session"
+    return sh(f"gdbus call {dest} --dest org.freedesktop.IBus "
+              f"--object-path /org/freedesktop/IBus "
+              f"--method org.freedesktop.DBus.Properties.Get "
+              f"org.freedesktop.IBus {prop}", timeout=25)
+
+
+def ibus_call(method, args=""):
+    addr = ibus_address()
+    dest = f"--address {shlex.quote(addr)}" if addr else "--session"
+    return sh(f"gdbus call {dest} --dest org.freedesktop.IBus "
+              f"--object-path /org/freedesktop/IBus "
+              f"--method org.freedesktop.IBus.{method} {args}", timeout=25)
+
+
+class Journal:
+    """从某个时间点起读引擎 journal，用来找按键/模式切换的证据。
+
+    不用 `DADA_DEBUG_KEYS` 的逐键日志：那要改用户服务的环境变量，而且
+    无条件 INFO 的「切换模式 ->」已经足够证明按键到了引擎。
+    """
+
+    def __init__(self):
+        self.since = ""
+
+    def mark(self):
+        _rc, out = run(["date", "+%Y-%m-%d %H:%M:%S"])
+        self.since = out.strip()
+
+    def text(self):
+        if not self.since:
+            return ""
+        _rc, out = sh(f"journalctl --user -u {UNIT} --since {shlex.quote(self.since)} "
+                      "--no-pager 2>&1", timeout=30)
+        return out
+
+
+# ---------------------------------------------------------------- 注入 / 探针
+
+def inject(seq, delay=0.09):
+    """注入按键。🔴 **必须 sudo**：fedora66 实测 `/dev/uinput` 是 `crw------- root root`，
+    普通用户即使在 input 组也拿不到（该机没配 udev 规则）。用 `sudo -n`，
+    免密失败就直接报错让人去配 —— 别静默跳过，那样 S6 会假成"打不出字"。
+    """
+    rc, out = run(["sudo", "-n", "python3", str(HERE / "uinject.py"), seq, str(delay)],
+                  timeout=180)
+    if rc != 0 and "password" in out.lower():
+        record(FAIL, "uinput sudo", "sudo -n 需要密码：给 liuliu 配 NOPASSWD 或加 udev 规则", out)
+    return rc == 0, out
+
+
+class CandWatcher(threading.Thread):
+    """后台扫 X 窗口，记录候选条是否出现过、出现在哪儿。
+
+    Plasma Wayland 下 ibus-ui-gtk3 的候选条是 override-redirect 的 X11 窗口
+    （KWin 不管它，所以 candpos.py 才能从外部挪它），Xlib 扫得到。
+    **必须与注入同时进行** —— 候选条只在组词期间存在，事后再扫必然扫不到。
+    """
+
+    CLASS_KEY = "ibus-ui-gtk3"
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen = None
+        self.dead = False
+
+    def run(self):
+        try:
+            from Xlib import display
+            d = display.Display()
+            root = d.screen().root
+        except Exception:
+            return
+        while not self.dead:
+            try:
+                for c in root.query_tree().children:
+                    self._probe(c)
+            except Exception:
+                return
+            time.sleep(0.05)
+
+    def _probe(self, win):
+        try:
+            cls = win.get_wm_class()
+            if not cls or self.CLASS_KEY not in (cls[0] or "").lower():
+                return
+            if not win.get_attributes().override_redirect:
+                return
+            g = win.get_geometry()
+            # 与 candpos.py 同一套筛选：面板主窗 10x10、通知气泡 545x126 都要排除。
+            if g.width < 120 or g.height > 80:
+                return
+        except Exception:
+            return
+        if self.seen is None or g.width > self.seen[2]:
+            self.seen = (g.x, g.y, g.width, g.height)
+
+    def stop(self):
+        self.dead = True
+
+
+class Target:
+    """一个 KWrite 窗口 + 它打开的**空**文件。
+
+    为什么用空文件，而不是"写点内容再用 Ctrl+A 全选替换"：空文件没有选区、
+    没有历史内容，Ctrl+S 之后磁盘上就是本次上屏的文本，断言零歧义；也不用
+    赌"IM 上屏会不会替换选区"这种 Qt 行为。
+    """
+
+    def __init__(self, art_dir, tag):
+        self.path = art_dir / f"{tag}.txt"
+        self.path.write_text("")
+        self.proc = None
+
+    def open(self):
+        self.proc = subprocess.Popen(["kwrite", str(self.path)],
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        # KWin 给新窗口的焦点有延迟，注入太早会丢前几个键（实测踩过）。
+        time.sleep(2.5)
+
+    def close(self):
+        if not self.proc:
+            return
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+
+    def read(self):
+        try:
+            return self.path.read_text(errors="ignore")
+        except OSError as e:
+            return f"<读取失败 {e}>"
+
+
+def type_and_commit(art_dir, tag, keys):
+    """开一个干净的 KWrite，打 `keys`，Ctrl+S 落盘。返回 (文件内容, 候选窗几何)。"""
+    t = Target(art_dir, tag)
+    t.open()
+    w = CandWatcher()
+    w.start()
+    inject(keys + " ^s")
+    time.sleep(0.5)
+    w.stop()
+    got = t.read()
+    cand = w.seen
+    t.close()
+    return got, cand
+
+
+def switch_mode(want, cur):
+    """按 Shift+字母把引擎切到 `want` 模式。
+
+    切没切成不靠猜：看 journal 里有没有对应的「切换模式 ->」。
+    """
+    n = (MODE_ORDER.index(want) - MODE_ORDER.index(cur)) % len(MODE_ORDER)
+    if n == 0:
+        return True
+    before = len(re.findall(r"切换模式 -> ", J.text()))
+    for _ in range(n):
+        ok, out = inject(MODE_KEY)
+        if not ok:
+            record(FAIL, "切模式", f"注入 {MODE_KEY} 失败", out)
+            return False
+        time.sleep(0.25)
+    time.sleep(0.4)
+    hits = re.findall(r"切换模式 -> (\S+)", J.text())
+    if len(hits) >= before + n and hits[-1] == want:
+        return True
+    record(WARN, "切模式", f"要切到 {want}（按 {n} 次），journal 只看到 {hits}")
+    return False
+
+
+# ---------------------------------------------------------------- 各检查项
+
+def step_build():
+    head("S0 构建与部署")
+    if not (REPO / "Cargo.toml").is_file():
+        record(SKIP, "S0 build", f"找不到仓库根 {REPO}，跳过构建")
+        return
+    rc, out = run(["cargo", "build", "--release", "-p", "ime-linux",
+                   "--bin", "dada-ibus"], timeout=1200)
+    if rc != 0:
+        record(FAIL, "S0 cargo build", "编译失败", out)
+        return
+    record(PASS, "S0 cargo build", "")
+    rc, out = sh(f"bash {REPO / 'ime-linux/packaging/install_dev.sh'} "
+                 f"{shlex.quote(str(INSTALL_PREFIX))}", timeout=600)
+    record(PASS if rc == 0 else FAIL, "S0 install_dev",
+           "" if rc == 0 else "部署失败", out)
+
+
+def step_env():
+    head("S1 环境自检")
+    wl, xs = os.environ.get("WAYLAND_DISPLAY", ""), os.environ.get("DISPLAY", "")
+    if not wl and not xs:
+        record(FAIL, "S1 图形会话",
+               "补不到 WAYLAND_DISPLAY/DISPLAY：kwin_wayland 没在跑，还是没配 sudo 免密？")
+    else:
+        record(PASS, "S1 图形会话", f"WAYLAND={wl or '-'} DISPLAY={xs or '-'} "
+                                    f"SESSION={os.environ.get('XDG_SESSION_TYPE', '?')}")
+
+    missing = [t for t in ("kwrite", "gdbus", "journalctl", "pgrep") if shutil.which(t) is None]
+    for t in missing:
+        record(FAIL, f"S1 缺 {t}", "PATH 里找不到")
+
+    rc, out = run(["python3", "-c", "import evdev"])
+    record(PASS if rc == 0 else FAIL, "S1 evdev", "" if rc == 0 else "装 python3-evdev", out)
+    rc, out = run(["python3", "-c", "import Xlib"])
+    record(PASS if rc == 0 else WARN, "S1 xlib",
+           "" if rc == 0 else "装 python3-xlib，否则候选窗检查会静默跳过", out)
+
+    rc, out = run(["sudo", "-n", "true"])
+    record(PASS if rc == 0 else FAIL, "S1 sudo 免密",
+           "" if rc == 0 else "uinput 要 root：给 sudo 配 NOPASSWD（见 inject 注释）", out)
+
+    if not ENGINE_BIN.is_file():
+        record(FAIL, "S1 引擎二进制", f"{ENGINE_BIN} 不存在：先 --build 或跑 install_dev.sh")
+    else:
+        record(PASS, "S1 引擎二进制", str(ENGINE_BIN))
+    rc, out = sh(f"systemctl --user is-active {UNIT}")
+    record(PASS if rc == 0 else WARN, "S1 systemd 单元",
+           (out.strip() or "?") + ("" if rc == 0 else f"：{UNIT} 没起来"))
+    # 候选条定位守护：KDE 下 IBus 面板拿不到光标坐标，只会画在 (0,0)，
+    # 靠 dada-candpos.service 挪到屏幕底部。它没跑的话候选框会"看不见"，
+    # 但输入其实是通的 —— 不查这一项就会把"看不见"误判成"打不出"。
+    rc, out = sh("systemctl --user is-active dada-candpos.service")
+    record(PASS if rc == 0 else WARN, "S1 candpos",
+           out.strip() + ("" if rc == 0 else "：候选框会画在屏幕左上角 (0,0)"))
+
+
+def step_daemon():
+    head("S2 IBus daemon")
+    addr = ibus_address()
+    if not addr:
+        record(FAIL, "S2 IBus 地址",
+               "IBUS_ADDRESS 和 ~/.config/ibus/bus/ 都拿不到 —— daemon 没在跑？")
+        return False
+    rc, out = ibus_get("Address")
+    ok = rc == 0 and "unix:" in out
+    record(PASS if ok else FAIL, "S2 daemon 可达",
+           f"{addr[:34]}…" if ok else "", out)
+    if ok:
+        _rc, cur = ibus_get("CurrentInputContext")
+        record(PASS, "S2 InputContext", cur.strip()[:60])
+    return ok
+
+
+def step_engine(restart):
+    head("S3 引擎进程")
+    if restart:
+        sh(f"systemctl --user restart {UNIT}", timeout=40)
+        time.sleep(3)
+    rc, out = run(["pgrep", "-f", "dada-ibus"])
+    if rc != 0:
+        _rc2, log = sh(f"journalctl --user -u {UNIT} -n 25 --no-pager 2>&1")
+        record(FAIL, "S3 引擎在跑",
+               "进程不存在（注册失败会 exit(1)，被 systemd 反复重启）", log)
+        return False
+    record(PASS, "S3 引擎在跑", " ".join(out.split()))
+    rc, out = sh(f"systemctl --user show {UNIT} -p NRestarts --value")
+    n = out.strip()
+    if n.isdigit() and int(n) > 5:
+        record(WARN, "S3 NRestarts", f"{n} —— 之前有注册失败/崩溃循环")
+    else:
+        record(PASS, "S3 NRestarts", n or "?")
+    return True
+
+
+def step_registered():
+    head("S4 引擎注册")
+    # 🔴 判"注册上了没有"只能读 **ActiveEngines 属性**。
+    # `ListEngines` / `GetEnginesByNames` 读的是系统 XML 注册表，
+    # **永远查不到运行时注册的引擎** —— 用它们会把成功的注册判成失败，白调好几天
+    #（这条是 2026-10-10 在真机上踩出来的，别再改回去）。
+    rc, out = ibus_get("ActiveEngines")
+    if rc != 0:
+        record(FAIL, "S4 ActiveEngines", "读属性失败（daemon 不可达？）", out)
+        return False
+    hit = re.search(r"'(dada[\w\-]*)'", out)
+    if hit:
+        record(PASS, "S4 ActiveEngines", f"已注册：{hit.group(1)}")
+        return True
+    # 只列名字，别把整坨 IBusEngineDesc 打进日志（Engines 属性能到 540KB）。
+    names = sorted(set(re.findall(r"^\s*'<[^>]+>'\s*=>\s*<<'([^']+)'>", out)))
+    record(FAIL, "S4 ActiveEngines",
+           "没有 dada —— 连错 bus / 缺 Factory / daemon 未就绪；当前 "
+           f"{names or out[:120]}")
+    return False
+
+
+def _global_engine_name():
+    rc, out = ibus_get("GlobalEngine")
+    if rc != 0:
+        return None, out
+    m = re.search(r"'([A-Za-z][\w\-]*)', '[^']*'", out)
+    return (m.group(1) if m else "?"), out
+
+
+def step_global_engine(heal=True):
+    head("S5 引擎激活（全局引擎）")
+    # GlobalEngine 是 `v` 包一个 IBusEngineDesc；IBusEngineDesc 的第 3 个字段是引擎名。
+    cur, out = _global_engine_name()
+    if cur is None:
+        record(FAIL, "S5 GlobalEngine", "读属性失败", out[:300])
+        return False
+    if "dada" in cur:
+        record(PASS, "S5 GlobalEngine", cur)
+        return True
+
+    # 🔴 引擎只在**启动阶段**自愈抢 global engine（8 次 × 1.5s，见 dada-ibus.rs 的
+    # SetGlobalEngine 循环）。一旦被 libpinyin 抢回去，进程虽然活着却永远收不到按键，
+    # 而所有其他检查项依然全绿 —— 这就是"看起来坏了但查不出哪坏"的那个坑。
+    # 所以失败时主动重启一次，给自愈循环一个完整窗口。
+    if heal:
+        print(f"        │ 当前是 {cur}，重启引擎让它重跑自愈（最多等 16s）…", flush=True)
+        sh(f"systemctl --user restart {UNIT}", timeout=40)
+        deadline = time.time() + 16
+        while time.time() < deadline:
+            time.sleep(1.5)
+            cur2, _o2 = _global_engine_name()
+            if cur2 and "dada" in cur2:
+                record(PASS, "S5 GlobalEngine", f"{cur} → {cur2}（重启后自愈成功）")
+                return True
+        record(FAIL, "S5 GlobalEngine",
+               f"重启并等 16s 后仍是 {cur2} —— 引擎没抢到/被别人抢回，"
+               "按键会原样进应用，S6~S8 必然失败")
+        return False
+
+    record(FAIL, "S5 GlobalEngine",
+           f"当前是 {cur} —— 按键会原样进应用，我们的引擎永远不出候选", out[:300])
+    return False
+
+
+def detect_default_mode():
+    """从 journal 的启动行读引擎当前模式，别靠"默认应该是全拼"猜。"""
+    m = re.search(r"默认模式=(\S+?)双拼方案", J.text())
+    if m and m.group(1) in MODE_ORDER:
+        return m.group(1)
+    return "全拼"
+
+
+def check_case(title, slug, keys, expect, level_on_fail=FAIL, note=""):
+    head(f"{title}  注入 {keys!r}")
+    got, cand = type_and_commit(ART, slug, keys)
+    if cand is None:
+        record(WARN, f"{title.split()[0]} 候选窗", "组词期间没扫到候选条（xlib 不可用也会这样）")
+    else:
+        x, y, w, h = cand
+        at00 = (x == 0 and y == 0)
+        record(WARN if at00 else PASS, f"{title.split()[0]} 候选窗",
+               f"{w}x{h} @ ({x},{y})" + ("  ← 画在 (0,0)：KDE 下被顶到角落，"
+                                         "跑 candpos.py 挪到屏幕底部" if at00 else ""))
+    if got.strip() == expect:
+        record(PASS, f"{title.split()[0]} 上屏", repr(got))
+    elif got.strip() == keys.strip():
+        # 键原样进了应用 = 这一路 IM 没吃键。S6/S7 里这是铁证级的 FAIL；
+        # 但 S8（五笔**没有码表**时按设计就该直通）里它是预期行为，
+        # 所以级别要跟着调用方给的 level_on_fail 走，否则已知缺口会被说成链路断了。
+        record(level_on_fail, f"{title.split()[0]} 上屏",
+               f"打出的是原始键码 {got!r} → 这一路 IM 没吃键{note}")
+    else:
+        record(level_on_fail, f"{title.split()[0]} 上屏",
+               f"期望 {expect!r}，实际 {got!r} {note}")
+    return got.strip() == expect
+
+
+def step_key_evidence(committed):
+    """S9「按键到达引擎」的证据分级。
+
+    🔴 别只认「切换模式」这一条：只跑全拼用例时压根不会按切换键，于是链路
+    明明全通（S6 已经上屏「你好」了）却被判成"断在 KWin→IM"。真正的强弱顺序是：
+
+      1. 任一用例上屏了**非原始键码**的中文 → 按键必然经过了引擎，最强证据
+      2. journal 里有「切换模式 ->」→ 次强（引擎无条件 INFO 打的那条）
+      3. 有 CreateEngine → 至少证明 daemon 把输入上下文交给了我们
+    """
+    head("S9 按键到达引擎")
+    txt = J.text()
+    switches = re.findall(r"切换模式 -> (\S+)", txt)
+    if committed:
+        record(PASS, "S9 按键到达",
+               f"端到端用例已上屏中文（最强证据）；模式切换记录 {switches}")
+        return
+    if switches:
+        record(PASS, "S9 按键到达", f"引擎侧看到切换：{switches}")
+        return
+    if re.search(r"CreateEngine\(", txt):
+        record(WARN, "S9 按键到达",
+               "daemon 已把输入上下文交给引擎（有 CreateEngine），但没有任何用例上屏成功"
+               " —— 查解码核或词库")
+        return
+    if not txt.strip():
+        record(WARN, "S9 按键到达", "journal 在这段区间里没有任何输出（引擎没收到东西，或单元名不对）")
+    else:
+        record(FAIL, "S9 按键到达",
+               "没看到「切换模式」，且没有用例上屏 —— 键可能根本没进引擎。"
+               "要逐键确认：给 dada-ibus.service 加 Environment=DADA_DEBUG_KEYS=1 再跑", txt)
+
+
+def screenshot():
+    p = ART / "shot.png"
+    for cmd in (f"spectacle -b -n -o {shlex.quote(str(p))}",
+                f"gnome-screenshot -f {shlex.quote(str(p))}",
+                f"import -window root {shlex.quote(str(p))}"):
+        rc, _out = sh(cmd, timeout=30)
+        if rc == 0 and p.is_file():
+            record(PASS, "S10 截图", str(p))
+            return
+    record(WARN, "S10 截图", "spectacle / gnome-screenshot / import 都不可用")
+
+
+# ---------------------------------------------------------------- 主流程
+
+J = Journal()
+ART = Path("/tmp")
+
+
+def main():
+    global ART
+    ap = argparse.ArgumentParser(description="哒哒输入法 Linux 端一键验证")
+    ap.add_argument("--build", action="store_true",
+                    help="先 cargo build --release + install_dev.sh 再验证")
+    ap.add_argument("--no-restart", action="store_true",
+                    help="不重启引擎服务（保留现场排查时用）")
+    ap.add_argument("--case", choices=["pinyin", "dp", "wubi"], help="只跑指定用例")
+    args = ap.parse_args()
+
+    ART = Path(f"/tmp/dadashurufa-verify-{time.strftime('%Y%m%d-%H%M%S')}")
+    ART.mkdir(parents=True, exist_ok=True)
+    head(f"哒哒输入法 · Linux 验证     证据目录 {ART}")
+
+    got = bootstrap_env()
+    if got:
+        print(f"  \033[36mBOOTSTRAP\033[0m 从桌面会话补到：{', '.join(got)}", flush=True)
+
+    if args.build:
+        step_build()
+    step_env()
+    if any(s == FAIL and n.startswith("S1") for s, n, _m, _d in RESULTS):
+        return summary()
+
+    # mark 要在重启**之前**打，这样引擎启动行才落在时间窗口里（S5b 要读它）。
+    J.mark()
+    if not step_daemon():
+        return summary()
+    step_engine(not args.no_restart)
+    step_registered()
+    step_global_engine()
+
+    mode = detect_default_mode()
+    head(f"S5b 引擎当前模式 = {mode}（journal 启动行，由 DADA_MODE 决定）")
+    # Shift 在引擎里是**单向循环**，所以每次切换都要基于"现在到底在哪个模式"，
+    # 不能都从启动模式算 —— 那样第二个用例起就会切过头。
+    cur = mode
+    committed = False
+
+    if args.case in (None, "pinyin"):
+        if cur != "全拼":
+            cur = "全拼" if switch_mode("全拼", cur) else cur
+        if cur != "全拼":
+            record(SKIP, "S6 全拼", "切不回全拼模式")
+        else:
+            committed |= check_case("S6 全拼端到端", "pinyin", "nihao", "你好")
+            inject("<esc>")
+
+    if args.case in (None, "dp"):
+        if switch_mode("双拼", cur):
+            cur = "双拼"
+            committed |= check_case("S7 双拼端到端", "dp", "nihc", "你好",
+                                    note="（小鹤；键码依据 smoke.rs::test_double_pinyin_expand）")
+        else:
+            record(SKIP, "S7 双拼", "没切进双拼")
+        inject("<esc>")
+
+    if args.case in (None, "wubi"):
+        # 🔴 已知缺口：GPL 清理后 assets/decoder 里没有五笔码表，
+        # 所以现在**预期失败**。用 WARN 级别跟踪"补词库"这件事，不算链路断。
+        if switch_mode("五笔", cur):
+            cur = "五笔"
+            committed |= check_case("S8 五笔端到端", "wubi", "a", "工", level_on_fail=WARN,
+                                    note="（预期如此：decoder 目录缺五笔码表，见 docs/dict-gpl-replacement.md）")
+        else:
+            record(SKIP, "S8 五笔", "没切进五笔")
+        inject("<esc>")
+
+    step_key_evidence(committed)
+    screenshot()
+    return summary()
+
+
+def summary():
+    head("结论")
+    fails = [n for s, n, _m, _d in RESULTS if s == FAIL]
+    warns = [n for s, n, _m, _d in RESULTS if s == WARN]
+    print()
+    if not fails:
+        print("  ✅ 链路全通" + (f"（{len(warns)} 项警告见上）" if warns else ""), flush=True)
+    else:
+        print(f"  ⛔ 断点：{fails[0]}", flush=True)
+        print("     它之前的检查项都是好的 —— 只修第一个失败项，别往下猜。", flush=True)
+        if len(fails) > 1:
+            print(f"     后面还连带失败了：{fails[1:]}", flush=True)
+    print(f"  证据目录：{ART}", flush=True)
+    print(f"  引擎日志：journalctl --user -u {UNIT} -n 200 --no-pager", flush=True)
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

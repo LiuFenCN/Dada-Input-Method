@@ -1,5 +1,5 @@
 [workspace]
-members = ["ime-win", "ime-android", "dada-tsf", "tools/dictgen"]
+members = ["ime-win", "ime-android", "dada-tsf", "ime-linux", "tools/dictgen"]
 
 [package]
 name = "ime-core"

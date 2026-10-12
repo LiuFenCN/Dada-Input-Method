@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# 哒哒输入法（Linux / IBus）开发安装脚本
+#
+# 只做开发环境安装（不走系统打包）—— 把引擎、词库、desktop 入口装到用户目录，
+# 无需 root。生产分发应该另做 RPM/deb（会装到 /usr 并注册系统级组件）。
+#
+# 用法：./install_dev.sh [安装前缀]
+#   前缀默认 ~/dadashurufa-install
+#
+# ⚠️ 必须先在源码树里 `cargo build --release --bin dada-ibus`。
+set -euo pipefail
+
+PREFIX="${1:-$HOME/dadashurufa-install}"
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+BIN_SRC="$SRC/target/release/dada-ibus"
+DICT_SRC="$SRC/yuyanime/yuyansdk/src/main/assets/decoder"
+
+if [ ! -x "$BIN_SRC" ]; then
+  echo "错误：找不到 $BIN_SRC" >&2
+  echo "请先执行：cargo build --release --bin dada-ibus" >&2
+  exit 1
+fi
+if [ ! -d "$DICT_SRC" ]; then
+  echo "错误：找不到词库目录 $DICT_SRC" >&2
+  exit 1
+fi
+
+echo "== 安装到 $PREFIX =="
+mkdir -p "$PREFIX/bin" "$PREFIX/decoder" "$PREFIX/applications"
+
+# 1) 引擎
+install -m 755 "$BIN_SRC" "$PREFIX/bin/dada-ibus"
+
+# 2) 词库（只拷运行必需的；开发目录里的 wubi86.dict.yaml 是 GPL-3.0，
+#    **绝不能**进分发包 —— 这里显式排除，只在开发安装时也一并排除以免误用）
+echo "-- 词库（排除 GPL 黑名单文件）"
+for f in "$DICT_SRC"/*.dict; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  case "$base" in
+    wubi86.dict|base.dict|en_ext.dict)
+      echo "   跳过（GPL 黑名单）: $base"
+      continue
+      ;;
+  esac
+  install -m 644 "$f" "$PREFIX/decoder/$base"
+done
+# 自研格式的 core.dict / core_rare.dict 及其它分类库
+for f in "$DICT_SRC"/*.dict.yaml; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  case "$base" in
+    wubi86.dict.yaml|base.dict.yaml|en_ext.dict.yaml)
+      echo "   跳过（GPL 黑名单）: $base"
+      continue
+      ;;
+  esac
+  install -m 644 "$f" "$PREFIX/decoder/$base"
+done
+
+# 3) desktop 入口（路径按实际前缀改写）
+sed -e "s|^Exec=.*|Exec=$PREFIX/bin/dada-ibus|" \
+    "$SRC/ime-linux/packaging/dadashurufa-ibus.desktop" \
+    > "$PREFIX/applications/dadashurufa-ibus.desktop"
+chmod 644 "$PREFIX/applications/dadashurufa-ibus.desktop"
+
+cat <<EOF
+
+== 完成 ==
+  引擎   : $PREFIX/bin/dada-ibus
+  词库   : $PREFIX/decoder
+  入口   : $PREFIX/applications/dadashurufa-ibus.desktop
+
+== 启动（图形会话里）==
+  # 1) 先确保 IBus daemon 在跑
+  ibus-daemon --daemonize --xim
+
+  # 2) 装desktop 入口并重启 daemon（否则读不到新引擎）
+  cp "$PREFIX/applications/dadashurufa-ibus.desktop" \
+     ~/.local/share/applications/
+  ibus restart
+
+  # 3) 直接跑引擎（看实时日志）
+  DADA_DICT_DIR="$PREFIX/decoder" "$PREFIX/bin/dada-ibus"
+
+== 环境变量 ==
+  DADA_DICT_DIR   词库目录（默认 /usr/share/dadashurufa/decoder）
+  DADA_USER_DICT  个人词库（默认 \$HOME/user_dict.txt）
+  DADA_MODE       启动模式 pinyin|double|wubi|english（默认 pinyin）
+  DADA_DP_SCHEME  双拼方案 flypy|natural|abc|mspy|sogou|ziguang|ls17 或 0..6
+  DADA_FUZZY      模糊拼音，逗号分隔：zh,ch,sh,ng,h
+
+== 快捷键 ==
+  Shift（无组词时）  切换模式：全拼 → 双拼 → 五笔 → 英文
+  空格/回车         上屏当前候选
+  1..9              组词中直接选词
+  -=                翻页
+  Esc               取消组词
+EOF

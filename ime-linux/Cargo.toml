@@ -1,0 +1,65 @@
+[package]
+name = "ime-linux"
+version = "0.1.0"
+edition = "2021"
+description = "C-ABI bindings for Dadashurufa IME core (Linux / IBus) — one Rust core, three platform shells"
+
+# 产物 `libime_core.so`。与 `ime-win` 的 `ime_core.dll` **同名不同扩展**：
+# 后端（IBus 引擎）用 `dlopen`/`LoadLibrary` 按名字加载，两端代码结构因此完全一致。
+[lib]
+name = "ime_core"
+crate-type = ["cdylib"]
+
+# ⚠️ 必须显式列出 bin目标。
+# `src/bin/*.rs` 里`serializable.rs` 是 `dada-ibus.rs` 的**子模块**
+# （`pub mod serializable;`），不是可执行程序；不显式声明的话 cargo 会把它
+# 当成独立 bin 编译，报一堆"找不到 crate root / main"的错。
+[[bin]]
+name = "dada-ibus"
+path = "src/bin/dada-ibus.rs"
+
+# 两个 D-Bus 探针：确认 zbus 4 API 与 IBus 接口签名（开发期诊断工具）。
+[[bin]]
+name = "probe-ibus"
+path = "src/bin/probe_ibus.rs"
+
+[[bin]]
+name = "probe-component"
+path = "src/bin/probe_component.rs"
+
+# 按键状态机自测：不需要 IBus /图形会话，验证「键码 → 候选 → 上屏」链路。
+[[bin]]
+name = "diag-engine"
+path = "src/bin/diag_engine.rs"
+
+# 反查某词在各双拼方案下的键码（写测试用例前先跑它，别靠记忆写键码）。
+[[bin]]
+name = "diag-dpkeys"
+path = "src/bin/diag_dpkeys.rs"
+
+[dependencies]
+ime-core = { path = "../" }
+log = "0.4"
+
+# IBus 引擎（`ime-linux-ibus`）用 zbus 走 D-Bus 实现 `org.freedesktop.IBus.Engine`。
+# ⚠️ 刻意**不链接** libibus / LGPL 库 —— 引擎只是「实现一个公开 D-Bus 协议」，
+# 与自己实现 HTTP 客户端同理，不构成对 LGPL 代码的衍生作品。
+[dependencies.zbus]
+version = "4"
+default-features = false
+features = ["tokio"]
+
+# `#[tokio::main]` 需要 tokio 的 runtime 与宏。zbus 只开了自己的 tokio 特性，
+# 不含 runtime 入口，所以这里显式补齐（引擎要长期挂 bus 收发消息）。
+[dependencies.tokio]
+version = "1"
+features = ["rt-multi-thread", "macros"]
+
+# `Message::signal(..).build(&body)` 的body 约束是 `Serialize + DynamicType`，
+# 所以泛型签名里需要直接写 serde（zbus 依赖树里已有，不增加编译成本）。
+[dependencies.serde]
+version = "1"
+default-features = false
+
+[dev-dependencies]
+libloading = "0.8"

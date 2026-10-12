@@ -1,0 +1,38 @@
+[Desktop Entry]
+Type=Application
+Name=哒哒输入法
+GenericName=Chinese Input Method
+Comment=哒哒输入法 —— Wayland 输入法（组词由自研解码核完成）
+
+# 🔴 Exec 为什么是 ibus-ui-gtk3 而不是我们的引擎？（2026-10-09 实测挖出来的）
+#
+#   Wayland 下输入法必须实现 **`zwp_input_method_v2`** 协议，KWin 才会接受。
+#   实测：`ibus-ui-gtk3` 链接 libwayland-client 且实现了
+#   zwp_input_method_v2 / _context_v1 / _manager_v2 —— **它才是 IM 服务端**。
+#   我们的 `dada-ibus` 只是它背后的 D-Bus 引擎（`org.freedesktop.IBus.Engine`）。
+#
+#   分工：
+#     KWin ──拉起──▶ ibus-ui-gtk3（Wayland 协议服务端）
+#                         │ D-Bus
+#                         ▼
+#     dada-ibus（我们的引擎：按键→解码核→候选/上屏）
+#
+#   `--exec-daemon` 会顺带把 ibus-daemon 拉起来；我们的引擎则由
+#   systemd 用户服务 `dada-ibus.service` 启动并向 daemon 注册
+#   （见 install_kde_wayland.sh）。
+#
+#   ⚠️ 引擎**不能**写进这个 Exec：ibus-ui-gtk3 不认识我们的可执行文件。
+Exec=/usr/libexec/ibus-ui-gtk3 --enable-wayland-im --exec-daemon --daemon-args "--xim --panel disable"
+
+# 标记为 KWin 的「虚拟键盘」候选（KCM 靠这个 key 列出输入法）
+X-KDE-Wayland-VirtualKeyboard=true
+X-IBM.InputId=dada
+
+# ⚠️ 图标名必须是系统里**真实存在**的，否则 KCM 里显示成问号（实测踩过：
+#    `input-method` 在 Fedora 44 的 breeze 图标库里不存在）。
+#    已验证存在：preferences-desktop-keyboard / insert-text
+Icon=preferences-desktop-keyboard
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=Utility;InputMethod;

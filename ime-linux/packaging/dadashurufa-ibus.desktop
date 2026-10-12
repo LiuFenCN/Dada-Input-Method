@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=哒哒输入法
+GenericName=Chinese Input Method
+Comment=哒哒输入法 IBus 引擎（全拼/双拼/五笔/英文）
+# IBus 用这个文件发现可用引擎，Name 里的下划线会变成引擎 id。
+X-IBM.InputId=dada
+Exec=/home/liuliu/dadashurufa/target/release/dada-ibus
+Icon=input-method
+Terminal=false
+Categories=Utility;InputMethod;
+StartupNotify=false
+# 关键：声明支持 IBus 1.5 的 component 注册方式。
+X-GNOME-Autostart-Delay=0

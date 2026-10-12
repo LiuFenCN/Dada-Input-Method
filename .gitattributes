@@ -1,0 +1,7 @@
+# Linux 端脚本必须是 LF：CRLF 会让 shebang 变成 `#!/usr/bin/env bash\r`，
+# 在 Linux 上直接报 "bad interpreter"；systemd unit 和 .desktop 同样不认 \r。
+# 仓库没有全局 `* text=auto`（开了会把整个历史重新归一化），所以按后缀显式声明。
+# 这也解释了为什么历次往 Fedora 同步都要 `tr -d '\r'` —— 现在交给 git。
+*.sh text eol=lf
+*.desktop text eol=lf
+*.service text eol=lf
