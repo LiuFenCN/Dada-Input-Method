@@ -354,7 +354,8 @@ impl Engine {
             TsfRequest::CycleSchema => {
                 let s = self.sessions.get_mut(&0);
                 if let Some(s) = s {
-                    s.schema = (s.schema + 1) % 4;
+                    // 方案环：全拼 ⇄ 双拼（五笔/笔画档位已退役，2026-10-12）
+                    s.schema = if s.schema == 1 { 0 } else { 1 };
                     s.pinyin.clear();
                     s.dec.reset();
                     s.candidates.clear();
@@ -371,7 +372,8 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        s.schema = schema % 4;
+                        // 只认 1（双拼），其余一律全拼——2/3 已退役，序号不复用
+                        s.schema = if schema == 1 { 1 } else { 0 };
                         s.pinyin.clear();
                         s.dec.reset();
                         s.candidates.clear();

@@ -49,9 +49,9 @@ pub enum TsfRequest {
     ToggleTradMode { sid: u64 },
     /// 从注册表重载引擎侧设置（模糊音/回车/每页等）
     ReloadConfig,
-    /// 切换输入方案（全拼/双拼/五笔/笔画）
+    /// 切换输入方案（全拼 ⇄ 双拼；PC 端不做五笔/笔画/九键，2026-10-12 定）
     CycleSchema,
-    /// 设置输入方案 id：0 全拼 1 双拼 2 五笔 3 笔画
+    /// 设置输入方案 id：0 全拼 1 双拼（2 五笔 / 3 笔画已退役，序号保留空档不复用）
     SetSchema { sid: u64, schema: u8 },
     /// 获取当前状态（重连后恢复 UI）
     GetState { sid: u64 },
@@ -86,7 +86,7 @@ pub struct TsfResponse {
     pub punct_mode: bool,
     /// 繁体输出
     pub trad_mode: bool,
-    /// 当前方案名（全拼/双拼/五笔/笔画）
+    /// 当前方案名（全拼/双拼）
     pub schema: String,
     /// 候选高亮下标（方向键/Tab）
     #[serde(default)]
@@ -172,11 +172,12 @@ pub fn decode_request(buf: &[u8]) -> Option<(TsfRequest, usize)> {
 }
 
 
+/// 方案名。0 全拼 / 1 双拼。
+/// 2（五笔）/ 3（笔画）已退役（2026-10-12：PC 端不做）——**序号保留空档不复用**，
+/// 老会话里若残留 2/3 直接落到全拼，不会串到别的方案。
 fn schema_name(id: u8) -> &'static str {
     match id {
         1 => "双拼",
-        2 => "五笔",
-        3 => "笔画",
         _ => "全拼",
     }
 }
@@ -234,7 +235,7 @@ pub struct DesktopSession {
     pub quick_translate: bool,
     /// 翻译目标语言（TranslateTargetLang，默认 en）
     pub translate_lang: String,
-    /// 0 全拼 1 双拼 2 五笔 3 笔画
+    /// 0 全拼 1 双拼（2 五笔 / 3 笔画已退役，序号保留空档不复用）
     pub schema: u8,
     /// 显示层插入的「第 2 个=译文」（仅首页）；选中即上屏译文
     pub pending_translate: Option<String>,
@@ -887,36 +888,13 @@ impl DesktopSession {
         if ctrl || alt {
             return self.build_response();
         }
-        // 字母：按方案追加编码（全拼/双拼/五笔/笔画）
+        // 字母：按方案追加编码（全拼/双拼；PC 端不做五笔/笔画）
         if ch.is_ascii_alphabetic() {
             self.pinyin.push(ch.to_ascii_lowercase());
-            match self.schema {
-                2 => {
-                    // 五笔：码表查词
-                    let words = crate::decoder::wubi::decode_wubi(&self.pinyin, &self.dec.dict);
-                    self.candidates = words.into_iter().map(|w| (w, String::new())).collect();
-                    self.page_offset = 0;
-            self.highlight = 0;
-                    self.last_handled = true;
-                }
-                3 => {
-                    // 笔画：h s p n z
-                    let list = crate::decoder::stroke::decode_stroke(&self.pinyin, &self.dec.dict);
-                    self.candidates = list.into_iter().map(|(w, _)| (w, String::new())).collect();
-                    self.page_offset = 0;
-            self.highlight = 0;
-                    self.last_handled = true;
-                }
-                1 => {
-                    // 双拼：先按原串走 decode（引擎内部可扩 scheme），暂复用全拼路径
-                    self.redecode();
-                    self.last_handled = true;
-                }
-                _ => {
-                    self.redecode();
-                    self.last_handled = true;
-                }
-            }
+            // 全拼与双拼共用同一条 decode 路径（双拼在引擎内部按 scheme 展开）。
+            // 五笔（原 schema 2）/笔画（原 schema 3）档位已退役，落到这里即全拼。
+            self.redecode();
+            self.last_handled = true;
             return self.build_response();
         }
         // 组词中按符号键：一次性提交「首选词+标点」并吞键。

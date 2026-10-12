@@ -1475,7 +1475,7 @@ impl DadaTsf {
             dlog("TogglePunctMode (Ctrl+.)");
             return true;
         }
-        // Ctrl+` = 循环输入方案 全拼→双拼→五笔→笔画
+        // Ctrl+` = 切换输入方案 全拼 ⇄ 双拼（PC 端不做五笔/笔画）
         if ctrl && !alt && vkey == 0xC0 {
             let r = self.request(TsfRequest::CycleSchema);
             self.clear_composition();
