@@ -63,6 +63,12 @@ pub struct DecoderSession {
     pub last_pinyin: Option<PinyinResult>,
     /// 当前模糊拼音配置（默认全关）
     pub fuzzy_config: FuzzyConfig,
+    /// **联想索引**：`word_pool` 按词字符串升序排序后的下标表（懒构建）。
+    ///
+    /// 只在首次联想时生成一次（55 万条排序 ~100ms，一次性），刻意**不放进启动路径**
+    /// —— 启动已经优化到 ~1.4s，不能为联想再拖慢。之后每次联想按前缀二分，
+    /// 不再线性扫全表（55 万次 `starts_with` ≈ 10ms/次上屏，手机上不可接受）。
+    assoc_sorted: Option<Vec<u32>>,
 }
 
 impl DecoderSession {
@@ -80,6 +86,7 @@ impl DecoderSession {
             scheme: DoublePinyinScheme::Flypy,
             last_pinyin: None,
             fuzzy_config: FuzzyConfig::empty(),
+            assoc_sorted: None,
         }
     }
 
@@ -213,6 +220,31 @@ impl DecoderSession {
     /// 取当前个人词库全量快照（用于跨端同步广播，双向对等合并的最小单元列表）。
     pub fn user_dict_snapshot(&self) -> Vec<UserDictEntry> {
         self.user_dict.to_sync_entries()
+    }
+
+    /// 删除一条个人词条，并让工作词典立即反映（词库管理页逐条纠错用）。
+    ///
+    /// ⚠️ 工作词典是「基础库 + 用户词**叠加**」的累积结果，而**叠加无法撤销** ——
+    /// 所以删除后必须**重新加载基础库、再重放剩余用户词**，否则被删的词仍会出现在候选里。
+    /// 重新加载约 0.7s；删除是低频人工操作，可接受（不做增量回滚是因为叠加进 `Dict`
+    /// 的权重/索引已经分散在 word_by_pinyin / word_by_t9 / assoc 等多张表里）。
+    /// 返回是否真的删掉了。
+    pub fn remove_user_dict_entry(&mut self, mode: u8, key: &str, word: &str) -> bool {
+        if !self.user_dict.remove(mode, key, word) {
+            return false;
+        }
+        let t = std::time::Instant::now();
+        if let Some(dir) = self.dict_dir.clone() {
+            let mut fresh = Dict::from_rime_dict_dir(std::path::Path::new(&dir));
+            self.user_dict.apply_to(&mut fresh);
+            self.dict = fresh;
+        }
+        self.save_user_dict();
+        log::info!(
+            "[UserDict] 删除 mode={mode} key={key} word={word}，重建工作词典耗时 {:?}",
+            t.elapsed()
+        );
+        true
     }
 
     /// 本地个人词库是否有变更（跨端同步轮询据此避免频繁全量快照）。
@@ -406,6 +438,27 @@ impl DecoderSession {
             .unwrap_or_default()
     }
 
+    /// 【自研手写】按字频降序返回前 `top_n` 个**汉字单字**（仅 CJK 范围）。
+    ///
+    /// 供安卓端渲染手写字形模板用（见 `ime-android` 的 `hwCharSet` JNI）。
+    /// 取 `Dict::char_weight`（词库单字词频）⇒ 保证"能识别出来的字 = 引擎能上屏的字"，
+    /// 不会出现识别到候选却打不出来的字。
+    pub fn hw_char_set(&self, top_n: usize) -> String {
+        let mut v: Vec<(char, u64)> = self
+            .dict
+            .char_weight
+            .iter()
+            .filter(|(c, _)| {
+                let u = **c as u32;
+                (0x4E00..=0x9FFF).contains(&u)
+            })
+            .map(|(c, w)| (*c, *w))
+            .collect();
+        // 权重相同时按码位排序，保证同一份词库下结果**确定性**（模板顺序影响同分重排）
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.into_iter().take(top_n).map(|(c, _)| c).collect()
+    }
+
     /// 【哒哒输入法】"选分词、保留剩余拼音续打"：
     /// 在最近一次全拼解码结果上，判断所选汉字/词 `word` 消费到哪个音节，返回未被消费的
     /// 尾部拼音（如 "fangxing" 里选 "方" → "xing"，"wuhuqifei" 里选 "呜呼" → "qifei"，
@@ -447,6 +500,11 @@ impl DecoderSession {
         };
         // 多字词/整句：整词查词库或逐字对照音节，匹配则消费前 n 个音节。
         if n > 1 {
+            // 【整段覆盖】词字数 == 音节数：词已覆盖全部音节（读音可能 yo/you
+            // 变体）。按词拼音字母数切会切进音节中间——aiyou 选哎哟(ai yo) 残留 u。
+            if n == sylls.len() {
+                return r.remainder.clone();
+            }
             // 【跨切分优先】按词的真实读音消费字符数：输入 shijiaotu 的切分是
             // [shi,jiao,tu]（最少音节），选"实际"（shi+ji 跨切分）在 3 音节切分上
             // 匹配不到 → 旧实现返回空串导致整句上屏、剩余 aotu 消失。
@@ -487,21 +545,41 @@ impl DecoderSession {
             if matched {
                 return tail(n);
             }
-            return String::new();
+            // 匹配失败也按 n 个音节续打，避免整段清空
+            return tail(n.min(sylls.len()));
         }
-        // 单字：在音节序列里定位。
+        // 单字：在音节序列里定位（含模糊等价音节）
         for (i, s) in sylls.iter().enumerate() {
-            let contains = self
+            let mut hit = self
                 .dict
                 .char_by_syll
                 .get(s)
                 .map(|l| l.iter().any(|(c, _)| c == word))
                 .unwrap_or(false);
-            if contains {
+            if !hit {
+                if let Some(alts) = self.dict.fuzzy_syll_map.get(s.as_str()) {
+                    for a in alts {
+                        if self
+                            .dict
+                            .char_by_syll
+                            .get(a)
+                            .map(|l| l.iter().any(|(c, _)| c == word))
+                            .unwrap_or(false)
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if hit {
                 return tail(i + 1);
             }
         }
-        // 定位不到（例如音节本身走模糊等价）：保守返回空串。
+        // 定位不到：至少消费首音节续打，避免「选单字后剩余分词整段消失」
+        if !sylls.is_empty() {
+            return tail(1);
+        }
         String::new()
     }
 
@@ -1237,6 +1315,123 @@ impl DecoderSession {
             p += l;
         }
         out
+    }
+
+    // ------------------------------------------------------------------
+    // 联想（内容上屏后的"接下来你可能要打什么"）：短词匹配长句 + 字间关联度
+    // ------------------------------------------------------------------
+
+    /// 联想匹配用的最长前缀字数（取已上屏文本的**尾部** N 字）。
+    ///
+    /// 4 是够用的上界：中文长句联想几乎都以最近 1~2 个字为锚（"我"→我们、
+    /// "中国"→中国人民），再长既难命中又会把候选拖成几乎等于刚上屏的原文。
+    const ASSOC_MAX_PREFIX: usize = 4;
+    /// 字间关联度最多补多少个"下一个字"（词库没更长词时的兜底）。
+    const ASSOC_NEXT_TOP: usize = 24;
+
+    /// **上屏后联想**：给定已上屏文本，返回"接下来可能要打的内容"。
+    ///
+    /// 两条互补的召回路径（用户要求"通过短词匹配长句"）：
+    /// 1. **词库前缀扩展**（主力）：在 55 万条多字词里找**以刚上屏文本结尾开头**
+    ///    且**更长**的词。「我」→ 我们/我的/我知道；「中国」→ 中国人民/中国银行。
+    ///    前缀从长到短依次尝试（4→1 字），长前缀命中优先 —— 它最贴合刚打的内容。
+    /// 2. **字间关联度**（兜底）：末字 → 高频后继字。词典里没有更长词时也能给出
+    ///    "下一个字"（如生僻组合、自造词），避免联想区全空。
+    ///
+    /// 去重按**最终字符串**（两条路径可能给出同一个词），且不返回与已上屏内容
+    /// 完全相同的项（已经打出来的没必要再推一遍）。
+    pub fn associate(&mut self, text: &str, limit: usize) -> Vec<String> {
+        let cs: Vec<char> = text.trim().chars().collect();
+        if cs.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(limit);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cand: Vec<(String, u64)> = Vec::new();
+        let max_take = cs.len().min(Self::ASSOC_MAX_PREFIX);
+        for take in (1..=max_take).rev() {
+            if out.len() >= limit {
+                break;
+            }
+            let prefix: String = cs[cs.len() - take..].iter().collect();
+            cand.clear();
+            self.assoc_prefix_words(&prefix, &mut cand);
+            // 同前缀内按词频降序（词频高的更常用），同频短的在前（更贴近刚上屏内容）
+            cand.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
+            for (w, _) in &cand {
+                if out.len() >= limit {
+                    break;
+                }
+                if seen.insert(w.clone()) {
+                    out.push(w.clone());
+                }
+            }
+        }
+        // 兜底：末字的字间关联度（静态词库 + 用户自学习叠加）
+        if out.len() < limit {
+            let last = cs[cs.len() - 1];
+            let mut next: std::collections::HashMap<char, u64> = self.dict.assoc_top(last, Self::ASSOC_NEXT_TOP)
+                .into_iter()
+                .collect();
+            if let Some(m) = self.user_dict.assoc.get(&last) {
+                for (c, w) in m {
+                    *next.entry(*c).or_insert(0) += *w;
+                }
+            }
+            let mut next: Vec<(char, u64)> = next.into_iter().collect();
+            next.sort_by(|a, b| b.1.cmp(&a.1));
+            for (c, _) in next {
+                if out.len() >= limit {
+                    break;
+                }
+                let s = c.to_string();
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    /// 词库里所有**以 `prefix` 开头且比它长**的词（词频降序由调用方排序）。
+    ///
+    /// 用 `assoc_sorted`（词字符串升序下标）二分定位起点，再顺序扫到不匹配为止，
+    /// 复杂度 `O(log n + 命中数)`。
+    fn assoc_prefix_words(&mut self, prefix: &str, out: &mut Vec<(String, u64)>) {
+        if prefix.is_empty() {
+            return;
+        }
+        if self.assoc_sorted.is_none() {
+            let t0 = std::time::Instant::now();
+            let pool = &self.dict.word_pool;
+            let mut v: Vec<u32> = (0..pool.len() as u32).collect();
+            v.sort_unstable_by(|&a, &b| pool[a as usize].as_str().cmp(pool[b as usize].as_str()));
+            eprintln!("[assoc] 联想索引构建 {} 条 {:?}", v.len(), t0.elapsed());
+            self.assoc_sorted = Some(v);
+        }
+        let idx = match &self.assoc_sorted {
+            Some(v) => v,
+            None => return,
+        };
+        let pool = &self.dict.word_pool;
+        // 第一个 >= prefix 的位置（prefix 之前的都不可能以它开头）
+        let lo = idx.partition_point(|&i| pool[i as usize].as_str() < prefix);
+        for &i in &idx[lo..] {
+            let w = &pool[i as usize];
+            if !w.starts_with(prefix) {
+                break;
+            }
+            if w.len() <= prefix.len() {
+                continue;
+            }
+            let freq = self
+                .dict
+                .word_to_pinyin
+                .get(w)
+                .map(|(_, f)| *f)
+                .unwrap_or(0);
+            out.push((w.clone(), freq));
+        }
     }
 }
 

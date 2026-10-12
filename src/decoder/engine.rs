@@ -248,6 +248,539 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
     Some((comp, unique_chars(cands)))
 }
 
+
+
+/// 始终保留「从首音节起」的词（我知道/我知道了），打字变长也不丢失
+fn pin_prefix_words(
+    cands: &mut Vec<(String, u64)>,
+    sylls: &[String],
+    dict: &Dict,
+) {
+    let mut pins: Vec<(String, u64)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> =
+        cands.iter().map(|(w, _)| w.clone()).collect();
+    let maxk: usize = sylls.len().min(5);
+    for k in 2..=maxk {
+        let key: String = sylls[..k].concat();
+        if let Some(list) = dict.word_by_pinyin.get(&key) {
+            if let Some((wi, wt)) = list.first() {
+                let w = &dict.word_pool[*wi as usize];
+                if seen.insert(w.clone()) {
+                    pins.push((w.clone(), u64::MAX / 2 + *wt));
+                }
+            }
+        }
+    }
+    // 插到最前（句首词优先）
+    for (i, (w, wt)) in pins.into_iter().enumerate() {
+        cands.insert(i, (w, wt));
+    }
+}
+
+/// 尾段/末音节词注入：长句输入时把「想你了」等尾部词插入候选前列
+fn inject_tail_words(
+    cands: &mut Vec<(String, u64)>,
+    sylls: &[String],
+    remainder: &str,
+    dict: &Dict,
+) {
+    let mut keys: Vec<String> = Vec::new();
+    if remainder.len() >= 3 {
+        keys.push(remainder.to_string());
+    }
+    if sylls.len() >= 1 {
+        keys.push(sylls[sylls.len() - 1].clone());
+    }
+    if sylls.len() >= 2 {
+        keys.push(format!("{}{}", sylls[sylls.len() - 2], sylls[sylls.len() - 1]));
+    }
+    if sylls.len() >= 3 {
+        keys.push(format!(
+            "{}{}{}",
+            sylls[sylls.len() - 3],
+            sylls[sylls.len() - 2],
+            sylls[sylls.len() - 1]
+        ));
+    }
+    // 只认「完整音节」的尾段，且最多注入 3 个词，避免 知道类/知道鹭 刷屏
+    if remainder.len() >= 2 && dict.char_by_syll.contains_key(remainder) {
+        keys.push(remainder.to_string());
+    }
+    let mut seen: std::collections::HashSet<String> =
+        cands.iter().map(|(w, _)| w.clone()).collect();
+    let mut inject: Vec<(String, u64)> = Vec::new();
+    for k in &keys {
+        if let Some(list) = dict.word_by_pinyin.get(k) {
+            for (wi, wt) in list.iter().take(3) {
+                let w = &dict.word_pool[*wi as usize];
+                if w.chars().count() >= 2 && seen.insert(w.clone()) {
+                    inject.push((w.clone(), u64::MAX / 2 + *wt));
+                }
+            }
+        }
+        // 音节/前缀的高频单字：保证 xiangnile 能选出 想/你/了
+        if let Some(list) = dict.char_by_syll.get(k.as_str()) {
+            for (c, w) in list.iter().take(3) {
+                if seen.insert(c.clone()) {
+                    inject.push((c.clone(), u64::MAX / 4 + *w));
+                }
+            }
+        }
+    }
+    // remainder 前缀字（如 hxia → 下/想）
+    if remainder.len() >= 2 {
+        if let Some(list) = dict.char_by_syll.get(remainder) {
+            for (c, w) in list.iter().take(2) {
+                if seen.insert(c.clone()) {
+                    inject.push((c.clone(), u64::MAX / 4 + *w));
+                }
+            }
+        }
+    }
+    // 句首选词保留前 4，尾部词跟在后面（避免打乱整句首选）
+    //
+    // 【音节序·候选左到右】注入内容拆成两组：
+    // · **词**（≥2 字）：仍插在 keep 位 —— 保留「xiangnile → 想/你/了」这类
+    //   尾段整词的可用性；
+    // · **单字**：改到**列表末尾**。旧实现把尾音节（如 pianyi 的 yi）的高频单字
+    //   以 `u64::MAX/4 + 词频` 插到第 4 位，直接压过第一音节（pian）的单字 ——
+    //   用户报「候选不优先显示第一个分词的结果」正是这条；
+    //   而第一音节单字已由上面「已解析音节单字」完整给出，尾音节单字放末尾
+    //   仍可翻页取到，不再抢占首位。
+    let keep = 4.min(cands.len());
+    let (inject_words, inject_chars): (Vec<_>, Vec<_>) =
+        inject.into_iter().partition(|(w, _)| w.chars().count() >= 2);
+    for (i, (w, wt)) in inject_words.into_iter().enumerate() {
+        cands.insert(keep + i, (w, wt));
+    }
+    for (w, wt) in inject_chars {
+        if !cands.iter().any(|(x, _)| x == &w) {
+            cands.push((w, wt));
+        }
+    }
+}
+
+
+/// 长句候选规则：
+/// 1) 整句精确词 2) 整串贪心组句（jintian+tianqi+zhen+zaogao）
+/// 3) 长→短分词 4) 前缀词 5) 音节/首字母（wom→我/们/吗）
+/// 6) 模糊音单独列表（只进首页末位）
+pub fn sentence_candidates(
+    raw: &str,
+    dict: &Dict,
+) -> (Vec<String>, Vec<String>) {
+    let mut exact: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |exact: &mut Vec<String>,
+                    seen: &mut std::collections::HashSet<String>,
+                    w: &str| {
+        if !w.is_empty() && seen.insert(w.to_string()) {
+            exact.push(w.to_string());
+        }
+    };
+    let common: [char; 15] = [
+        '我', '你', '他', '她', '它', '的', '了', '是', '在', '有', '真', '吃', '什', '么', '们',
+    ];
+    let b: Vec<char> = raw.chars().collect();
+    let n = b.len();
+    let pick_char = |i: usize, l: usize| -> Option<String> {
+        if i + l > n {
+            return None;
+        }
+        let sub: String = b[i..i + l].iter().collect();
+        let list = dict.char_by_syll.get(sub.as_str())?;
+        for (c, _) in list.iter() {
+            if c.chars().next().map(|ch| common.contains(&ch)).unwrap_or(false) {
+                return Some(c.clone());
+            }
+        }
+        list.first().map(|(c, _)| c.clone())
+    };
+    let pick_word = |i: usize, l: usize| -> Option<String> {
+        if i + l > n {
+            return None;
+        }
+        let sub: String = b[i..i + l].iter().collect();
+        let list = dict.word_by_pinyin.get(sub.as_str())?;
+        let (wi, _) = list.first()?;
+        let mut w = dict.word_pool[*wi as usize].clone();
+        if w.chars().count() == 1 {
+            if let Some(c) = pick_char(i, l) {
+                w = c;
+            }
+        }
+        Some(w)
+    };
+
+    if let Some(list) = dict.word_by_pinyin.get(raw) {
+        for (wi, _) in list.iter().take(4) {
+            push(&mut exact, &mut seen, &dict.word_pool[*wi as usize]);
+        }
+    }
+
+    // 贪心组句：句首短音节用常用字，其余最长词
+    let mut i = 0usize;
+    let mut sent = String::new();
+    while i < n {
+        let mut hit: Option<(usize, String)> = None;
+        if i == 0 {
+            if let Some(w) = pick_char(0, 2) {
+                hit = Some((2, w));
+            }
+        }
+        if hit.is_none() {
+            for l in (2..=(n - i).min(24)).rev() {
+                if let Some(w) = pick_word(i, l) {
+                    hit = Some((l, w));
+                    break;
+                }
+            }
+        }
+        if hit.is_none() {
+            for l in (2..=(n - i).min(6)).rev() {
+                if let Some(w) = pick_char(i, l) {
+                    hit = Some((l, w));
+                    break;
+                }
+            }
+        }
+        match hit {
+            Some((l, w)) => {
+                sent.push_str(&w);
+                i += l;
+            }
+            None => {
+                i += 1;
+            }
+        }
+    }
+    if sent.chars().count() >= 2 {
+        push(&mut exact, &mut seen, &sent);
+    }
+
+    // 长→短前缀词
+    for k in (2..=n.min(24)).rev() {
+        if let Some(w) = pick_word(0, k) {
+            push(&mut exact, &mut seen, &w);
+        }
+        if let Some(w) = pick_char(0, k.min(6)) {
+            push(&mut exact, &mut seen, &w);
+        }
+    }
+
+    // 尾部半截前缀字
+    if n >= 2 {
+        let tail: String = b[n.saturating_sub(2)..].iter().collect();
+        for (k, chars) in dict.char_by_syll.iter() {
+            if k.starts_with(&tail) {
+                for (c, _) in chars.iter().take(2) {
+                    push(&mut exact, &mut seen, c);
+                }
+            }
+        }
+    }
+
+    // 模糊音
+    let mut fuzzy: Vec<String> = Vec::new();
+    let mut fseen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let head: String = b.iter().take(3).collect();
+    for (syl, alts) in dict.fuzzy_syll_map.iter() {
+        if syl.starts_with(&head) || head.starts_with(syl.as_str()) {
+            for a in alts.iter().chain(std::iter::once(syl)) {
+                if let Some(chars) = dict.char_by_syll.get(a) {
+                    for (c, _) in chars.iter().take(1) {
+                        if !seen.contains(c) && fseen.insert(c.clone()) {
+                            fuzzy.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if fuzzy.len() >= 6 {
+            break;
+        }
+    }
+    (exact, fuzzy)
+}
+
+
+
+/// 常用字：组句时优先（你/我/他…），避免 泥/呢 顶掉 你
+fn is_common_char(c: &str) -> bool {
+    const COMMON: [char; 15] = [
+        '我', '你', '他', '她', '它', '的', '了', '是', '在', '有', '真', '吃', '什', '么', '们',
+    ];
+    c.chars().next().map(|ch| COMMON.contains(&ch)).unwrap_or(false)
+}
+
+/// 选单音节字：常用字优先，否则取词频最高
+fn pick_syll_char<'a>(list: &'a [(String, u64)]) -> Option<&'a (String, u64)> {
+    list.iter()
+        .find(|(c, _)| is_common_char(c))
+        .or_else(|| list.first())
+}
+
+/// 选多字词：跳过单音节同音碰撞（提案/天、即安/见）；
+/// 过弱词（<4000）不进分段 DP；**整串精确命中**（输入=词拼音）则放行低频词
+/// （唯美 294 也必须能成词，否则永远出不来、也学不上）。
+fn pick_dp_word(dict: &Dict, sub: &str, is_full_input: bool) -> Option<(String, u64)> {
+    // 单音节多字词是同音碰撞，不进 DP
+    if dict.char_by_syll.contains_key(sub) {
+        return None;
+    }
+    let list = dict.word_by_pinyin.get(sub)?;
+    for (wi, wt) in list.iter() {
+        const WORD_FLOOR: u64 = 4000;
+        const EXACT_FLOOR: u64 = 50;
+        const HIGH_FREQ_CHAR: u64 = 8_000_000;
+        const USER_TIER_CAP: u64 = 1_000_000_000;
+        let floor = if is_full_input { EXACT_FLOOR } else { WORD_FLOOR };
+        if *wt < floor {
+            continue;
+        }
+        // 低频词（<10000）若拼音前缀是超高频单字音节，让位于字组合；
+        // 整串精确命中时跳过该规则（唯美 不该被「为」挡掉）
+        if *wt < 10_000 && !is_full_input {
+            let bytes: Vec<char> = sub.chars().collect();
+            let mut blocked = false;
+            for k in 2..bytes.len() {
+                let pre: String = bytes[..k].iter().collect();
+                if let Some(chars) = dict.char_by_syll.get(pre.as_str()) {
+                    let cw = chars.first().map(|(_, w)| *w).unwrap_or(0);
+                    if cw > HIGH_FREQ_CHAR && cw < USER_TIER_CAP {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked {
+                continue;
+            }
+        }
+        let w = dict.word_pool[*wi as usize].clone();
+        return Some((w, *wt));
+    }
+    None
+}
+
+/// 最优切分 DP：在整串拼音上求「词+字」最优覆盖。
+/// 评分（已用 23 组真实句验证）：
+/// - 词：拼音长*250 + 字数*80 + ln(词频)*25 - 段罚 400
+/// - 字：拼音长*200 + ln(字频)*25 + 常用字 150 - 段罚 400
+/// 这样 今天 整词压过 今体+安，你+今天+吃了+什么 压过 泥金+提案。
+pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
+    let b: Vec<char> = raw.chars().collect();
+    let n = b.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // 整串精确命中词库/自学习词：直接整词返回，不再拆段。
+    // 否则 3 个自学习短词（地下+成语+勇士）分会压过 1 个整词（地下城与勇士）。
+    if let Some((w, _)) = pick_dp_word(dict, raw, true) {
+        return vec![w];
+    }
+    // 【完整拼音优先】整串就是一个合法音节：直接出该音节字（dian→点），
+    // 绝不拆成 di+an（的+按 两段高词频加总会压过 点）。
+    if (2..=6).contains(&n) {
+        if let Some(chars) = dict.char_by_syll.get(raw) {
+            if let Some((c, _)) = pick_syll_char(chars) {
+                return vec![c.clone()];
+            }
+        }
+    }
+    const SEG_PEN: i64 = 400;
+    /// 句末/虚词尾：词若以这些字结尾且可拆出独立虚词，则略降权，
+    /// 避免「游戏吗」与「打游戏+吗」同分时抢走语气词（da you xi ma）。
+    const FUNC_TAIL: [char; 12] = ['的', '了', '吗', '呢', '吧', '啊', '呀', '么', '着', '过', '把', '被'];
+    #[derive(Clone)]
+    struct St {
+        score: i64,
+        prev: usize,
+        word: String,
+        wlen: usize,
+    }
+    let mut dp: Vec<Option<St>> = vec![None; n + 1];
+    dp[0] = Some(St {
+        score: 0,
+        prev: 0,
+        word: String::new(),
+        wlen: 0,
+    });
+    for i in 0..n {
+        let Some(cur) = dp[i].clone() else { continue };
+        // 词（2..24 字母）：4 字词拼音可达 15+（shimingzhaohuan），旧上限 12 会
+        // 永远扫不到「使命召唤」这类整词，被 拆字/污染词 挤掉
+        for l in 2..=(n - i).min(24) {
+            let sub: String = b[i..i + l].iter().collect();
+            let is_full_input = i == 0 && l == n;
+            if let Some((w, wt)) = pick_dp_word(dict, &sub, is_full_input) {
+                // 实义词加成：不以虚词收尾的词 +40，使 打游戏+吗 压过 大+游戏吗
+                let ends_func = w
+                    .chars()
+                    .next_back()
+                    .map(|c| FUNC_TAIL.contains(&c))
+                    .unwrap_or(false);
+                let content_bonus: i64 = if ends_func { 0 } else { 40 };
+                let sc = cur.score + (l as i64) * 250
+                    + (w.chars().count() as i64) * 80
+                    + ((wt as f64).ln() as i64) * 25
+                    + content_bonus
+                    - SEG_PEN;
+                let better = match &dp[i + l] {
+                    Some(s) => sc > s.score,
+                    None => true,
+                };
+                if better {
+                    dp[i + l] = Some(St {
+                        score: sc,
+                        prev: i,
+                        word: w,
+                        wlen: l,
+                    });
+                }
+            }
+        }
+        // 单音节字（2..6）：完整音节优先（dian > di+an）
+        for l in 2..=(n - i).min(6) {
+            let sub: String = b[i..i + l].iter().collect();
+            if let Some(chars) = dict.char_by_syll.get(sub.as_str()) {
+                if let Some((c, wt)) = pick_syll_char(chars) {
+                    let common = if is_common_char(c) { 150 } else { 0 };
+                    // 更长音节加成：整音节要压过被拆成两段的高词频单字
+                    let syl_bonus = if l >= 3 { (l as i64) * 80 } else { 0 };
+                    let sc = cur.score + (l as i64) * 200
+                        + ((*wt as f64).ln() as i64) * 25
+                        + common
+                        + syl_bonus
+                        - SEG_PEN;
+                    let better = match &dp[i + l] {
+                        Some(s) => sc > s.score,
+                        None => true,
+                    };
+                    if better {
+                        dp[i + l] = Some(St {
+                            score: sc,
+                            prev: i,
+                            word: c.clone(),
+                            wlen: l,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // 回溯：从最远可达端点
+    let mut end = n;
+    while end > 0 && dp[end].is_none() {
+        end -= 1;
+    }
+    let mut segs = Vec::new();
+    let mut cur = end;
+    while cur > 0 {
+        let Some(s) = dp[cur].clone() else { break };
+        if !s.word.is_empty() {
+            segs.push(s.word);
+        }
+        cur = s.prev;
+    }
+    segs.reverse();
+    segs
+}
+
+/// 用 DP 音节序列组句：相邻音节先拼长词（今天/吃了/什么），再单字
+/// 这样 jintian 不会退化成 进+体
+pub fn compose_from_syllables(
+    sylls: &[String],
+    remainder: &str,
+    dict: &Dict,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, w: &str| {
+        if !w.is_empty() && seen.insert(w.to_string()) {
+            out.push(w.to_string());
+        }
+    };
+    // 1) 整句候选：贪心最长词覆盖全部音节
+    let mut i = 0usize;
+    let mut sent = String::new();
+    let mut ok = true;
+    while i < sylls.len() {
+        let mut hit: Option<(usize, String)> = None;
+        let maxl = (sylls.len() - i).min(6);
+        for l in (2..=maxl).rev() {
+            let key: String = sylls[i..i + l].concat();
+            if let Some(list) = dict.word_by_pinyin.get(&key) {
+                if let Some((wi, _)) = list.first() {
+                    hit = Some((l, dict.word_pool[*wi as usize].clone()));
+                    break;
+                }
+            }
+        }
+        if hit.is_none() {
+            // 单音节
+            let key = sylls[i].clone();
+            if let Some(chars) = dict.char_by_syll.get(&key) {
+                // 常用字优先
+                const COMMON: [char; 15] = [
+                    '我', '你', '他', '她', '它', '的', '了', '是', '在', '有', '真', '吃', '什', '么', '们',
+                ];
+                let c = chars
+                    .iter()
+                    .find(|(c, _)| c.chars().next().map(|ch| COMMON.contains(&ch)).unwrap_or(false))
+                    .or_else(|| chars.first())
+                    .map(|(c, _)| c.clone());
+                if let Some(c) = c {
+                    hit = Some((1, c));
+                }
+            }
+        }
+        match hit {
+            Some((l, w)) => {
+                sent.push_str(&w);
+                i += l;
+            }
+            None => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok && sent.chars().count() >= 2 {
+        push(&mut out, &mut seen, &sent);
+    }
+    // 2) 长词优先：任意连续音节串
+    for len in (2..=sylls.len()).rev() {
+        for st in 0..=(sylls.len() - len) {
+            let key: String = sylls[st..st + len].concat();
+            if let Some(list) = dict.word_by_pinyin.get(&key) {
+                if let Some((wi, _)) = list.first() {
+                    push(&mut out, &mut seen, &dict.word_pool[*wi as usize]);
+                }
+            }
+        }
+    }
+    // 3) 单字
+    for s in sylls {
+        if let Some(chars) = dict.char_by_syll.get(s.as_str()) {
+            for (c, _) in chars.iter().take(3) {
+                push(&mut out, &mut seen, c);
+            }
+        }
+    }
+    // 4) 尾部半截（remainder）
+    if !remainder.is_empty() {
+        for (k, chars) in dict.char_by_syll.iter() {
+            if k.starts_with(remainder) {
+                for (c, _) in chars.iter().take(2) {
+                    push(&mut out, &mut seen, c);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 全拼解码：对字母串做音节 DP 分词，优先整词
 pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
     let input = input.to_lowercase();
@@ -438,7 +971,7 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                     }
                 };
                 // 枚举所有连续音节子串匹配到的词典词（整串/前缀/中段/后缀）
-                let mut spans: Vec<(usize, String, u64)> = Vec::new();
+                let mut spans: Vec<(usize, String, u64, usize)> = Vec::new();
                 for i in 0..m {
                     let mut key = String::new();
                     for j in i..m {
@@ -447,18 +980,24 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                             for (wi, wt) in list {
                                 let w = &dict.word_pool[*wi as usize];
                                 if w.chars().count() > 1 {
-                                    spans.push((j - i + 1, w.clone(), *wt));
+                                    // (span_len, word, weight, start_idx)
+                                    spans.push((j - i + 1, w.clone(), *wt, i));
                                 }
                             }
                         }
                     }
                 }
-                // 长 span 优先，同 span 内词频优先
-                spans.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
+                // 前缀（从首音节起）优先，再长 span、词频——防「wozhidaole+哈哈…」
+                // 被尾部哈词淹没前缀「我知道/知道」
+                spans.sort_by(|a, b| {
+                    a.3.cmp(&b.3)
+                        .then(b.0.cmp(&a.0))
+                        .then(b.2.cmp(&a.2))
+                });
                 // 【整串精确命中置顶】span 长度 == 输入音节数：整个拼音正好是某个词
                 // （xiadao → 吓倒/下到/侠盗/下刀）。紧跟组词/自学习子串之后给出，
                 // 不被首音节 40 个单字淹没（修复"打短拼音看不到整词、要翻好多页"）。
-                for (len, w, wt) in &spans {
+                for (len, w, wt, _st) in &spans {
                     if *len == m && seen.insert(w.clone()) {
                         cands.push((w.clone(), u64::MAX / 2 + *wt));
                     }
@@ -504,9 +1043,24 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                     }
                 }
                 // 非整串子串词（前缀/中段/后缀匹配，如 wozhidaole 的 我知道/知道/了）
-                for (_len, w, wt) in &spans {
+                // 前缀词优先放出；尾部短 span（如只盖住末尾 ha）限量，避免淹没
+                let mut tail_spans = 0usize;
+                for (_len, w, wt, st) in &spans {
+                    // 尾部音节（如 xiangnile→想你了）必须能看见：限制放宽
+                    let is_tail = *st + _len >= m.saturating_sub(2);
+                    if *st > 0 && !is_tail {
+                        tail_spans += 1;
+                        if tail_spans > 6 {
+                            continue;
+                        }
+                    }
                     if seen.insert(w.clone()) {
-                        cands.push((w.clone(), u64::MAX / 2 + *wt));
+                        let bonus = if *st == 0 || is_tail {
+                            u64::MAX / 2 + *wt
+                        } else {
+                            u64::MAX / 3 + *wt
+                        };
+                        cands.push((w.clone(), bonus));
                     }
                 }
                 // 【整句层·关联新词】用相邻字关联度即时拼新词（呜+呼+起 -> 呜呼起）。
@@ -546,13 +1100,12 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             // 权重给 u64::MAX/2 + 词频：这类「整串续接词」（wozhid->我知道）
             // 代表用户正在往更长整词打，必须压过「已解析音节的组词(我只)」与
             // 单字，否则长输入被打到第 13 位形同截断（用户选不到"我知道"）。
-            for s in dict.syll_set.iter() {
-                if s.starts_with(&remainder) {
-                    let key = format!("{}{}", pinyin_so_far, s);
-                    if let Some(words) = dict.word_by_pinyin.get(&key) {
-                        for (wi, wt) in words.iter().take(6) {
-                            cand.push(dict.word_at(*wi, u64::MAX / 2 + *wt));
-                        }
+            // 只用「完整音节 remainder」查整词，禁止 l→liang/lao… 无限扩展（知道亮/知道老 刷屏根因）
+            if dict.char_by_syll.contains_key(remainder.as_str()) {
+                let key = format!("{}{}", pinyin_so_far, remainder);
+                if let Some(words) = dict.word_by_pinyin.get(&key) {
+                    for (wi, wt) in words.iter().take(3) {
+                        cand.push(dict.word_at(*wi, u64::MAX / 2 + *wt));
                     }
                 }
             }
@@ -597,9 +1150,21 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             }
         }
         // 已解析音节单字
+        // 【音节序·候选左到右】记录单字块起点，供下方排序使用。
+        // 各音节单字必须**按音节分组**：段内按词频降序、跨音节保持输入先后。
+        // 旧实现是按音节序 extend 后再 `sort_by(全局词频)`，音节序被整体抹掉 ——
+        // 实测 pianyi：第二音节 yi 的 一/以/已 跑到第一音节 pian 的 便/片/骗 前面
+        // （用户报「候选不优先显示第一个分词的结果」）。
+        // 与安卓九键 `decode_t9_core` 的 selected 同一类问题，修法一致。
+        let mut char_start: Option<usize> = None;
         for seg in &sylls_pinyin {
             if let Some(chars) = dict.char_by_syll.get(seg) {
-                cand.extend(chars.iter().cloned());
+                if char_start.is_none() {
+                    char_start = Some(cand.len());
+                }
+                let mut grp: Vec<(String, u64)> = chars.clone();
+                grp.sort_by(|a, b| b.1.cmp(&a.1)); // 段内降序
+                cand.extend(grp);
             }
         }
         // 英文兜底层：u / i / v 无法作为拼音首字母（无对应音节），在候选顶部直接回显
@@ -636,7 +1201,18 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 vec![(full.clone(), 0)]
             }
         } else {
-            cand.sort_by(|a, b| b.1.cmp(&a.1));
+            // 【音节序】词/组句层按权重降序（原行为不变）；
+            // 单字层**只做段内排序**、保持音节先后（左→右），不参与跨音节的权重竞争。
+            match char_start {
+                Some(cs) if cs <= cand.len() => {
+                    let mut head: Vec<(String, u64)> = cand[..cs].to_vec();
+                    head.sort_by(|a, b| b.1.cmp(&a.1));
+                    let tail: Vec<(String, u64)> = cand[cs..].to_vec();
+                    cand = head;
+                    cand.extend(tail);
+                }
+                _ => cand.sort_by(|a, b| b.1.cmp(&a.1)),
+            }
             cand = unique_chars(cand);
             // 下一音节前缀候选兜底：追加到已解析候选之后，不参与全局权重竞争，
             // 避免"的/到/大"这类超高权重的下一个音节预测反超已解析内容
@@ -729,6 +1305,35 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         }
         cands
     };
+    let mut candidates = candidates;
+    pin_prefix_words(&mut candidates, &sylls_pinyin, dict);
+    inject_tail_words(&mut candidates, &sylls_pinyin, &remainder, dict);
+    // 再钉一次：若解析把首段拆碎，用 raw 前缀查词（wozhidao -> 我知道了）
+    {
+        let raw: String = sylls_pinyin.concat() + &remainder;
+        let mut pins: Vec<(usize, String, u64)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> =
+            candidates.iter().map(|(w, _)| w.clone()).collect();
+        // 长前缀优先：zhidaol → 先 知道了/知道，后 治达（zhida）
+        let mut pins: Vec<(usize, String, u64)> = Vec::new();
+        for k in 4..=raw.len().min(8) {
+            let head: &str = &raw[..k];
+            if let Some(list) = dict.word_by_pinyin.get(head) {
+                if let Some((wi, wt)) = list.first() {
+                    let w = &dict.word_pool[*wi as usize];
+                    if w.chars().count() >= 2 && seen.insert(w.clone()) {
+                        pins.push((k, w.clone(), u64::MAX / 2 + *wt));
+                    }
+                }
+            }
+        }
+        pins.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
+        pins.truncate(3);
+        for (i, (_k, w, wt)) in pins.into_iter().enumerate() {
+            candidates.insert(i, (w, wt));
+        }
+    }
+
 
     PinyinResult {
         composition,
@@ -1046,7 +1651,7 @@ fn prefix_chars(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
 /// 直接前缀音节（k 以 prefix 开头）的候选排在前面；模糊等价音节（如 n/l、r/l
 /// 下输入 "l" 时 "na/ran/nian" 的音节）只在等价音节以 prefix 开头时追加到
 /// **末尾**，不参与权重竞争——否则"那/你/年"会反超本音节的 了/里/来。
-fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
+pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
     if prefix.is_empty() {
         return Vec::new();
     }
@@ -1055,6 +1660,19 @@ fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
     for (k, chars) in dict.char_by_syll.iter() {
         if k.starts_with(prefix) {
             direct.extend(chars.iter().cloned());
+            // 【单键自学习修复】用户词库的学习项写在 `word_by_pinyin` 而非
+            // `char_by_syll`，而本函数此前只读后者 → 单个字母的输入永远吃不到
+            // 学习权重（用户打 81 次 d→的，首位仍是静态最高频的 都）。
+            // 这里对**以 prefix 开头的音节**补取该音节键下的词：
+            //   · 键 k 恰为单音节（如 "de"）时，其下只能是单字，正是需要的；
+            //   · 学习权重 1e9 量级，经下方 sort_by 自然浮到最前，
+            //     unique_chars 去重时也会保留权重更高的那一份。
+            // 开销可控：只多查以 prefix 开头的少数音节（"d" 约 30 个），不扫全表。
+            if let Some(ws) = dict.word_by_pinyin.get(k) {
+                for (wi, w) in ws.iter() {
+                    direct.push(dict.word_at(*wi, *w));
+                }
+            }
         } else if !dict.fuzzy_syll_map.is_empty() {
             // 模糊拼音：k 的等价音节若以 prefix 开头，也把 k 的汉字加入候选。
             if let Some(alts) = dict.fuzzy_syll_map.get(k) {
@@ -2585,7 +3203,17 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
             let forced = seg_forced.get(i).filter(|f| !f.is_empty());
             if let Some(f) = forced {
                 if let Some(c) = dict.char_by_syll.get(f.as_str()) {
-                    selected.extend(c.iter().cloned());
+                    // 【九键·从左到右】锁定段的单字候选必须**按段序分组**
+                    // （段0 全部 → 段1 全部 …），不能把各段合并后全局按词频重排
+                    // —— 那会抹掉段序。段内仍按词频降序。
+                    // 实测 742694 锁定 pian|yi：全局排序使 chars 前 4 变成
+                    // 一/以/已/亿（yi 段高频字），用户想先选 pian 段的 便/片
+                    // 却要先翻过整段 yi 的字（报「候选仍然有 yi 的候选在前边」）。
+                    {
+                        let mut grp: Vec<(String, u64)> = c.clone();
+                        grp.sort_by(|a, b| b.1.cmp(&a.1));
+                        selected.extend(grp);
+                    }
                 }
             } else {
                 // 【哒哒输入法-九键修复】同已完成段：未锁定段 active 读音字置顶
@@ -2615,7 +3243,8 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                 }
             }
         }
-        selected.sort_by(|a, b| b.1.cmp(&a.1));
+        // 【九键·从左到右】selected 在收集时已**按段序分组**排好（见上方 per-group sort），
+        // 此处**不能**再全局按词频排序 —— 那会把段序重新打乱（yi 段的 一/以 会跑到最前）。
         active_others.sort_by(|a, b| b.1.cmp(&a.1));
         rest_others.sort_by(|a, b| b.1.cmp(&a.1));
         let mut out = unique_chars(selected);
@@ -2688,7 +3317,17 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
             let forced = seg_forced.get(i).filter(|f| !f.is_empty());
             if let Some(f) = forced {
                 if let Some(c) = dict.char_by_syll.get(f.as_str()) {
-                    selected.extend(c.iter().cloned());
+                    // 【九键·从左到右】锁定段的单字候选必须**按段序分组**
+                    // （段0 全部 → 段1 全部 …），不能把各段合并后全局按词频重排
+                    // —— 那会抹掉段序。段内仍按词频降序。
+                    // 实测 742694 锁定 pian|yi：全局排序使 chars 前 4 变成
+                    // 一/以/已/亿（yi 段高频字），用户想先选 pian 段的 便/片
+                    // 却要先翻过整段 yi 的字（报「候选仍然有 yi 的候选在前边」）。
+                    {
+                        let mut grp: Vec<(String, u64)> = c.clone();
+                        grp.sort_by(|a, b| b.1.cmp(&a.1));
+                        selected.extend(grp);
+                    }
                 }
             } else {
                 // 【哒哒输入法-九键修复】未锁定段候选【当前生效读音 active 置顶】：
@@ -2721,7 +3360,8 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                 }
             }
         }
-        selected.sort_by(|a, b| b.1.cmp(&a.1));
+        // 【九键·从左到右】selected 在收集时已**按段序分组**排好（见上方 per-group sort），
+        // 此处**不能**再全局按词频排序 —— 那会把段序重新打乱（yi 段的 一/以 会跑到最前）。
         active_others.sort_by(|a, b| b.1.cmp(&a.1));
         rest_others.sort_by(|a, b| b.1.cmp(&a.1));
         let mut out = unique_chars(selected);
@@ -4042,5 +4682,72 @@ mod tests {
             "chars 应保留模糊读音 cheng 的字：{:?}",
             r.chars.iter().take(15).collect::<Vec<_>>()
         );
+    }
+
+    /// 简拼 wm：必须能命中 我们（wo+men），不能被唯美等压住
+    #[test]
+    fn test_initials_wm_women() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let mut dict = Dict::from_rime_dict_dir(dir);
+        // 模拟用户自学习 women→我们
+        crate::decoder::user_dict::UserDict::new().apply_entry(
+            &mut dict,
+            0,
+            "women",
+            "我们",
+            "wo men",
+        );
+        let list = dict.word_by_pinyin.get("women");
+        assert!(list.is_some(), "women 应有我们");
+        let out = initials_candidates("wm", &dict);
+        assert!(
+            out.iter().take(8).any(|(w, _)| w == "我们"),
+            "wm 简拼应含我们: {:?}",
+            out.iter().take(12).collect::<Vec<_>>()
+        );
+    }
+
+    /// 分句 DP：整句/长词优先，不得被「字数×3」式 decode 组合或生僻词压过
+    #[test]
+    fn test_best_cover_segments() {
+        let dict = load_dict();
+        let cases: [(&str, &str); 8] = [
+            ("nijintianchileshenme", "你今天吃了什么"),
+            ("jintiantianqizhenzaogao", "今天天气真糟糕"),
+            ("womenzuguozhenweida", "我们祖国真伟大"),
+            ("jintian", "今天"),
+            ("women", "我们"),
+            ("tianqi", "天气"),
+            ("zaogao", "糟糕"),
+            ("nizhenhao", "你真好"),
+        ];
+        for (raw, expect) in cases {
+            let segs = best_cover_segments(raw, &dict);
+            let sent = segs.concat();
+            assert_eq!(sent, expect, "raw={raw} segs={segs:?}");
+        }
+    }
+
+    /// 生产 core.dict 路径下的 DP（与引擎实际词库一致）
+    #[test]
+    fn test_best_cover_segments_prod_dict() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        for (raw, expect) in [
+            ("zaogao", "糟糕"),
+            ("xiexie", "谢谢"),
+            ("nizhenhao", "你真好"),
+            ("jintian", "今天"),
+        ] {
+            let segs = best_cover_segments(raw, &dict);
+            eprintln!("PROD {raw} -> {segs:?} (expect {expect})");
+            assert_eq!(segs.concat(), expect, "raw={raw} segs={segs:?}");
+        }
     }
 }

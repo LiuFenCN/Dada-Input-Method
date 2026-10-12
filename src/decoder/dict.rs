@@ -16,6 +16,15 @@ use std::path::Path;
 pub struct Dict {
     pub syll_set: std::collections::HashSet<String>,
     pub char_by_syll: HashMap<String, Vec<(String, u64)>>,
+    /// **字 → 该字的所有读音（音节）**，按该读音下此字的词频降序。
+    ///
+    /// `char_by_syll` 的**反向索引**。原先 `syllable_readings_of` 是直接遍历
+    /// `char_by_syll`（400+ 个音节 × 每音节几十~几百字）来找出某个字的读音，
+    /// 单次调用就是几万次字符串比较；用户词库回放时对**每个字**都要调一次，
+    /// 实测 `apply_to t9(8003 条)` 因此烧掉 **683ms**（占整个 apply_to 的 92%，
+    /// 见 `cargo run --release --bin diag_startup`）。建索引后为 O(1)。
+    /// 由 [`Dict::rebuild_char_readings`] 构建，生僻库追加后需重建。
+    pub char_readings: HashMap<char, Vec<String>>,
     pub syll_by_t9: HashMap<String, Vec<String>>,
     /// 拼音音节 -> 其九键数字串（如 "ha" -> "42"）。用于"按完整读音重切分"：
     /// 用户在左栏点选某读音(可能把一段拆成多音节)时，反推数字分段并重解码。
@@ -177,7 +186,28 @@ pub const OWN_DICT_MAGIC: &str = "DADADICT";
 ///
 /// 同时兼容自有格式（`core.dict` 等，首行 `DADADICT\t1` 魔数，直接跳过）
 /// 与用户导入的 Rime 格式 `custom_*.dict.yaml`（含 yaml 头，无 tab 行自动跳过）。
-pub(crate) fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, content: &str) {
+pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, content: &str) {
+    // [启动优化] 大词库按条目量级预分配，避免 65 万条 HashMap 反复 rehash（每次 O(n) 搬迁）。
+    // 实测 core.dict 13.5MB -> 566,794 有效行，故按 len/22 估算条目数。
+    // 预分配反而降低峰值：不预留时最后一次 rehash 的容量会涨到约 1.3M。
+    if content.len() > 5_000_000 {
+        let est = content.len() / 22;
+        d.word_pool.reserve(est);
+        d.word_by_pinyin.reserve(est);
+        d.word_by_t9.reserve(est);
+        d.word_to_pinyin.reserve(est / 3);
+        pool_idx.reserve(est);
+        d.assoc.reserve(4096);
+        d.char_by_syll.reserve(1024);
+        d.char_by_t9.reserve(1024);
+    }
+    // 【启动优化·诊断】解析段占 1.4s，但消除百万次分配后耗时未变 → 必须定位真正的大头。
+    // 只在内容 >5MB（即 core.dict）时输出，避免可选词库刷屏。
+    let t_loop = std::time::Instant::now();
+    let mut t_pairs = std::time::Duration::ZERO;
+    let mut t_single = std::time::Duration::ZERO;
+    let mut t_multi = std::time::Duration::ZERO;
+    let (mut n_lines, mut n_single, mut n_multi) = (0usize, 0usize, 0usize);
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("---") {
@@ -189,12 +219,14 @@ pub(crate) fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>
         if !line.contains('\t') {
             continue; // 跳过 yaml 头（name:/version: 等）
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 2 {
+        // 【启动优化】原实现 `line.split('\t').collect::<Vec<&str>>()` 每行一次堆分配。
+        // 64 万行 = 64 万次分配。改为流式 next()，零分配。
+        // 语义等价：原代码只读 parts[0..3]，且用 `len()<2` 判短路。
+        let mut parts = line.split('\t');
+        let word = parts.next().unwrap_or("");
+        let Some(pinyin) = parts.next() else {
             continue;
-        }
-        let word = parts[0];
-        let pinyin = parts[1];
+        };
         if !pinyin
             .chars()
             .all(|c| c.is_ascii_lowercase() || c == ' ')
@@ -202,50 +234,174 @@ pub(crate) fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>
             continue;
         }
         let weight: u64 = parts
-            .get(2)
+            .next()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(1);
         // 字间关联度种子：多字词的相邻字对按词频累计（词是字的组合）
+        let t_pairs_one = std::time::Instant::now();
         d.add_word_pairs(word, weight);
-        let sylls: Vec<&str> = pinyin.split_whitespace().collect();
-        if sylls.len() == 1 {
-            let syll = sylls[0].to_string();
-            d.syll_set.insert(syll.clone());
-            d.char_by_syll
-                .entry(syll.clone())
-                .or_default()
-                .push((word.to_string(), weight));
+        t_pairs += t_pairs_one.elapsed();
+        n_lines += 1;
+        // 【启动优化】原实现 `pinyin.split_whitespace().collect::<Vec<_>>()` 又一次每行分配。
+        // 改为流式取前两个音节判断是否单音节，绝大多数行走单音节分支、零 Vec。
+        let mut syll_it = pinyin.split_whitespace();
+        let first = syll_it.next();
+        let has_more = syll_it.next().is_some();
+        // 严格等价原 `if sylls.len() == 1`：只有「恰好 1 个音节」走单音节分支；
+        // 空拼音（0 个音节）与多音节一样走 else，行为不变。
+        let single_syll = first.is_some() && !has_more;
+        if single_syll {
+            let t_branch = std::time::Instant::now();
+            n_single += 1;
+            // ---- 单音节分支（绝大多数行）----
+            // 【启动优化】原来这段对 syll 克隆 5 次、word 克隆 2 次，64 万行即数百万次 String 分配。
+            // 改为「先用 &str 查、命中原地 push，未命中才克隆插入」——语义与原实现等价：
+            //   · entry().or_default().push()  ⇔  get_mut→push / 不存在则建空再 push
+            //   · syll_to_t9 的 or_insert（先到者胜）保持 entry() 语义不变
+            let syll = first.unwrap_or_default().to_string();
+            if !d.syll_set.contains(syll.as_str()) {
+                d.syll_set.insert(syll.clone());
+            }
+            if let Some(v) = d.char_by_syll.get_mut(syll.as_str()) {
+                v.push((word.to_string(), weight));
+            } else {
+                d.char_by_syll
+                    .entry(syll.clone())
+                    .or_default()
+                    .push((word.to_string(), weight));
+            }
             let t9 = pinyin_to_t9(&syll);
-            d.syll_by_t9
-                .entry(t9.clone())
-                .or_default()
-                .push(syll.clone());
+            if let Some(v) = d.syll_by_t9.get_mut(t9.as_str()) {
+                v.push(syll.clone());
+            } else {
+                d.syll_by_t9
+                    .entry(t9.clone())
+                    .or_default()
+                    .push(syll.clone());
+            }
             d.syll_to_t9.entry(syll.clone()).or_insert(t9.clone());
-            d.char_by_t9
-                .entry(t9)
-                .or_default()
-                .push((word.to_string(), weight));
-            insert_word_pinyin(&mut d.word_to_pinyin, word, syll.clone(), weight);
+            if let Some(v) = d.char_by_t9.get_mut(t9.as_str()) {
+                v.push((word.to_string(), weight));
+            } else {
+                d.char_by_t9
+                    .entry(t9)
+                    .or_default()
+                    .push((word.to_string(), weight));
+            }
+            insert_word_pinyin(&mut d.word_to_pinyin, word, &syll, weight);
+            t_single += t_branch.elapsed();
         } else {
-            let pnospace: String = sylls.concat();
+            let t_branch = std::time::Instant::now();
+            n_multi += 1;
+            // 多音节：`sylls.concat()` 等价于去掉所有空白，直接用流式 collect，省一次 Vec
+            let pnospace: String = pinyin.split_whitespace().collect();
             let wi = pool_word_fast(&mut d.word_pool, pool_idx, word);
-            d.word_by_pinyin
-                .entry(pnospace.clone())
-                .or_default()
-                .push((wi, weight));
+            // [启动优化] 先算 t9 再把 pnospace move 进 map，省掉原来的 pnospace.clone()。
+            // 两张表互相独立，插入先后不影响最终内容。
             let t9 = pinyin_to_t9(&pnospace);
             d.word_by_t9
                 .entry(t9)
                 .or_default()
                 .push((wi, weight));
-            insert_word_pinyin(&mut d.word_to_pinyin, word, pinyin.to_string(), weight);
+            d.word_by_pinyin
+                .entry(pnospace)
+                .or_default()
+                .push((wi, weight));
+            insert_word_pinyin(&mut d.word_to_pinyin, word, pinyin, weight);
+            t_multi += t_branch.elapsed();
         }
+    }
+    if content.len() > 5_000_000 {
+        log::info!(
+            "[DictLoad]   parse 细分: 有效行={} 单音节={} 多音节={} | add_word_pairs={:?} 单音节段={:?} 多音节段={:?} | 循环总={:?} (含计时开销)",
+            n_lines, n_single, n_multi, t_pairs, t_single, t_multi, t_loop.elapsed()
+        );
+    }
+}
+
+impl Dict {
+    /// 【启动优化】按当前 `word_pool` 构建词→索引反查表。
+    ///
+    /// 供「偏僻库后台增量加载」使用：加载器**建一次、跨多个分块复用**，
+    /// 避免每块都重建一张 20 万条的表（那会让后台加载本身变成瓶颈）。
+    pub fn word_pool_index(&self) -> HashMap<String, u32> {
+        self.word_pool
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.clone(), i as u32))
+            .collect()
+    }
+
+    /// 【启动优化】增量追加词库内容之后的**收敛**步骤。
+    ///
+    /// `from_rime_dict_dir` 末尾做过的两件事（word_to_pinyin 降采样、
+    /// assoc 每头字 Top-16 截断）在增量追加后必须重做一次，否则：
+    ///   · `word_to_pinyin` 会保留全部低频词 → 内存回升（该表是内存大头之一）
+    ///   · `assoc` 会突破每头字 16 个的上限 → 同样回升
+    /// 不做 fuzzy 重放：模糊音索引按**音节**建立，而音节的单字集合在
+    /// 「单字全部留在常用库」的设计下从一开始就是完整的。
+    pub fn reap_after_append(&mut self) {
+        const ASSOC_MAX_PER_HEAD: usize = 16;
+        // 【启动优化·修正】追加之后**必须重新排序**。
+        //
+        // 实测问题：「自检」权重 108、「自建」权重 18（更低），但打 zijian 时
+        // 自建排第 1、自检排第 220/231 —— 因为 `parse_dict_lines` 是**push 追加**，
+        // 而排序只在 `from_rime_dict_dir` 里做过一次；偏僻库是**启动后**才追加的，
+        // 于是**全部偏僻词都按文件顺序排**，权重完全不参与排序。
+        // 影响面：所有偏僻词（45.7 万条）的候选位置都是错的，不只是某一个词。
+        //
+        // 这里镜像 `from_rime_dict_dir` 末尾的排序步骤，让权重重新生效。
+        for v in self.char_by_syll.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.dedup_by(|a, b| a.0 == b.0);
+        }
+        for v in self.char_by_t9.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.truncate(CHAR_PER_T9);
+        }
+        for v in self.word_by_pinyin.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.truncate(WORD_PER_KEY);
+        }
+        for v in self.word_by_t9.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.truncate(WORD_PER_KEY);
+        }
+        self.trim_word_to_pinyin(300);
+        for m in self.assoc.values_mut() {
+            if m.len() > ASSOC_MAX_PER_HEAD {
+                let mut v: Vec<(char, u64)> = m.drain().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.truncate(ASSOC_MAX_PER_HEAD);
+                for (ch, w) in v {
+                    m.insert(ch, w);
+                }
+            }
+        }
+        // `char_by_syll` 刚被重排/去重，字→读音反向索引必须跟着重建。
+        self.rebuild_char_readings();
     }
 }
 
 /// 【哒哒输入法-内存优化】词入池（构建期快速版）：返回词在 word_pool 的索引
 /// （幂等——同词复用索引）。`idx` 是构建期的**局部**反查表，构建完成后即
 /// drop 释放（约 35MB），解码路径不依赖它。
+/// 词串 → 64 位哈希。**仅供 `diag_hashcol` 量化碰撞率用，不用于 `pool_idx`。**
+///
+/// 曾经把 `pool_idx` 的键从 `String` 换成它（想省掉建表时对 21.6 万条词的 `s.clone()`），
+/// 随后回退。**注意当时的因果判断是错的**：改完有测试挂，我用 `git stash` 对比 HEAD 判定
+/// "是我引入的回归"，但 `git stash` 连**被故意删除的 GPL 词库**（`assets/decoder/*.dict.yaml`，
+/// `git status` 里 835 个 `D`）一起恢复了，所以那次"HEAD 通过"是假象。回退后测试照样挂，
+/// 才查出真因是词库文件缺失。
+/// 另据 `diag_startup` 实测：建索引本身只占 **35.6ms**，根本不是瓶颈 —— 这条优化本来也没必要做。
+#[inline]
+pub fn word_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
 pub fn pool_word_fast(
     pool: &mut Vec<String>,
     idx: &mut HashMap<String, u32>,
@@ -282,10 +438,31 @@ impl Dict {
     /// 可选分类词库（成语/地名/人名/网络/诗词/专业术语）：优先 `{id}.dict`，
     /// 回退 `{id}.dict.yaml`；按启用配置加载（未配置时全部启用）。
     pub fn from_rime_dict_dir(dir: &Path) -> Dict {
+        // 【启动耗时诊断】引擎冷启动实测要 36~64 秒（热缓存仅 3 秒），必须知道时间花在哪一段。
+        // 此前引擎只用 println! 打印总耗时，而 println 不会进日志文件（日志走 log::info!/dlog），
+        // 导致这条关键数据一直看不到。这里改用 log::info! 分阶段打点，便于定位后优化。
+        let t_all = std::time::Instant::now();
+        let mut t_phase = std::time::Instant::now();
+        macro_rules! mark {
+            ($name:expr) => {{
+                log::info!("[DictLoad] {} = {:?}", $name, t_phase.elapsed());
+                t_phase = std::time::Instant::now();
+            }};
+        }
         let mut d = Dict::default();
         // 构建期局部反查表：多字词入池幂等用，构建完即 drop（省 ~35MB 常驻）
         let mut pool_idx: HashMap<String, u32> = HashMap::new();
-        match std::fs::read_to_string(dir.join("core.dict")) {
+        // 【启动优化】把"读文件"与"解析"拆开计时：core.dict 段共 1.68s，
+        // 但若大头是磁盘读（13MB），优化解析毫无意义；反之才值得动解析。
+        let t_read = std::time::Instant::now();
+        let core_txt = std::fs::read_to_string(dir.join("core.dict"));
+        log::info!(
+            "[DictLoad]   core.dict 文件读取 = {:?} ({} B)",
+            t_read.elapsed(),
+            core_txt.as_ref().map(|c| c.len()).unwrap_or(0)
+        );
+        let t_parse = std::time::Instant::now();
+        match core_txt {
             Ok(content) => parse_dict_lines(&mut d, &mut pool_idx, &content),
             Err(_) => {
                 // 过渡期回退：旧 Rime 字表 + 基础词库
@@ -297,6 +474,8 @@ impl Dict {
                 }
             }
         }
+        log::info!("[DictLoad]   core.dict 解析 = {:?}", t_parse.elapsed());
+        mark!("core.dict 读取+解析");
         // 可选分类词库：按启用配置加载（未配置时全部启用）
         for (id, _name) in OPTIONAL_DICTS {
             if !optional_dict_enabled(id) {
@@ -341,6 +520,7 @@ impl Dict {
                 }
             }
         }
+        mark!("可选+自定义词库");
         // 排序 + 截断 + 去重
         // 【哒哒输入法】char_by_syll 不做条数截断：仅按词频降序排序保留全部汉字，
         // 否则音节候选被砍到前 40 字（如 qi 的 40 位后是 柒 1055），生僻/低频字
@@ -400,26 +580,34 @@ impl Dict {
         d.known_common = known;
         d.char_weight = cw;
         // 笔画索引（同目录下的 stroke.dict.yaml，缺失则跳过）
+        mark!("排序+截断+去重");
         load_stroke_path(&mut d, dir);
+        mark!("stroke 笔画");
         // 五笔索引：Android 端无五笔键盘，跳过加载省 ~25MB native 内存
         // （Windows 端在 dada_init 前 set_skip_wubi(false) 保持全量）。
         if !skip_wubi() {
             load_wubi_path(&mut d, dir);
         }
+        mark!("wubi 五笔");
         // 英文索引（同目录下的 en.dict.yaml / en_ext.dict.yaml，缺失则跳过）
         load_english_path(&mut d, dir);
+        mark!("english 英文");
         // 自定义短语（同目录下的 custom_phrases.dict.yaml，缺失则跳过）
         load_custom_phrases_path(&mut d, &mut pool_idx, dir);
+        mark!("custom_phrases 自定义短语");
         // emoji/颜文字：内置默认表 + 同目录 emoji.dict.yaml 追加
         init_default_emoji(&mut d);
         load_emoji_path(&mut d, dir);
+        mark!("emoji 颜文字");
         // 【哒哒输入法-内存优化】word_to_pinyin 降采样：55 万条（含大量低频多字词）
         // 压缩为「全部单字 + 词频≥10 的多字词」。低频词拼音缺失仅影响其候选拼音
         // 显示/T9锁定匹配（极端低频词罕见，无感知损失）。输入法进程被杀根因是
         // totalPss 563MB + 设备可用内存仅 2GB，此表结构开销 ~150MB 必须压缩。
         d.trim_word_to_pinyin(300);
+        mark!("trim_word_to_pinyin(300)");
         // 默认不开启模糊拼音（空配置），调用方通过 apply_fuzzy 启用。
         d.apply_fuzzy(&crate::decoder::engine::FuzzyConfig::empty());
+        mark!("apply_fuzzy");
         // 【哒哒输入法-内存优化】字间关联度降采样：每前字最多保留 Top-64 后字（按权重）。
         // base 词库 55 万词的全部相邻字对使 assoc 表膨胀 ~100MB；词频最低的后字
         // 基本只影响生僻组合的自然度排序，截断后候选质量无感知损失，native 堆省 60-70%。
@@ -434,6 +622,8 @@ impl Dict {
                 }
             }
         }
+        mark!("assoc 降采样(Top-16)");
+        log::info!("[DictLoad] ==== 阶段合计 = {:?} ====", t_all.elapsed());
         // 【哒哒输入法-内存诊断】打印各表规模，定位 native 堆内存大头。
         let est = |v: &Vec<(u32, u64)>| v.len() * 16;
         log::info!(
@@ -461,6 +651,9 @@ impl Dict {
                 .map(|(k, (p, _))| k.len() + p.len() + 24)
                 .sum::<usize>(),
         );
+        let t_cr = std::time::Instant::now();
+        d.rebuild_char_readings();
+        log::info!("[DictLoad] 建字→读音反向索引 = {:?}", t_cr.elapsed());
         d
     }
 
@@ -595,23 +788,56 @@ impl Dict {
     /// 用于自学习规范化：用户打 `x` 选「行」时，应记到与本次输入一致的读音 `xing`，
     /// 而不是 word_to_pinyin 里词频最高/最先的 `hang`——否则选一次就污染另一个读音。
     pub fn syllable_readings_of(&self, word: &str) -> Vec<String> {
-        let mut out: Vec<(String, u64)> = Vec::new();
+        // 只接受单字（调用方一律传单字）；多字返回空，与旧实现"遍历找不到"的语义一致。
+        let mut it = word.chars();
+        let Some(ch) = it.next() else {
+            return Vec::new();
+        };
+        if it.next().is_some() {
+            return Vec::new();
+        }
+        self.char_readings.get(&ch).cloned().unwrap_or_default()
+    }
+
+    /// 由 `char_by_syll` 重建**字 → 读音**反向索引（见字段 `char_readings` 的说明）。
+    ///
+    /// 调用时机：`from_rime_dict_dir` 收尾、以及生僻库 `reap_after_append` 之后
+    /// —— 那两处都会改动 `char_by_syll`，索引必须跟着更新，否则自学习校验会
+    /// 查不到生僻字的读音而误拒。
+    pub fn rebuild_char_readings(&mut self) {
+        let mut tmp: HashMap<char, Vec<(String, u64)>> = HashMap::new();
         for (syll, list) in &self.char_by_syll {
-            if let Some((_, w)) = list.iter().find(|(c, _)| c == word) {
-                out.push((syll.clone(), *w));
+            for (c, w) in list {
+                if let Some(ch) = c.chars().next() {
+                    tmp.entry(ch).or_default().push((syll.clone(), *w));
+                }
             }
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1));
-        out.into_iter().map(|(s, _)| s).collect()
+        let mut out: HashMap<char, Vec<String>> = HashMap::with_capacity(tmp.len());
+        for (ch, mut v) in tmp {
+            // 读音按该字在此读音下的词频降序（与旧实现 out.sort_by 的顺序一致）
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            out.insert(ch, v.into_iter().map(|(s, _)| s).collect());
+        }
+        self.char_readings = out;
     }
 }
 
 /// 把 (词, 带空格拼音, 词频) 写入 word_to_pinyin，保留词频最高者。
-fn insert_word_pinyin(map: &mut HashMap<String, (String, u64)>, word: &str, pinyin: String, weight: u64) {
+fn insert_word_pinyin(
+    map: &mut HashMap<String, (String, u64)>,
+    word: &str,
+    pinyin: &str,
+    weight: u64,
+) {
+    // [启动优化] 原签名收 pinyin: String（按值）→ 调用方必须先分配一个 String，
+    // 即使走 Some((_, w)) if *w >= weight 分支把值丢掉。多音节分支有 55 万行，
+    // 绝大多数命中「已有更优值」→ 等于白分配几十万个 String。
+    // 改为 &str，只在真正插入时才分配。
     match map.get(word) {
         Some((_, w)) if *w >= weight => {}
         _ => {
-            map.insert(word.to_string(), (pinyin, weight));
+            map.insert(word.to_string(), (pinyin.to_string(), weight));
         }
     }
 }

@@ -69,6 +69,7 @@ impl UserDict {
         Self::default()
     }
 
+
     /// 记录一次用户选择。
     /// `mode`: 0=全拼, 1=九键, 3=英文；`key` 为对应模式的 lookup key（英文=小写）；
     /// `pinyin_spaced` 仅全拼需要（用于 word_to_pinyin）。
@@ -93,6 +94,56 @@ impl UserDict {
         // 字间关联度：多字词/组词的相邻字对累计（词是字的组合）
         self.record_assoc(word);
         self.dirty = true;
+    }
+
+    /// 移除一条学习记录（误选降权：用户在同键下改选其它词，判定前词为误选）。
+    /// 返回是否确有删除；同步清理 pinyin_spaced（若该词无其它键引用）。
+    ///
+    /// `mode`：0=全拼 1=九键 2=字间关联 3=英文（词库管理页「逐条删除」也走这里）。
+    pub fn remove(&mut self, mode: u8, key: &str, word: &str) -> bool {
+        // 【词库管理】mode=2 的 key/word 是「前字→后字」，与另三种的「编码→词」语义不同。
+        // 此前它没进 if/else 链，会落到最后那个 `self.pinyin` 分支 —— 在「逐条删除」界面上
+        // 表现为"删联想项却删掉了同键的全拼词"。必须单独处理。
+        if mode == 2 {
+            let (Some(head), Some(tail)) = (key.chars().next(), word.chars().next()) else {
+                return false;
+            };
+            let mut gone = false;
+            if let Some(m) = self.assoc.get_mut(&head) {
+                gone = m.remove(&tail).is_some();
+                if m.is_empty() {
+                    self.assoc.remove(&head);
+                }
+            }
+            if gone {
+                self.dirty = true;
+            }
+            return gone;
+        }
+        let map = if mode == 1 {
+            &mut self.t9
+        } else if mode == 3 {
+            &mut self.english
+        } else {
+            &mut self.pinyin
+        };
+        let removed = match map.get_mut(key) {
+            Some(m) => m.remove(word).is_some(),
+            None => false,
+        };
+        if removed {
+            if mode != 1 {
+                // 若该词在所有键下都不再被引用，才清除其拼音缓存
+                let still_used = self.pinyin.values().any(|m| m.contains_key(word))
+                    || self.t9.values().any(|m| m.contains_key(word))
+                    || self.english.values().any(|m| m.contains_key(word));
+                if !still_used {
+                    self.pinyin_spaced.remove(word);
+                }
+            }
+            self.dirty = true;
+        }
+        removed
     }
 
     /// 把多字词的相邻字对计入关联度自学习表（单字无相邻对，跳过）。
@@ -262,22 +313,68 @@ impl UserDict {
 
     /// 把全部记录折算权重后叠加进工作词典（加载后 / 重置后调用一次）。
     pub fn apply_to(&self, dict: &mut Dict) {
+        let t_all = std::time::Instant::now();
+        // 【启动性能修复 —— 引擎重启从 42 秒降到 1 秒级】
+        //
+        // 原先每条用户词条都调 `pool_word`（**线性扫描**整个词池）。该函数的注释写着
+        // "自学习插入为单条低频操作，线性查重 ~1ms 可接受" —— 这个假设在**批量**路径
+        // 上不成立：启动时 `apply_to` 要把 2 万条全量重放一遍，
+        //   20,930 条 × 646,725 词 ≈ 1.35×10¹⁰ 次字符串比较 ≈ **40 秒**
+        // （实测引擎从进程启动到端口就绪 42s，且词库加载本身只占 2.3s，全额对得上）。
+        //
+        // 这里改为**先建一次 HashMap 反查表**，全部条目走 O(1) 的 `pool_word_fast`。
+        // 关键：`pool_idx` 是**函数局部变量，`apply_to` 返回即释放** ——
+        // 既拿到 O(1)，又不违反原设计"不常驻 35MB 反查表"的内存目标。
+        // 建表本身只遍历一次 word_pool（数十毫秒）。
+        let mut pool_idx: HashMap<String, u32> = dict
+            .word_pool
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        log::info!("[Startup]     apply_to 建索引 = {:?}", t_all.elapsed());
+        let mut t = std::time::Instant::now();
+        let mut n_p = 0usize;
         for (key, words) in &self.pinyin {
             for (word, count) in words {
-                Self::apply_pinyin(dict, key, word, *count, &self.pinyin_spaced);
+                Self::apply_pinyin(
+                    dict,
+                    key,
+                    word,
+                    *count,
+                    &self.pinyin_spaced,
+                    Some(&mut pool_idx),
+                );
+                n_p += 1;
             }
         }
+        log::info!("[Startup]     apply_to pinyin({n_p} 条) = {:?}", t.elapsed());
+        t = std::time::Instant::now();
+        let mut n_t = 0usize;
         for (key, words) in &self.t9 {
             for (word, count) in words {
-                Self::apply_t9_entry(dict, key, word, *count);
+                Self::apply_t9_entry(dict, key, word, *count, Some(&mut pool_idx));
+                n_t += 1;
             }
         }
+        log::info!("[Startup]     apply_to t9({n_t} 条) = {:?}", t.elapsed());
+        t = std::time::Instant::now();
+        let mut n_e = 0usize;
         for (key, words) in &self.english {
             for (word, count) in words {
-                Self::apply_english(dict, key, word, *count);
+                Self::apply_english(dict, key, word, *count, Some(&mut pool_idx));
+                n_e += 1;
             }
         }
+        log::info!("[Startup]     apply_to english({n_e} 条) = {:?}", t.elapsed());
+        t = std::time::Instant::now();
         Self::apply_assoc_to(dict, &self.assoc);
+        log::info!(
+            "[Startup]     apply_to assoc({} 头字) = {:?}",
+            self.assoc.len(),
+            t.elapsed()
+        );
+        t = std::time::Instant::now();
         // 自学习词字串索引：由 pinyin_spaced 全量重建（幂等，可反复 apply）。
         dict.user_substr.clear();
         for (_key, words) in &self.pinyin {
@@ -287,6 +384,8 @@ impl UserDict {
                 }
             }
         }
+        log::info!("[Startup]     apply_to user_substr 重建 = {:?}", t.elapsed());
+        log::info!("[Startup]     apply_to 合计 = {:?}", t_all.elapsed());
     }
 
     /// 单条立即生效（记录时调用，避免每次重放全量）。
@@ -314,11 +413,11 @@ impl UserDict {
                 .unwrap_or(1)
         };
         if mode == 1 {
-            Self::apply_t9_entry(dict, key, word, count);
+            Self::apply_t9_entry(dict, key, word, count, None);
         } else if mode == 3 {
-            Self::apply_english(dict, key, word, count);
+            Self::apply_english(dict, key, word, count, None);
         } else {
-            Self::apply_pinyin(dict, key, word, count, &self.pinyin_spaced);
+            Self::apply_pinyin(dict, key, word, count, &self.pinyin_spaced, None);
         }
         // 关联度单条立即叠加：多字词相邻字对（用累计次数 → 与 apply_to 同语义，
         // 幂等：重复应用/热重载不会膨胀工作词典里的 assoc 权重）
@@ -337,9 +436,39 @@ impl UserDict {
             Self::apply_assoc_to(dict, &a);
         }
         // 自学习词字串索引：单条立即生效（与 apply_to 同语义，幂等）。
-        if word.chars().count() >= 2 && !pinyin_spaced.is_empty() {
-            Self::add_user_substr(dict, word, pinyin_spaced, count);
+        if word.chars().count() >= 2 {
+            // 【v-s1 长句学短词】生产路径(tsf_proto select_candidate)此前把 pinyin_spaced
+            // 传空串 → 子串学习条件(非空)从不满足，长句/长词选词后打短拼音永远命中不了
+            // 已学词段。空串时从词典重建：整词读音表优先，缺则逐字最高频读音拼接。
+            let spaced = if pinyin_spaced.is_empty() {
+                Self::rebuild_spaced_pinyin(dict, word)
+            } else {
+                pinyin_spaced.to_string()
+            };
+            if !spaced.is_empty() {
+                Self::add_user_substr(dict, word, &spaced, count);
+            }
         }
+    }
+
+    /// 从词典重建词的带空格拼音（子串学习用）：整词 `word_to_pinyin` 优先；
+    /// 缺则逐字 `syllable_readings_of` 最高频读音拼接；重建失败返回空串。
+    fn rebuild_spaced_pinyin(dict: &Dict, word: &str) -> String {
+        if let Some((sp, _)) = dict.word_to_pinyin.get(word) {
+            let sylls: Vec<&str> = sp.split_whitespace().collect();
+            if sylls.len() == word.chars().count() {
+                return sp.clone();
+            }
+        }
+        let mut out = Vec::new();
+        for c in word.chars() {
+            let rs = dict.syllable_readings_of(&c.to_string());
+            match rs.first() {
+                Some(s) => out.push(s.clone()),
+                None => return String::new(),
+            }
+        }
+        out.join(" ")
     }
 
     /// 把"词 + 带空格拼音"的连续子串（长度≥2）写入 `Dict::user_substr`：
@@ -382,7 +511,19 @@ impl UserDict {
         }
     }
 
-    fn apply_pinyin(dict: &mut Dict, key: &str, word: &str, count: u64, spaced: &HashMap<String, String>) {
+    /// 应用一条拼音词条。
+    ///
+    /// `idx`：词池反查表。**批量启动路径必须传 `Some`** —— 见 `apply_to` 的说明：
+    /// 逐条调线性版 `pool_word` 会退化成 O(条数 × 词池)，两万条要 40 秒。
+    /// 运行时单条（`apply_entry`）传 `None` 即可（一次线性查重 ~1ms，符合原设计）。
+    fn apply_pinyin(
+        dict: &mut Dict,
+        key: &str,
+        word: &str,
+        count: u64,
+        spaced: &HashMap<String, String>,
+        idx: Option<&mut HashMap<String, u32>>,
+    ) {
         // 单字用户词：key 必须是【完整合法音节】（如 "le"）。若 key 是不完整键（如单字母 "l"，或
         // "fang" 这类未拼完的音节），把它写进 word_by_pinyin 会让 decode_pinyin 误判该输入为"已完整
         // 成词"，从而把原本该走"前缀匹配"（数百候选）的单键输入压缩成只剩该词——表现为"打不出字"。
@@ -421,7 +562,11 @@ impl UserDict {
             }
         }
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
-        let wi = crate::decoder::dict::pool_word(&mut dict.word_pool, word);
+        // 【启动性能修复】有反查表时走 O(1)，否则退回线性（运行时单条场景）
+        let wi = match idx {
+            Some(ix) => crate::decoder::dict::pool_word_fast(&mut dict.word_pool, ix, word),
+            None => crate::decoder::dict::pool_word(&mut dict.word_pool, word),
+        };
         for ek in &eff_keys {
             if let Some(list) = dict.word_by_pinyin.get_mut(ek) {
                 if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
@@ -446,7 +591,9 @@ impl UserDict {
             }
         }
         // word_to_pinyin：仅当缺失，便于组词拼音反推
-        if !dict.word_to_pinyin.contains_key(word) {
+        {
+            // word_to_pinyin 权重也要抬上去：否则排序仍用静态词频，
+            // 自学习「选了一次」在按词频比较时顶不掉旧词（用户：学习太慢）。
             let sp = spaced
                 .get(word)
                 .cloned()
@@ -455,13 +602,19 @@ impl UserDict {
                 // 回退到最高频字读音（行→hang），rank 按错误读音删掉行呢/行么。
                 .or_else(|| split_pinyin_sylls(dict, &key))
                 .unwrap_or_else(|| key.to_string());
-            dict.word_to_pinyin.insert(word.to_string(), (sp, w));
+            insert_word_pinyin(&mut dict.word_to_pinyin, word, sp, w);
         }
     }
 
     /// t9 词条应用入口：键以 "L" 开头的是【九键字母偏好】记录（L5 -> 5 键偏好字母），
     /// 写入 `Dict::t9_letter_freq`（不污染词库、不进候选）；普通键走 `apply_t9`。
-    fn apply_t9_entry(dict: &mut Dict, key: &str, word: &str, count: u64) {
+    fn apply_t9_entry(
+        dict: &mut Dict,
+        key: &str,
+        word: &str,
+        count: u64,
+        idx: Option<&mut HashMap<String, u32>>,
+    ) {
         if let Some(d) = key.strip_prefix('L') {
             if let (Some(dc), Some(wc)) = (d.chars().next(), word.chars().next()) {
                 let m = dict.t9_letter_freq.entry(dc).or_default();
@@ -470,12 +623,20 @@ impl UserDict {
             }
             return;
         }
-        Self::apply_t9(dict, key, word, count);
+        // 【启动性能修复】必须把 idx 透传下去 —— 第一版这里写死 None，
+        // 导致 T9 路径仍走线性 pool_word，实测 4206 条耗 8.66s（每条约 2ms）。
+        Self::apply_t9(dict, key, word, count, idx);
     }
 
     /// 英文自学习应用：小写 key -> 原词 -> 次数，写入 `Dict::english_extra`
     /// （decode_english 命中时置顶）。取 max 保证幂等（热重载/重复 apply 不膨胀）。
-    fn apply_english(dict: &mut Dict, key: &str, word: &str, count: u64) {
+    fn apply_english(
+        dict: &mut Dict,
+        key: &str,
+        word: &str,
+        count: u64,
+        idx: Option<&mut HashMap<String, u32>>,
+    ) {
         if key.is_empty() || word.is_empty() {
             return;
         }
@@ -491,7 +652,13 @@ impl UserDict {
         }
     }
 
-    fn apply_t9(dict: &mut Dict, key: &str, word: &str, count: u64) {
+    fn apply_t9(
+        dict: &mut Dict,
+        key: &str,
+        word: &str,
+        count: u64,
+        idx: Option<&mut HashMap<String, u32>>,
+    ) {
         // 【哒哒】防错词污染自学习库：词的读音九键必须与 key 匹配（全等或互为前缀）
         // 才叠加。历史脏词「是机好图」(shiji+haotu=7445442688) 被记到 744542688 键上，
         // 导致该串 top 词/top 拼音/候选/删除键状态全被污染；「实际凹凸」(744542688)
@@ -521,7 +688,11 @@ impl UserDict {
                 }
             }
         }
-        let wi = crate::decoder::dict::pool_word(&mut dict.word_pool, word);
+        // 【启动性能修复】同 apply_pinyin：批量路径传 idx 走 O(1)
+        let wi = match idx {
+            Some(ix) => crate::decoder::dict::pool_word_fast(&mut dict.word_pool, ix, word),
+            None => crate::decoder::dict::pool_word(&mut dict.word_pool, word),
+        };
         if let Some(list) = dict.word_by_t9.get_mut(key) {
             if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
                 e.1 = e.1.max(w);
@@ -592,9 +763,40 @@ impl UserDict {
         }
     }
 
-    /// 保存为 TSV 文件。
+    /// 保存为 TSV 文件（**原子写**）。
+    ///
+    /// 【为何必须原子】此前直接 `fs::write(path, ..)` —— 那是"**截断 + 写入**"两步，
+    /// 不是原子的。文件长到 ~350KB 后写入需要时间，而设置窗（ime-settings）会**同时**
+    /// 读这个文件来统计词条数/列出词条，正好撞进这个窗口就会读到**空文件**：
+    /// 用户报「自学习词库变成 0 了」正是此因（后端接口实测返回 20930，但界面某次
+    /// 刷新恰好读到 0 并被缓存下来）。
+    /// 现在改为「写临时文件 → rename 覆盖」：读到的一定是旧版或新版完整内容，绝不可能是空。
+    ///
+    /// rename 在 Windows 上若目标正被打开会失败，故带少量重试：
+    /// 设置窗的读取是短促的（fs::read 后立即关闭），重试几次即可绕过。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        fs::write(path, self.serialize())
+        let text = self.serialize();
+        Self::write_atomic(path, text.as_bytes())
+    }
+
+    /// 原子写：临时文件 + rename（带重试）。所有改词库文件的路径都应走这里。
+    pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let tmp = path.with_extension("yaml.tmp");
+        fs::write(&tmp, data)?;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    // 目标可能正被设置窗读取，短暂退避后重试
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")
+        }))
     }
 
     /// 【哒哒输入法-卡顿修复】只序列化不写盘（save 的字符串构建部分抽出），
@@ -777,7 +979,16 @@ fn word_t9_matching_reading(dict: &Dict, word: &str, key: &str) -> Option<String
             return Some(p.clone());
         }
     }
-    // 多音字枚举：(t9, spaced) 组合
+    // 多音字枚举：(t9, spaced) 组合，**带前缀剪枝**。
+    //
+    // 原实现是把每个字的所有读音做**满笛卡尔积**再线性找第一个匹配：4 字词、每字 3 读音
+    // 就是 81 条候选，每条要两次 String 分配 + 拼接。真机 `apply_to t9(8003 条)` 因此
+    // 烧掉 **695ms**（占整个 apply_to 的 93%，实测见 `cargo run --release --bin diag_startup`）。
+    //
+    // 剪枝依据：匹配条件是 `t.starts_with(key) || key.starts_with(t)`。
+    // 一旦某个累加串 `nt` 既不以 key 开头、也不被 key 作为前缀，**再往后拼字符永远
+    // 不可能满足该条件**（key 既不会变短也不会改变内容）⇒ 整条分支可以直接丢弃。
+    // 遍历顺序与原来一致，因此"第一个匹配"也与原来完全相同，语义不变。
     let mut combos: Vec<(String, String)> = vec![(String::new(), String::new())];
     for ch in word.chars() {
         let readings = dict.syllable_readings_of(&ch.to_string());
@@ -788,20 +999,32 @@ fn word_t9_matching_reading(dict: &Dict, word: &str, key: &str) -> Option<String
         for r in &readings {
             let rt9 = pinyin_to_t9(r);
             for (t, s) in &combos {
+                let nt = format!("{}{}", t, rt9);
+                let hits = nt.starts_with(key);
+                if !hits && !key.starts_with(&nt) {
+                    continue; // 分支已死，剪掉
+                }
                 let spaced = if s.is_empty() {
                     r.clone()
                 } else {
                     format!("{} {}", s, r)
                 };
-                next.push((format!("{}{}", t, rt9), spaced));
+                if hits && nt.len() >= key.len() {
+                    // 已经覆盖 key，且与原来的 find 一样取"第一个"命中
+                    return Some(spaced);
+                }
+                next.push((nt, spaced));
             }
+        }
+        if next.is_empty() {
+            return None; // 所有分支都被剪光 ⇒ 不可能匹配
         }
         combos = next;
     }
     combos
-        .iter()
+        .into_iter()
         .find(|(t, _)| t.starts_with(key) || key.starts_with(t))
-        .map(|(_, s)| s.clone())
+        .map(|(_, s)| s)
 }
 
 /// 把连续拼音串按合法音节贪婪最长切分（"xingne" → "xing ne"、"wurenshenkong" →

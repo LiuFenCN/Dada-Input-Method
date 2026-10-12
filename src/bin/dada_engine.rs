@@ -22,23 +22,175 @@ const LISTEN_ADDR: &str = "127.0.0.1:5557";
 const DICT_DIR: &str = r"D:\Program Files\DadaIME\data\decoder";
 const USER_DICT: &str = r"D:\Program Files\DadaIME\data\user_dict.yaml";
 
+/// 读 HKCU\Software\Dadashurufa\DadaIME DWORD
+fn reg_dword(name: &str, default: u32) -> u32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let root: Vec<u16> = "Software\\Dadashurufa\\DadaIME"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val: u32 = 0;
+    let mut len = core::mem::size_of::<u32>() as u32;
+    let ret = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(root.as_ptr()),
+            PCWSTR(wide_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+    };
+    if ret.is_ok() {
+        val
+    } else {
+        default
+    }
+}
+
+/// 设置 FuzzyConfig bitmask → FuzzyConfig（与 DadaSettings FuzzyBitFromIndex 一致：
+/// bit0/1/2/4/5/6/7/8/9/12/14 = z/zh c/ch s/sh h/f n/l r/l an/ang en/eng in/ing ian/iang uan/uang）
+fn fuzzy_from_bits(bits: u32) -> ime_core::decoder::engine::FuzzyConfig {
+    use ime_core::decoder::engine::FuzzyConfig;
+    FuzzyConfig {
+        z_zh: bits & 1 != 0,
+        c_ch: bits & 2 != 0,
+        s_sh: bits & 4 != 0,
+        h_f: bits & 16 != 0,
+        n_l: bits & 32 != 0,
+        r_l: bits & 64 != 0,
+        an_ang: bits & 128 != 0,
+        en_eng: bits & 256 != 0,
+        in_ing: bits & 512 != 0,
+        ian_iang: bits & 4096 != 0,
+        uan_uang: bits & 16384 != 0,
+        ..FuzzyConfig::empty()
+    }
+}
+
+/// 把注册表设置应用到会话（模糊音 / 每页 / 回车选词 / 繁体初值）
+fn reg_str(name: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let root: Vec<u16> = "Software\\Dadashurufa\\DadaIME"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let ret = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(root.as_ptr()),
+            PCWSTR(wide_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    if ret.is_ok() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        None
+    }
+}
+
+fn apply_registry_config(s: &mut DesktopSession) {
+    // 【启动耗时诊断】这段实测占 6.9~8.0s，极不正常 —— 读注册表本身是毫秒级。
+    // 头号嫌疑是 `set_fuzzy_config`（要按模糊音配置**重建整个词库的模糊索引**），
+    // 这里把它与其余注册表读取分开计时以确认。
+    let t_read = std::time::Instant::now();
+    let bits = reg_dword("FuzzyConfig", 0x53F7);
+    let ps = reg_dword("PageSize", 5) as usize;
+    let enter = reg_dword("EnterSelectsCandidate", 0) != 0;
+    let trad = reg_dword("TradMode", 0) != 0;
+    let quick = reg_dword("QuickTranslate", 1) != 0;
+    let lang = reg_str("TranslateTargetLang");
+    log::info!("[Startup]   注册表读取 = {:?}", t_read.elapsed());
+
+    let t_fuzzy = std::time::Instant::now();
+    s.dec.set_fuzzy_config(fuzzy_from_bits(bits));
+    log::info!("[Startup]   set_fuzzy_config = {:?} (bits={:#x})", t_fuzzy.elapsed(), bits);
+
+    s.page_size = ps.clamp(3, 9);
+    s.enter_selects = enter;
+    s.trad_mode = trad;
+    s.quick_translate = quick;
+    if let Some(l) = lang {
+        s.translate_lang = l;
+    }
+}
+
+/// 词库启用列表（须在 Dict::load 之前调用）
+fn apply_dict_enables() {
+    use ime_core::decoder::dict::{set_enabled_custom_dicts, set_enabled_optional_dicts};
+    if let Some(ids) = reg_str("EnabledDicts") {
+        set_enabled_optional_dicts(&ids);
+    }
+    if let Some(ids) = reg_str("CustomDicts") {
+        set_enabled_custom_dicts(&ids);
+    }
+}
+
+/// KeyvizEnabled=1 时拉起自研按键显示（dada_keyviz.exe）
+fn start_keyviz_if_enabled() {
+    if reg_dword("KeyvizEnabled", 0) == 0 {
+        return;
+    }
+    let exe = r"D:\Program Files\DadaIME\dada_keyviz.exe";
+    if !std::path::Path::new(exe).exists() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new(exe)
+        .creation_flags(0x08000000)
+        .spawn();
+}
+
 struct Engine {
     sessions: HashMap<u64, DesktopSession>,
     next_sid: u64,
+    /// 最近一次按键/请求时间，新连接是否复位会话用
+    last_req_ms: u64,
 }
 
 impl Engine {
     fn new(dict: Dict) -> Self {
+        // 【启动耗时诊断】把 Engine::new 内部拆开计时。此前只知"词库加载 2.33s"而
+        // 整体启动要数十秒，差距必须定位清楚，不能靠推算。
+        let t_new = std::time::Instant::now();
         let mut dec = DecoderSession::new(dict);
+        log::info!("[Startup] DecoderSession::new = {:?}", t_new.elapsed());
         // 【v53】无条件 load：load_user_dict 同时记录 user_dict_path，
         // 文件不存在时 from_file 返回空词典但路径已设 → 首次选词 save 才能落盘。
         // 旧版 if exists 判断导致文件从未生成（桌面自学习全部丢失）。
+        let t_ud = std::time::Instant::now();
         dec.load_user_dict(USER_DICT);
+        log::info!(
+            "[Startup] load_user_dict({}) = {:?}",
+            USER_DICT,
+            t_ud.elapsed()
+        );
         let mut e = Self {
             sessions: HashMap::new(),
             next_sid: 1,
+            last_req_ms: 0,
         };
-        e.sessions.insert(0, DesktopSession::new(dec));
+        let t_sess = std::time::Instant::now();
+        let mut sess = DesktopSession::new(dec);
+        log::info!("[Startup] DesktopSession::new = {:?}", t_sess.elapsed());
+        let t_reg = std::time::Instant::now();
+        apply_registry_config(&mut sess);
+        log::info!("[Startup] apply_registry_config = {:?}", t_reg.elapsed());
+        e.sessions.insert(0, sess);
+        log::info!("[Startup] Engine::new 合计 = {:?}", t_new.elapsed());
         e
     }
 
@@ -54,6 +206,10 @@ impl Engine {
     }
 
     fn handle(&mut self, req: TsfRequest) -> TsfResponse {
+        self.last_req_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         match req {
             TsfRequest::Ping => {
                 let mut r = TsfResponse::default();
@@ -87,6 +243,7 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
+                        // index = 显示下标（与 self.candidates 一致，译文已在列表内）
                         s.select_candidate(s.page_offset + index as usize);
                         s.build_response()
                     }
@@ -97,7 +254,8 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        s.page_offset = s.page_offset.saturating_sub(10);
+                        let ps = s.page_size.max(1) * 5;
+                        s.page_offset = s.page_offset.saturating_sub(ps);
                         s.last_handled = true;
                         s.build_response()
                     }
@@ -108,8 +266,9 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        if s.page_offset + 10 < s.candidates.len() {
-                            s.page_offset += 10;
+                        let ps = s.page_size.max(1) * 5;
+                        if s.page_offset + ps < s.candidates.len() {
+                            s.page_offset += ps;
                         }
                         s.last_handled = true;
                         s.build_response()
@@ -126,6 +285,7 @@ impl Engine {
                         s.candidates.clear();
                         s.page_offset = 0;
                         s.pending_commit = None;
+                        s.association_active = false;
                         // 【v53】失焦复位前落盘自学习（限频 3s 内未写的脏数据不丢）
                         s.flush_user_dict();
                         s.last_handled = true;
@@ -158,6 +318,79 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
+            TsfRequest::ToggleFullShape { sid } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        s.full_shape = !s.full_shape;
+                        s.last_handled = true;
+                        s.build_response()
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
+            TsfRequest::TogglePunctMode { sid } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        s.punct_mode = !s.punct_mode;
+                        s.last_handled = true;
+                        s.build_response()
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
+            TsfRequest::ToggleTradMode { sid } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        s.trad_mode = !s.trad_mode;
+                        s.last_handled = true;
+                        s.build_response()
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
+            TsfRequest::CycleSchema => {
+                let s = self.sessions.get_mut(&0);
+                if let Some(s) = s {
+                    s.schema = (s.schema + 1) % 4;
+                    s.pinyin.clear();
+                    s.dec.reset();
+                    s.candidates.clear();
+                    s.page_offset = 0;
+                    s.last_handled = true;
+                }
+                let s = self.sessions.get_mut(&0);
+                match s {
+                    Some(s) => s.build_response(),
+                    None => TsfResponse::default(),
+                }
+            }
+            TsfRequest::SetSchema { sid, schema } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        s.schema = schema % 4;
+                        s.pinyin.clear();
+                        s.dec.reset();
+                        s.candidates.clear();
+                        s.page_offset = 0;
+                        s.last_handled = true;
+                        s.build_response()
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
+            TsfRequest::ReloadConfig => {
+                let s = self.sessions.get_mut(&0);
+                if let Some(s) = s {
+                    apply_registry_config(s);
+                }
+                let mut r = TsfResponse::default();
+                r.handled = true;
+                r
+            }
             TsfRequest::GetState { sid } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
@@ -169,22 +402,36 @@ impl Engine {
     }
 }
 
+fn dlog_engine(msg: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_engine.log") {
+        let _ = writeln!(f, "[{}] {}", chrono_lite(), msg);
+    }
+}
+
 fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
     stream
         .set_nodelay(true)
         .unwrap_or_default();
-    // 【v50】新连接建立即复位共享会话：桌面输入天然串行，一个连接断开（进程退出、
-    // 测试脚本、崩溃）时若残留拼音缓冲，下一个连接首键会在旧缓冲上追加 →
-    // 「首次输入有乱七八糟的东西」（实测残留 unguowo + 用户 wo → 上屏 unguowowowowo）。
+    // 新连接：仅在「空闲 >5s」时复位共享会话。
+    // 旧逻辑每次连接都复位 → 其它进程（explorer/steam/searchhost）连上来
+    // 会把正在输入的候选清掉（约几秒后候选窗自己消失）。
     {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         let mut eng = engine.lock().unwrap();
-        if let Some(s) = eng.sessions.get_mut(&0u64) {
-            s.flush_user_dict();
-            s.pinyin.clear();
-            s.dec.reset();
-            s.candidates.clear();
-            s.page_offset = 0;
-            s.pending_commit = None;
+        let idle = now.saturating_sub(eng.last_req_ms);
+        if eng.last_req_ms == 0 || idle > 5000 {
+            if let Some(s) = eng.sessions.get_mut(&0u64) {
+                s.flush_user_dict();
+                s.pinyin.clear();
+                s.dec.reset();
+                s.candidates.clear();
+                s.page_offset = 0;
+                s.pending_commit = None;
+            }
+            dlog_engine(&format!("new conn idle={}ms -> reset session", idle));
         }
     }
     let mut buf = Vec::new();
@@ -225,7 +472,143 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
     }
 }
 
+/// 【启动优化】偏僻库后台加载。
+///
+/// 背景：`core.dict` 已按词频拆成「常用库」10.99 万条（覆盖 96.5% 使用量）+
+/// `core_rare.dict` 偏僻库 45.69 万条。引擎启动只**同步**加载常用库，
+/// 实测启动从 2.8s 降到 **1.4s**（解析 1.16s -> 0.21s）；偏僻库在本线程后台
+/// 分块解析并追加进**同一份**词库，追加完即与拆分前的完整词库等价。
+///
+/// 三个关键设计：
+///   · **单字全部留在常用库** → 音节的单字集合从启动起就完整，
+///     任何拼音都能识别，被推迟的只是多音节「词」的候选。
+///   · **分块 + 块间释放锁**：每块 2 万行，解析完立即放开 Engine 互斥锁，
+///     让按键请求穿插进来。每块约 40ms → 最坏只给某一次按键加约 40ms，
+///     而不是让整个 ~0.95s 的加载堵在按键前面。
+///   · **反查表只建一次**：`word_pool_index()` 建 21 万条表约 50ms，跨块复用；
+///     若每块重建，23 块白多花 1s 以上。
+/// 词库分层部署自检。
+///
+/// 分层后 core.dict（常用，约 2.4MB）+ core_rare.dict（偏僻，约 11MB）必须成对存在。
+/// 若打包漏拷 core_rare.dict，设备上表现为「常用词正常、生僻词全部打不出」，
+/// 且毫无报错 —— 极难排查。这里用文件尺寸区分两种 core.dict：
+///   分层版 约 2.4MB   完整版 约 13.5MB（阈值取 3MB）
+/// 一旦「偏小却无 rare」，说明装包漏文件，直接报 error。
+fn check_dict_layering() {
+    let dir = std::path::Path::new(DICT_DIR);
+    let core = dir.join("core.dict");
+    let rare = dir.join("core_rare.dict");
+    let sz = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let core_sz = sz(&core);
+    if rare.exists() {
+        log::info!(
+            "[Startup] 词库分层正常: core.dict {} B + core_rare.dict {} B",
+            core_sz,
+            sz(&rare)
+        );
+        return;
+    }
+    if core_sz == 0 {
+        log::error!("[Startup] core.dict 缺失或不可读: {}", core.display());
+        return;
+    }
+    if core_sz < 3_000_000 {
+        log::error!(
+            "[Startup] !! 部署错误 !! core.dict 只有 {} B（分层版），却找不到 core_rare.dict",
+            core_sz
+        );
+        log::error!(
+            "[Startup] !! 偏僻词将全部缺失 —— 安装包漏拷 core_rare.dict，请检查打包 staging 是否整目录拷贝"
+        );
+    } else {
+        log::info!(
+            "[Startup] core.dict 为完整版（{} B），无需 core_rare.dict",
+            core_sz
+        );
+    }
+}
+
+fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
+    // 【可开关】偏僻库是可选词库：注册表 LoadRareDict=0 时不加载 → 完全不占内存。
+    // 实测偏僻库 456,851 条；其数据形状（长拼音 + 键几乎不重复）使得
+    // 「按需分片加载」不划算（见本文件上方 spawn_rare_loader 前的说明），
+    // 因此改为整体可开关 —— 这也是最直接、零风险的省内存手段。
+    let enabled = reg_dword("LoadRareDict", 1) != 0;
+    if !enabled {
+        log::info!("[Startup] LoadRareDict=0：偏僻库不加载（省内存模式，生僻词不可用）");
+        return;
+    }
+    std::thread::spawn(move || {
+        let path = std::path::Path::new(DICT_DIR).join("core_rare.dict");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => {
+                log::info!("[Startup] 未发现 core_rare.dict，偏僻库后台加载跳过");
+                return;
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let mut idx = {
+            let eng = match engine.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            match eng.sessions.get(&0) {
+                Some(s) => s.dec.dict.word_pool_index(),
+                None => return,
+            }
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        const CHUNK_LINES: usize = 20_000;
+        let mut done = 0usize;
+        for chunk in lines.chunks(CHUNK_LINES) {
+            let mut block = String::with_capacity(chunk.iter().map(|l| l.len() + 1).sum());
+            for l in chunk {
+                block.push_str(l);
+                block.push('\n');
+            }
+            {
+                let mut eng = match engine.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if let Some(s) = eng.sessions.get_mut(&0) {
+                    ime_core::decoder::dict::parse_dict_lines(&mut s.dec.dict, &mut idx, &block);
+                }
+            } // 立即释放锁，按键请求可穿插
+            done += chunk.len();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let mut eng = match engine.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if let Some(s) = eng.sessions.get_mut(&0) {
+                s.dec.dict.reap_after_append();
+            }
+        }
+        log::info!("[Startup] 偏僻库后台加载完成: {} 行, 耗时 {:?}", done, t0.elapsed());
+    });
+}
+
 fn main() {
+    // 【v191】启动前置守卫：已有实例在监听则立即退出。
+    //
+    // 【为何需要】dada-tsf 在连不上时会把 dada_engine.exe 拉起来，而那个"只拉一次"
+    // 的标记是**每个进程各自一份**（`SPAWNED` 静态）→ N 个 App 就能各拉一次。
+    // 多余的实例此前会**白加载一遍 64 万词的静态词库**（数秒 CPU/IO），
+    // 直到后面 `bind` 失败才 exit(0)。加这道守卫可直接省掉这些无用功。
+    //
+    // 【为何放最前】要在 `Dict::from_rime_dict_dir` 之前判断，否则省不掉加载。
+    if let Ok(addr) = LISTEN_ADDR.parse::<std::net::SocketAddr>() {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+        {
+            eprintln!("[DadaEngine] another instance already listening, exit early");
+            return;
+        }
+    }
+
     // 简易日志到文件
     let log_path = r"D:\Program Files\DadaIME\data\dada_engine.log";
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
@@ -239,6 +622,11 @@ fn main() {
         self_update_watchdog(exe);
     }
 
+    // 词库分层部署自检：缺 core_rare.dict 时显式报错，避免生僻词全丢的静默故障
+    check_dict_layering();
+    // 词库启用列表（注册表 EnabledDicts/CustomDicts）须在 load 之前
+    apply_dict_enables();
+    start_keyviz_if_enabled();
     // 加载词库（单进程一次性）
     println!("[DadaEngine] loading dict from {}", DICT_DIR);
     let t = std::time::Instant::now();
@@ -246,6 +634,9 @@ fn main() {
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
+    #[cfg(windows)]
+    // 托盘图标不再需要
+    // tray::spawn(engine.clone());
     let listener = match TcpListener::bind(LISTEN_ADDR) {
         Ok(l) => l,
         Err(e) => {
@@ -255,6 +646,8 @@ fn main() {
         }
     };
     println!("[DadaEngine] listening on {}", LISTEN_ADDR);
+    // 【启动优化】常用库已就绪、开始对外服务；偏僻库在后台分块追加（不阻塞按键）
+    spawn_rare_loader(engine.clone());
 
     for stream in listener.incoming() {
         match stream {
@@ -328,6 +721,275 @@ fn self_update_watchdog(exe: std::path::PathBuf) {
     });
 }
 
+// ============ 系统托盘「中/英」切换按钮（纯 Win32 Shell_NotifyIcon）============
+// 【v97】不依赖 ctfmon/TSF 语言栏（Win11 新指示器对第三方 TIP 切回不渲染，
+// weasel 官方同病 issue #1682 未修）。搜狗/百度在 Win11 都走系统托盘图标。
+// 左键：翻转 daemon 全局 ascii_mode（sid=0 单会话，即时决定按键是否消费）；
+// 右键：菜单（切换中/英、设置哒哒输入法、退出）。图标从安装目录 .ico 加载。
+#[cfg(windows)]
+mod tray {
+    use super::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, GetMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+        SetTimer, TrackPopupMenu, TranslateMessage, WNDCLASSEXW, CS_HREDRAW, CS_VREDRAW,
+        DestroyIcon, GetCursorPos, LoadImageW, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_BOTTOMALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
+        WM_TIMER, WM_USER, IMAGE_ICON, LR_LOADFROMFILE, HICON, MSG, WS_OVERLAPPED,
+    };
+
+    const WM_TRAYICON: u32 = WM_USER + 1;
+    const TRAY_ID: u32 = 1;
+    const ID_TOGGLE: usize = 1;
+    const ID_SETTINGS: usize = 2;
+    const ID_EXIT: usize = 3;
+    const TIMER_REFRESH: usize = 1;
+
+    static ENGINE: Mutex<Option<Arc<Mutex<Engine>>>> = Mutex::new(None);
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+    static ICON_ZH: AtomicUsize = AtomicUsize::new(0);
+    static ICON_EN: AtomicUsize = AtomicUsize::new(0);
+    static LAST_ASCII: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn tlog(msg: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(r"D:\Program Files\DadaIME\data\dada_tray.log")
+        {
+            let _ = writeln!(f, "{}", msg);
+        }
+    }
+
+    fn cur_ascii() -> bool {
+        let g = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = g.as_ref() {
+            let eng = arc.lock().unwrap_or_else(|e| e.into_inner());
+            return eng.sessions.get(&0u64).map(|s| s.ascii_mode).unwrap_or(false);
+        }
+        false
+    }
+
+    fn set_ascii(ascii: bool) {
+        let g = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = g.as_ref() {
+            let mut eng = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = eng.sessions.get_mut(&0u64) {
+                s.ascii_mode = ascii;
+            }
+        }
+        LAST_ASCII.store(ascii, Ordering::SeqCst);
+    }
+
+    /// 从安装目录加载两枚 .ico（zh/en），句柄常驻不销毁。
+    unsafe fn load_icons() {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or(std::path::Path::new("."));
+        for (name, cell) in [("dada_zh.ico", &ICON_ZH), ("dada_en.ico", &ICON_EN)] {
+            let path = dir.join(name);
+            let w = wide(&path.to_string_lossy());
+            match LoadImageW(None, PCWSTR(w.as_ptr()), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) {
+                Ok(h) => cell.store(h.0 as usize, Ordering::SeqCst),
+                Err(e) => tlog(&format!("tray load_icon FAIL {path:?} {e:?}")),
+            }
+        }
+    }
+
+    unsafe fn apply_icon(ascii: bool) {
+        let raw = if ascii { ICON_EN.load(Ordering::SeqCst) } else { ICON_ZH.load(Ordering::SeqCst) };
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(TRAY_HWND.load(Ordering::SeqCst) as *mut _);
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ID;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = HICON(raw as *mut _);
+        let tip = if ascii { "哒哒输入法：英文" } else { "哒哒输入法：中文" };
+        let tw = wide(tip);
+        for (i, c) in tw.iter().enumerate().take(127) {
+            nid.szTip[i] = *c;
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn show_menu() {
+        let hwnd = HWND(TRAY_HWND.load(Ordering::SeqCst) as *mut _);
+        let menu = match CreatePopupMenu() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let zh = wide("切换中/英");
+        let st = wide("设置哒哒输入法...");
+        let ex = wide("退出哒哒输入法");
+        let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, PCWSTR(zh.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(st.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(ex.as_ptr()));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // 经典技巧：先置前台，否则菜单不随点击外部消失
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            ID_TOGGLE => {
+                set_ascii(!cur_ascii());
+                apply_icon(cur_ascii());
+            }
+            ID_SETTINGS => launch_settings(),
+            ID_EXIT => {
+                tlog("tray exit requested");
+                PostQuitMessage(0);
+            }
+            _ => {}
+        }
+    }
+
+    fn launch_settings() {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or(std::path::Path::new("."));
+        let settings = dir.join("ime_settings.exe");
+        let _ = std::process::Command::new(&settings)
+            .current_dir(dir)
+            .creation_flags(0x00000008) // DETACHED_PROCESS
+            .spawn();
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_TRAYICON {
+            let ev = (l.0 & 0xffff) as u32;
+            if ev == WM_LBUTTONUP {
+                set_ascii(!cur_ascii());
+                apply_icon(cur_ascii());
+            } else if ev == WM_RBUTTONUP {
+                show_menu();
+            }
+            return LRESULT(0);
+        } else if msg == WM_TIMER {
+            // 500ms 轮询：TSF 语言栏/其它进程改了 ascii_mode 时同步托盘图标
+            let a = cur_ascii();
+            if a != LAST_ASCII.load(Ordering::SeqCst) {
+                LAST_ASCII.store(a, Ordering::SeqCst);
+                apply_icon(a);
+            }
+            return LRESULT(0);
+        } else if msg == WM_DESTROY {
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_ID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+
+    pub fn spawn(engine: Arc<Mutex<Engine>>) {
+        ENGINE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(engine);
+        std::thread::spawn(|| unsafe {
+            let hinst = match GetModuleHandleW(None) {
+                Ok(h) => HINSTANCE(h.0),
+                Err(_) => return,
+            };
+            let cls_name = wide("DadaTrayWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                tlog("tray RegisterClassExW FAIL");
+                return;
+            }
+            let title = wide("DadaIME Tray");
+            let hwnd = match CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    tlog(&format!("tray CreateWindowExW FAIL {e:?}"));
+                    return;
+                }
+            };
+            TRAY_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
+            load_icons();
+
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_ID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAYICON;
+            let zh = ICON_ZH.load(Ordering::SeqCst);
+            nid.hIcon = HICON(zh as *mut _);
+            let tw = wide("哒哒输入法");
+            for (i, c) in tw.iter().enumerate().take(127) {
+                nid.szTip[i] = *c;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                tlog("tray NIM_ADD ok");
+            } else {
+                tlog("tray NIM_ADD FAIL");
+            }
+            LAST_ASCII.store(cur_ascii(), Ordering::SeqCst);
+            SetTimer(hwnd, TIMER_REFRESH, 500, None);
+
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if zh != 0 {
+                let _ = DestroyIcon(HICON(zh as *mut _));
+            }
+        });
+    }
+}
+
 fn req_name(req: &TsfRequest) -> &'static str {
     match req {
         TsfRequest::Ping => "Ping",
@@ -341,6 +1003,12 @@ fn req_name(req: &TsfRequest) -> &'static str {
         TsfRequest::Reset { .. } => "Reset",
         TsfRequest::Commit { .. } => "Commit",
         TsfRequest::SetAsciiMode { .. } => "SetAscii",
+        TsfRequest::ToggleFullShape { .. } => "ToggleFullShape",
+        TsfRequest::TogglePunctMode { .. } => "TogglePunct",
+        TsfRequest::ToggleTradMode { .. } => "ToggleTrad",
+        TsfRequest::CycleSchema => "CycleSchema",
+        TsfRequest::SetSchema { .. } => "SetSchema",
+        TsfRequest::ReloadConfig => "ReloadConfig",
         TsfRequest::GetState { .. } => "GetState",
     }
 }
