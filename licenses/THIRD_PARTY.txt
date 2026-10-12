@@ -1,0 +1,204 @@
+哒哒输入法 · 第三方组件与数据源声明（桌面端发行包）
+Dada Input Method — Third-Party Notices (desktop build)
+=====================================================================
+
+本声明适用于哒哒输入法的桌面端发行包（Windows / Linux）。安装包内的
+词库文件由下列第三方开源数据源编译生成；自研代码部分适用同目录下
+的 LICENSE.txt。各第三方许可全文附在本文件末尾（未作任何删改）。
+
+
+一、词库数据来源（tools/dictgen 的输入）
+
+| 随包文件                        | 数据来源                                                   |
+|---------------------------------|------------------------------------------------------------|
+| `core.dict` / `core_rare.dict`  | jieba 词频、THUOCL、pinyin-data、phrase-pinyin-data、mapull（仅词表） |
+| `idiom/place/name/poem/tech.dict` | THUOCL 分类词表                                          |
+| `net.dict.yaml`                 | 项目自研（手工收录的网络热词）                             |
+
+1) jieba 词频数据
+   上游：https://github.com/fxsjy/jieba
+   许可：MIT    版权：Copyright (c) 2013 Sun Junyi
+   用途：常用词与词频
+
+2) THUOCL（清华开放中文词库）
+   上游：https://github.com/thunlp/THUOCL
+   许可：MIT    版权：Copyright (c) 2018 THUNLP
+   用途：成语 / 地名 / 人名 / IT / 诗词 / 科技等分类词
+
+3) pinyin-data 与 phrase-pinyin-data（pypinyin 的数据仓库）
+   上游：https://github.com/mozillazg/pinyin-data
+         https://github.com/mozillazg/phrase-pinyin-data
+   许可：MIT    版权：Copyright (c) 2016 / 2017 mozillazg
+   用途：单字与词组读音
+
+4) mapull/chinese-dictionary（补充现代词汇广度）
+   上游：https://github.com/mapull/chinese-dictionary
+   许可：MIT    版权：Copyright (c) 2021 码谱
+   取用边界：只取该库的 word 字段（纯词表）。该库自带的汉语释义与带调
+   拼音**未使用、也未进入任何随包文件**；词库里的拼音全部由第 3 条的数据
+   重新生成。
+
+上述数据经 tools/dictgen 编译成本包内的 *.dict / *.dict.yaml。编译只改变
+编码与排序，不引入新的许可义务；按 MIT 的要求，此处的版权声明与许可全文
+随发行包一并分发。
+
+
+二、自研组件（适用 LICENSE.txt）
+
+dada-tsf（Windows TSF 壳）、dada_engine、ime-core（解码与引擎）、
+ime-linux / dada-ibus（Linux IBus 引擎）、ime-settings（设置程序）、
+dada_keyviz。这些部分为本仓库原创，不来自任何上游输入法项目。
+
+
+三、与第三方框架的关系（只通信，不链接）
+
+* IBus（LGPL-2.1-or-later）：Linux 端引擎只通过 IBus 公开的 D-Bus 协议
+  与之通信，**不链接** IBus、GTK 或 Qt 的任何库，因此不承担 LGPL 的
+  动态链接义务。
+* Windows 端为自研 TSF 实现在，不链接任何第三方输入法框架。
+* 桌面环境（KDE / GNOME）与系统 IBus 由操作系统提供，不在本发行包内。
+
+
+四、不随本发行包分发（仅开发对照）
+
+weasel / WeaselTSF、librime、rime-ice 词库、ibus-libpinyin（智能拼音）、
+ibus-typing-booster 等为 GPL-3.0 / GPL-3.0-or-later 许可。本产品的安装
+脚本、打包描述与使用文档**不会**把其中任何一项作为依赖或前置步骤；引擎
+自身也不链接它们。
+
+stroke.dict.yaml（笔画码表，主码表源自台湾国发会 CNS11643 全字库）桌面端
+不安装：PC 端不提供笔画 / 五笔 / 九键输入。
+
+
+=====================================================================
+以下为上述第三方许可的完整原文
+=====================================================================
+
+---------------------------------------------------------------------
+jieba 词频数据（fxsjy/jieba）
+---------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Sun Junyi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+---------------------------------------------------------------------
+THUOCL 清华开放中文词库（thunlp/THUOCL）
+---------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2018 THUNLP
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------
+pinyin-data（mozillazg/pinyin-data）
+---------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2016 mozillazg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------
+phrase-pinyin-data（mozillazg/phrase-pinyin-data）
+---------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2017 mozillazg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------
+mapull/chinese-dictionary
+---------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2021 码谱
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

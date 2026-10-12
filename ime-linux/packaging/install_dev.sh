@@ -81,12 +81,32 @@ sed -e "s|^Exec=.*|Exec=$PREFIX/bin/dada-ibus|" \
     > "$PREFIX/applications/dadashurufa-ibus.desktop"
 chmod 644 "$PREFIX/applications/dadashurufa-ibus.desktop"
 
+# 4) 许可文本（🔴 发行包必需，缺了就是一次合规回归）
+#    MIT/BSD 这类许可的"二进制分发条款"要求**随包复现**版权与许可全文，
+#    只给 GitHub 链接不算（离线或链接失效即取不到）。所以这两个文件必须
+#    跟词库一起装进去，verify.py 的 SC 项会卡住"漏装"。
+#    Windows 侧的 git 工作副本是 CRLF，`tr -d '\r'` 保证随包文本是 LF。
+echo "-- 许可文本"
+for pair in "LICENSE:$PREFIX/LICENSE.txt" "licenses/THIRD_PARTY.txt:$PREFIX/THIRD_PARTY.txt"; do
+  rel="${pair%%:*}"
+  dst="${pair#*:}"
+  if [ ! -f "$SRC/$rel" ]; then
+    echo "错误：缺发行必需的许可文本 $SRC/$rel" >&2
+    echo "     没有它，发行包就是在分发 MIT 数据而不带 MIT 声明。" >&2
+    exit 1
+  fi
+  tr -d '\r' < "$SRC/$rel" > "$dst"
+  chmod 644 "$dst"
+  echo "   $rel -> $dst"
+done
+
 cat <<EOF
 
 == 完成 ==
   引擎   : $PREFIX/bin/dada-ibus
   词库   : $PREFIX/decoder
   入口   : $PREFIX/applications/dadashurufa-ibus.desktop
+  许可   : $PREFIX/LICENSE.txt, $PREFIX/THIRD_PARTY.txt
 
 == 启动（图形会话里）==
   # 1) 先确保 IBus daemon 在跑

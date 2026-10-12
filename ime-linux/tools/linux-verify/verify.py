@@ -26,6 +26,9 @@
     S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
     S10 截图存档
 
+链路之外还有一组 **SC 发行包内容**（随包许可文本 / GPL 词库残留 / 依赖口径）：
+它和"通不通"无关，但决定"能不能对外发"，所以每次跑都查，缺文本直接 FAIL。
+
 用法：
 
     ./verify.py                 # 只验证（假定已跑过 install_dev.sh）
@@ -455,6 +458,60 @@ def step_env():
            out.strip() + ("" if rc == 0 else "：候选框会画在屏幕左上角 (0,0)"))
 
 
+def step_release_contents():
+    """发行包内容合规（许可文本 / GPL 残留 / 依赖口径）。
+
+    与输入链路无关，所以放在最前面单独跑：链路全绿但发行包没带许可全文，
+    照样是不能对外发的东西。三条判据都是"以前只写在文档里、没人卡"的：
+
+      1. MIT/BSD 的二进制分发条款要求**随包复现**许可全文，给 GitHub 链接不算。
+      2. GPL 词库只要有一次被装进 $PREFIX，"发行包不含 GPL"就成了假话
+         （install_dev.sh 跳过 + 清理旧残留，这里验证清理真的生效）。
+      3. `ibus-libpinyin` 这类 GPL **引擎**不得成为依赖或前置安装步骤
+         （LGPL 的 ibus 框架包不在禁止之列）。
+    """
+    head("SC 发行包内容（许可文本 / GPL 残留 / 依赖口径）—— 独立于输入链路")
+
+    for name, marker, why in (
+            ("LICENSE.txt", "自定义许可证", "本产品自己的许可"),
+            ("THIRD_PARTY.txt", "MIT License", "词库数据源的 MIT 许可全文")):
+        p = INSTALL_PREFIX / name
+        if not p.is_file():
+            record(FAIL, f"SC {name}", f"{p} 不存在 —— install_dev.sh 没随包发{why}")
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if marker in txt:
+            record(PASS, f"SC {name}", f"{len(txt)} 字符，含「{marker}」")
+        else:
+            record(FAIL, f"SC {name}", f"{p} 里没有「{marker}」，不像{why}那份文本")
+
+    dic = INSTALL_PREFIX / "decoder"
+    if not dic.is_dir():
+        record(WARN, "SC GPL 残留", f"{dic} 不存在，没法查")
+    else:
+        hit = sorted(f.name for f in dic.iterdir()
+                     if re.match(r"^(wubi86|base|en_ext)\.dict(\.yaml)?$", f.name)
+                     or f.name.startswith("stroke."))
+        record(FAIL if hit else PASS, "SC GPL 残留",
+               f"发行目录里还有：{hit}" if hit else
+               f"无 wubi86/base/en_ext/stroke（{len(list(dic.iterdir()))} 个词库文件）")
+
+    # 依赖口径：只盯"包管理器命令 + GPL 引擎名"同一行，机制说明里提
+    # libpinyin 是合法的（dada-ibus.rs 的注释就在解释私有地址）。
+    pkgs = REPO / "ime-linux"
+    if not pkgs.is_dir():
+        record(SKIP, "SC 依赖口径", f"找不到 {pkgs}（仓库快照不完整？）")
+        return
+    rc, out = sh(f"grep -rnE '(dnf|apt-get|yum|pacman|zypper)[^|&;]*"
+                 f"(libpinyin|typing-booster|sunpinyin|rime|weasel)' "
+                 f"{shlex.quote(str(pkgs))} 2>/dev/null")
+    record(FAIL if rc == 0 else PASS, "SC 依赖口径",
+           "安装脚本/文档把 GPL 引擎写成了依赖" if rc == 0 else
+           "没有脚本或文档要求安装第三方中文引擎")
+    if rc == 0:
+        print("        │ " + out.strip()[:300], flush=True)
+
+
 def step_daemon():
     head("S2 IBus daemon")
     addr = ibus_address()
@@ -661,6 +718,7 @@ def main():
 
     if args.build:
         step_build()
+    step_release_contents()
     step_env()
     if any(s == FAIL and n.startswith("S1") for s, n, _m, _d in RESULTS):
         return summary()

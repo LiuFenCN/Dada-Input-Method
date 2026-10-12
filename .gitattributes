@@ -5,3 +5,6 @@
 *.sh text eol=lf
 *.desktop text eol=lf
 *.service text eol=lf
+
+# 随包许可文本走 Linux/桌面两端，LF 入库；install 脚本另外做了 tr -d '\r' 兜底。
+licenses/*.txt text eol=lf

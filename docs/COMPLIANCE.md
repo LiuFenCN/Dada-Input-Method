@@ -133,6 +133,37 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 **必须 "reproduce" 版权声明 + 条件 + 免责声明** —— **只给 GitHub 链接不算**（离线/失效即取不到）。
 已把三份全文打进 APK：`yuyansdk/src/main/res/raw/{dada,upstream,third_party}_license.txt`，About 页 `showLicenseDialog` 直接读。
 
+## 桌面端随包许可文本（2026-10-13 补齐）
+
+同一条义务此前**桌面端整段漏了**：MIT/BSD 要求随包复现许可全文，而
+`~/dadashurufa-install` 里只有我们自己的 `LICENSE`（Windows 安装目录有
+`LICENSE.txt`，但没有任何第三方声明；Linux 安装目录**两份都没有**）。
+词库是 MIT 数据编译出来的，不带声明就是违约。
+
+现在的口径（两端一致，文本是同一份）：
+
+| 随包文件 | 来源 | 装机位置 |
+|---|---|---|
+| `LICENSE.txt` | 仓库根 `LICENSE` | `$PREFIX/LICENSE.txt`；`D:\Program Files\DadaIME\LICENSE.txt` |
+| `THIRD_PARTY.txt` | **新增** `licenses/THIRD_PARTY.txt` | 同上 |
+
+`licenses/THIRD_PARTY.txt` 是**桌面端专用**的第三方声明：只列桌面端真的带的东西
+（jieba / THUOCL / pinyin-data / phrase-pinyin-data / mapull 五个 MIT 数据源，
+**五份 MIT 原文逐字附在文末**，版权行用 curl 从上游 `LICENSE` 取回，不是凭记忆写），
+并说明 IBus 只走 D-Bus 不链接、GPL 引擎不随包分发。安卓那份
+`third_party_license.txt` 保持独立（它还要讲 YuyanIME/AndroidX/CNS11643）。
+
+卡口（不是只写文档）：
+- Linux：`install_dev.sh` 缺任一文本就 **exit 1**；`verify.py` 新增 **SC** 组四项断言
+  —— 两份文本存在且含标记字串、`decoder/` 无 `wubi86/base/en_ext/stroke` 残留、
+  脚本与文档里不得出现"包管理器 + GPL 引擎"同一行。
+  2026-10-13 在 fedora66 实跑：`--build` 全绿（SC 4/4），并做过**反向验证**
+  （藏掉 `LICENSE.txt`、塞进一个 `wubi86.dict` ⇒ 三项如实 FAIL，还原后回到 PASS）。
+- Windows：`_deploy.py` 每次部署同步两份文本进安装目录（放在拷 DLL **之前**，
+  免得被 ctfmon 文件锁挡住而漏掉）；实测已落到
+  `D:\Program Files\DadaIME\{LICENSE.txt, THIRD_PARTY.txt}`。
+- `licenses/*.txt` 已在 `.gitattributes` 强制 LF（随包文本要给 Linux 读）。
+
 ## 数据与用户数据
 
 - **`user_dict.yaml`（自学习）**：用户数据，升级/卸载**禁止删除**；打包勿写入安装覆盖逻辑。
@@ -157,6 +188,7 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 | 6 | `mapull` 词表来源（`core.dict`/`core_rare.dict` 的补充词输入） | ⚠️ **已缓解，留一条存疑**：`tools/dictgen/scripts/fetch_raw.py` 只取该库的**词表**（`word` 字段），拼音由 MIT 的 pypinyin 重生成，库自带的释义/带调拼音从未使用。仓库自称 MIT；有第三方文章称其源自 CC-CEDICT（CC BY-SA），**分歧未证实**。触发条件：若将来要用它的释义或带调拼音，先解决此分歧 |
 | 7 | `stroke.dict.yaml`（3.5 MB） | ⏸ **2026-10-12：暂保留 + 文档留证；且桌面端不装**。Windows 安装器早已 Delete 它，Linux `install_dev.sh` 同日对齐（跳过 + 清理旧安装残留）⇒ 该文件**现在只随安卓包发行**，故许可落定的必要性只针对**安卓对外发行**。主码表（CNS11643 全字库）为台湾政府开放数据可用（**署名已进随包 `third_party_license.txt` 第 4 条**）；附码表 / Rime stroke 方案整理 / Ext J 扩充三部分无许可声明，来源与**原文头部已照抄留档**在 `THIRD_PARTY.md`。**无替代品前不能删**（安卓笔画输入依赖） |
 | 8 | `core_rare.dict` 来源 | ✅ **2026-10-12 已澄清**：不是独立数据源，就是 dictgen 把同一批词按词频阈值切出的低频分层，许可随 `core.dict` 的输入（见 `THIRD_PARTY.md`） |
+| 9 | Windows **没有可用的打包脚本** | ⚠️ **2026-10-13 发现**：`DadaIME_setup.nsi` 还是 weasel 时代的架构（前端 `weaselx64.dll`、后端 `WeaselServer.exe` + `WinSparkle.dll`，`!define SRC .../weasel/output`），而当前前端是自研 `dada-tsf`。它引用的 `weasel/` 目录**本机已不存在**（`.gitignore` 隔离），所以照现在这样是**编不出包**（`File` 找不到就报错，属于"响亮地坏"，不会偷偷发 GPL）；安装目录里的 weasel 产物也已搬进 `_gpl_removed/`。**待决策**：要对外发 Windows 包，得先有一个装 `dada_tsf_vNNN.dll + dada_engine.exe + ime_settings.exe + data/ + LICENSE.txt/THIRD_PARTY.txt` 的新 nsi；顺带把 `_deploy.py` 的注册表逻辑收进安装包，别再靠散落的 `_reg_v*_admin.cmd`。在它有替代品之前，**不要**把这个 nsi 当成发行路径 |
 
 移出物存放位置（**只 `os.rename`，未删除，可随时挪回**；三处均已 `.gitignore`）：
 - `yuyanime/yuyansdk/libs-removed/{arm64-v8a,armeabi-v7a,x86,x86_64}/libyuyanime.so`
