@@ -43,27 +43,30 @@
 }
 
 .dark {
-  --background: 224 71% 4%;
-  --foreground: 213 31% 91%;
-  --card: 224 40% 8%;
-  --card-foreground: 213 31% 91%;
-  --popover: 224 40% 8%;
-  --popover-foreground: 213 31% 91%;
+  /* 【2026-10-13 用户要求】深色下整套令牌原先是 224 色相（藏青）—— 背景/卡片/描边
+   * 全都泛蓝，和"不要蓝紫色"直接冲突。这里把中性色统一改成近黑的青灰（180 低饱和），
+   * 只调色相不动明度/饱和度结构，对比度和层次保持不变。 */
+  --background: 180 8% 5%;
+  --foreground: 180 14% 91%;
+  --card: 180 7% 9%;
+  --card-foreground: 180 14% 91%;
+  --popover: 180 7% 9%;
+  --popover-foreground: 180 14% 91%;
   --primary: 175 78% 46%;
-  --primary-foreground: 224 71% 4%;
-  --secondary: 220 10% 16%;
-  --secondary-foreground: 213 31% 91%;
-  --muted: 220 10% 16%;
-  --muted-foreground: 217 10% 64%;
+  --primary-foreground: 180 8% 5%;
+  --secondary: 180 7% 15%;
+  --secondary-foreground: 180 14% 91%;
+  --muted: 180 7% 15%;
+  --muted-foreground: 180 8% 62%;
   --accent: 175 30% 16%;
   --accent-foreground: 175 78% 60%;
   --destructive: 0 63% 45%;
   --destructive-foreground: 0 0% 100%;
-  --border: 224 10% 20%;
-  --input: 224 10% 20%;
+  --border: 180 7% 19%;
+  --input: 180 7% 19%;
   --ring: 175 78% 46%;
 
-  --glass-tint: 34 38 50;
+  --glass-tint: 36 44 44;
   --glass-a-top: 0.68;
   --glass-a-bot: 0.46;
   --glass-edge: 255 255 255;
@@ -152,19 +155,22 @@
     left: -12rem;
     background: radial-gradient(circle, hsl(var(--primary)), transparent 68%);
   }
+  /* 【2026-10-13 用户要求】背景光斑不要蓝紫色：原先 blob-2 是紫(268)、blob-3 是
+   * 蓝青(199)，整套读起来像"蓝紫玻璃"。改成品牌青绿同族 + 一枚暖沙做对比，
+   * blob-1 继续用 --primary（青绿，本来就对）。 */
   .glass-bg .blob-2 {
     width: 38rem;
     height: 38rem;
     top: 22%;
     right: -14rem;
-    background: radial-gradient(circle, hsl(268 85% 62%), transparent 68%);
+    background: radial-gradient(circle, hsl(155 62% 50%), transparent 68%);
   }
   .glass-bg .blob-3 {
     width: 40rem;
     height: 40rem;
     bottom: -18rem;
     left: 24%;
-    background: radial-gradient(circle, hsl(199 92% 56%), transparent 68%);
+    background: radial-gradient(circle, hsl(42 66% 76%), transparent 68%);
   }
 
   /* ---------- 玻璃卡片 ---------- */

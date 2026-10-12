@@ -862,13 +862,27 @@ pub fn resolve_color_data(scheme: &str) -> String {
     ];
     let mut out = String::new();
     for k in KEYS {
-        if let Some(v) = sc.get(k).and_then(|v| v.as_str()) {
-            if let Some(argb) = normalize_argb(v) {
-                out.push_str(k);
-                out.push_str("=0x");
-                out.push_str(&argb);
-                out.push(';');
+        let Some(v) = sc.get(k) else { continue };
+        // 颜色必须字符串/整数两路都取：weasel.yaml 写的是裸 `0x262626`，YAML 1.1
+        // 会解析成**整数**，只认 as_str() 会让整串 ColorData 变空 —— 表现就是
+        // 「换了配色方案/日夜配色没反应」（预览走的是另一条已处理整数的路径，所以
+        // 界面上看着是对的，更容易误判）。
+        let raw = match (v.as_str(), v.as_u64()) {
+            (Some(s), _) => s.to_string(),
+            (None, Some(n)) => {
+                if n > 0xFFFFFF {
+                    format!("0x{n:08X}")
+                } else {
+                    format!("0x{n:06X}")
+                }
             }
+            _ => continue,
+        };
+        if let Some(argb) = normalize_argb(&raw) {
+            out.push_str(k);
+            out.push_str("=0x");
+            out.push_str(&argb);
+            out.push(';');
         }
     }
     out
@@ -1725,11 +1739,29 @@ pub fn apply_extra(
         & reg_write_dword("GameMode", if game_on { 1 } else { 0 })
         & reg_write_str("GameProcessList", game_list);
     let _ = apply_keyviz(keyviz_on);
+    let _ = sync_day_night_color_data();
     ok
 }
 
+/// 把「日间/夜间配色方案」解析成输入法能直接用的两串 ColorData 写回注册表。
+///
+/// 【为何必须解析后落盘】`dada_tsf` 不解析 weasel.yaml，只认 `ColorData*` 字符串；
+/// 以前这里只写 DayScheme/NightScheme 两个方案 id，开「日出日落自动切换」时输入法
+/// 挑不出颜色，只能退回内置深浅色 —— 用户改了「夜间配色」毫无反应（v204 修）。
+pub fn sync_day_night_color_data() -> bool {
+    let day = reg_read_str("DayScheme", "dada_wechat");
+    let night = reg_read_str("NightScheme", "dada_dark");
+    let (a, b) = (resolve_color_data(&day), resolve_color_data(&night));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    reg_write_str("ColorDataDay", &a) & reg_write_str("ColorDataNight", &b)
+}
+
 pub fn apply_theme_auto_switch(on: bool) -> bool {
-    reg_write_dword("ThemeAutoSwitch", if on { 1 } else { 0 })
+    let ok = reg_write_dword("ThemeAutoSwitch", if on { 1 } else { 0 });
+    let _ = sync_day_night_color_data();
+    ok
 }
 
 pub fn apply_theme_mode(mode: i32) -> bool {
