@@ -90,10 +90,31 @@ class PhraseSettingsFragment : Fragment(R.layout.fragment_phrase_settings) {
             setText(text)
             hint = getString(R.string.phrase_content_hint)
         }
+        // 【常用语=联想】匹配语义：内容上屏后，若它是某条常用语**触发词的一部分**、
+        // 或正好是某条常用语内容的开头，完整内容就会出现在候选栏里供你点选补完。
+        // 所以触发词既可以填拼音首字母（自动生成的），也可以直接填一个好记的中文词
+        // （如「地址」「地址:北京市朝阳区…」—— 打完「地址」上屏即可接整段）。
         val etKeyword = EditText(ctx).apply {
             setText(keyword)
             hint = getString(R.string.phrase_keyword_hint)
         }
+        // 【常用语·自动填快捷码】输入/修改内容时自动生成首字母简拼，免去手敲快捷键。
+        // 用自研 Rust 拼音核（`DecoderNative.pinyinHead`，替代原 pinyin4j/GPL-2）：
+        // "我的电话" -> "wddh"。用户一旦手动改过快捷码就不再覆盖（`autoCode` 记录
+        // 最近一次自动填的值，当前值与它不同即视为用户改过）。
+        var autoCode = keyword
+        etText.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable) {
+                if (etKeyword.text.toString() != autoCode) return  // 用户已自定义，不覆盖
+                val code = com.dadashurufa.ime.DecoderNative.pinyinHeadSafe(s.toString(), 4)
+                if (code.isEmpty()) return
+                autoCode = code
+                etKeyword.setText(code)
+                etKeyword.setSelection(code.length)
+            }
+        })
         val container = android.widget.LinearLayout(ctx).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(40, 24, 40, 8)

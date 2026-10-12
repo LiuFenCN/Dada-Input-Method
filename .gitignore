@@ -71,6 +71,11 @@ _tools/*/obj/
 *.war
 *.class
 
+# 🔴 例外：这条是**产品资源**，不是编译产物。`*.bin` 通配会把它一起挡掉，
+# 于是从干净克隆构建出来的 APK **没有手写模型**（自研手写直接失效），
+# 而且 git 不会有任何提示。以后往 assets/ 里放二进制都要照此显式放行。
+!yuyanime/yuyansdk/src/main/assets/decoder/hw/model.bin
+
 # ===== 日志 =====
 *.log
 

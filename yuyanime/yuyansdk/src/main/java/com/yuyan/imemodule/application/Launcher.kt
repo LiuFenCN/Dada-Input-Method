@@ -46,16 +46,30 @@ class Launcher {
             // assets/decoder/.version 保证「已装旧设备词库有变更时重拷」——
             // 否则旧设备 base.dict.yaml 已存在会被 sentinel 永久跳过（词库更新不生效）。
             // ⚠️ 新增任何词库文件都必须同步加进这份 sentinel 列表。
+            // 【词库分层 · v2】自研词库改为 PC 同款的两层结构：
+            //   core.dict      常用（含全部单字 + 常用词）—— 启动即加载
+            //   core_rare.dict 生僻字词（后台加载，可关）
+            // core.dict 一旦存在，引擎的 `from_rime_dict_dir` 就**不再读**
+            // 8105/base 这两个 yaml，所以旧的 GPL 来源词库（rime-ice）不进加载路径。
+            // ⚠️ 新增任何词库文件都必须同步加进这份 sentinel 列表。
+            // 只列「必须存在」的关键文件。GPL 来源词库（base/8105/en/en_ext/wubi86）
+            // 已被 build.gradle 排除出 APK，**不能再出现在这里** ——
+            // 否则 decoderReady 永远为 false，每次启动都会重拷整个词库目录。
             val needed = listOf(
-                "8105.dict.yaml", "base.dict.yaml", "stroke.dict.yaml",
-                "en.dict.yaml", "en_ext.dict.yaml", "wubi86.dict.yaml"
+                "core.dict", "core_rare.dict", "stroke.dict.yaml"
             )
             val decoderReady = needed.all { File(decoderDir, it).exists() }
-            // assets 词库版本：词库有变更时递增 assets/decoder/.version。
-            // 读不到时回退到 APK versionCode（兼容尚未带 .version 的旧包）。
+            // assets 词库版本：词库有变更时递增 assets/decoder/dict_version.txt。
+            //
+            // ⚠️ 文件名不能以「.」开头：aapt 的 ignoreAssetsPattern 默认含 `.*`，
+            // 会把 `.version` 这类文件**静默丢弃**，导致版本门控形同失效
+            // （旧设备词库更新不生效，只能靠 versionCode 回退，粒度太粗）。
+            // 旧名 `.version` 仍读一次作兼容；两者都读不到才回退 APK versionCode。
             val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
             val currentVersion = pkgInfo.versionCodeCompat.toInt()
             val assetsDictVersion = runCatching {
+                context.assets.open("decoder/dict_version.txt").bufferedReader().use { it.readText().trim().toInt() }
+            }.recoverCatching {
                 context.assets.open("decoder/.version").bufferedReader().use { it.readText().trim().toInt() }
             }.getOrDefault(currentVersion)
             val dataDictVersion = AppPrefs.getInstance().internal.dataDictVersion.getValue()
@@ -65,6 +79,18 @@ class Launcher {
             }
             com.yuyan.inputmethod.DecoderEngine.attach(context)
             com.yuyan.inputmethod.PhraseStore.init(context)
+            // 【常用语迁移】历史版本只把常用语写进 Room `phrase` 表（`EditPhrasesView.addPhrasesHandle`），
+            // 而打字时的联想读的是 `PhraseStore`(JSON) ⇒ 升级后用户会看到"常用语全都不关联输入了"。
+            // 这里做一次幂等迁移（按 content+keyword 去重），迁移后 JSON 成为唯一数据源，
+            // Room 仍继续双写以维持旧面板显示。失败不影响输入法启动。
+            runCatching {
+                val dao = com.yuyan.imemodule.database.DataBaseKT.instance.phraseDao()
+                val legacy = dao.getAll().map {
+                    com.yuyan.inputmethod.Phrase(it.content, it.qwerty.ifBlank { it.t9 })
+                }
+                val added = com.yuyan.inputmethod.PhraseStore.mergeAll(legacy)
+                if (added > 0) android.util.Log.i("Launcher", "常用语迁移 Room->JSON：$added 条")
+            }.onFailure { android.util.Log.w("Launcher", "常用语迁移失败（不影响使用）", it) }
             if (!com.yuyan.inputmethod.DecoderEngine.initialized) {
                 com.yuyan.inputmethod.DecoderEngine.init(decoderDir)
             }
@@ -76,13 +102,11 @@ class Launcher {
             com.dadashurufa.ime.ImeCore.vaultInitSafe(java.io.File(context.filesDir, "vault.kdbx").absolutePath)
             startRemoteClipboardPoller()
             startRemotePayloadPoller()
-            // hw 词库（手写独立库）：与 decoder 同一 assets 版本节奏。
-            // 若 decoder 刚重拷（旧 dataDictVersion < assetsDictVersion），这里再整目录
-            // 覆盖一次 hw（内容未变时无害），保证版本门控唯一、可预测。
-            if (dataDictVersion < assetsDictVersion) {
-                copyFileOrDir(context, "hw", "", CustomConstant.HW_DICT_PATH, true)
-                AppPrefs.getInstance().internal.dataDictVersion.setValue(assetsDictVersion)
-            }
+            // 【已移除】原来这里把 `assets/hw`（搜狗手写模型 + 授权文件，8.46 MB）
+            // 拷到 `getExternalFilesDir("hw")` 供 `libhandwriting.so` 读取。
+            // 手写已改为**自研字形模板匹配**（`ime-core/src/decoder/handwriting.rs`），
+            // 模板由系统字体现场渲染 + 缓存到 `filesDir`，不再需要任何 assets。
+            // 版本门控本身仍由上面第 76~79 行（decoder 拷贝）负责，此处无需再 bump。
             Kernel.resetIme()  // 解决词库复制慢，导致先调用初始化问题
             YuyanEmojiCompat.init(context)
             //初始化键盘主题

@@ -34,6 +34,10 @@ object Kernel {
     val isFinish: Boolean
         get() = DecoderEngine.isFinish()
 
+    /** 是否处于"上屏后常用语联想"状态（`displayCandidates` 返回的是联想候选而非解码候选）。 */
+    val isAssociating: Boolean
+        get() = DecoderEngine.isAssociating
+
     val candidates: List<CandidateListItem>
         get() = DecoderEngine.displayCandidates
 

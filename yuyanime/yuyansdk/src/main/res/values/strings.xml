@@ -19,7 +19,7 @@
     <string name="phrase_edit">编辑</string>
     <string name="phrase_delete">删除</string>
     <string name="phrase_content_hint">常用语内容</string>
-    <string name="phrase_keyword_hint">触发文本（输入时匹配）</string>
+    <string name="phrase_keyword_hint">触发词（上屏后联想，可填中文）</string>
     <string name="phrase_export">导出</string>
     <string name="phrase_import">导入</string>
     <string name="phrase_empty">暂无常用语，点击「添加」创建</string>
@@ -48,7 +48,7 @@
     <string name="page_key_comma_period">逗号/句号 , .</string>
     <string name="page_key_bracket">方括号 [ ]</string>
     <string name="user_dict_manager">词库管理</string>
-    <string name="user_dict_desc">管理你的个人词库（自学习词库 user_dict.txt）：可导出备份、导入合并、或重置清空，便于换机迁移与纠错。</string>
+    <string name="user_dict_desc">个人词库（user_dict.txt）记录你打字时选过的词，用来让候选更贴合你的习惯。下面可以按类型查看、搜索、逐条删除学错的词，也可以导出备份、导入合并或整体重置。</string>
     <string name="user_dict_export">导出个人词库</string>
     <string name="user_dict_import">导入个人词库</string>
     <string name="user_dict_reset">重置个人词库</string>
@@ -59,6 +59,35 @@
     <string name="user_dict_export_fail">导出失败</string>
     <string name="user_dict_import_fail">导入失败</string>
     <string name="user_dict_reset_confirm">确定重置个人词库？此操作会清空你的自学习词库（不可恢复）。</string>
+    <string name="user_dict_stats">共 %1$d 条：全拼 %2$d · 九键 %3$d · 联想 %4$d · 英文 %5$d</string>
+    <string name="user_dict_stats_empty">暂未学到任何词条：打字选词后会自动记录到这里</string>
+    <string name="user_dict_filter_all">全部</string>
+    <string name="user_dict_filter_pinyin">全拼</string>
+    <string name="user_dict_filter_t9">九键</string>
+    <string name="user_dict_filter_assoc">联想</string>
+    <string name="user_dict_filter_english">英文</string>
+    <string name="user_dict_search_hint">搜索词条或编码</string>
+    <string name="user_dict_loading">正在读取个人词库…</string>
+    <string name="user_dict_no_match">没有匹配的词条</string>
+    <string name="user_dict_shown">显示 %1$d 条</string>
+    <string name="user_dict_delete">删除</string>
+    <string name="user_dict_delete_confirm">删除词条「%1$s」？\n\n删除后它会立刻从候选中消失（该词若在基础词库里仍可能出现，但不再被自学习置顶）。</string>
+    <string name="user_dict_deleted">已删除「%s」</string>
+    <string name="user_dict_delete_fail">删除失败</string>
+    <string name="user_dict_mode_assoc_note">联想（前字→后字）</string>
+    <string name="user_dict_refresh_counts">刷新词条数</string>
+    <string name="user_dict_manage_entries">管理我的词条</string>
+    <string name="user_dict_back">返回词库列表</string>
+    <string name="user_dict_dicts_summary">共 %1$d 个词库 · 共 %2$d 条</string>
+    <string name="user_dict_source_learned">自学习词库</string>
+    <string name="user_dict_source_learned_desc">你打字时选过的词 · 可逐条管理</string>
+    <string name="user_dict_tag_builtin">自研</string>
+    <string name="user_dict_tag_optional">可选</string>
+    <string name="user_dict_tag_learned">个人</string>
+    <string name="user_dict_readonly_tag">只读</string>
+    <string name="user_dict_entries_count">%1$s · %2$d 条词条</string>
+    <string name="user_dict_no_file">未随包提供</string>
+    <string name="user_dict_entries_title">自学习词库 · %1$d 条</string>
     <string name="transfer_title">跨设备传送</string>
     <string name="transfer_desc">同一 Wi-Fi 下，用 6 位匹配码把文本从一台设备发到另一台。发送端生成匹配码并开始等待；接收端输入同一匹配码即可接收，文本会写入剪贴板。</string>
     <string name="transfer_send">我要发送</string>
@@ -138,6 +167,7 @@
     <string name="add_phrases">增加常用语</string>
     <string name="add_phrases_input_hint">输入常用内容</string>
     <string name="add_phrases_input_tips">快捷输入为拼音首字母前4位：</string>
+    <string name="add_phrases_code_hint">快捷码</string>
     <string name="keyboard">键盘</string>
     <string name="keyboard_feedback">按键效果</string>
     <string name="clipboard_suggestion_timeout">剪贴板提示超时</string>
@@ -147,6 +177,15 @@
     <string name="privacy_policy_cancel">拒绝</string>
     <string name="license">开放许可</string>
     <string name="github_repo">GitHub 仓库</string>
+    <string name="upstream_project">上游项目</string>
+    <!-- 【许可合规】随包分发的许可全文（res/raw），离线可读。
+         BSD-3 第 2 条要求二进制分发"reproduce"版权声明与免责声明，
+         仅给网址不算，故在应用内直接展示全文。 -->
+    <string name="third_party_notice">第三方组件与数据源</string>
+    <string name="third_party_notice_summary">词库数据来源与开源许可声明</string>
+    <string name="license_close">关闭</string>
+    <string name="license_open_repo">打开仓库</string>
+    <string name="license_read_failed">许可文本读取失败</string>
     <string name="reset">重置</string>
     <string name="theme">主题</string>
 

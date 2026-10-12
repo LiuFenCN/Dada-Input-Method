@@ -8,7 +8,6 @@ import com.yuyan.imemodule.data.flower.FlowerTypefaceMode
  */
 object CustomConstant {
     var RIME_DICT_PATH = Launcher.instance.context.getExternalFilesDir("rime").toString()
-    var HW_DICT_PATH: String  = Launcher.instance.context.getExternalFilesDir("hw").toString()
     const val SCHEMA_ZH_T9 = "t9_pinyin" // 拼音九键
     const val SCHEMA_ZH_QWERTY = "pinyin" // 拼音全键
     const val SCHEMA_EN = "english"         // 英语方案
@@ -19,6 +18,11 @@ object CustomConstant {
     const val YUYAN_IME_REPO = "https://github.com/LiuFenCN/Dada-Input-Method"
     const val LICENSE_URL = "https://github.com/LiuFenCN/Dada-Input-Method/blob/master/LICENSE"
     const val FEEDBACK_TXC_REPO = "https://github.com/LiuFenCN/Dada-Input-Method/issues"
+    /** 上游项目：语燕输入法（本项目的 Android 端派生自它，BSD-3-Clause 要求保留署名） */
+    const val UPSTREAM_REPO = "https://github.com/gurecn/YuyanIme"
+    /** 本项目实际采用的许可（不是 GPL —— 曾在此处误写为 GPL-3.0） */
+    const val LICENSE_NAME = "哒哒输入法自定义许可证 v1.0"
+    const val UPSTREAM_LICENSE_NAME = "语燕输入法 YuyanIME · BSD-3-Clause"
 
     // 花漾字状态
     var flowerTypeface = FlowerTypefaceMode.Disabled

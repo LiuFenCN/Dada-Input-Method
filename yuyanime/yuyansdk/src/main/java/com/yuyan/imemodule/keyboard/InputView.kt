@@ -725,6 +725,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             if (DecodingInfo.isCandidatesEmpty || DecodingInfo.isAssociate) {
                 KeyboardManager.instance.switchKeyboard()
                 (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
+                // 保险：联想态下显式拉起候选视图，避免只切了布局但候选窗没显示（"上屏后候选没了"）
+                (KeyboardManager.instance.currentContainer as? CandidatesContainer)?.showCandidatesView()
             } else {
                 if (!DecodingInfo.isCandidatesEmpty) {
                     (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
@@ -1017,6 +1019,17 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         // 【修复】解码器仍有未完成的组词输入（如九键逐字组词剩余音节、全拼进行中拼音）时，
         // 保留之：仅刷新候选/拼音栏，绝不触发联想词覆盖或 reset（否则逐字组词后半段会瞬间消失）。
         if (!Kernel.isFinish) {
+            updateCandidate()
+            return
+        }
+        // 【上屏后候选消失·真凶】`commitText()` 会把光标推前，从而回调到这里。
+        // 此时引擎已完成（isFinish=true），下面 when 的中文预测分支要 `chinesePrediction`
+        // 开关打开才走，否则一律 `resetCandidateWindow()` → `DecodingInfo.reset()`
+        // → `Kernel.reset()` → `DecoderEngine.reset()` → `clearAssociation()`，
+        // 把 selectCandidate 刚算好的联想候选**当场清空** —— 表现正是用户报的
+        // "上屏后候选没了，跟没打字一样"（候选栏退回功能菜单容器）。
+        // 联想态下必须保住联想：只刷新候选栏，绝不 reset。
+        if (DecodingInfo.isAssociate) {
             updateCandidate()
             return
         }

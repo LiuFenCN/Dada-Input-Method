@@ -64,10 +64,72 @@ object DecoderNative {
     external fun saveUserDict()
     /** 重置个人词库（清空记录并从基础词库重建） */
     external fun resetUserDict()
+
+    /**
+     * 个人词库全量快照，JSON 数组（每项 `mode/key/word/count/spaced`）。
+     * `mode`：0=全拼 1=九键 2=字间关联 3=英文。词库管理页的列表/统计/搜索都基于它。
+     */
+    external fun userDictSnapshot(): String
+
+    /**
+     * 删除一条个人词条（词库管理页逐条纠错）。返回是否真的删掉了。
+     *
+     * ⚠️ 内部会重建工作词典（约 0.7s），属低频人工操作，**不要在打字路径调用**。
+     */
+    external fun removeUserDictEntry(mode: Int, key: String, word: String): Boolean
+
+    /**
+     * 统计词库目录下各词库文件的条目数，返回 JSON 数组 `[{id,name,count,rare,present}]`。
+     * 供词库管理页的词库列表展示（对应 PC 端 `dict_counts`）。不依赖引擎是否就绪。
+     */
+    external fun dictFileCounts(dir: String): String
     /** 运行时导入 rime 词库，返回新增词条数（失败 -1） */
     external fun importRimeDict(path: String): Int
     /** 设置模糊拼音规则位掩码：bit0=z_zh, bit1=c_ch, ... bit18=huang_wang；0 全关，(1<<19)-1 全开 */
     external fun setFuzzyConfig(mask: Int)
+
+    // ---- 【许可替换】pinyin4j(GPL-2.0) 的自研等效替代 ----
+    //
+    // 原 `com.yuyan.imemodule.libs.pinyin4j` 是 GPL-2.0，随 APK 分发且被
+    // `EditPhrasesView`（常用语简拼）与 `HWEngine`（手写候选注音）调用 —— GPL-2 与
+    // "闭源商用"冲突。这两个 JNI 用 `ime_core::decoder::pinyin_text` 等效复刻其行为，
+    // 数据来自 MIT 的 pypinyin 表，无第三方运行库、无 assets 数据文件。
+    //
+    // ⚠️ 不依赖解码会话初始化（纯静态表）—— 常用语编辑页在设置进程里跑。
+    /** 汉字→拼音首字母简拼（替代 pinyin4j `getPinYinHeadChar`）。无读音但是字母的字符原样保留，其余丢弃。 */
+    external fun pinyinHead(text: String, max: Int): String?
+    /** 汉字→带声调拼音，`'` 分隔（替代 pinyin4j `toHanYuPinyin(..., "'")`）。无法注音返回空串。 */
+    external fun pinyinToned(text: String): String?
+
+    // ---- 【自研手写识别】替代搜狗手写 SDK（4 个闭源 .so + assets/hw ≈19.8MB） ----
+    //
+    // 思路：**字形模板匹配**。模板不走网络、不带字体文件 —— 由 Kotlin 侧用系统字体把常用字
+    // 渲染成 `grid×grid` 灰度位图（设备端一次性生成，缓存在 filesDir），Rust 侧算方向特征；
+    // 识别时把笔迹轨迹归一化栅格化后取同样的特征，余弦相似度排序 + 字频重排。
+    /** 载入字形模板：`chars` 与 `bitmaps` 一一对应（每字 grid*grid 字节灰度）。返回是否成功。 */
+    external fun hwLoadTemplates(chars: String, bitmaps: ByteArray, grid: Int, freqRank: IntArray): Boolean
+
+    /**
+     * 载入手写**神经网络**模型（MobileNetV2 + weight-only int8，Apache-2.0）。
+     *
+     * 文件来自 `assets/decoder/hw/`：`model.json`（结构）、`model.bin`（4.1MB 权重）、
+     * `charset.json`（3755 类字符表）。载入成功后 `hwRecognize` 优先走网络，
+     * 未载入则回退字形模板匹配。返回是否成功。
+     */
+    external fun hwLoadModel(modelJson: String, bin: ByteArray, charsetJson: String): Boolean
+    /** 由已算好的增强特征热启动（跳过特征提取，见 hwExportFeatures）。`feats` 长度须为 chars*FEAT_DIM。 */
+    external fun hwLoadFeatures(chars: String, feats: ByteArray, grid: Int, freqRank: IntArray): Boolean
+    /** 导出当前模板的扁平特征字节（chars*FEAT_DIM），供缓存到磁盘。模板未就绪时返回空数组。 */
+    external fun hwExportFeatures(): ByteArray?
+    /** 识别一笔手写：`points` 为扁平 [x0,y0,x1,y1,...,-1,0]（`-1` 为笔画分隔符）。 */
+    external fun hwRecognize(points: IntArray, topK: Int): Array<String>?
+    /** 模板是否已载入 */
+    external fun hwReady(): Boolean
+    /** 按字频降序取前 `topN` 个单字，用于渲染字形模板 */
+    external fun hwCharSet(topN: Int): String?
+
+    /** 上屏后联想：给定已上屏文本，返回"接下来可能要打的内容"（短词匹配长句 + 字间关联度）。 */
+    external fun associate(text: String, limit: Int): Array<String>?
 
     // ---- 空安全的 Kotlin 封装（JNI 在会话未初始化时返回 null）----
 
@@ -181,6 +243,14 @@ object DecoderNative {
     fun recordUserChoiceSafe(mode: Int, key: String, word: String, pinyin: String) =
         runCatching { recordUserChoice(mode, key, word, pinyin) }.getOrDefault(Unit)
     fun saveUserDictSafe() = runCatching { saveUserDict() }.getOrDefault(Unit)
+
+    fun userDictSnapshotSafe(): String = runCatching { userDictSnapshot() }.getOrDefault("[]")
+
+    fun removeUserDictEntrySafe(mode: Int, key: String, word: String): Boolean =
+        runCatching { removeUserDictEntry(mode, key, word) }.getOrDefault(false)
+
+    fun dictFileCountsSafe(dir: String): String =
+        runCatching { dictFileCounts(dir) }.getOrDefault("[]")
     fun resetUserDictSafe() = runCatching { resetUserDict() }.getOrDefault(Unit)
     fun importRimeDictSafe(path: String): Int = runCatching { importRimeDict(path) }.getOrNull() ?: -1
 
@@ -192,4 +262,40 @@ object DecoderNative {
 
     /** 关闭全部模糊拼音 */
     fun disableAllFuzzy() = setFuzzyConfigSafe(0)
+
+    // ---- 【许可替换】pinyin4j 安全封装（绝不会抛异常） ----
+
+    /** 拼音首字母简拼（最多 `max` 个）。失败返回空串。 */
+    fun pinyinHeadSafe(text: String, max: Int = 4): String =
+        runCatching { pinyinHead(text, max) }.getOrNull() ?: ""
+
+    /** 带声调拼音，`'` 分隔。失败返回空串，调用方自行回退显示原文。 */
+    fun pinyinTonedSafe(text: String): String =
+        runCatching { pinyinToned(text) }.getOrNull() ?: ""
+
+    // ---- 【自研手写】安全封装（绝不会抛异常，失败返回空结果 = 无候选） ----
+
+    fun hwLoadTemplatesSafe(chars: String, bitmaps: ByteArray, grid: Int, freqRank: IntArray): Boolean =
+        runCatching { hwLoadTemplates(chars, bitmaps, grid, freqRank) }.getOrDefault(false)
+
+    /** [hwLoadModel] 的安全封装：native 未注册/载荷异常一律返回 false（调用方回退模板）。 */
+    fun hwLoadModelSafe(modelJson: String, bin: ByteArray, charsetJson: String): Boolean =
+        runCatching { hwLoadModel(modelJson, bin, charsetJson) }.getOrDefault(false)
+
+    fun hwLoadFeaturesSafe(chars: String, feats: ByteArray, grid: Int, freqRank: IntArray): Boolean =
+        runCatching { hwLoadFeatures(chars, feats, grid, freqRank) }.getOrDefault(false)
+
+    fun hwExportFeaturesSafe(): ByteArray? = runCatching { hwExportFeatures() }.getOrNull()
+
+    fun hwRecognizeSafe(points: IntArray, topK: Int = 20): List<String> =
+        runCatching { hwRecognize(points, topK) }.getOrNull()?.filterNotNull() ?: emptyList()
+
+    fun hwReadySafe(): Boolean = runCatching { hwReady() }.getOrDefault(false)
+
+    fun hwCharSetSafe(topN: Int = 3500): String =
+        runCatching { hwCharSet(topN) }.getOrNull() ?: ""
+
+    /** 上屏后联想（空安全）：返回接下来可能要打的内容列表，失败返回空。 */
+    fun associateSafe(text: String, limit: Int = 20): List<String> =
+        runCatching { associate(text, limit) }.getOrNull()?.toList() ?: emptyList()
 }

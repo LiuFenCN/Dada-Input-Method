@@ -132,8 +132,15 @@ object DecodingInfo {
         activeCandidate = 0
         activeCandidateBar = 0
         var candidate: String
+        // 【上屏后候选消失】修复：必须**先选中、再读联想状态**。
+        // `selectCandidate` 整词上屏时内部会调用 refreshAssociation() 生成联想候选；
+        // 若在选择【之前】读 isAssociate，首次上屏时它恒为 false（此时还没有联想），
+        // 于是 chooseAndUpdate 里 `if (isCandidatesEmpty || isAssociate)` 判不到联想态，
+        // 就不会调用 switchKeyboard() / showCandidatesView() —— 联想数据算出来了，
+        // 但候选窗不切到候选视图，用户看到的就是"上屏后候选没了"。
+        if (candId >= 0) Kernel.getWordSelectedWord(candId)
+        isAssociate = Kernel.isAssociating
         if(!isEngineFinish || isAssociate) { // Rime和联想
-            if (candId >= 0) Kernel.getWordSelectedWord(candId)
             val newCandidates = Kernel.candidates
             candidate = if (newCandidates.isNotEmpty()) Kernel.commitText
             else if (candId in 0..<candidateSize) Kernel.commitText.ifEmpty { candidatesLiveData.value!![candId].text }
@@ -152,6 +159,9 @@ object DecodingInfo {
     fun updateDecodingCandidate() {
         activeCandidate = 0
         activeCandidateBar = 0
+        // 【常用语=联想】标签同步：联想态下空格键不再用于"选中候选"，而是直接上屏空格
+        // （见 `CandidateView` 对 `isAssociate` 的多处判断）。
+        isAssociate = Kernel.isAssociating
         candidatesLiveData.value = Kernel.candidates
     }
 

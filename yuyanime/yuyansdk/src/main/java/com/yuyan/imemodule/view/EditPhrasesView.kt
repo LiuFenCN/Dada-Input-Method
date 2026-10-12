@@ -14,7 +14,7 @@ import com.yuyan.imemodule.data.theme.Theme
 import com.yuyan.imemodule.data.theme.ThemeManager
 import com.yuyan.imemodule.database.DataBaseKT
 import com.yuyan.imemodule.database.entry.Phrase
-import com.yuyan.imemodule.libs.pinyin4j.PinyinHelper
+import com.dadashurufa.ime.DecoderNative
 import com.yuyan.imemodule.manager.InputModeSwitcher
 import com.yuyan.imemodule.keyboard.KeyboardManager
 import com.yuyan.imemodule.view.widget.ImeEditText
@@ -38,8 +38,11 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             setPadding(dp(5))
             textSize = 12f
         }
+        // ⚠️ 快捷码框【只能】用 hint，不能再 setText(tips)：
+        // 之前这里 setText 了与左侧提示 TextView 相同的一句话，一旦内容区是纯数字/标点
+        // （`pinyinHead` 会丢弃它们返回空）就不覆盖 ⇒ 那句提示文案会被当成快捷码存进去。
         mEtPhrasesQuickCode = ImeEditText(context).apply {
-            setText(R.string.add_phrases_input_tips)
+            setHint(R.string.add_phrases_code_hint)
             setPadding(dp(5))
             background = null
             isCursorVisible = true
@@ -72,11 +75,17 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(editable: Editable) {
-                val pinYinHeadChar  = PinyinHelper.getPinYinHeadChar(editable.toString().take(4))
-                if(pinYinHeadChar.isNotBlank()) {
-                    mEtPhrasesQuickCode.setText(pinYinHeadChar)
-                    mEtPhrasesQuickCode.setSelection(pinYinHeadChar.length)
-                }
+                // 【许可替换】原 `PinyinHelper.getPinYinHeadChar`（pinyin4j，GPL-2.0）
+                // 已由自研 Rust 核 `DecoderNative.pinyinHead` 等效替代（行为对齐：
+                // 汉字取读音首字母、字母原样保留、标点数字丢弃、截断 4 个）。
+                //
+                // 【无条件同步】此前只在结果非空时才写入 ⇒ 内容被删空、或只剩数字标点时
+                // 快捷码框会残留上一次的值，下一次提交就把过期/错误的码存进去了。
+                val src = editable.toString()
+                val code = DecoderNative.pinyinHeadSafe(src, 4)
+                android.util.Log.i("EditPhrases", "autoCode src='$src' -> '$code'")
+                mEtPhrasesQuickCode.setText(code)
+                mEtPhrasesQuickCode.setSelection(code.length)
             }
         })
     }
@@ -94,6 +103,12 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             val pinYinHeadLX17 = pinYinHeadChar.map { LX17PinYinUtils.pinyin2Lx17Key(it)}.joinToString("")
             val phrase =  Phrase(content = content, t9 = pinYinHeadT9, qwerty = pinYinHeadChar, lx17 = pinYinHeadLX17)
             DataBaseKT.instance.phraseDao().insert(phrase)
+            // 【修复】这里此前**只写 Room 表**（供本面板的列表显示），而打字时的常用语联想
+            // 走的是 `PhraseStore`（见 `DecoderEngine.phraseCandidatesFor`）⇒ 在键盘上加的常用语
+            // **永远不会出现在候选里**（用户报"手机的常用语没有自动关联到输入"）。
+            // 双写：Room 保留给本面板列表，PhraseStore 负责输入联想。
+            com.yuyan.inputmethod.PhraseStore.add(content, pinYinHeadChar)
+            android.util.Log.i("EditPhrases", "add content='$content' code='$pinYinHeadChar' (Room+PhraseStore)")
             KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
         }
     }

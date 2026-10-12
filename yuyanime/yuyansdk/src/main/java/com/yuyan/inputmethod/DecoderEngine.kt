@@ -45,10 +45,92 @@ object DecoderEngine {
             Mode.STROKE -> strokeBuffer.toString()
         }.lowercase()
 
-    private val phraseCandidates: List<CandidateListItem>
-        get() = PhraseStore.match(inputQuery).map { CandidateListItem("phrase", it) }
+    /** 联想候选最多显示个数：过多会挤掉用户真正想看的下一屏。 */
+    private const val ASSOCIATION_MAX = 12
 
     /** Emoji / 颜文字（E4）：当前输入缓冲精确匹配关键字时，把对应 emoji 插入候选尾部。 */
+    /**
+     * **【常用语=联想】** 上屏后的后续候选（只在[]( orthonormal)内容已经上屏之后出现）。
+     *
+     * 设计要点（用户明确要求）：常用语**不在组词过程中混进候选**。原因很实在——
+     * 正在打字时候选栏必须优先服务于"这个拼音该出什么字"，常用语插进来会顶掉真正的解码候选，
+     * 也让功德(candidate index)变得不可预测。正确做法是：内容上屏后，候选栏改显示
+     * "接下来你可能要打的东西"，用户想用就点，不想用继续打字即自动清掉。
+     */
+    private var association: List<CandidateListItem> = emptyList()
+
+    /** 本次联想所基于的「已上屏文本」。点选联想词时用它裁掉重复前缀（见 `selectCandidate`）。 */
+    private var assocBase: String = ""
+
+    /** 是否处于"上屏后联想"状态：UI 用它判断空格键行为（联想态空格应直接上屏空格，而非选候选）。 */
+    val isAssociating: Boolean
+        get() = association.isNotEmpty()
+
+    /** 设置项「中文联想」是否开启。读不到 pref（未 init）时按开启处理，绝不因设置模块异常而丢掉功能。 */
+    private fun associationEnabled(): Boolean = runCatching {
+        com.yuyan.imemodule.prefs.AppPrefs.getInstance().input.chinesePrediction.getValue()
+    }.getOrDefault(true)
+
+    /** 打字即清：联想候选绝不能与新输入混在一起显示。 */
+    private fun clearAssociation() {
+        if (association.isNotEmpty()) association = emptyList()
+        assocBase = ""
+    }
+
+    /**
+     * 内容上屏后重新计算联想列表。
+     *
+     * 两条命中规则（都能覆盖真实的常用语使用方式）：
+     * ① `keyword` 以已上屏文本开头 —— 用户用的是"触发词"，上屏的是触发词的一部分
+     *    （keyword=`wddh`、上屏 `wd`），继续是对的；
+     * ② `text` 以已上屏文本开头 —— 上屏的正好是一条常用语的开头几个字，
+     *    把完整内容递给用户（最常见：keyword 设成中文词，如「地址」→「北京市朝阳区…」）。
+     * 命中的整条内容本身不再重复推荐（已经打出来了的部分没必要再上屏一次）。
+     */
+    private fun refreshAssociation(committedText: String) {
+        association = emptyList()
+        assocBase = ""
+        // 【让设置项真正生效】「中文联想」开关此前**全项目没有任何代码读它** ——
+        // 用户在设置里关掉，上屏后照样弹联想。这里接上（读不到 pref 时按开启处理）。
+        if (!associationEnabled()) return
+        val t = committedText.trim()
+        if (t.isEmpty()) return
+        assocBase = t
+        val seen = HashSet<String>()
+        val result = ArrayList<CandidateListItem>()
+        // ① 常用语（用户自建，优先级最高）：触发词匹配 + 内容前缀匹配
+        val phraseHits = PhraseStore.match(t) + PhraseStore.matchByTextPrefix(t)
+        for (h in phraseHits) {
+            if (h != t && seen.add(h)) result.add(CandidateListItem("phrase", h))
+            if (result.size >= ASSOCIATION_MAX) break
+        }
+        // ② 词库联想（短词匹配长句 + 字间关联度）：常用语没覆盖时补上"接下来可能要打的词"。
+        //    这是用户要的"上屏后联想"主力 —— 普通词上屏后也能给出后续候选，不再"候选消失"。
+        // 诊断：native 联想到底返回了什么（-1=没调用 / -2=返回 null / -3=抛异常 / >=0=条数）
+        var nativeCount = -1
+        var nativeErr: String? = null
+        if (result.size < ASSOCIATION_MAX) {
+            try {
+                val arr = DecoderNative.associate(t, ASSOCIATION_MAX)
+                nativeCount = arr?.size ?: -2
+                if (arr != null) {
+                    for (w in arr) {
+                        if (w != t && seen.add(w)) result.add(CandidateListItem("phrase", w))
+                        if (result.size >= ASSOCIATION_MAX) break
+                    }
+                }
+            } catch (e: Throwable) {
+                nativeErr = e.javaClass.simpleName + ":" + e.message
+                nativeCount = -3
+            }
+        }
+        association = result
+        android.util.Log.i(
+            "DadaPhrase",
+            "联想 after='$t' result=${result.size} native=$nativeCount err=$nativeErr -> ${association.map { it.text }}"
+        )
+    }
+
     private val emojiCandidates: List<CandidateListItem>
         get() = EmojiStore.match(inputQuery).map { CandidateListItem("emoji", it) }
 
@@ -78,14 +160,21 @@ object DecoderEngine {
     val displayCandidates: List<CandidateListItem>
         get() {
             if (isVaultActive()) return showCandidates
+            // 【常用语=联想】内容上屏后的联想候选（此时输入缓冲已清空），整体取代解码候选
+            if (association.isNotEmpty()) return association
             if (mode == Mode.T9) {
                 // T9 无输入（数字串清空/重置后 raw 已置空）时返回空，防 stale raw 泄漏旧候选
                 if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyList()
                 return candidatePage(0, CANDIDATE_PAGE_SIZE)
             }
-            val prefix = showCandidates.take(maxOf(0, 4 - phraseCandidates.size))
-            return phraseCandidates + prefix + emojiCandidates + showCandidates.drop(prefix.size)
+            // 组词过程中**不掺常用语**（用户明确要求）：候选栏留给真正的解码结果，
+            // 常用语改在上屏后以"联想"形式出现（见 `refreshAssociation`）。
+            val front = showCandidates.take(EMOJI_INSERT_POS)
+            return front + emojiCandidates + showCandidates.drop(front.size)
         }
+
+    /** emoji 插入位置（第 5 个候选之前）：参考 Windows 端"整词在前单字在后"的思路。 */
+    private const val EMOJI_INSERT_POS = 4
 
     // 解码器原生支持逐音节，不需要音节编辑 hack
     val isInSyllableEdit: Boolean get() = false
@@ -408,6 +497,8 @@ object DecoderEngine {
 
     fun onNormalKey(event: KeyEvent) {
         if (!ensureInit()) { android.util.Log.w("DecoderVal", "onNormalKey ensureInit=false keyCode=${event.keyCode}"); return }
+        // 【常用语=联想】用户一开始打新内容，联想候选立即作废，绝不与新输入混排
+        clearAssociation()
         // 密码保险箱模式：数字选择 / 方向键翻页 / 退格退出 / 字母退出并正常输入
         if (vaultActive) {
             handleVaultKey(event)
@@ -431,6 +522,8 @@ object DecoderEngine {
 
     fun onDeleteKey() {
         if (!ensureInit()) return
+        // 联想态下按退格：先把联想候选收掉（此时输入缓冲本就是空的，没有可删的内容）
+        if (association.isNotEmpty()) { association = emptyList(); return }
         when (mode) {
             Mode.T9 -> deleteT9()
             Mode.QUANPIN -> deletePinyin()
@@ -482,6 +575,10 @@ object DecoderEngine {
         showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
         // 行4 composition
         showComposition = lines[3]
+        // 【九键修复】emoji 缓存必须在每一次按键的必经路径上刷新（`candidateAt()`
+        // 是按显示顺序惰性取候选的，它读缓存而非实时计算）。
+        // ⚠️ 常用语**不在这里缓存** —— 它只在"上屏后联想"里出现（见 `association`）。
+        cachedEmoji = emojiCandidates
         // 行5 候选：只存 raw（不 map 全量对象，避免每键构造数百对象卡死主线程），
         // 首屏分页由 candidatePage 惰性构造，滚动追加见 getNextPageCandidates
         t9RawAll = lines[4].split('\u0001').filter { it.isNotEmpty() }
@@ -514,8 +611,9 @@ object DecoderEngine {
     /** sync 行5 的整体候选 raw（words+chars 拼接），有值时优先使用（省一次 JNI 拆分） */
     private var t9RawAll: List<String> = emptyList()
 
-    /** 常用语/emoji 候选缓存：candidateAt 按显示顺序索引时需要，避免每次访问重算 */
-    private var cachedPhrase: List<CandidateListItem> = emptyList()
+    /** emoji 候选缓存：candidateAt 按显示顺序索引时需要，避免每次访问重算。
+     *  ⚠️ **这里没有常用语缓存**（早期版本有过，症状就是"按一个键就冒出常用语"）——
+     *  常用语只走"上屏后联想"（见 `association`），组词过程中一律不掺。 */
     private var cachedEmoji: List<CandidateListItem> = emptyList()
 
     /** 九键 raw 候选拼接（整词优先；已锁定拼音 t9Forced 非空时单字优先） */
@@ -523,24 +621,21 @@ object DecoderEngine {
         if (t9RawAll.isNotEmpty()) t9RawAll
         else if (t9Forced.any { it.isNotEmpty() }) t9RawChars + t9RawWords else t9RawWords + t9RawChars
 
-    /** 显示列表头部：解码候选中补足「常用语不足 4 个」的个数（emoji 从第 5 位开始） */
-    private fun rawFrontCount(): Int = maxOf(0, 4 - cachedPhrase.size)
-
-    /** 显示列表总长度 = 常用语 + 解码补足 + emoji + 其余解码候选 */
+    /** 显示列表总长度 = 解码候选 + emoji。
+     *  【联想】上屏后的联想候选独立成列表，不再与解码候选混排。 */
     private fun candidateTotal(): Int {
-        val raw = allRawCandidates()
-        val frontN = rawFrontCount()
-        return cachedPhrase.size + frontN + cachedEmoji.size + (raw.size - frontN)
+        if (association.isNotEmpty()) return association.size
+        return allRawCandidates().size + cachedEmoji.size
     }
 
     /** 按显示顺序惰性取第 idx 个候选（不构建全量列表，杜绝每键 1000+ 对象构造） */
     private fun candidateAt(idx: Int): CandidateListItem? {
         if (idx < 0) return null
+        if (association.isNotEmpty()) return association.getOrNull(idx)
         val raw = allRawCandidates()
-        val frontN = rawFrontCount()
+        // emoji 插在第 EMOJI_INSERT_POS 个解码候选之后；解码候选不足 4 个时紧跟其后
+        val frontN = minOf(EMOJI_INSERT_POS, raw.size)
         var i = idx
-        if (i < cachedPhrase.size) return cachedPhrase[i]
-        i -= cachedPhrase.size
         if (i < frontN) return CandidateListItem("", raw[i])
         i -= frontN
         if (i < cachedEmoji.size) return cachedEmoji[i]
@@ -562,7 +657,7 @@ object DecoderEngine {
         t9RawWords = DecoderNative.t9Words().filter { it.isNotEmpty() }
         t9RawChars = DecoderNative.t9Chars().filter { it.isNotEmpty() }
         t9RawAll = emptyList()
-        cachedPhrase = phraseCandidates
+        // 常用语不在这里：组词过程中的候选栏只放解码结果（见 `association`）
         cachedEmoji = emojiCandidates
         return candidatePage(0, CANDIDATE_PAGE_SIZE)
     }
@@ -692,10 +787,21 @@ object DecoderEngine {
         showComposition = DecoderNative.t9Composition()
         showCandidates = t9Candidates()
         syncT9SegExtra()
-        // 逐个选：锁定后推进到下一段（最后一段则停留，便于继续改/选尾音节首字母）
-        t9ActiveSegment = (s + 1).coerceAtMost(t9SyllableAlts.size - 1)
+        // 逐个选：锁定后推进到下一段；**已在末段则回绕到第 0 段**。
+        //
+        // 【修正·上一版改动有误】上一版用 `t9GetPendingAlts().isNotEmpty()` 判断
+        // "是否还有下一段"，但那个 API 的语义是【进行中尾音节】，**不等于【还有未锁定的段】**。
+        // 实测 742694：锁完段0 的 "pian" 后 pending 已空 → 被误判成"分段已全部确定"
+        // → active 被强制回 0 → 左栏按在 pian 不动，用户无法选 yi
+        // （日志：`sel seg=0 alt=2 chosen=pian forced=pian| active=0 comp=pian'xi`）。
+        //
+        // 现改为**只看是不是末段**：还有下一段就推进（保证能逐段选完），
+        // 到末段则回绕到第 0 段 —— 这样"选完分词后从左到右依次选候选"也成立。
+        // size==1 时 (0+1)%1==0，行为与原来一致。
+        val t9SegCount = t9SyllableAlts.size
+        t9ActiveSegment = if (t9SegCount > 0) (s + 1) % t9SegCount else 0
         val t9ForcedStr2 = t9Forced.joinToString("|")
-        android.util.Log.d("DadaT9", "sel seg=$s alt=$altIndex chosen=$chosen forced=$t9ForcedStr2 comp=$showComposition cand=${showCandidates.size}")
+        android.util.Log.d("DadaT9", "sel seg=$s alt=$altIndex chosen=$chosen forced=$t9ForcedStr2 active=$t9ActiveSegment comp=$showComposition cand=${showCandidates.size}")
         applyCase()
         return true
     }
@@ -763,17 +869,29 @@ object DecoderEngine {
             enterVault()
             return null
         }
-        // 常用语（E1）/ Emoji（E4）：直接提交整条文本并清空输入，不记入个人词库
+        // 当前处于联想态（内容是上屏后的常用语）：选中即上屏，并按新内容继续联想
         if (item.comment == "phrase" || item.comment == "emoji") {
-            preCommitText = item.text
+            val full = item.text
+            // 【联想补全，不重复上屏】候选里显示的是**完整词**（如「人民代表大会」），
+            // 但「人民」已经上屏了，点选只能补**剩余部分**（「代表大会」）；
+            // 否则正文会变成「人民人民代表大会」。
+            // 显示完整词是输入法惯例（搜狗/百度同），差异只在上屏这一刻。
+            val toCommit =
+                if (item.comment == "phrase" && assocBase.isNotEmpty() && full.startsWith(assocBase))
+                    full.substring(assocBase.length)
+                else full
+            if (toCommit.isEmpty()) return null // 整词已在上屏内容里，无补充必要
+            preCommitText = toCommit
             DecoderNative.resetSafe()
             pendingDigits = ""
             t9SyllableAlts = emptyList(); t9Forced = emptyArray(); showSyllables = emptyArray()
             prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""
             pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
             t9WordSessionText.clear(); t9WordSessionDigits = ""
+            // 继续联想要基于**完整词**（人民 + 代表大会 = 人民代表大会），不是刚补的后缀。
+            refreshAssociation(full)
             applyCase()
-            return item.text
+            return toCommit
         }
         val text = item.text
         // 自学习：记录用户本次选择的词，使其后续在同输入下浮到候选首位
@@ -818,6 +936,11 @@ object DecoderEngine {
                 // 整串全部音节已消费完（本次组词结束）：把累计的多字词记到整串数字键上
                 if (pendingDigits.isEmpty()) {
                     commitT9WordSession()
+                    // 【上屏后联想】九键整词上屏**同样**要算联想。
+                    // 此前这条分支直接 `return`，`refreshAssociation` 从不被调用 ——
+                    // 这是"打完『人民』上屏后候选跟没打字一样"的真因（全拼走默认分支没事，
+                    // 所以只按全拼排查永远查不到；logcat 里 `DadaPhrase` 一条都没有即为实证）。
+                    refreshAssociation(preCommitText)
                 }
                 applyCase()
                 return preCommitText
@@ -852,6 +975,10 @@ object DecoderEngine {
         // 表现为笔画 3434、双拼 nn 等"重复输入"（onUpdateSelection 联想分支不会触发 reset）。
         pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
         t9WordSessionText.clear(); t9WordSessionDigits = ""
+        // 【常用语=联想】整段上屏 ⇒ 计算"接下来可能要打的东西"。
+        // 只在**输入缓冲被清空**的这条分支触发：前面那些分支（T9 保留剩余续打、
+        // 全拼保留尾部拼音）都还在组词中间，塞联想进去会顶掉剩余音节的候选。
+        refreshAssociation(text)
         applyCase()
         return text
     }
@@ -1067,7 +1194,9 @@ object DecoderEngine {
         prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""; preCommitText = ""
         t9WordSessionText.clear(); t9WordSessionDigits = ""
         t9RawWords = emptyList(); t9RawChars = emptyList(); t9RawAll = emptyList()
-        cachedPhrase = emptyList(); cachedEmoji = emptyList()
+        cachedEmoji = emptyList()
+        // 重置即视为用户放弃这次联想（联想只在 selectCandidate 的整段上屏分支产生）
+        clearAssociation()
         exitVault()
     }
 

@@ -1,30 +1,26 @@
 package com.yuyan.inputmethod
 
+import com.dadashurufa.ime.DecoderNative
 import com.yuyan.imemodule.application.Launcher
 import com.yuyan.imemodule.callback.IHandWritingCallBack
-import com.yuyan.imemodule.libs.pinyin4j.PinyinHelper
-import com.yuyan.imemodule.libs.pinyin4j.format.HanyuPinyinCaseType
-import com.yuyan.imemodule.libs.pinyin4j.format.HanyuPinyinOutputFormat
-import com.yuyan.imemodule.libs.pinyin4j.format.HanyuPinyinToneType
-import com.yuyan.imemodule.libs.pinyin4j.format.HanyuPinyinVCharType
 import com.yuyan.inputmethod.core.CandidateListItem
 import com.yuyan.inputmethod.core.HandWriting
 
 object HWEngine {
-    private var mHanyuPinyinOutputFormat: HanyuPinyinOutputFormat
 
     private var inited = false
 
     /**
-     * 惰性初始化：object 的 init 块只跑一次，之前一旦失败（如 license 校验没过、
-     * 资源还没解压完）就永远是死的，手写全程零输出。改为每次识别前按需重试。
+     * 惰性初始化。原搜狗实现会因为 license 校验失败而永久死掉（object 的 init 只跑一次），
+     * 所以这里保留了"每次识别前按需重试"的写法；自研实现 `HandWriting.init` 恒成功，
+     * 只是模板在后台线程构建，未就绪时返回空候选。
      */
     private fun ensureInit(): Boolean {
         if (inited) return true
         val ok = runCatching { HandWriting.init(Launcher.instance.context) }.onFailure {
             android.util.Log.e("HWEngine", "HandWriting.init failed", it)
         }.getOrDefault(false)
-        android.util.Log.i("HWEngine", "HandWriting.init -> $ok dir=${Launcher.instance.context.getExternalFilesDir("hw")}")
+        android.util.Log.i("HWEngine", "HandWriting.init(自研) -> $ok")
         if (ok) {
             runCatching { HandWriting.setProperties() }.onFailure { android.util.Log.e("HWEngine", "setProperties failed", it) }
             runCatching { HandWriting.selectInputMode(5) }.onFailure { android.util.Log.e("HWEngine", "selectInputMode failed", it) }
@@ -35,10 +31,6 @@ object HWEngine {
 
     init {
         ensureInit()
-        mHanyuPinyinOutputFormat = HanyuPinyinOutputFormat()
-        mHanyuPinyinOutputFormat.caseType = HanyuPinyinCaseType.LOWERCASE
-        mHanyuPinyinOutputFormat.toneType = HanyuPinyinToneType.WITH_TONE_MARK
-        mHanyuPinyinOutputFormat.vCharType = HanyuPinyinVCharType.WITH_U_UNICODE
     }
 
     fun recognitionData(strokes: MutableList<Short?>, recogResult: IHandWritingCallBack){
@@ -67,11 +59,11 @@ object HWEngine {
         val recogResultItems = ArrayList<CandidateListItem>()
         for (candidate in candidates) {
             if (candidate == null) continue
-            recogResultItems.add(
-                CandidateListItem(
-                    PinyinHelper.toHanYuPinyin(candidate, mHanyuPinyinOutputFormat, "'").ifEmpty { candidate }, candidate
-                )
-            )
+            // 【去掉声调注音】手写候选**不需要**拼音注释。
+            // 上游在候选下方显示带声调拼音（`PinyinHelper.toHanYuPinyin(..., WITH_TONE_MARK)`），
+            // 但注音的意义只在于区分**同音字**——那是拼音键盘的场景；手写候选是"识别出的不同字"，
+            // 显示 `biàn`/`pián` 只是噪声。故注释位留空。
+            recogResultItems.add(CandidateListItem("", candidate))
         }
         recogResult.onSucess(recogResultItems.toTypedArray())
     }
