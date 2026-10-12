@@ -5,6 +5,7 @@
 //!    这是上一轮"删除带出已上屏字拼音/候选"修复的底层支撑（FFI 壳据此重新对齐 pendingDigits）。
 //! 2. 各 `input_*` / `double_pinyin_expand` 委托链路正常（行为等价旧 JNI/C-ABI 实现）。
 
+use ime_core::decoder::dict::pool_word;
 use ime_core::decoder::{DecoderSession, Dict};
 
 /// 构造一个最小的可用词典（覆盖 T9 ni(64)+hao(426)、全拼、双拼展开所需字段）。
@@ -14,10 +15,10 @@ fn mini_dict() -> Dict {
         .insert("ni".to_string(), vec![("你".to_string(), 1u64)]);
     d.char_by_syll
         .insert("hao".to_string(), vec![("好".to_string(), 1u64)]);
-    d.word_by_pinyin.insert(
-        "nihao".to_string(),
-        vec![("你好".to_string(), 100u64)],
-    );
+    // word_by_pinyin 存 (word_pool 下标, 权重)，词字符串本身入池（内存优化后的表示）
+    let nihao = pool_word(&mut d.word_pool, "你好");
+    d.word_by_pinyin
+        .insert("nihao".to_string(), vec![(nihao, 100u64)]);
     d.word_to_pinyin
         .insert("你好".to_string(), ("ni hao".to_string(), 100u64));
     d.syll_by_t9

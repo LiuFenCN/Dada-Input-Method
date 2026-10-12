@@ -2,7 +2,7 @@
 //! (1) 单按声母 n 也能出候选（前缀匹配，否则零候选 -> 候选栏隐藏 -> 残留隐形 -> “按 n 出 nn”）
 //! (2) nihc(小鹤) 正确解码为 你好
 
-use ime_core::decoder::dict::Dict;
+use ime_core::decoder::dict::{pool_word, Dict};
 use ime_core::decoder::{decode_double_pinyin_scheme, expand_double_pinyin, DoublePinyinScheme};
 
 fn mini_dict() -> Dict {
@@ -10,7 +10,9 @@ fn mini_dict() -> Dict {
     d.char_by_syll.insert("ni".to_string(), vec![("你".to_string(), 100), ("尼".to_string(), 50)]);
     d.char_by_syll.insert("na".to_string(), vec![("那".to_string(), 80)]);
     d.char_by_syll.insert("hao".to_string(), vec![("好".to_string(), 150)]);
-    d.word_by_pinyin.insert("nihao".to_string(), vec![("你好".to_string(), 200)]);
+    // word_by_pinyin 存 (word_pool 下标, 权重)，词字符串本身入池（内存优化后的表示）
+    let nihao = pool_word(&mut d.word_pool, "你好");
+    d.word_by_pinyin.insert("nihao".to_string(), vec![(nihao, 200)]);
     d
 }
 

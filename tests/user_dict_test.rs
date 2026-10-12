@@ -1,7 +1,17 @@
 //! 个人词库 / 自学习（C 功能）回归测试
 
+use ime_core::decoder::dict::pool_word;
 use ime_core::decoder::{DecoderSession, Dict};
 use std::io::Write;
+
+/// 经词池还原某拼音键下的候选列表（词, 权重）。
+/// `word_by_pinyin` 存的是 (word_pool 下标, 权重)，断言前先取回词字符串。
+fn candidates(d: &Dict, key: &str) -> Vec<(String, u64)> {
+    d.word_by_pinyin
+        .get(key)
+        .map(|l| l.iter().map(|&(wi, wt)| d.word_at(wi, wt)).collect())
+        .unwrap_or_default()
+}
 
 fn mini_dict() -> Dict {
     let mut d = Dict::default();
@@ -10,10 +20,12 @@ fn mini_dict() -> Dict {
     d.char_by_syll
         .insert("hao".to_string(), vec![("好".to_string(), 10u64)]);
     // 默认静态权重：你号(50) > 你好(30)
-    d.word_by_pinyin.insert(
-        "nihao".to_string(),
-        vec![("你号".to_string(), 50u64), ("你好".to_string(), 30u64)],
+    let (nh_idx, ni_hao_idx) = (
+        pool_word(&mut d.word_pool, "你号"),
+        pool_word(&mut d.word_pool, "你好"),
     );
+    d.word_by_pinyin
+        .insert("nihao".to_string(), vec![(nh_idx, 50u64), (ni_hao_idx, 30u64)]);
     d.word_to_pinyin
         .insert("你好".to_string(), ("ni hao".to_string(), 30u64));
     d.word_to_pinyin
@@ -25,15 +37,14 @@ fn mini_dict() -> Dict {
 fn user_choice_floats_to_top() {
     let mut sess = DecoderSession::new(mini_dict());
     // 默认顺序：你号(50) 排 你好(30) 前
-    let before = sess.dict.word_by_pinyin.get("nihao").unwrap();
-    assert_eq!(before[0].0, "你号");
+    assert_eq!(candidates(&sess.dict, "nihao")[0].0, "你号");
 
     // 用户连选「你好」3 次
     for _ in 0..3 {
         sess.record_user_choice(0, "nihao", "你好", "ni hao");
     }
 
-    let after = sess.dict.word_by_pinyin.get("nihao").unwrap();
+    let after = candidates(&sess.dict, "nihao");
     assert_eq!(
         after[0].0, "你好",
         "用户常选词应浮到首位, 实际={:?}",
@@ -70,7 +81,7 @@ fn save_and_load_roundtrip() {
         Some(1)
     );
     // 加载后工作词典应已叠加
-    let w = sess2.dict.word_by_pinyin.get("nihao").unwrap();
+    let w = candidates(&sess2.dict, "nihao");
     assert_eq!(w[0].0, "你好");
     let _ = std::fs::remove_file(&tmp);
 }
