@@ -21,8 +21,8 @@
 //! - 右键 ITfMenu「设置…」→ 启动 ime_settings.exe
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use windows::core::{implement, BSTR, ComObject, ComObjectInterface, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
+use std::sync::Mutex;
+use windows::core::{implement, BSTR, ComObject, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, BOOL, Result};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_POINTER, POINT, RECT};
 // 【修复切窗口变英文】需要 GetAsyncKeyState 判断 Ctrl 是否物理按住
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
@@ -37,8 +37,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LR_LOADFROMFILE, LoadImageW, SM_CXSMICON, SM_CYSMICON,
+    CopyIcon, CreateIconIndirect, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_LOADFROMFILE, LoadImageW,
 };
 
 use crate::register::CLSID_TEXT_SERVICE;
@@ -711,6 +711,25 @@ unsafe fn build_text_icon(text: &mut [u16]) -> Option<HICON> {
     }
 }
 
+// ---- 右键「输入方案」弹出菜单 --------------------------------------------------
+//
+// 【为何要手动选方案】隐藏快捷键会被宿主应用抢走（Ctrl+` 在浏览器/终端/编辑器里
+// 各有归属），实测时灵时不灵，用户明确要求在图标上直接选。
+// 【为何必须起线程】菜单是模态交互，OnClick 跑在输入指示器（ctfmon/宿主）的线程上，
+// 那里阻塞 = 任务栏语言指示卡死，与 v57「回调线程零阻塞 I/O」同源。
+// 绘制、捕获、关闭与线程都在 `crate::menu_window`，本函数只做转发。
+
+/// 语言栏按钮给的屏幕坐标 `pt` 处弹出主题化方案菜单（立即返回，菜单自己起线程）。
+///
+/// 【为何自绘】v94 起按钮不带 BTN_MENU，系统不再调 InitMenu，ITfMenu 这条路在
+/// Win11 上点不出来；而 TrackPopupMenu 用系统菜单色板，设置里的配色/字体/背景样式
+/// 一样都不吃，与候选窗长相割裂。故绘制与交互都交给 `crate::menu_window`，
+/// 它经 `theme::Tokens::from_config` 取与候选窗、提示气泡同一套主题值。
+pub fn show_schema_menu(pt: POINT) {
+    let (x, y) = crate::menu_window::anchor(pt);
+    crate::menu_window::show_schema_menu(x, y);
+}
+
 /// 语言栏按钮对象（实例级：每个 DadaTsf 激活周期一枚，weasel 同款）
 #[implement(ITfLangBarItem, ITfLangBarItemButton, ITfSource)]
 pub struct LangBarButton {
@@ -784,7 +803,7 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
         // 不必再去翻注册表或 grep 日志。曾因加载了旧 DLL 导致多轮修复"看似无效"，
         // 版本可见是防止再次踩坑的最小成本手段。
         let tip = format!(
-            "哒哒输入法 {}：点击切换中/英，右键打开设置",
+            "哒哒输入法 {}：点击切换中/英，右键选择输入方案",
             crate::tsf::DLL_VERSION
         );
         dlog(&format!("CB[{}] GetTooltip CALLED", self.tag));
@@ -793,7 +812,7 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
 }
 
 impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
-    fn OnClick(&self, click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
+    fn OnClick(&self, click: TfLBIClick, pt: &POINT, _prcarea: *const RECT) -> Result<()> {
         dlog(&format!("CB[{}] OnClick click={}", self.tag, click.0));
         if click.0 == TF_LBI_CLK_LEFT.0 {
             // 左键切换中英：翻转进程级状态 + 写 compartment + 刷新图标（同步、零阻塞），
@@ -810,9 +829,9 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
             dlog(&format!("langbar left-click: ascii -> {}", new_ascii));
         } else if click.0 == TF_LBI_CLK_RIGHT.0 {
             // 【v94】去掉 BTN_MENU 后系统不再调 InitMenu，右键直接进 OnClick
-            //（PIME 同款）：打开设置
-            dlog("langbar right-click: settings");
-            crate::tsf::launch_settings();
+            //（PIME 同款）：弹我们自己的「输入方案」菜单（含「设置…」）。
+            dlog("langbar right-click: schema menu");
+            show_schema_menu(*pt);
         }
         Ok(())
     }

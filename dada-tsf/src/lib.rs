@@ -12,7 +12,9 @@ extern crate windows_core;
 
 pub mod tsf;
 pub mod register;
+pub mod theme;
 pub mod cand_window;
+pub mod menu_window;
 pub mod bg_threads;
 pub mod lang_bar;
 pub mod config;

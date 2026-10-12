@@ -6,14 +6,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
+use windows::Win32::Foundation::{COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::theme;
 
 /// 窗口状态（主线程 ↔ 窗口线程共享）
 #[derive(Clone, Default)]
@@ -33,6 +31,8 @@ pub struct CandidateState {
     pub bg: u32,
     pub fg: u32,
     pub hl_bg: u32,
+    /// 高亮条上的文字色（设置里的 hilited_text_color，config 已做对比度兜底）
+    pub hl_fg: u32,
     pub font_size: i32,
     /// 字体名（设置 FontFace）
     pub font_face: String,
@@ -58,21 +58,22 @@ pub struct CandidateState {
     pub anim: f32,
     /// false=一行 9 个；true=五行展开（按 +/- 后）
     pub expanded: bool,
+    /// 方案/状态提示（如"双拼"）。画在候选行最左、注释色；空串=不画。
+    /// 只有非展开态画它（展开态是多行网格，塞进去只会挤列宽）。
+    pub hint: String,
     /// 展开时的「当前行」0..4（数键选当前行）
     pub row_focus: usize,
 }
+
+/// 方案提示气泡的自动收起定时器 id（本窗口只用这一个 timer）
+const TOAST_TIMER: usize = 0x5ADA;
+/// 提示气泡停留时长（ms）
+const TOAST_MS: u32 = 1200;
 
 const WM_UPDATE: u32 = WM_APP + 1;
 
 /// 鼠标滚轮翻页请求：+1 下一页 / -1 上一页 / 0 无。TSF 每次 UI 更新时消费。
 pub static WHEEL_PAGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 /// 窗口线程早期退出原因写日志（不依赖 tsf.rs 的 dlog，避免模块耦合）
 fn dlog_exit(msg: &str) {
@@ -121,7 +122,7 @@ impl CandidateWindow {
         });
         Self {
             hwnd,
-            created_ms: now_ms(),
+            created_ms: theme::now_ms(),
             state,
             _thread: thread,
             _stop: stop,
@@ -154,7 +155,7 @@ impl CandidateWindow {
     pub fn is_alive(&self) -> bool {
         let h = self.hwnd_val();
         if h.is_invalid() {
-            return now_ms().saturating_sub(self.created_ms) < 3000;
+            return theme::now_ms().saturating_sub(self.created_ms) < 3000;
         }
         unsafe { IsWindow(Some(h)).as_bool() }
     }
@@ -279,14 +280,8 @@ unsafe fn window_thread(
         }
     }
 
-    // Win11：系统级窗口圆角 + 轻阴影（Win10 无此 API，失败静默忽略）
-    let pref = DWM_WINDOW_CORNER_PREFERENCE(DWMWCP_ROUND.0);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        &pref as *const _ as *const core::ffi::c_void,
-        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-    );
+    // Win11：系统级窗口圆角（Win10 无此 API，失败静默忽略）
+    theme::apply_round_corners(hwnd);
 
     // 消息循环（直到 stop）
     let mut msg = MSG::default();
@@ -341,13 +336,20 @@ unsafe extern "system" fn wnd_proc(
                 // unwrap_or_else：锁中毒时 panic 会穿过 extern "system" → c000041d 闪退
                 let s = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let moved = wparam.0 != 0;
+                // 纯提示气泡（无候选）到点自己收；一旦有真实候选就取消定时器，
+                // 绝不让气泡的收起逻辑去藏正在组词的候选窗。
+                if s.visible && s.candidates.is_empty() && !s.hint.is_empty() {
+                    let _ = SetTimer(Some(hwnd), TOAST_TIMER, TOAST_MS, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TOAST_TIMER);
+                }
                 if !s.visible {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
                     let (w, h) = measure_size(&s);
                     // 屏幕边界钳制：光标靠近右缘/下缘时候选窗整体收回屏内，
                     // 否则连打长句 caret 到 (2400+,380) 时窗口跑到屏外"消失"
-                    let (x, y) = clamp_to_workarea(s.x, s.y, w, h);
+                    let (x, y) = theme::clamp_to_workarea(s.x, s.y, w, h, 4);
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
@@ -385,7 +387,24 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            // 只收"无候选的纯提示气泡"。其余情况（正在组词/有候选）不动窗口。
+            if wparam.0 == TOAST_TIMER {
+                let _ = KillTimer(Some(hwnd), TOAST_TIMER);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
+                if !ptr.is_null() {
+                    let mut s = (*ptr).lock().unwrap_or_else(|e| e.into_inner());
+                    if s.candidates.is_empty() && !s.hint.is_empty() {
+                        s.visible = false;
+                        drop(s);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TOAST_TIMER);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Arc<Mutex<CandidateState>>;
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
@@ -397,96 +416,8 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// 候选窗坐标钳制到光标所在显示器的工作区内（支持多屏负坐标）。
-/// 连打长句时 caret 可逼近屏幕右缘（如 x=2426/屏宽 2560），
-/// 不钳制则整窗跑到屏外，表现为"候选 UI 看不到了"。
-unsafe fn clamp_to_workarea(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-    let pt = POINT { x, y };
-    let wa = match MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) {
-        m if !m.0.is_null() => {
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(m, &mut mi).as_bool() {
-                mi.rcWork
-            } else {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: GetSystemMetrics(SM_CXSCREEN),
-                    bottom: GetSystemMetrics(SM_CYSCREEN),
-                }
-            }
-        }
-        _ => RECT {
-            left: 0,
-            top: 0,
-            right: GetSystemMetrics(SM_CXSCREEN),
-            bottom: GetSystemMetrics(SM_CYSCREEN),
-        },
-    };
-    let mut nx = x;
-    let mut ny = y;
-    if nx + w > wa.right {
-        nx = (wa.right - w).max(wa.left);
-    }
-    if nx < wa.left {
-        nx = wa.left;
-    }
-    if ny + h > wa.bottom {
-        // 下方放不下翻到光标上方（caret y 已是光标底边，粗略上移一个窗高+行距）
-        ny = (y - h - 24).max(wa.top);
-    }
-    (nx, ny)
-}
-
-/// COLORREF 字节序工具：COLORREF = 0x00BBGGRR（与网页 RGB 相反）
-fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    r | (g << 8) | (b << 16)
-}
-fn channels(c: u32) -> (u32, u32, u32) {
-    (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
-}
-/// 高亮底色上可读的文字颜色（感知亮度 < 140 → 白字，否则深灰字）
-fn text_on(c: u32) -> u32 {
-    let (r, g, b) = channels(c);
-    if (299 * r + 587 * g + 114 * b) / 1000 < 140 {
-        rgb(255, 255, 255)
-    } else {
-        rgb(30, 30, 30)
-    }
-}
-
-/// 【v58 高度】真实行高：GetTextMetricsW 取字体 ascent+descent+leading，
-/// 再留 emoji/下伸余量。旧版硬编码 font_size+10（≈23px）把 emoji😀和下伸笔画
-/// （蛤 hǎ 的声调、g/p 下沿）裁掉——用户多次反馈"候选窗高度太低"。
-/// 需传入已 SelectObject 主字体的 hdc。
-/// 候选行高：文字高 + 少量边距（不再加 emoji 大尾巴，避免行高虚高）
-fn compact_line_h(hdc: HDC, font_size: i32) -> i32 {
-    unsafe {
-        let mut tm = TEXTMETRICW::default();
-        let th = if GetTextMetricsW(hdc, &mut tm).as_bool() {
-            tm.tmHeight
-        } else {
-            font_size
-        };
-        th + 6
-    }
-}
-
-fn real_line_h(hdc: HDC, font_size: i32) -> i32 {
-    unsafe {
-        let mut tm = TEXTMETRICW::default();
-        let base = if GetTextMetricsW(hdc, &mut tm).as_bool() {
-            (tm.tmHeight + tm.tmExternalLeading).max(font_size + 12)
-        } else {
-            font_size + 12
-        };
-        // emoji 走 Segoe UI Emoji 回退，字形比正文高约 30%；+8 保证不被裁
-        base + 8
-    }
-}
+// 颜色换算、行高、文本测宽、工作区钳制等公共绘制原语已抽到 `crate::theme`
+// （候选窗 / 提示气泡 / 语言栏菜单三处共用，保证与设置里的主题项联动一致）。
 
 /// 布局几何：measure / paint 共用，避免尺寸与绘制不一致导致叠行
 #[derive(Clone)]
@@ -505,7 +436,7 @@ struct Layout {
 
 fn make_layout(hdc: HDC, s: &CandidateState) -> Layout {
     unsafe {
-    let line_h = compact_line_h(hdc, s.font_size.max(13));
+    let line_h = theme::line_h(hdc, s.font_size.max(13));
     let cols = s.page_size.clamp(3, 9).max(1) as usize;
     let pad_x = 10i32;
     let pad_y = 6i32;
@@ -517,7 +448,7 @@ fn make_layout(hdc: HDC, s: &CandidateState) -> Layout {
         for (i, c) in s.candidates.iter().take(cols * 5).enumerate() {
             let col = i % cols;
             let label = item_label(s, i, col, c);
-            let w = text_width(hdc, &label);
+            let w = theme::text_width(hdc, &label);
             if w > col_w[col] {
                 col_w[col] = w;
             }
@@ -547,12 +478,16 @@ fn make_layout(hdc: HDC, s: &CandidateState) -> Layout {
         }
     } else {
         let mut content_w = 0i32;
+        // 提示文字（方案名/气泡）占一段行宽，否则候选会压到它上面
+        if !s.hint.is_empty() {
+            content_w += theme::text_width(hdc, &s.hint) + 12;
+        }
         for (i, c) in s.candidates.iter().enumerate() {
             let label = item_label(s, i, i, c);
             if i > 0 {
                 content_w += 12;
             }
-            content_w += text_width(hdc, &label);
+            content_w += theme::text_width(hdc, &label);
         }
         Layout {
             cols: n.max(1),
@@ -575,34 +510,30 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
         if hdc.0.is_null() {
             return (240, 80);
         }
-        let face = if s.font_face.is_empty() {
-            "Microsoft YaHei UI".to_string()
-        } else {
-            s.font_face.clone()
-        };
-        let font_name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
-        let font = CreateFontW(
-            -(s.font_size.max(13)),
-            0,
-            0,
-            0,
-            400i32,
-            0u32,
-            0u32,
-            0u32,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
-            PCWSTR(font_name.as_ptr()),
-        );
+        let t = tokens(s);
+        let font = t.make_font(400);
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let L = make_layout(hdc, s);
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteDC(hdc);
         (L.width.max(120), L.height.max(32))
+    }
+}
+
+/// 从候选窗状态取统一视觉令牌（与语言栏菜单、提示气泡同源）
+fn tokens(s: &CandidateState) -> crate::theme::Tokens {
+    crate::theme::Tokens {
+        bg: s.bg,
+        fg: s.fg,
+        hl_bg: s.hl_bg,
+        hl_fg: s.hl_fg,
+        comment: s.comment_fg,
+        label: s.label_fg,
+        border: s.border,
+        font_px: s.font_size,
+        font_face: s.font_face.clone(),
+        bg_style: s.bg_style,
     }
 }
 
@@ -616,92 +547,12 @@ fn item_label(s: &CandidateState, i: usize, col: usize, word: &str) -> String {
     }
 }
 
-unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
-    let wide: Vec<u16> = s.encode_utf16().collect();
-    let mut sz = SIZE::default();
-    let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
-    sz.cx
-}
-fn blend_rgb(bg: u32, delta: i32) -> u32 {
-    let r = ((bg & 0xFF) as i32 + delta).clamp(0, 255) as u32;
-    let g = (((bg >> 8) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
-    let b = (((bg >> 16) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
-    r | (g << 8) | (b << 16)
-}
-
 unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    let anim = (now_ms() % 8000) as f32 / 1000.0;
-    let _ = anim;
-    // 背景样式：0 纯色 1 毛玻璃 2 流光 3 星点（强对比，便于辨认）
-    match s.bg_style {
-        1 => {
-            let g = CreateSolidBrush(COLORREF(blend_rgb(s.bg, 18)));
-            let _ = FillRect(hdc, rect, g);
-            let _ = DeleteObject(HGDIOBJ(g.0));
-            let mut hi = *rect;
-            hi.bottom = hi.top + (h * 2 / 3).max(8);
-            let gl = CreateSolidBrush(COLORREF(blend_rgb(s.bg, 50)));
-            let _ = FillRect(hdc, &hi, gl);
-            let _ = DeleteObject(HGDIOBJ(gl.0));
-        }
-        2 => {
-            let g = CreateSolidBrush(COLORREF(0x00402038));
-            let _ = FillRect(hdc, rect, g);
-            let _ = DeleteObject(HGDIOBJ(g.0));
-            let phase = ((anim * 60.0) as i32) % (w + 60) - 30;
-            let band = CreateSolidBrush(COLORREF(0x00F0C060));
-            let br = RECT {
-                left: rect.left + phase,
-                top: rect.top,
-                right: rect.left + phase + 36,
-                bottom: rect.bottom,
-            };
-            let _ = FillRect(hdc, &br, band);
-            let _ = DeleteObject(HGDIOBJ(band.0));
-        }
-        3 => {
-            let g = CreateSolidBrush(COLORREF(0x00202028));
-            let _ = FillRect(hdc, rect, g);
-            let _ = DeleteObject(HGDIOBJ(g.0));
-            for i in 0..16u32 {
-                let x = ((i.wrapping_mul(67) + 3) % (w.max(1) as u32)) as i32 + rect.left + 6;
-                let y = ((i.wrapping_mul(37) + 9) % (h.max(1) as u32)) as i32 + rect.top + 4;
-                let colb = CreateSolidBrush(COLORREF(0x00F0F0FF));
-                let _ = FillRect(hdc, &RECT { left: x, top: y, right: x + 3, bottom: y + 3 }, colb);
-                let _ = DeleteObject(HGDIOBJ(colb.0));
-            }
-        }
-        _ => {
-            let bg_brush = CreateSolidBrush(COLORREF(s.bg));
-            let _ = FillRect(hdc, rect, bg_brush);
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-        }
-    }
+    let t = tokens(s);
+    // 背景与描边由统一令牌绘制（四种背景样式全部从主题色推导，见 theme::paint_surface）
+    theme::paint_surface(hdc, rect, &t);
 
-    let face = if s.font_face.is_empty() {
-        "Microsoft YaHei UI".to_string()
-    } else {
-        s.font_face.clone()
-    };
-    let font_name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
-    let font = CreateFontW(
-        -(s.font_size.max(13)),
-        0,
-        0,
-        0,
-        400i32,
-        0u32,
-        0u32,
-        0u32,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
-        PCWSTR(font_name.as_ptr()),
-    );
+    let font = t.make_font(400);
     let old = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
     let L = make_layout(hdc, s);
@@ -725,28 +576,12 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             let x = rect.left + L.pad_x + L.col_x.get(col).copied().unwrap_or(0);
             let y = row_y + ((L.line_h - text_h) / 2).max(0);
             let label = item_label(s, i, col, c);
-            let tw = text_width(hdc, &label);
+            let tw = theme::text_width(hdc, &label);
 
             if i == s.highlight {
-                let pen = CreatePen(PS_NULL, 0, COLORREF(0));
-                let hl = CreateSolidBrush(COLORREF(s.hl_bg));
-                let op = SelectObject(hdc, HGDIOBJ(pen.0));
-                let ob = SelectObject(hdc, HGDIOBJ(hl.0));
-                let _ = RoundRect(
-                    hdc,
-                    x - 4,
-                    row_y + 2,
-                    x + tw + 10,
-                    row_y + L.line_h - 2,
-                    8,
-                    8,
-                );
-                let _ = SelectObject(hdc, op);
-                let _ = SelectObject(hdc, ob);
-                let _ = DeleteObject(HGDIOBJ(pen.0));
-                let _ = DeleteObject(HGDIOBJ(hl.0));
+                theme::pill(hdc, x - 4, row_y + 2, x + tw + 10, row_y + L.line_h - 2, 8, s.hl_bg);
             }
-            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
+            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_fg } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, x, y, &wide);
             }
@@ -755,31 +590,34 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
         let mut x = rect.left + L.pad_x;
         let row_y = rect.top + L.pad_y;
         let y = row_y + ((L.line_h - text_h) / 2).max(0);
+        if !s.hint.is_empty() {
+            let hw = theme::text_width(hdc, &s.hint);
+            let wide: Vec<u16> = s.hint.encode_utf16().collect();
+            if s.candidates.is_empty() {
+                // 纯提示气泡（切方案反馈）：主题高亮色胶囊 + 自适应文字色，
+                // 与菜单选中行同一观感；有候选时提示只是行首标签，不画胶囊。
+                theme::pill(hdc, x - 6, row_y + 1, x + hw + 8, row_y + L.line_h - 1, 12, s.hl_bg);
+                let _ = SetTextColor(hdc, COLORREF(s.hl_fg));
+            } else {
+                // 提示（双拼标记）用注释色，和候选词区分开
+                let _ = SetTextColor(hdc, COLORREF(s.comment_fg));
+            }
+            let _ = TextOutW(hdc, x, y, &wide);
+            x += hw + 12;
+        }
         for (i, c) in s.candidates.iter().enumerate() {
             let label = item_label(s, i, i, c);
-            let tw = text_width(hdc, &label);
+            let tw = theme::text_width(hdc, &label);
             if i == s.highlight {
-                let pen = CreatePen(PS_NULL, 0, COLORREF(0));
-                let hl = CreateSolidBrush(COLORREF(s.hl_bg));
-                let op = SelectObject(hdc, HGDIOBJ(pen.0));
-                let ob = SelectObject(hdc, HGDIOBJ(hl.0));
-                let _ = RoundRect(hdc, x - 5, row_y + 1, x + tw + 8, row_y + L.line_h - 1, 10, 10);
-                let _ = SelectObject(hdc, op);
-                let _ = SelectObject(hdc, ob);
-                let _ = DeleteObject(HGDIOBJ(pen.0));
-                let _ = DeleteObject(HGDIOBJ(hl.0));
+                theme::pill(hdc, x - 5, row_y + 1, x + tw + 8, row_y + L.line_h - 1, 10, s.hl_bg);
             }
-            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { text_on(s.hl_bg) } else { s.fg }));
+            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_fg } else { s.fg }));
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = TextOutW(hdc, x, y, &wide);
             x += tw + 12;
         }
     }
 
-    let edge_col = if s.border != 0 { s.border } else { rgb(0xD2, 0xD6, 0xDE) };
-    let edge = CreateSolidBrush(COLORREF(edge_col));
-    let _ = FrameRect(hdc, rect, edge);
-    let _ = DeleteObject(HGDIOBJ(edge.0));
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
 }

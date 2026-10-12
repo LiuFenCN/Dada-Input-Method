@@ -272,13 +272,19 @@ fn ensure_contrast(bg: u32, fg: u32) -> u32 {
 }
 
 /// 浅色 / 深色缺省（ColorData 为空或 theme 判定时用）
+///
+/// 【v202 配色统一】深色缺省高亮原先是 0x3D7EFF（=RGB 61,126,255 系统蓝），
+/// 与设置里的品牌青绿和"不要蓝紫"的要求都不搭；缺省色是**没选配色方案时**
+/// 的真值来源，所以这里一并改成品牌青绿系（COLORREF 是 0x00BBGGRR）。
 fn default_palette(dark: bool) -> Palette {
     if dark {
         Palette {
             back: 0x2B2B2B,
             text: 0xEEEEEE,
-            hilited_back: 0x3D7EFF,
-            hilited_text: 0xFFFFFF,
+            // RGB(23,191,206) 品牌青绿 → COLORREF 0xCEBF17
+            hilited_back: 0x00CEBF17,
+            // 青绿底偏亮，配深墨字才读得清
+            hilited_text: 0x14181A,
             comment_text: 0xAAAAAA,
             label_text: 0x888888,
             border: 0x444444,
@@ -379,10 +385,6 @@ impl UiConfig {
         if let Some(cd) = reg_str("ColorData") {
             c.palette = parse_color_data(&cd);
         }
-        // 对比度兜底：配置写了但字/底几乎同色时（含解析成 0）强制可读
-        c.palette.text = ensure_contrast(c.palette.back, c.palette.text);
-        c.palette.hilited_text = ensure_contrast(c.palette.hilited_back, c.palette.hilited_text);
-        c.palette.comment_text = ensure_contrast(c.palette.back, c.palette.comment_text);
         // ThemeMode: 0=浅 1=深 2=跟系统/自动
         // ThemeAutoSwitch=1：按本地时刻日夜切换（约 18:00–06:00 为夜间），
         // 与 Auto Dark Mode 兼容：未开自动时仍跟系统 AppsUseLightTheme。
@@ -390,23 +392,30 @@ impl UiConfig {
         c.theme_mode = if tm > 2 { 2 } else { tm };
         let auto_switch = reg_dword("ThemeAutoSwitch", 0) != 0;
         let has_color = reg_str("ColorData").is_some();
-        let dark = if auto_switch {
-            // 简化日夜：18:00–06:00 深色（有经纬度时可再精化日出日落）
-            let hour = local_hour();
-            hour >= 18 || hour < 6
-        } else {
-            match c.theme_mode {
+        let night_now = local_hour() >= 18 || local_hour() < 6;
+        // 【自动切换必须吃设置里选的日/夜方案】DLL 不解析 weasel.yaml，注册表里那两个
+        // DayScheme/NightScheme 只是方案 id，挑不出颜色；由设置程序解析成
+        // ColorDataDay / ColorDataNight 两串写回来，这里按时刻二选一。
+        // 两串缺任一（老配置/方案名写错）才退回内置深浅色，避免"夜里还是白天那套"。
+        if auto_switch {
+            let day = reg_str("ColorDataDay");
+            let night = reg_str("ColorDataNight");
+            match (day.as_deref(), night.as_deref()) {
+                (Some(d), Some(n)) => c.palette = parse_color_data(if night_now { n } else { d }),
+                _ => c.palette = default_palette(night_now),
+            }
+        } else if !has_color {
+            let dark = match c.theme_mode {
                 0 => false,
                 1 => true,
                 _ => is_system_dark(),
-            }
-        };
-        if !has_color {
-            c.palette = default_palette(dark);
-        } else if auto_switch {
-            // 自动主题时忽略单套 ColorData，用日夜缺省色
+            };
             c.palette = default_palette(dark);
         }
+        // 对比度兜底放在配色最终确定之后：日/夜两套色同样要保证文字可读
+        c.palette.text = ensure_contrast(c.palette.back, c.palette.text);
+        c.palette.hilited_text = ensure_contrast(c.palette.hilited_back, c.palette.hilited_text);
+        c.palette.comment_text = ensure_contrast(c.palette.back, c.palette.comment_text);
         if let Some(b) = reg_str("CustomBackground") {
             c.custom_background = b;
         }

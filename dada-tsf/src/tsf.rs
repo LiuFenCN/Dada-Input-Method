@@ -618,8 +618,9 @@ pub fn is_any_composing() -> bool {
     ANY_COMPOSING.load(Ordering::SeqCst)
 }
 
-pub fn send_ascii_fire_and_forget(ascii: bool) {
-    let payload = encode_request(&TsfRequest::SetAsciiMode { sid: 0, ascii });
+/// 后台线程发一条请求、读掉响应即断开：调用方（TSF 回调线程）零阻塞（v57 铁律）。
+fn fire_and_forget(req: TsfRequest) {
+    let payload = encode_request(&req);
     std::thread::spawn(move || {
         if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
             let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
@@ -630,6 +631,39 @@ pub fn send_ascii_fire_and_forget(ascii: bool) {
             let _ = s.read(&mut buf);
         }
     });
+}
+
+pub fn send_ascii_fire_and_forget(ascii: bool) {
+    fire_and_forget(TsfRequest::SetAsciiMode { sid: 0, ascii });
+}
+
+/// 语言栏菜单设置输入方案：0 全拼 / 1 双拼。daemon 侧只有一个全局会话（sid 0），
+/// 所以从语言栏进程改一次，所有应用的下一次按键都跟着变。
+pub fn set_schema_fire_and_forget(schema: u8) {
+    fire_and_forget(TsfRequest::SetSchema { sid: 0, schema });
+    dlog(&format!("langbar set schema -> {schema}"));
+}
+
+/// 查当前方案（0 全拼 / 1 双拼），供右键菜单打勾。
+///
+/// 【只在菜单线程里调用】本函数是同步阻塞 I/O（300ms 超时）——TSF 回调线程
+/// 绝不能碰。单独开一条短连接：共用连接归 DadaTsf::request 串行使用，不能借用。
+/// 任何失败一律返回 0（全拼），宁可勾错也不让菜单弹不出来。
+pub fn daemon_query_schema() -> u8 {
+    let frame = encode_request(&TsfRequest::GetState { sid: 0 });
+    if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(300)));
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+        if s.write_all(&frame).is_ok() {
+            let mut buf = vec![0u8; 4096];
+            if let Ok(n) = s.read(&mut buf) {
+                if let Some((resp, _)) = decode_response(&buf[..n]) {
+                    return if resp.schema == "双拼" { 1 } else { 0 };
+                }
+            }
+        }
+    }
+    0
 }
 
 impl DadaTsf {
@@ -973,6 +1007,7 @@ impl DadaTsf {
             bg: cfg.palette.back,
             fg: cfg.palette.text,
             hl_bg: cfg.palette.hilited_back,
+            hl_fg: cfg.palette.hilited_text,
             font_size: cfg.font_px(),
             font_face: cfg.font_face.clone(),
             comment_fg: cfg.palette.comment_text,
@@ -987,6 +1022,8 @@ impl DadaTsf {
             bg_style: cfg.bg_style,
             anim: (now_ms() % 10_000) as f32 / 1000.0,
             expanded: self.cand_expanded.load(Ordering::SeqCst),
+            // 双拼不是默认态，得让人看得见在打什么（全拼留空，不打扰）
+            hint: if resp.schema == "双拼" { "双拼".to_string() } else { String::new() },
             row_focus: self.cand_row.load(Ordering::SeqCst) as usize,
         };
         dlog(&format!(
@@ -1014,6 +1051,61 @@ impl DadaTsf {
             dlog("cand hide (idle empty)");
             return;
         }
+        cand.update(st);
+    }
+
+    /// 切换方案后给一眼看得见的提示：复用候选窗画一行**纯提示**（无候选），
+    /// 1.2s 后由窗口线程的定时器自行收起。
+    ///
+    /// 为什么不走语言栏：安装目录的 `dada_zh.ico`/`dada_en.ico` 实测是占位色块
+    /// （见 `lang_bar::icon_for` 的 v187 注释），在它上面加"双"等于没加。
+    /// 为什么主题要重取：候选窗在 ActivateEx 时预创建，state 还是 `Default`
+    /// （bg/fg 全 0）——开机后第一件事就按 Ctrl+` 会画出一块黑框黑字。
+    fn show_mode_toast(&self, text: &str) {
+        let cand = self.cand.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cand) = cand.as_ref() else { return };
+        let mut st = cand.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = crate::config::refresh();
+        st.bg = cfg.palette.back;
+        st.fg = cfg.palette.text;
+        st.hl_bg = cfg.palette.hilited_back;
+        st.hl_fg = cfg.palette.hilited_text;
+        st.comment_fg = cfg.palette.comment_text;
+        st.label_fg = cfg.palette.label_text;
+        st.border = cfg.palette.border;
+        st.font_size = cfg.font_px();
+        st.font_face = cfg.font_face.clone();
+        st.bg_style = cfg.bg_style;
+        st.page_size = cfg.page_size;
+        // 【先探当前焦点窗口的系统插入符】Ctrl+` 通常是在**没组词**时按的，此时
+        // caret_pos 缓存里还是上一次组词留下的旧坐标（可能是别的应用/别的窗口），
+        // 直接拿来用会把提示钉到屏幕左上角（v199 实测 @(17,40)）。
+        self.probe_system_caret();
+        let (x, y) = self.caret_screen_pos();
+        // 【必须校验在前台窗口内】缓存值非空 ≠ 可用；坐标不在当前前台窗口矩形里
+        // 就改用鼠标位置，绝不把气泡甩到屏幕角上。
+        let (x, y) = if point_in_foreground(x, y) {
+            (x, y)
+        } else {
+            dlog(&format!("mode toast caret ({x},{y}) 不在前台窗口内 -> 用鼠标位置"));
+            cursor_pos()
+        };
+        if x == 0 && y == 0 {
+            // 光标/鼠标都拿不到：放弃提示，绝不把气泡甩到屏幕左上角
+            dlog("mode toast skipped: no usable pos");
+            return;
+        }
+        st.x = x;
+        st.y = y + 4;
+        st.visible = true;
+        st.expanded = false;
+        st.candidates.clear();
+        st.comments.clear();
+        st.highlight = 0;
+        st.page_start = 0;
+        st.total = 0;
+        st.hint = text.to_string();
+        dlog(&format!("mode toast: {text} @({},{})", st.x, st.y));
         cand.update(st);
     }
 
@@ -1357,7 +1449,22 @@ impl DadaTsf {
         }
     }
 
-    pub fn handle_key(&self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool) -> bool {
+    pub fn handle_key(&self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool, scan: u32) -> bool {
+        // 组合键专项诊断：`handle_key ENTER` 被 dlog 热路径过滤掉了，Ctrl 系快捷键
+        // "按了没反应"时在日志里查无此键（v197 实测踩到：全无 CycleSchema 痕迹，
+        // 无法区分"键没进来"和"进来被丢弃"）。只记 Ctrl/Alt 组合，不污染普通打字。
+        if ctrl || alt {
+            dlog(&format!(
+                "hk combo vk=0x{:X} scan=0x{:X} ch={:?} ctrl={} alt={} ascii={} searchhost={}",
+                vkey,
+                scan,
+                ch,
+                ctrl,
+                alt,
+                crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst),
+                self.searchhost.load(Ordering::SeqCst)
+            ));
+        }
         if self.searchhost.load(Ordering::SeqCst) {
             return false;
         }
@@ -1385,6 +1492,22 @@ impl DadaTsf {
             self.game_forced_ascii.store(false, Ordering::SeqCst);
             LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
             dlog(&format!("Ctrl+Space -> ascii={new_ascii}"));
+            return true;
+        }
+        // Ctrl+` = 切换输入方案 全拼 ⇄ 双拼（PC 端不做五笔/笔画）
+        // 【必须在英文态直通之前】英文态下面那句 `return false` 会把组合键整个吞掉，
+        // 用户在英文态按 Ctrl+` 就永远切不了方案（v197 实测"按了几次没反应"）。
+        // 【判定加扫描码 0x29】0x29 是「数字 1 左边那颗」的物理位置，与键盘布局无关。
+        // v198 实测用户按该位置时收到的是 vkey=0xDE（引号）而不是 0xC0（反引号），
+        // 只认 vkey==0xC0 在这台机器上永远不会触发。若日志里 scan=0x28（引号物理位）
+        // 而不是 0x29，就说明用户按的确实是引号键，本判定不会误抢 Ctrl+'。
+        if ctrl && !alt && (vkey == 0xC0 || scan == 0x29) {
+            let r = self.request(TsfRequest::CycleSchema);
+            self.clear_composition();
+            dlog(&format!("CycleSchema -> {}", r.schema));
+            // 方案是纯内存状态、界面上原本没有任何地方显示（用户实测"按了几次
+            // 也看不出来是全拼还是双拼"），切换后必须自己把结果喊出来。
+            self.show_mode_toast(&r.schema);
             return true;
         }
         // 英文模式：其余键全部放行（以 SHARED_ASCII 为真源）
@@ -1473,13 +1596,6 @@ impl DadaTsf {
         if ctrl && !alt && vkey == 0xBE && cfg.shortcut_punct {
             let _ = self.request(TsfRequest::TogglePunctMode { sid: 0 });
             dlog("TogglePunctMode (Ctrl+.)");
-            return true;
-        }
-        // Ctrl+` = 切换输入方案 全拼 ⇄ 双拼（PC 端不做五笔/笔画）
-        if ctrl && !alt && vkey == 0xC0 {
-            let r = self.request(TsfRequest::CycleSchema);
-            self.clear_composition();
-            dlog(&format!("CycleSchema -> {}", r.schema));
             return true;
         }
         // 方向键/Tab/PgUp/PgDn：移动高亮（展开：上下行、左右列）
@@ -1790,7 +1906,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v196 2026-10-07 15:40 fix-page-after-select";
+pub const DLL_VERSION: &str = "v206 2026-10-13 21:10 hook-nonblocking-menu";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -2611,8 +2727,12 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
     let hwnd = unsafe { GetForegroundWindow() };
     owner.this.focus_hwnd.store(hwnd.0 as i64, Ordering::SeqCst);
     let _ = pic;
-    let _ = lparam;
-    let handled = owner.handle_key(vkey, ch, ctrl, shift, alt);
+    // WM_KEYDOWN 的 lparam：低 16 位是重复计数，**位 16..23 是硬件扫描码**。
+    // 扫描码与键盘布局无关，是「用户按的到底是哪个物理键」的唯一可靠依据
+    // （v198 实测：用户按反引号位、收到的 vkey 却是 0xDE 引号位，只看 vkey
+    // 无法区分「布局把这两键对调了」和「按错了键」）。
+    let scan = (((lparam.0 as u32) >> 16) & 0xFF) as u32;
+    let handled = owner.handle_key(vkey, ch, ctrl, shift, alt, scan);
     dlog(&format!(
         "OnKeyDown vkey=0x{:X} ch={:?} ctrl={} shift={} alt={} -> handled={}",
         vkey, ch, ctrl, shift, alt, handled
@@ -2732,6 +2852,8 @@ static CAPS_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static CAPS_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 /// 上次 CapsLock 按下态（防 auto-repeat 重复计数）
 static CAPS_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+/// Ctrl+Alt+M 自测热键的下键边沿状态（防 auto-repeat 连弹菜单）
+static DEV_MENU_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 低级键盘钩子回调：CapsLock(0x14) 按下边沿翻转本地 toggle。
 /// 低级钩子回调运行在安装线程的消息循环中，键盘事件可靠送达（广播给所有钩子，
@@ -2744,6 +2866,23 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
             let prev = CAPS_HOOK_DOWN.swap(down, Ordering::SeqCst);
             if down && !prev {
                 flip_caps_toggle_by_hook();
+            }
+        }
+        // 【v202 自测通道】Ctrl+Alt+M 在鼠标处弹主题菜单。主路径是语言栏右键，
+        // 但那条要人手点任务栏图标，我没法自动化；留这个组合键让我能用 SendKeys
+        // 自己触发 + 截图核对样式，避免"只过语法检查就交付"。
+        // 下键吞掉（返回 1）：不让宿主应用把 Alt+M 当成自己的菜单助记符；
+        // 上行照常放行，同时把边沿标志复位（否则下一次按下检测不到边沿）。
+        // 【v205】菜单里要问 daemon 当前方案（阻塞 TCP，connect 无超时），所以必须
+        // 甩到独立线程：v204 实测在钩子里直接调用几次之后热键就再也不响应 ——
+        // 低级钩子回调超过 LowLevelHooksTimeout(默认 3s) 会被系统静默摘掉。
+        if (*kb).vkCode == 0x4D && modifier_held(VK_CONTROL) && modifier_held(VK_MENU) {
+            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+            let prev = DEV_MENU_DOWN.swap(down, Ordering::SeqCst);
+            if down && !prev {
+                dlog("dev hotkey Ctrl+Alt+M -> theme schema menu");
+                std::thread::spawn(crate::menu_window::show_schema_menu_at_cursor);
+                return LRESULT(1);
             }
         }
     }
@@ -2949,6 +3088,19 @@ fn vkey_to_char(vkey: u32, shift: bool) -> char {
             }
         }
         _ => '\0',
+    }
+}
+
+/// 屏幕坐标是否落在**当前前台窗口**矩形内。缓存的 caret 坐标可能来自上一个
+/// 应用/窗口，拿来定位切换提示会把气泡钉到屏幕左上角，所以先过这道校验。
+fn point_in_foreground(x: i32, y: i32) -> bool {
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        let mut wr = RECT::default();
+        GetWindowRect(GetForegroundWindow(), &mut wr)
+            .map(|_| x >= wr.left && x <= wr.right && y >= wr.top && y <= wr.bottom)
+            .unwrap_or(false)
     }
 }
 
