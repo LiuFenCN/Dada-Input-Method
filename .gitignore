@@ -50,7 +50,7 @@ _tools/*/bin/
 _tools/*/obj/
 
 # ===== dictgen 词库管线 =====
-# 原始数据由 scripts/fetch_raw.py 重新采集，产物由 dictgen 重新生成，均不入库。
+# 原始数据由 tools/dictgen/scripts/fetch_raw.py 重新采集，产物由 dictgen 重新生成，均不入库。
 /tools/dictgen/data/raw/
 /tools/dictgen/out/
 

@@ -3,11 +3,12 @@
 //! 目的：彻底替代 rime-ice（GPL-3.0）词库内容，用全宽松许可数据自建
 //! 「词 + 拼音 + 词频」，支撑闭源商用。
 //!
-//! 输入（`tools/dictgen/data/raw`，由 `scripts/fetch_raw.py` 采集）：
+//! 输入（`tools/dictgen/data/raw`，由 `tools/dictgen/scripts/fetch_raw.py` 采集）：
 //!   - `jieba_dict.txt`     `词 词频 词性`          （jieba，MIT）
 //!   - `pinyin_char.txt`    `字\t读音1,读音2,...`   （pypinyin / pinyin-data，MIT）
 //!   - `pinyin_phrase.txt`  `词\t读1 读2 ...`       （pypinyin / phrase-pinyin-data，MIT）
 //!   - `thuocl/*.txt`       `词\t词频`              （THUOCL 清华开放词库，MIT）
+//!   - `mapull_word.txt`    `词\t读1 读2 ...`       （mapull 词表 + pypinyin 重注音，MIT）
 //!
 //! 管线：合并去重 → 注音（词组最长匹配 + 单字读音先验）→ 多音字展开 → 词频归一
 //! 输出：

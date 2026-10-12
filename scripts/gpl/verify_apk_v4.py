@@ -20,7 +20,18 @@ import re
 import sys
 import zipfile
 
-CORE_VERSION = b"core-2026-10-09-nn-udmanage"
+# 期望串从源码里读，避免脚本与源码各写一份、改一处就假失败
+# （2026-10-12 实测：脚本写 nn-udmanage、源码写 nn-udcounts，D 项恒失败）。
+_JNI_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "..", "..", "ime-android", "src", "decoder_jni.rs")
+CORE_VERSION = b"core-2026-10-09-nn-udcounts"   # 读不到源码时的兜底
+try:
+    with open(_JNI_RS, "r", encoding="utf-8") as f:
+        m = re.search(r'CORE_VERSION:\s*&str\s*=\s*"([^"]+)"', f.read())
+    if m:
+        CORE_VERSION = m.group(1).encode()
+except OSError:
+    pass
 
 GPL_DICT_NAMES = ("8105.dict.yaml", "base.dict.yaml", "en.dict.yaml",
                   "en_ext.dict.yaml", "wubi86.dict.yaml")
@@ -39,6 +50,11 @@ def latest_apk() -> str:
 
 
 def main() -> int:
+    # Windows 控制台默认 GBK，✅/❌ 会 UnicodeEncodeError
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, OSError):
+        pass
     apk = sys.argv[1] if len(sys.argv) > 1 else latest_apk()
     print(f"APK: {apk}")
     print(f"大小: {os.path.getsize(apk):,} B\n")
