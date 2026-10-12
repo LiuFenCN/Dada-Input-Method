@@ -1,0 +1,158 @@
+# 合规说明（禁止商用 / GPL 隔离）
+
+> 最后实测：2026-10-07 21:15（对 `yuyanime/app/build/outputs/apk/debug/dadashurufa-ime_10071950_debug.apk` 逐文件核对）
+
+## 许可证
+
+- 主许可证：仓库根目录 `LICENSE`
+  **个人与非商业免费；商业用途须原作者书面授权。**
+- 安装包内应只含 `LICENSE.txt`（同一文本），不得附带 GPL 的 `LICENSE_DADA.txt`。
+- ⚠️ 自定义许可**只能约束自研部分**（`dada-tsf` / `dada_engine` / `ime-core` / `ime-settings` / `dada_keyviz`）。
+  上游 BSD-3 部分**已不可撤回地授予含商用在内的权利**，不能再叠加"商用需授权"。
+  广州知产法院 (2019)粤73知民初207号明确：**无权在适用开源协议的项目中添加商业使用限制保留条款**。
+
+## 发行组件（适用本许可证）
+
+| 组件 | 说明 |
+|------|------|
+| `dada-tsf` | 自研 TSF 壳 |
+| `dada_engine` / `ime_core` | 自研解码与引擎 |
+| `ime-settings` / `dada_keyviz` | 自研工具 |
+| `tools/dictgen` 生成的 `*.dict` | 由 MIT 数据源编译 |
+| 自研样式/图标/翻译词表 | 本仓库 |
+| **安卓 `libime_android.so`** | 自研 Rust JNI+解码核（APK 内 6,402,432 B） |
+| **安卓 `assets/decoder/*`** | 自研词库（core.dict / core_rare.dict / 分类库，20,920,635 B） |
+
+## 🔴 安卓 APK 原生库 / 资源实测清单
+
+| 文件 | 大小(APK内) | 许可 | 状态 |
+|------|------------|------|------|
+| `lib/arm64-v8a/libime_android.so` | 6,402,432 | 自研 | ✅ 自研，`com.dadashurufa.ime.DecoderNative` 加载 |
+| ~~`lib/arm64-v8a/libyuyanime.so`~~ | ~~4,099,784~~ | ~~BSD-3（librime）~~ | ✅ **2026-10-07 已移出** → `yuyansdk/libs-removed/`（死代码，为零功能影响） |
+| `lib/arm64-v8a/libhandwriting.so` | 913,776 | 闭源（搜狗） | ✅ **2026-10-08 已移出**（自研手写替代） |
+| `lib/arm64-v8a/libSogouShell.so` | 7,629,352 | 闭源（搜狗） | ✅ **2026-10-08 已移出** |
+| `lib/arm64-v8a/libgpen_handwriter.so` | 2,740,256 | 闭源（搜狗） | ✅ **2026-10-08 已移出** |
+| `lib/arm64-v8a/libhwInterface.so` | 46,552 | 闭源（搜狗） | ✅ **2026-10-08 已移出** |
+| ~~`assets/hw/**`~~ | ~~8,463,278~~ | ~~闭源（搜狗模型/授权）~~ | ✅ **2026-10-08 已移出**（含 `pubkey.pem`、`package-pathes*.xml`） |
+| ~~`assets/pinyindb/*.txt`~~ | ~~603,967~~ | ~~**GPL-2**（pinyin4j 数据）~~ | ✅ **2026-10-07 已移出** → `yuyanime/third-party-removed/pinyindb-assets/` |
+| `assets/decoder/**` | 20,920,635 | 自研/MIT 源 | ✅ |
+
+### 结论
+
+0. ✅ **APK 已无任何第三方原生库/数据**（2026-10-08 实测 `dadashurufa-ime_10080033_debug.apk`）：
+   `lib/` 只剩自研 `libime_android.so`（6,441,640 B）；`assets/` 只剩自研 `assets/decoder/`（20,920,635 B）。
+   体积 **34,159,022 → 22,140,299 B（−35%）**。断言脚本 `scripts/gpl/verify_apk_v4.py`（A~G 七项全绿）。
+   校验脚本历史版本与复现脚本已全部收进 `scripts/gpl/`（原先在仓库根被 `.gitignore` 的
+   `_verify*` / `_rm*` 吃掉 ⇒ 合规证据自己没进版本库；**新脚本别再取下划线前缀**）。
+   **改词库/改 gradle/升 AGP 后必须重跑**，要从**仓库根**执行（脚本里路径写死或相对根）。
+
+1. **JNI 层与解码 `.so` 已完全自研**：项目内无任何 `.cpp`/`.c`/`CMakeLists.txt` 原生源码，
+   JNI 全部在 `ime-android/src/decoder_jni.rs`（Rust），逻辑委托 `ime-core::decoder::session`。
+   ⚠️ 但 APK 里曾残留 `libyuyanime.so`——它是 **librime（Rime 引擎）的 Android 预编译库，许可 BSD-3**，
+   不是"闭源需商业授权"（旧记录有误，已更正）。它**没有被任何代码加载**，属纯死重，**2026-10-07 已移到
+   `yuyansdk/libs-removed/`**（`yuyansdk/libs/` 只剩搜狗 4 件）。验证：重建后 `libyuyanime` 不在 APK 内，
+   APK 体积 34,159,022 → 32,635,792 B。
+2. ~~**真正的第三方风险不是语燕，而是搜狗手写**…~~ ✅ **2026-10-08 已用自研替代并移出**：
+   - 新增 `ime-core/src/decoder/handwriting.rs`（**字形模板匹配**：笔迹归一化 → 栅格化 →
+     8 方向 HOG（双线性软分格 + 逐 cell 归一化）→ 余弦相似度 + 字频重排）。
+   - 字集来自自研词库单字词频（`DecoderSession::hw_char_set`，前 3500 字），
+     模板由**系统字体**在设备端现场渲染成 48×48 灰度图（**不打包任何字体文件**），
+     结果缓存到 `filesDir/hw_tpl_*.bin` 供后续秒起。
+   - Kotlin `HandWriting.kt` 重写为调用自研 JNI（`hwLoadTemplates`/`hwRecognize`/`hwCharSet`），
+     **对外 8 个方法签名不变** ⇒ `HWEngine`/`HandwritingKeyboard` 零改动；
+     同时删除 `ContextWrapper` 伪装包名绕过搜狗 license 校验的代码。
+   - 4 个闭源 `.so` + `assets/hw`（合计约 19.8 MB）已移出到
+     `yuyanime/third-party-removed/sogou-handwriting/`；`Launcher.kt` 的 assets/hw 拷贝也已删除。
+3. ~~**`pinyin4j` 是 GPL-2.0**…~~ ✅ **2026-10-07 已替换**：
+   `ime-core` 新增 `src/decoder/pinyin_text.rs`，暴露 JNI
+   `DecoderNative.pinyinHead(text,max)` / `pinyinToned(text)`，等效复刻
+   `PinyinHelper.getPinYinHeadChar` / `toHanYuPinyin(…, "'")`；数据取自
+   `tone_pinyin.rs`（pypinyin，**MIT**，8216 字）。
+   - 两个调用点已改：`EditPhrasesView.kt`（常用语简拼）、`HWEngine.kt`（手写候选注音）。
+   - 9 个 GPL `.java` 与 604 KB `assets/pinyindb/` 已移到 `yuyanime/third-party-removed/`。
+   - 语义对齐：pinyin4j 本身就是**逐字符**查表、不做词组多音字消歧，故本实现行为一致（非回归）。
+
+## 不得随产品分发（GPL / 仅开发对照）
+
+| 路径 | 许可 | 用途 |
+|------|------|------|
+| `weasel/`、`_ref/weasel/` | GPL-3 | TSF 对照实现 |
+| `rime-ice/`、`rime_assets_backup/` | GPL-3 | 旧词库对照 |
+| `_keyviz_ref*/` | GPL-3 | 按键显示参考 |
+| `decoder_rime_ice_backup/`（安装目录） | 派生风险 | 已备份的旧词库 |
+| `yuyanime/reference-dicts-NOT-SHIPPED/` | GPL-3 | 安卓已物理移出的 rime-ice 词库 |
+
+🔴 上表这些隔离目录**已写进 `.gitignore`**（2026-10-12）：`git clone` 本身就是一次分发，
+GPL/闭源数据只要进了 HEAD，"发行包不含 GPL" 就自相矛盾。它们只作本机对照，要长期留存请自行另设备份。
+⚠️ 另有已知残留：`yuyanime/{app,yuyansdk}/build_bak*/**/decoder/*.dict.yaml` 里还有多份 GPL 词库的
+旧构建中间产物（被 `*build_bak*` 挡着不入库，但**手抄目录发人会跟着走**）。
+
+打包前执行：`scripts/package_exclude_gpl.ps1`
+安装目录剥离：`scripts/strip_gpl_from_install.ps1`（已对 weasel/rime.dll/WinSparkle 执行）。
+安卓打包校验：`scripts/gpl/verify_apk_v4.py`（最新口径）、`verify_apk_v3.py`（历史版本）。
+
+## 🔴 Linux 端许可边界：框架 LGPL ≠ 列表里的中文引擎 GPL
+
+（2026-10-12 用 Fedora RPM 元数据实测，不是记忆）
+
+```bash
+rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libpinyin
+```
+
+| 组件 | 许可 | 和我们的关系 |
+|---|---|---|
+| `ibus` / `ibus-libs` / `ibus-gtk3` / `ibus-panel` | **LGPL-2.1-or-later** | **框架**。我们只跟它讲 D-Bus |
+| `dada-ibus`（我们的引擎） | 自研 | 独立进程，纯 Rust + zbus，**不链接任何 LGPL 库** ⇒ 不继承 LGPL 义务 |
+| `ibus-libpinyin`（智能拼音） | **GPL-3.0-or-later** | 🔴 **别的引擎，不是框架**。IBus「首选项」添加列表里的中文拼音就是它 |
+| `ibus-typing-booster` | GPL-3.0-or-later AND Apache-2.0 | 同上，别的引擎 |
+
+**结论与红线**：
+
+1. IBus 框架本身没有风险；**但首选项界面里那个"中文拼音（智能拼音）"是单独协议的第三方引擎**，
+   它今天能出现在列表里，只是因为系统预装了 `ibus-libpinyin`，**与我们无关**。
+2. 安装脚本 / 打包 spec / README **一律不得**把 `ibus-libpinyin`（或任何第三方中文引擎）
+   写成依赖或"先装它才能用"的前置步骤——我们自带的 `dada` 引擎本身就是中文输入方案。
+   已核查：`ime-linux/packaging/install_dev.sh`、`install_kde_wayland.sh` 均不含 `dnf install`，
+   只装我们自己的产物与 desktop/systemd 条目。
+3. 诊断/测试时**不要**用 libpinyin 打出的中文当"我们的输入法可用"的证据。
+   2026-10-10 就被这个骗过一次（截图里能打字，实际 `pgrep -c dada-ibus` = 0）。
+   `ime-linux/tools/linux-verify/verify.py` 的 S4/S5 就是防这个：
+   查 `ActiveEngines` 里有没有 `dada`，并查 `GlobalEngine` **是不是** `dada`。
+4. `fcitx5` 路线在许可上是**退步**：addon 必须链接 `Fcitx5::AddonInstance`（C++ vtable，
+   Rust 无稳定 ABI）⇒ LGPL 动态链接义务立刻产生，还要引入 C++/CMake。所以维持 IBus 纯 D-Bus 路线。
+5. 真正要盯的 GPL 风险从来不是框架，而是**词库数据**（见上表）。
+
+## BSD-3 第 2 条（二进制分发义务）
+
+**必须 "reproduce" 版权声明 + 条件 + 免责声明** —— **只给 GitHub 链接不算**（离线/失效即取不到）。
+已把三份全文打进 APK：`yuyansdk/src/main/res/raw/{dada,upstream,third_party}_license.txt`，About 页 `showLicenseDialog` 直接读。
+
+## 数据与用户数据
+
+- **`user_dict.yaml`（自学习）**：用户数据，升级/卸载**禁止删除**；打包勿写入安装覆盖逻辑。
+- 词库 `core.dict` 等：生成源见 `docs/THIRD_PARTY.md`。
+- 生僻库 `core_rare.dict`：无第三方授权文本（若未来出现 `third_party` 字段需同步更新）。
+
+## 文档口径
+
+- 避免写「基于 Rime/Weasel」；可写「功能参考公开实现，代码自研」。
+- About 页**不要**写「基于语燕输入法」，也不要写「开放许可」（禁商用 ⇒ source-available，非开源许可）。
+- 致谢保留 MIT/BSD 来源链接（见 `THIRD_PARTY.md`）。
+
+## 待决策清单
+
+| # | 事项 | 状态 / 建议 |
+|---|------|------|
+| 1 | 移除 `libyuyanime.so`（librime，死代码） | ✅ **已完成** 2026-10-07，移至 `yuyansdk/libs-removed/`，重建验证不在 APK 内 |
+| 2 | 搜狗手写（4 so + `assets/hw` ≈11.3 MB + 伪装包名） | ✅ **已完成** 2026-10-08：自研手写替代（`handwriting.rs` + `hw_nn.rs`），4 个 `.so` 与 `assets/hw` 已移至 `yuyanime/third-party-removed/sogou-handwriting/`；复现脚本 `scripts/gpl/remove_sogou_handwriting.py` |
+| 4 | 英文联想候选（移除 rime-ice `en`/`en_ext` 的代价） | ⏳ **待做**：英文模式仍可输入（字母直通）但**无英文候选词**。补回要用宽松许可词表（SCOWL / dwyl-english-words 之类）生成同格式 `en.dict.yaml` 放回 `assets/decoder/` |
+| 5 | 五笔码表 | ✅ **2026-10-12 已定方向**：rime-ice/Rime 官方 `wubi86.dict.yaml` 属 GPL 系，不入发行包；五笔改由 `tools/dictgen` 用许可清晰的源自行生成（安卓维持 `set_skip_wubi(true)`） |
+| 3 | `pinyin4j`（GPL-2）替换 | ✅ **已完成** 2026-10-07，`ime-core/src/decoder/pinyin_text.rs` + 2 个 JNI；源码与数据移至 `yuyanime/third-party-removed/` |
+
+移出物存放位置（**只 `os.rename`，未删除，可随时挪回**；三处均已 `.gitignore`）：
+- `yuyanime/yuyansdk/libs-removed/{arm64-v8a,armeabi-v7a,x86,x86_64}/libyuyanime.so`
+- `yuyanime/third-party-removed/pinyin4j-src/`、`yuyanime/third-party-removed/pinyindb-assets/`
+- `yuyanime/reference-dicts-NOT-SHIPPED/`（含 `wubi86.dict.yaml`；安卓本就
+  `set_skip_wubi(true)` 不加载五笔，故移出零功能影响。该目录内 `README.md` 记着每个文件的
+  来源与许可，**这份记录的价值高于文件本身**，需要时抄进本文件，别把 GPL 数据带回仓库）
+- 复现脚本：`scripts/gpl/remove_librime_so.py`、`remove_pinyin4j.py`、`remove_sogou_handwriting.py`

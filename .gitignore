@@ -27,6 +27,28 @@ publish/
 # ===== Linux 一键验证的证据截图（verify.py 每次跑都生成，不入库） =====
 ime-linux/tools/linux-verify/*.png
 
+# ===== 🔴 GPL / 闭源隔离区：绝不入库 =====
+# 这些是"已移出 APK"的第三方数据，只留本机做许可溯源对照。
+# 一旦进 HEAD，"发行包不含 GPL" 的说法就自相矛盾了（git clone 即分发）。
+/yuyanime/reference-dicts-NOT-SHIPPED/
+/yuyanime/third-party-removed/
+/yuyanime/yuyansdk/libs-removed/
+/yuyanime/_stale_drawables_backup/
+
+# ===== 手写训练产物：唯一副本在本机，不入库（*.bin 已被上面规则挡掉） =====
+# 要长期保留请开 git-lfs 或另设备份；APK 实际用的部署副本在
+# yuyanime/yuyansdk/src/main/assets/decoder/hw/（那个是要入库的）。
+/models/
+
+# ===== 一次性截图 / 临时产物 =====
+__shots/
+_shots/
+__icons_out/
+_logtail/
+/tools/dictgen/out_split_check/
+_tools/*/bin/
+_tools/*/obj/
+
 # ===== dictgen 词库管线 =====
 # 原始数据由 scripts/fetch_raw.py 重新采集，产物由 dictgen 重新生成，均不入库。
 /tools/dictgen/data/raw/
