@@ -112,14 +112,20 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
    它今天能出现在列表里，只是因为系统预装了 `ibus-libpinyin`，**与我们无关**。
 2. 安装脚本 / 打包 spec / README **一律不得**把 `ibus-libpinyin`（或任何第三方中文引擎）
    写成依赖或"先装它才能用"的前置步骤——我们自带的 `dada` 引擎本身就是中文输入方案。
-   已核查：`ime-linux/packaging/install_dev.sh`、`install_kde_wayland.sh` 均不含 `dnf install`，
-   只装我们自己的产物与 desktop/systemd 条目。
+   已核查（2026-10-12 全仓 grep `dnf|apt-get|yum`）：`install_dev.sh`、`install_kde_wayland.sh`
+   与 README **零包管理器调用**，只装我们自己的产物与 desktop/systemd 条目；
+   唯一一次 `sudo dnf install` 出现在 `ibus_doctor.sh:160` 的**诊断提示文本**里，
+   且对象仅限 LGPL 框架包（`ibus` / `ibus-libs` / `ibus-gtk3`），不涉及任何中文引擎。
+   规则：`ibus-libpinyin` 这类 GPL 引擎名**永远不得**进入脚本、spec、README 或提示语。
 3. 诊断/测试时**不要**用 libpinyin 打出的中文当"我们的输入法可用"的证据。
    2026-10-10 就被这个骗过一次（截图里能打字，实际 `pgrep -c dada-ibus` = 0）。
    `ime-linux/tools/linux-verify/verify.py` 的 S4/S5 就是防这个：
    查 `ActiveEngines` 里有没有 `dada`，并查 `GlobalEngine` **是不是** `dada`。
 4. `fcitx5` 路线在许可上是**退步**：addon 必须链接 `Fcitx5::AddonInstance`（C++ vtable，
    Rust 无稳定 ABI）⇒ LGPL 动态链接义务立刻产生，还要引入 C++/CMake。所以维持 IBus 纯 D-Bus 路线。
+   `ime-linux/packaging/start_ibus_session.sh` 是误判期产物，当时会建议"改用 fcitx5"；
+   2026-10-12 已在脚本顶部标注废弃并删掉该建议（它那句"IBus 不可用"也是假失败：
+   ibus-1.5.34 根本没有 `GetVersion` 方法）。
 5. 真正要盯的 GPL 风险从来不是框架，而是**词库数据**（见上表）。
 
 ## BSD-3 第 2 条（二进制分发义务）

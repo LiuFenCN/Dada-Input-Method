@@ -1,4 +1,22 @@
 #!/usr/bin/env bash
+# ⚠️⚠️ **本脚本的前提已被推翻，日常不要用**（2026-10-12 标注）⚠️⚠️
+#
+# 它是 2026-10-09 那轮误判期的产物：当时以为"KDE Wayland 下 IBus 不可用"，
+# 于是写了一个**手动裸跑 ibus-daemon** 的脚本。真因后来查明是两件别的事：
+#   1. daemon 在 Wayland 下走**私有 unix socket**，不在 session bus 上
+#      （地址在 ~/.config/ibus/bus/<host>-unix-wayland-0）；
+#   2. 我们缺 `org.freedesktop.IBus.Factory` 导出 + CreateEngine 返回签名不对。
+# 正确做法是 KWin 通过 desktop 条目拉起 `ibus-ui-gtk3 --enable-wayland-im`，
+# 引擎由 **systemd --user 单元**常驻 —— 见 `install_kde_wayland.sh`。
+#
+# 留着只为保留"试过什么、为什么不行"的证据。**要验证或排查请用**：
+#   ime-linux/tools/linux-verify/verify.py   （S1~S10 一键闭环）
+#   ime-linux/packaging/ibus_doctor.sh       （手动诊断，已改走私有地址）
+#
+# 🔴 下面的 GetVersion 检查在这台 ibus-1.5.34 上**恒失败**（该方法不存在），
+#    所以本脚本第 3 步的"IBus 不可用"结论不可信；别再照它的建议去装 fcitx5。
+#
+# ── 以下为原文 ─────────────────────────────────────────────
 # 在**图形会话**里启动 IBus + 哒哒引擎。
 #
 # 为什么要单独脚本：SSH 退出会回收子进程（`nohup ... & disown` 也不够，
@@ -102,14 +120,17 @@ echo "  $VER"
 case "$VER" in
   *"'"*) echo "  ✓ IBus 可用" ;;
   *)
-    echo "  ✗ IBus 仍不可用（daemon/portal 互锁，见步骤 2 注释）"
+    echo "  ✗ 该结论**不可信**：ibus-1.5.34 没有 GetVersion 方法，本分支恒失败。"
     echo
     echo "  附加诊断："
     echo "    journalctl --user -n 30 | grep -iE 'ibus|portal' | tail -8"
     echo "    pgrep -a ibus-daemon ibus-portal"
     echo
-    echo "  ⇒ 引擎代码本身没问题（状态机自测 7/7），卡在 KDE 会话的 IBus 启动。"
-    echo "    建议：改用 fcitx5 后端，或在 GNOME 会话下验证当前 IBus 构建。"
+    echo "  ⇒ 真判据是私有 socket 上的 ActiveEngines，改用："
+    echo "    ime-linux/packaging/ibus_doctor.sh            （手动诊断）"
+    echo "    ime-linux/tools/linux-verify/verify.py --build （S1~S10 闭环）"
+    echo "    ⚠️ 不要为了绕开这个假失败去装 fcitx5——见 docs/COMPLIANCE.md"
+    echo "       「Linux 端许可边界」：换后端会把依赖从 LGPL 换成 GPL 系，是许可倒退。"
     kill "$IBUS_PID" 2>/dev/null
     exit 1
     ;;
