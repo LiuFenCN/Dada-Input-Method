@@ -27,6 +27,15 @@ Dada Input Method - Third-Party Notices
 上述数据经 tools/dictgen 处理后生成 core.dict、core_rare.dict、
 idiom.dict、place.dict、name.dict、poem.dict、tech.dict 等词库文件。
 
+4) CNS11643 全字库笔画码表（用于笔画输入）
+   主码表来源：台湾行政院国家发展委员会「CNS11643 中文标准交换码全字库」，
+              依「政府资料开放授权条款第 1 版」释出（http://www.cns11643.gov.tw）。
+   方案整理：四季的風、雪齋、Kunki Chou（Rime stroke 输入方案）
+   附码表整理：孙海峰、徐孟罗、唐捺之、谢振斌（北大中文论坛）
+   扩充数据：宋天（超集至 Ext J）
+   用途：笔画输入（h/s/p/n/z 对应横/竖/撇/捺/折）
+   文件：assets/decoder/stroke.dict.yaml
+
 ---------------------------------------------------------------------
 二、Android 平台组件
 ---------------------------------------------------------------------
