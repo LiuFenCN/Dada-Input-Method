@@ -373,6 +373,25 @@ def switch_mode(want, cur):
     return False
 
 
+def switch_mode_focused(want, cur):
+    """同 `switch_mode`，但按键前先开一个**有输入焦点的窗口**。
+
+    🔴 这不是保险措施，是必需品。Wayland 下没有聚焦的文本窗口时，注入的按键
+    **根本到不了引擎**——2026-10-13 实测：用例的 KWrite 一关，随后注入的
+    `<esc>` / `N` 在 journal 里连 PKE 行都没有（引擎压根没收到），于是
+    "切模式"永远看不到 `切换模式 ->`，S7/S8 假红。
+
+    `switch_mode` 只管按顺序注入并判 journal；焦点由这里提供。
+    `EngineState::reset()` 不动 `mode`，所以窗口用完即关、模式不会丢。
+    """
+    t = Target(ART, "focuswin")
+    t.open()
+    try:
+        return switch_mode(want, cur)
+    finally:
+        t.close()
+
+
 # ---------------------------------------------------------------- 各检查项
 
 def step_build():
@@ -663,7 +682,7 @@ def main():
 
     if args.case in (None, "pinyin"):
         if cur != "全拼":
-            cur = "全拼" if switch_mode("全拼", cur) else cur
+            cur = "全拼" if switch_mode_focused("全拼", cur) else cur
         if cur != "全拼":
             record(SKIP, "S6 全拼", "切不回全拼模式")
         else:
@@ -671,7 +690,7 @@ def main():
             inject("<esc>")
 
     if args.case in (None, "dp"):
-        if switch_mode("双拼", cur):
+        if switch_mode_focused("双拼", cur):
             cur = "双拼"
             committed |= check_case("S7 双拼端到端", "dp", "nihc", "你好",
                                     note="（小鹤；键码依据 smoke.rs::test_double_pinyin_expand）")
@@ -689,7 +708,7 @@ def main():
         order = MODE_ORDER[i0:] + MODE_ORDER[:i0]      # 从当前模式起的环形顺序
         ok = True
         for want in order[1:] + [start]:
-            if not switch_mode(want, cur):
+            if not switch_mode_focused(want, cur):
                 ok = False
                 break
             cur = want
