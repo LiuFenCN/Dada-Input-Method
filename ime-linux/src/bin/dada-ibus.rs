@@ -36,8 +36,14 @@ pub mod ibus {
     pub mod serializable;
 }
 
+// 与候选面板/设置窗共用的配置层（`~/.config/dada/ui.conf` + 运行态文件）。
+// 放 `src/shared/` 而不是 `src/bin/`：cargo 会把 `src/bin/*.rs` 自动发现成 bin。
+#[path = "../shared/ui_config.rs"]
+mod ui_config;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use ime_core::decoder::double_pinyin_data::DoublePinyinScheme;
 use ime_core::decoder::session::DecoderSession;
@@ -308,6 +314,10 @@ struct DadaEngine {
     /// 本实例的 object path。信号必须发往自己的 path：共用全局 path 时，
     /// 多窗口下 B 的候选会跑去更新 A 的输入上下文。
     path: OwnedObjectPath,
+    /// 上一次应用到本实例的配置快照（见 `apply_conf_if_changed`）。
+    conf: ui_config::EngineConf,
+    /// 配置文件的 mtime，用来避免每次按键都重读 conf。
+    conf_mtime: Option<SystemTime>,
 }
 
 impl DadaEngine {
@@ -316,12 +326,16 @@ impl DadaEngine {
         conn: Connection,
         state: SharedState,
         path: OwnedObjectPath,
+        conf: ui_config::EngineConf,
     ) -> Self {
+        let conf_mtime = ui_config::conf_mtime();
         Self {
             state,
             session,
             conn,
             path,
+            conf,
+            conf_mtime,
         }
     }
 
@@ -349,6 +363,53 @@ impl DadaEngine {
     fn with_decode<R>(&self, f: impl FnOnce(&mut DecoderSession) -> R) -> R {
         let mut s = self.session.lock().expect("解码会话锁中毒");
         f(&mut s)
+    }
+
+    /// 配置热应用：conf 的 mtime 变了才重读并生效。
+    ///
+    /// 🔴 **模式每次都对齐 conf**，不按"快照变没变"去重：设置窗点「全拼」时，
+    /// conf 里写的值可能和引擎快照本来就一样（默认就是全拼），只有**运行态**是
+    /// 双拼（用户 Shift 切的）—— 按快照去重会让这一点击了没反应。
+    /// 而 Shift 循环本身不写 conf，所以两次改文件之间不会互相踩。
+    ///
+    /// 方案/模糊音是**贵**的（`set_scheme` / `set_fuzzy_config` 会重建音节索引、
+    /// 重叠加个人词库），只在值真的变了时做。
+    fn apply_conf_if_changed(&mut self) {
+        let now = ui_config::conf_mtime();
+        if now == self.conf_mtime {
+            return;
+        }
+        self.conf_mtime = now;
+
+        let conf = ui_config::engine_conf();
+        let old = std::mem::replace(&mut self.conf, conf.clone());
+
+        if conf.dp_scheme != old.dp_scheme {
+            let scheme = parse_scheme(&conf.dp_scheme);
+            self.with_decode(|s| s.set_scheme(scheme));
+            log::info!("[dada-ibus] 配置热应用：双拼方案 -> {}", conf.dp_scheme);
+        }
+        if conf.fuzzy != old.fuzzy {
+            let (fuzzy, _on) = parse_fuzzy(&conf.fuzzy);
+            self.with_decode(|s| s.set_fuzzy_config(fuzzy));
+            log::info!("[dada-ibus] 配置热应用：模糊音 -> {:?}", conf.fuzzy);
+        }
+
+        let want = parse_mode(&conf.mode);
+        let switched = self.with_state(|st| {
+            if st.mode == want {
+                return false;
+            }
+            // 切模式必须清空组字区：`abc` 在全拼和双拼下是两种键码，
+            // 留着旧缓冲区换模式会解出莫名其妙的词（同 Shift 循环的处理）。
+            st.mode = want;
+            st.reset();
+            true
+        });
+        if switched {
+            log::info!("[dada-ibus] 配置热应用：模式 -> {}", want.name());
+        }
+        publish_state(want, &self.conf);
     }
 
     /// 把当前状态同步到 IBus：组字区 + 候选表。
@@ -425,6 +486,9 @@ impl DadaEngine {
 
     /// 处理一个按键，返回是否"已消费"。**唯一的状态机驱动入口。**
     async fn handle_key(&mut self, keyval: u32, state: u32) -> bool {
+        // 设置窗改完 conf 不重启引擎就生效：一次 `stat`，变了才读。
+        self.apply_conf_if_changed();
+
         let shift = state & modmask::SHIFT != 0;
         let ctrl = state & modmask::CONTROL != 0;
         let alt = state & modmask::MOD1 != 0;
@@ -446,6 +510,9 @@ impl DadaEngine {
                     st.mode
                 });
                 log::info!("[dada-ibus] 切换模式 -> {}", next.name());
+                // 托盘图标（中/双/英）要跟着变；注意这只写**运行态**，
+                // 不回写 conf —— 见 `apply_conf_if_changed` 的双写入点说明。
+                publish_state(next, &self.conf);
                 return true;
             }
         }
@@ -743,8 +810,6 @@ struct DadaFactory {
     /// 那部分在 `DadaEngine::state` 里，本来就是每 context 独立的。
     session: SharedSession,
     conn: Connection,
-    /// 新实例的初始输入模式。
-    mode: Mode,
     /// 已分配实例数：用来生成互不相同的 object path。
     next_id: AtomicUsize,
 }
@@ -771,12 +836,16 @@ impl DadaFactory {
             .expect("[dada-ibus] ENGINE_PATH 必须是合法 object path");
 
         let mut st = EngineState::default();
-        st.mode = self.mode;
+        // 新 context 的初始模式**现读 conf**（不是启动时快照）：设置窗改过模式后，
+        // 新开的应用窗口就该用新模式，而已在跑的 context 走热应用。
+        let conf = ui_config::engine_conf();
+        st.mode = parse_mode(&conf.mode);
         let engine = DadaEngine::new(
             Arc::clone(&self.session),
             self.conn.clone(),
             Arc::new(Mutex::new(st)),
             path.clone(),
+            conf,
         );
         if let Err(e) = self.conn.object_server().at(path_str.clone(), engine).await {
             log::error!("[dada-ibus] 导出引擎对象 {path_str} 失败：{e}");
@@ -965,58 +1034,55 @@ fn parse_ibus_address(path: &std::path::Path) -> Option<String> {
     None
 }
 
-/// 双拼方案：由 `$DADA_DP_SCHEME` 指定名字或数字，默认小鹤（flypy）。
-///
-/// 与安卓/PC 端一致（都支持 0..6），Linux 端额外接受名字便于写desktop 入口。
-fn double_pinyin_scheme() -> DoublePinyinScheme {
-    match std::env::var("DADA_DP_SCHEME") {
-        Err(_) => DoublePinyinScheme::Flypy,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "natural" => DoublePinyinScheme::Natural,
-            "abc" => DoublePinyinScheme::Abc,
-            "mspy" => DoublePinyinScheme::Mspy,
-            "sogou" => DoublePinyinScheme::Sogou,
-            "ziguang" => DoublePinyinScheme::Ziguang,
-            "ls17" => DoublePinyinScheme::Ls17,
-            // 数字形式 0..6（与安卓 JNI 的 `set_double_pinyin_scheme` 兼容）
-            "0" => DoublePinyinScheme::Flypy,
-            "1" => DoublePinyinScheme::Natural,
-            "2" => DoublePinyinScheme::Abc,
-            "3" => DoublePinyinScheme::Mspy,
-            "4" => DoublePinyinScheme::Sogou,
-            "5" => DoublePinyinScheme::Ziguang,
-            "6" => DoublePinyinScheme::Ls17,
-            _ => {
-                log::warn!("[dada-ibus] DADA_DP_SCHEME={v} 无法识别，回退小鹤");
-                DoublePinyinScheme::Flypy
-            }
-        },
+/// 双拼方案名 → 枚举。接受名字或数字 0..6（数字与安卓 JNI 的
+/// `set_double_pinyin_scheme` 兼容），无法识别时回退小鹤。
+fn parse_scheme(name: &str) -> DoublePinyinScheme {
+    match name.trim().to_ascii_lowercase().as_str() {
+        // "flypy" 必须显式认：以前它走的是"环境变量没设"的默认分支，
+        // 一旦把方案名写进 conf 就会掉进兜底臂、报"无法识别"。
+        "flypy" | "xiaohe" => DoublePinyinScheme::Flypy,
+        "natural" => DoublePinyinScheme::Natural,
+        "abc" => DoublePinyinScheme::Abc,
+        "mspy" => DoublePinyinScheme::Mspy,
+        "sogou" => DoublePinyinScheme::Sogou,
+        "ziguang" => DoublePinyinScheme::Ziguang,
+        "ls17" => DoublePinyinScheme::Ls17,
+        // 数字形式 0..6（与安卓 JNI 的 `set_double_pinyin_scheme` 兼容）
+        "0" => DoublePinyinScheme::Flypy,
+        "1" => DoublePinyinScheme::Natural,
+        "2" => DoublePinyinScheme::Abc,
+        "3" => DoublePinyinScheme::Mspy,
+        "4" => DoublePinyinScheme::Sogou,
+        "5" => DoublePinyinScheme::Ziguang,
+        "6" => DoublePinyinScheme::Ls17,
+        _ => {
+            log::warn!("[dada-ibus] 双拼方案 {name:?} 无法识别，回退小鹤");
+            DoublePinyinScheme::Flypy
+        }
     }
 }
 
-/// 模糊拼音开关（`DADA_FUZZY`，逗号分隔）。
+/// 模糊拼音开关（逗号分隔的 `zh,ch,sh,ng,hf`）。
 ///
 /// 与安卓/PC 端同一套位定义：
 /// `zh/zhi`=1, `ch/c`=2, `sh/s`=4, `ng/n`=8, `h/f`=16。
 ///
 /// 返回 `(配置, 是否有任何开关打开)` —— `FuzzyConfig` 没有实现 `PartialEq`，
 /// 所以用显式判断而不是 `cfg != FuzzyConfig::default()`。
-fn fuzzy_config() -> (FuzzyConfig, bool) {
-    let bits = std::env::var("DADA_FUZZY")
-        .ok()
-        .map(|s| {
-            s.split(|c: char| c == ',' || c == '|' || c.is_whitespace())
-                .filter(|t| !t.is_empty())
-                .fold(0u32, |acc, t| match t.trim().to_ascii_lowercase().as_str() {
-                    "zh" => acc | (1 << 0),
-                    "ch" => acc | (1 << 1),
-                    "sh" => acc | (1 << 2),
-                    "ng" => acc | (1 << 3),
-                    "h" | "f" => acc | (1 << 4),
-                    _ => acc,
-                })
-        })
-        .unwrap_or(0);
+fn parse_fuzzy(spec: &str) -> (FuzzyConfig, bool) {
+    let bits = spec
+        .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .fold(0u32, |acc, t| {
+            match t.trim().to_ascii_lowercase().as_str() {
+                "zh" => acc | (1 << 0),
+                "ch" => acc | (1 << 1),
+                "sh" => acc | (1 << 2),
+                "ng" => acc | (1 << 3),
+                "h" | "f" | "hf" => acc | (1 << 4),
+                _ => acc,
+            }
+        });
     (
         FuzzyConfig {
             z_zh: bits & (1 << 0) != 0,
@@ -1030,17 +1096,28 @@ fn fuzzy_config() -> (FuzzyConfig, bool) {
     )
 }
 
-/// 启动默认模式（`DADA_MODE`：pinyin / double / english）。
-fn default_mode() -> Mode {
-    match std::env::var("DADA_MODE") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "double" | "dp" => Mode::DoublePinyin,
-            "english" | "en" => Mode::English,
-            _ => Mode::Pinyin,
-        },
-        Err(_) => Mode::Pinyin,
+/// 输入模式（`pinyin` / `double`|`dp` / `english`|`en`），未知值按全拼。
+fn parse_mode(spec: &str) -> Mode {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "double" | "dp" | "双拼" => Mode::DoublePinyin,
+        "english" | "en" | "英文" => Mode::English,
+        _ => Mode::Pinyin,
     }
 }
+
+/// 把运行态原子写进 `~/.cache/dada/state`，候选面板靠它画托盘图标（中/双/英）。
+///
+/// ⚠️ 每个 InputContext 一份引擎实例，它们都会写同一个文件 —— 托盘显示的是
+/// **最后按键的那个 context** 的模式。这和 Windows 语言栏的行为一致（状态图标
+/// 本来就只有一枚），不做额外合并。
+fn publish_state(mode: Mode, conf: &ui_config::EngineConf) {
+    ui_config::write_state(&ui_config::State {
+        mode: mode.name().to_string(),
+        dp_scheme: conf.dp_scheme.clone(),
+        fuzzy: conf.fuzzy.clone(),
+    });
+}
+
 
 #[tokio::main]
 async fn main() -> zbus::Result<()> {
@@ -1066,9 +1143,12 @@ async fn main() -> zbus::Result<()> {
     let mut session = DecoderSession::new(dict);
     session.set_dict_dir(&dir.to_string_lossy());
 
-    let scheme = double_pinyin_scheme();
+    // 引擎配置：环境变量优先，其次 `~/.config/dada/ui.conf`（设置窗写的就是它），
+    // 都没有才用默认值。见 `shared/ui_config.rs::engine_conf`。
+    let conf = ui_config::engine_conf();
+    let scheme = parse_scheme(&conf.dp_scheme);
     session.set_scheme(scheme);
-    let (fuzzy, fuzzy_on) = fuzzy_config();
+    let (fuzzy, fuzzy_on) = parse_fuzzy(&conf.fuzzy);
     if fuzzy_on {
         session.set_fuzzy_config(fuzzy);
     }
@@ -1081,14 +1161,16 @@ async fn main() -> zbus::Result<()> {
         session.load_user_dict(&user_dict);
     }
 
-    let mut st = EngineState::default();
-    st.mode = default_mode();
+    let mode = parse_mode(&conf.mode);
     log::info!(
-        "[dada-ibus] 默认模式={}双拼方案={:?}{}",
-        st.mode.name(),
+        "[dada-ibus] 配置 {}：模式={} 双拼方案={:?}{}",
+        ui_config::conf_path().display(),
+        mode.name(),
         scheme,
         if fuzzy_on { "（已开模糊拼音）" } else { "" }
     );
+    // 面板的托盘图标开机就要有正确的字，不等第一次按键。
+    publish_state(mode, &conf);
 
     // 会话在被 Factory 与各 engine 实例间共享（词库只有一份，见 `DadaFactory`）。
     let session = Arc::new(Mutex::new(session));
@@ -1127,7 +1209,6 @@ async fn main() -> zbus::Result<()> {
                 bus_name: bus_name.clone(),
                 session: Arc::clone(&session),
                 conn: conn.clone(),
-                mode: st.mode,
                 next_id: AtomicUsize::new(0),
             },
         )

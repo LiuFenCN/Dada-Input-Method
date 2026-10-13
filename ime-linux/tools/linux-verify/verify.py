@@ -27,10 +27,11 @@
     S5 引擎激活          GlobalEngine 切到 dada（这一步本身会触发 IBus spawn 引擎），
                          并且此刻**恰好一个**引擎进程
     S5a 运行时注册       ActiveEngines 含 dada（必须排在 S5 之后：没 spawn 之前它是空的）
-    S5b 当前模式         从引擎日志的启动行读，不靠"默认应该是全拼"猜
+    S5b 当前模式         读引擎写的 ~/.cache/dada/state，读不到才退日志启动行
     S6 全拼端到端        候选窗出现 + 上屏「你好」
     S7 双拼端到端        上屏「你好」
     S8 模式环无五笔      连按切换键的轨迹应是 全拼→双拼→英文（旧 4 档环会停在英文）
+    S8b 配置热应用       改 ~/.config/dada/ui.conf 后不重启引擎就该换模式
     S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
     S10 截图存档
 
@@ -81,6 +82,15 @@ ENGINE_LOG = Path(os.environ.get(
 
 # 引擎的模式循环顺序，必须与 dada-ibus.rs 的 Mode::next() 一致。
 MODE_ORDER = ["全拼", "双拼", "英文"]
+
+# 引擎写的运行态文件（候选面板画托盘图标读它）。路径规则见 shared/ui_config.rs。
+STATE_PATH = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "dada" / "state"
+
+# 设置窗/引擎共用的配置。`DADA_UI_CONF` 可覆盖（与 ui_config::conf_path 一致）。
+CONF_PATH = Path(os.environ.get("DADA_UI_CONF",
+                                str(Path(os.environ.get("XDG_CONFIG_HOME",
+                                                        str(Path.home() / ".config")))
+                                     / "dada" / "ui.conf")))
 
 # 切模式用的键：**Shift+字母**才切（`handle_key` 判的是
 # `shift && is_ascii_letter(keyval)`），单按 Shift 无效。选 `N` 是因为
@@ -958,9 +968,39 @@ def _engine_spawned_ok():
     return False
 
 
+def read_kv_file(path):
+    """读 `key=value` 纯文本（与 ui_config::read_kv 同语义：# 起注释、后写覆盖先写）。"""
+    out = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("[") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
 def detect_default_mode():
-    """从 journal 的启动行读引擎当前模式，别靠"默认应该是全拼"猜。"""
-    m = re.search(r"默认模式=(\S+?)双拼方案", J.text())
+    """引擎当前模式：先读它自己写的运行态文件，读不到再退日志启动行。
+
+    🔴 之前只 grep 日志里的 `默认模式=X双拼方案`，那行格式一改就静默退回"全拼"，
+    S5b 直接假绿。运行态文件本来就是给面板用的稳定接口，优先信它。
+    """
+    mode = read_kv_file(STATE_PATH).get("mode")
+    if mode in MODE_ORDER:
+        return mode
+    if not STATE_PATH.is_file():
+        record(WARN, "运行态文件", f"{STATE_PATH} 不存在（引擎没写运行态，"
+                                   "托盘图标会没依据）")
+    elif not mode:
+        record(WARN, "运行态文件", f"{STATE_PATH} 里没有 mode=")
+    else:
+        record(WARN, "运行态文件", f"mode={mode!r} 不在模式环 {MODE_ORDER} 里")
+    m = re.search(r"模式=(\S+?)(?:双拼方案|\s)", J.text())
     if m and m.group(1) in MODE_ORDER:
         return m.group(1)
     return "全拼"
@@ -988,6 +1028,60 @@ def check_case(title, slug, keys, expect, level_on_fail=FAIL, note=""):
         record(level_on_fail, f"{title.split()[0]} 上屏",
                f"期望 {expect!r}，实际 {got!r} {note}")
     return got.strip() == expect
+
+
+# conf 里写的模式值（与 dada-ibus.rs::parse_mode 认的串一致）和各模式的验证键码。
+MODE_SLUG = {"全拼": "pinyin", "双拼": "double", "英文": "english"}
+MODE_KEYS = {"全拼": "nihao", "双拼": "nihc"}
+
+
+def check_conf_hot_apply(cur):
+    """S8b：改 conf 后**不重启引擎**就生效 —— 设置功能（#25）的通路。
+
+    判据有三层，缺一不可：
+      1. 日志出现「配置热应用：模式 -> X」→ 引擎确实重读了；
+      2. 运行态文件里的 mode 变成 X → 面板/托盘看到的也是它；
+      3. 该模式的键码上屏出正确的词 → 配置真的进了**解码器**，不只是改了个数。
+
+    🔴 专治一个真出过的 bug（2026-10-14）：运行态是双拼、conf 里 `mode` 还是默认
+    的 pinyin，此时点「全拼」写进去的值和引擎快照**相同** —— 按快照去重的实现
+    会"点了没反应"。所以 `cur == 双拼` 时刻意往 pinyin 方向写。
+    测完必须还原 conf，并在**有焦点的窗口里**注一键让引擎热回去；引擎只在
+    `handle_key` 里查 mtime，没按键就永远不会读回还原后的值。
+    """
+    head(f"S8b 配置热应用  写 {CONF_PATH}")
+    want = "双拼" if cur != "双拼" else "全拼"
+    backup = CONF_PATH.read_bytes() if CONF_PATH.is_file() else None
+    ok = False
+    during = None
+    try:
+        CONF_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONF_PATH.write_text(f"mode={MODE_SLUG[want]}\n", encoding="utf-8")
+        ok = check_case(f"S8b {want}(conf)", "confhot", MODE_KEYS[want], "你好",
+                        note=f"（conf 写 mode={MODE_SLUG[want]}，"
+                             f"键码 {MODE_KEYS[want]}）")
+        during = read_kv_file(STATE_PATH).get("mode")
+    finally:
+        if backup is None:
+            CONF_PATH.unlink(missing_ok=True)
+        else:
+            CONF_PATH.write_bytes(backup)
+        t = Target(ART, "confhot-restore")
+        t.open()
+        inject("<esc>")
+        time.sleep(0.3)
+        t.close()
+
+    applied = re.findall(r"配置热应用：模式 -> (\S+)", J.text())
+    after = read_kv_file(STATE_PATH).get("mode")
+    if want in applied and during == want and ok:
+        record(PASS, "S8b 热应用", f"conf mode={MODE_SLUG[want]} → 引擎切到 {want}"
+                                   f"（运行态文件同步），还原后={after}")
+    else:
+        record(FAIL, "S8b 热应用", f"期望日志含 {want}、写入期间运行态={want}、上屏成功；"
+                                   f"实际日志={applied}，运行态={during}，"
+                                   f"上屏{'成功' if ok else '失败'}")
+    return (after if after in MODE_ORDER else cur), ok
 
 
 def step_key_evidence(committed):
@@ -1049,7 +1143,8 @@ def main():
                     help="先 cargo build --release + install_dev.sh 再验证")
     ap.add_argument("--no-restart", action="store_true",
                     help="不重启引擎服务（保留现场排查时用）")
-    ap.add_argument("--case", choices=["pinyin", "dp", "ring"], help="只跑指定用例")
+    ap.add_argument("--case", choices=["pinyin", "dp", "ring", "conf"],
+                    help="只跑指定用例")
     args = ap.parse_args()
 
     ART = Path(f"/tmp/dadashurufa-verify-{time.strftime('%Y%m%d-%H%M%S')}")
@@ -1078,7 +1173,7 @@ def main():
     step_registered()               # ActiveEngines 只有在引擎跑起来之后才有内容
 
     mode = detect_default_mode()
-    head(f"S5b 引擎当前模式 = {mode}（journal 启动行，由 DADA_MODE 决定）")
+    head(f"S5b 引擎当前模式 = {mode}（读 {STATE_PATH}，退日志启动行）")
     # Shift 在引擎里是**单向循环**，所以每次切换都要基于"现在到底在哪个模式"，
     # 不能都从启动模式算 —— 那样第二个用例起就会切过头。
     cur = mode
@@ -1125,6 +1220,11 @@ def main():
                    f"期望轨迹 {order}，实际 journal 尾段 {hits[-len(MODE_ORDER):]}；"
                    "环里可能还留着五笔档")
         inject("<esc>")
+
+    if args.case in (None, "conf"):
+        # 引擎热应用后的模式以运行态文件为准（它才是"现在到底在哪个模式"的读数）。
+        cur, applied_ok = check_conf_hot_apply(cur)
+        committed |= applied_ok
 
     step_key_evidence(committed)
     screenshot()

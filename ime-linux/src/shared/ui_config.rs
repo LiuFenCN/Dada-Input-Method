@@ -83,6 +83,173 @@ pub fn conf_path() -> PathBuf {
     base.join("dada").join("ui.conf")
 }
 
+/// 引擎运行态文件（面板画托盘图标要看它）。
+///
+/// 【为什么不直接走 D-Bus 问引擎】引擎对象在 IBus 私有总线上、按需 spawn/销毁，
+/// 面板要拿到"现在是不是双拼"就得跟着引擎生命周期重连、重订阅；一个原子写的
+/// 小文件把这条耦合彻底切断（引擎没跑时面板照样有得读），代价只是 500ms 延迟。
+pub fn state_path() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache")
+        });
+    base.join("dada").join("state")
+}
+
+/// 引擎写、面板读的运行态。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// 全拼 / 双拼 / 英文（与 `Mode::name()` 同串）
+    pub mode: String,
+    /// 双拼方案名（flypy 等），仅 mode=双拼 时有意义
+    pub dp_scheme: String,
+    /// 已开启的模糊音，逗号分隔（zh,ch,sh,ng,hf）
+    pub fuzzy: String,
+}
+
+impl State {
+    /// 托盘图标上的字：中/双/英（英文档必须一眼分得出来，否则用户以为打不出中文）
+    pub fn glyph(&self) -> &'static str {
+        match self.mode.as_str() {
+            "双拼" => "双",
+            "英文" => "英",
+            _ => "中",
+        }
+    }
+}
+
+fn read_kv(path: &PathBuf) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// conf 的修改时间（面板/引擎据此判断"配置被人改过了"）
+pub fn conf_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(conf_path()).ok().and_then(|m| m.modified().ok())
+}
+
+pub fn state_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(state_path()).ok().and_then(|m| m.modified().ok())
+}
+
+pub fn read_state() -> State {
+    let kv = read_kv(&state_path());
+    let get = |k: &str| {
+        kv.iter()
+            .rev()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    State {
+        mode: get("mode"),
+        dp_scheme: get("dp_scheme"),
+        fuzzy: get("fuzzy"),
+    }
+}
+
+/// 原子写（tmp + rename），面板轮询时不会读到半截。
+pub fn write_state(s: &State) {
+    let path = state_path();
+    if std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new("/tmp"))).is_err() {
+        return;
+    }
+    let text = format!("mode={}\ndp_scheme={}\nfuzzy={}\n", s.mode, s.dp_scheme, s.fuzzy);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 设置窗写回配置用的单项更新：保留其它行与注释，改不动就追加。
+pub fn set_value(key: &str, value: &str) -> std::io::Result<()> {
+    let path = conf_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out = String::new();
+    let mut done = false;
+    for line in old.lines() {
+        let trimmed = line.trim();
+        match trimmed.split_once('=') {
+            Some((k, _)) if k.trim() == key && !trimmed.starts_with('#') => {
+                out.push_str(&format!("{key}={value}\n"));
+                done = true;
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    let tmp = path.with_extension("conf.tmp");
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// 引擎侧配置（与视觉令牌同一个 conf，见文件头说明）。
+///
+/// 🔴 这里**只放 Linux 引擎真正认的项**。Windows 端设置里的"自学习词条"在
+/// Linux 还没有落点（引擎从不写 user_dict，v53 那套选词/误选降权逻辑没移植），
+/// 所以先不摆一个改了没用的假开关 —— 见任务 #28。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineConf {
+    /// pinyin / double / english
+    pub mode: String,
+    /// flypy / natural / abc / mspy / sogou / ziguang / ls17
+    pub dp_scheme: String,
+    /// 逗号分隔的模糊音位：zh,ch,sh,ng,hf
+    pub fuzzy: String,
+}
+
+impl Default for EngineConf {
+    fn default() -> Self {
+        Self {
+            mode: "pinyin".into(),
+            dp_scheme: "flypy".into(),
+            fuzzy: String::new(),
+        }
+    }
+}
+
+/// 读引擎配置。环境变量优先（开发/打包入口用），其次 conf，最后默认值。
+pub fn engine_conf() -> EngineConf {
+    let kv = read_kv(&conf_path());
+    let get = |env: &str, key: &str, def: &str| -> String {
+        if let Ok(v) = std::env::var(env) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        kv.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| def.to_string())
+    };
+    EngineConf {
+        mode: get("DADA_MODE", "mode", "pinyin"),
+        dp_scheme: get("DADA_DP_SCHEME", "dp_scheme", "flypy"),
+        fuzzy: get("DADA_FUZZY", "fuzzy", ""),
+    }
+}
+
 /// 系统深浅色。KWin/Plasma 会话里 `gsettings` 不一定存在，所以先看 kdeglobals，
 /// 再退 gsettings，都没有就按浅色（与 Windows 端"读不到就浅色"一致）。
 fn system_dark() -> bool {
@@ -126,20 +293,14 @@ fn hex_color(v: &str) -> Option<u32> {
 /// 两遍：先定深浅色（基色随它整套换），再用显式写过的颜色覆盖对应通道 ——
 /// 否则"写了 dark=1 但没写颜色"和"颜色与 dark 的先后顺序"会互相影响结果。
 pub fn load() -> Tokens {
-    // kv 借的是 text 的行切片，所以 text 必须活到函数结束（缺文件就当空配置）
-    let text = std::fs::read_to_string(conf_path()).unwrap_or_default();
-    let mut kv: Vec<(&str, &str)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            kv.push((k.trim(), v.trim()));
-        }
-    }
-    let get = |key: &str| kv.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    let color = |key: &str| get(key).and_then(hex_color);
+    let kv = read_kv(&conf_path());
+    let get = |key: &str| {
+        kv.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let color = |key: &str| get(key).and_then(|v| hex_color(v));
 
     let dark = match get("dark") {
         Some("1") | Some("true") => true,
