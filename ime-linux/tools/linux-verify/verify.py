@@ -664,9 +664,16 @@ def step_release_contents():
     for name, marker, why in (
             ("LICENSE.txt", "GNU AFFERO GENERAL PUBLIC LICENSE", "本产品自己的许可"),
             ("THIRD_PARTY.txt", "MIT License", "词库数据源的 MIT 许可全文")):
-        p = INSTALL_PREFIX / name
+        # 两种布局都认：开发前缀（install_dev.sh 把文本放在 $PREFIX 下）与 RPM 的
+        # FHS 位置（/usr/share/licenses/dadashurufa/）。🔴 用 `DADA_PREFIX=/usr`
+        # 让 verify 走装包路径时，只看 $PREFIX 会误报"发行包没带许可"。
+        cand = [prefix / name for prefix in (
+            INSTALL_PREFIX, Path("/usr/share/licenses/dadashurufa"),
+            Path("/usr/share/doc/dadashurufa"))]
+        p = next((c for c in cand if c.is_file()), cand[0])
         if not p.is_file():
-            record(FAIL, f"SC {name}", f"{p} 不存在 —— install_dev.sh 没随包发{why}")
+            record(FAIL, f"SC {name}", f"{p} 不存在（找过 {[str(c) for c in cand]}）"
+                                       f" —— install_dev.sh/RPM 没随包发{why}")
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
         if marker in txt:
@@ -674,7 +681,9 @@ def step_release_contents():
         else:
             record(FAIL, f"SC {name}", f"{p} 里没有「{marker}」，不像{why}那份文本")
 
-    dic = INSTALL_PREFIX / "decoder"
+    dic = next((d for d in (INSTALL_PREFIX / "decoder",
+                            Path("/usr/share/dadashurufa/decoder")) if d.is_dir()),
+               INSTALL_PREFIX / "decoder")
     if not dic.is_dir():
         record(WARN, "SC GPL 残留", f"{dic} 不存在，没法查")
     else:
