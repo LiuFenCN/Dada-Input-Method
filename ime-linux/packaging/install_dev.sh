@@ -148,16 +148,20 @@ if [ -e "$HOME/.local/share/ibus/component/dada.xml" ]; then
 fi
 
 # 🔴 引擎**不再**装成 systemd 服务：组件里有 <exec>，应用第一次要用 dada 时
-#    IBus 会自己拉起引擎（实测新进程落在 ibus.service 的 cgroup 里，且只有一个
-#    实例）。自己再拉一份 = 同名引擎重复注册，daemon 报
-#    "Engine dada is already registered by other component"，谁拿到按键看时序，
-#    这正是「一会儿能用一会儿不能」的来源之一。
+#    IBus 会自己拉起引擎。IBus daemon 本身也**只归 KWin**（kwinrc 的
+#    InputMethod 指向 dadashurufa-wayland.desktop，见 install_kde_wayland.sh）：
+#    任何再拉一份 daemon 的路径 = 两套组件表/全局引擎并存，谁拿到按键看时序，
+#    这是「一会儿能用一会儿不能」的根源（2026-10-13 实测 verify.py S5 闪红）。
 if systemctl --user disable --now dada-ibus.service 2>/dev/null; then
   echo "   已停用旧的 dada-ibus.service（改由 IBus 按 <exec> 拉起）"
 fi
+if systemctl --user disable --now ibus.service 2>/dev/null; then
+  echo "   已停用旧的 ibus.service（daemon 归 KWin 拉，不再双份）"
+fi
 
 echo "   $PREFIX/bin/dada-ibus-launch.sh"
-echo '   ⚠️ 组件表变了，需要 `systemctl --user restart ibus.service`（或注销重登）才会重新扫描'
+echo '   ⚠️ 组件表变了，需要重启 IBus 才会重新扫描：'
+echo '      pkill ibus-daemon; pkill ibus-ui-gtk3   # KWin 自动重拉，或注销重登'
 
 cat <<EOF
 
@@ -170,7 +174,7 @@ cat <<EOF
 
 == 让改动生效 ==
   # 组件表只在 daemon 启动时扫描，改完必须重启 IBus（或注销重登）
-  systemctl --user restart ibus.service
+  pkill ibus-daemon; pkill ibus-ui-gtk3   # KWin 按 kwinrc 自动重拉
 
   # 然后到 系统设置 → 输入法 / ibus 首选项 →「添加输入法」→ 中文 →
   # **哒哒输入法**，选一次即可。之后 IBus 会在应用第一次用它时自动拉起引擎，

@@ -35,12 +35,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DST="$APP_DIR/dadashurufa-wayland.desktop"
 KWINRC="$HOME/.config/kwinrc"
 UNIT_DIR="$HOME/.config/systemd/user"
-UNIT="$UNIT_DIR/dada-ibus.service"
 
 if [ "${1:-}" = "--uninstall" ]; then
   echo "== 卸载 =="
   systemctl --user disable --now dada-ibus.service 2>/dev/null
-  [ -f "$UNIT" ] && mv "$UNIT" "$UNIT.disabled" && echo "  systemd 服务已停用"
+  systemctl --user disable --now ibus.service 2>/dev/null
+  for u in "$UNIT_DIR/dada-ibus.service" "$UNIT_DIR/ibus.service"; do
+    [ -f "$u" ] && mv "$u" "$u.disabled" && echo "  systemd 服务已停用：$u"
+  done
   if [ -f "$KWINRC" ]; then
     sed -i '\#dadashurufa-wayland.desktop#d' "$KWINRC"
     grep -q 'InputMethod\[\$e\]' "$KWINRC" || \
@@ -68,9 +70,10 @@ echo "== 安装 KDE Wayland 输入法 =="
 [ -x "$ENGINE" ] || { echo "找不到引擎 $ENGINE（先跑 install_dev.sh）" >&2; exit 1; }
 [ -d "$DICT" ] || { echo "找不到词库 $DICT（先跑 install_dev.sh）" >&2; exit 1; }
 
-# ---- 1. desktop 文件（KCM 靠它列出输入法）----
+# ---- 1. desktop 文件（KCM 靠它列出输入法；@PREFIX@ 在这里按实际前缀改写）----
 mkdir -p "$APP_DIR"
-install -m 644 "$HERE/dadashurufa-wayland.desktop" "$DESKTOP_DST"
+sed -e "s|@PREFIX@|$PREFIX|g" "$HERE/dadashurufa-wayland.desktop" > "$DESKTOP_DST"
+chmod 644 "$DESKTOP_DST"
 echo "  ✓ $DESKTOP_DST"
 
 # ---- 2. kwinrc：让 KWin 选中它 ----
@@ -84,17 +87,20 @@ else
 fi
 echo "  ✓ kwinrc 已配置"
 
-# ---- 3. 引擎生命周期交给 IBus（不再用 systemd 用户服务）----
-# 🔴 2026-10-13 实测改的设计：组件 xml 里有 <exec>，IBus 会在应用第一次要用
-#    dada 时自己拉起引擎（新进程直接落在 ibus.service 的 cgroup 里，会话天然
-#    正确 —— 这正好是当年上 systemd 想解决的问题，现在不需要我们自己解决了）。
-#    两边都拉 = 同名引擎注册两次，daemon 报
-#    "Engine dada is already registered by other component"，谁拿到按键看时序，
-#    就是用户说的「一会儿能用一会儿不能」。
-if systemctl --user disable --now dada-ibus.service 2>/dev/null; then
-  echo "  ✓ 已停用 dada-ibus.service"
-fi
-[ -f "$UNIT" ] && mv "$UNIT" "$UNIT.disabled" && echo "  旧服务文件已挪走：$UNIT.disabled"
+# ---- 3. 引擎与 daemon 生命周期 ----
+# 🔴 2026-10-13 实测定案：**IM 服务端归 KWin 拉起（本脚本装的 desktop）**。
+#    组件 xml 的 <exec> 让 IBus 在应用第一次用 dada 时自己拉起引擎；
+#    任何另外的 daemon 启动路径（systemd 用户单元）都会造成**两套 daemon**
+#    各有各的组件表和 global engine，谁抢到 Wayland role 看启动顺序 ——
+#    就是「一会儿能用一会儿不能」（verify.py S5 因此闪红）。
+for unit in dada-ibus.service ibus.service; do
+  if systemctl --user disable --now "$unit" 2>/dev/null; then
+    echo "  ✓ 已停用 $unit"
+  fi
+done
+for unit in "$UNIT_DIR/dada-ibus.service" "$UNIT_DIR/ibus.service"; do
+  [ -f "$unit" ] && mv "$unit" "$unit.disabled" && echo "  单元文件已挪走：$unit.disabled"
+done
 
 # 组件描述：决定「首选项 → 添加输入法」里有没有哒哒。只有 /usr/share 那份会被
 # 扫描（同 install_dev.sh 第 5 步的实测记录）。
@@ -121,8 +127,9 @@ cat <<'EOF'
 
 == 下一步（必须让 IBus 重新扫组件表）==
   组件表只在 daemon 启动时扫描，装完必须重启一次：
-      systemctl --user restart ibus.service
-  （或直接注销重登。KWin 只在会话启动时按 kwinrc 拉起输入法。）
+      pkill ibus-daemon; pkill ibus-ui-gtk3
+  （KWin 会按 kwinrc 的 InputMethod 自动重新拉起；不放心就注销重登。）
+  金标准：pgrep -a ibus-daemon 必须恰好一行，且参数里带 --panel $PREFIX/bin/ibus-panel-x11。
 
   然后在**正常入口**里选我们一次：
       系统设置 → 输入法 /「ibus 首选项」→ 添加输入法 → 中文 → 哒哒输入法

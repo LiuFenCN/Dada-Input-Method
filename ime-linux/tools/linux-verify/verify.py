@@ -53,6 +53,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -65,6 +66,8 @@ INSTALL_PREFIX = Path(os.environ.get("DADA_PREFIX",
                                      str(Path.home() / "dadashurufa-install")))
 ENGINE_BIN = INSTALL_PREFIX / "bin" / "dada-ibus"
 UNIT = "dada-ibus.service"      # 旧部署的引擎单元；现在只用来判断"还在不在"
+WAYLAND_DESKTOP = (Path.home() / ".local/share/applications"
+                   / "dadashurufa-wayland.desktop")
 
 # 引擎自己追加写的日志文件（和 dada-ibus.rs 的 log_file() 保持同一套回退顺序）。
 ENGINE_LOG = Path(os.environ.get(
@@ -122,31 +125,53 @@ def sh(cmd, timeout=120):
         return 124, f"超时 {timeout}s: {cmd}"
 
 
+def _addr_alive(addr):
+    """试连 unix socket，验这个地址后面真的有 daemon 在听。"""
+    m = re.match(r"unix:path=([^,]+)", addr)
+    if not m:
+        return False
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(m.group(1))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def ibus_address():
     """取 IBus daemon 的私有地址（与引擎里 `ibus_address()` 同一套取法）。
 
     Wayland 下 session bus 上那个 `org.freedesktop.IBus` 只是 ibus-ui-gtk3 的
     占位对象，拿它检查会把"daemon 正常"误判成"daemon 死了"。
+
+    🔴 候选地址必须**逐个验活**：环境变量 / kwin 的 environ 里可能留着
+    已被杀掉的旧 daemon 的地址（socket 文件还在但无人监听 ⇒ "连接被拒绝"，
+    2026-10-13 实测）。
     """
+    cands = []
     a = os.environ.get("IBUS_ADDRESS", "").strip()
     if a:
-        return a
+        cands.append(("env IBUS_ADDRESS", a))
     busdir = Path.home() / ".config" / "ibus" / "bus"
-    if not busdir.is_dir():
-        return None
-    # `-unix-wayland-0` 才是当前会话；`-unix-0` 常是 X11 时代留下的过期文件，
-    # 里面的 socket 已无人监听。
-    for suffix in ("-unix-wayland-0", "-unix-0"):
-        for p in sorted(busdir.iterdir()):
-            if not p.name.endswith(suffix):
-                continue
-            try:
-                for line in p.read_text(errors="ignore").splitlines():
-                    if line.startswith("IBUS_ADDRESS="):
-                        return line.split("=", 1)[1].strip()
-            except OSError:
-                pass
-    return None
+    # `-unix-wayland-0` 才是当前会话；`-unix-0` 常是 X11 时代留下的过期文件
+    if busdir.is_dir():
+        for suffix in ("-unix-wayland-0", "-unix-0"):
+            for p in sorted(busdir.iterdir()):
+                if not p.name.endswith(suffix):
+                    continue
+                try:
+                    for line in p.read_text(errors="ignore").splitlines():
+                        if line.startswith("IBUS_ADDRESS="):
+                            cands.append((p.name, line.split("=", 1)[1].strip()))
+                            break
+                except OSError:
+                    pass
+    for src, addr in cands:
+        if _addr_alive(addr):
+            return addr
+    return cands[0][1] if cands else None
 
 
 def bootstrap_env():
@@ -439,8 +464,14 @@ def step_build():
     record(PASS if rc == 0 else FAIL, "S0 install_dev",
            "" if rc == 0 else "部署失败", out)
     # 组件表只在 daemon 启动时扫描 ⇒ 装完必须重启 IBus，否则 S4 永远红。
-    sh("systemctl --user restart ibus.service", timeout=40)
-    time.sleep(3)
+    # 🔴 daemon 归 KWin（kwinrc 的 InputMethod → dadashurufa-wayland.desktop），
+    #    没有 systemd 单元可 restart —— 杀掉后用 ensure_daemon() 拉回来。
+    sh("systemctl --user disable --now ibus.service 2>/dev/null", timeout=30)
+    run(["pkill", "-f", "ibus-daemon"])
+    run(["pkill", "-f", "ibus-ui-gtk3"])
+    time.sleep(1)
+    ok, info = ensure_daemon()
+    record(PASS if ok else WARN, "S0 IBus 重启", info)
 
 
 def step_env():
@@ -500,7 +531,7 @@ def step_release_contents():
     head("SC 发行包内容（许可文本 / GPL 残留 / 依赖口径）—— 独立于输入链路")
 
     for name, marker, why in (
-            ("LICENSE.txt", "自定义许可证", "本产品自己的许可"),
+            ("LICENSE.txt", "GNU AFFERO GENERAL PUBLIC LICENSE", "本产品自己的许可"),
             ("THIRD_PARTY.txt", "MIT License", "词库数据源的 MIT 许可全文")):
         p = INSTALL_PREFIX / name
         if not p.is_file():
@@ -539,8 +570,49 @@ def step_release_contents():
         print("        │ " + out.strip()[:300], flush=True)
 
 
+def ensure_daemon():
+    """确保 IBus daemon 在跑；不在就按 desktop 的 Exec 拉起。
+
+    🔴 daemon 归 KWin（kwinrc InputMethod），但 KWin **不会**在 IM 死后自动重拉
+    （reconfigure 也不行，2026-10-13 实测），而 SSH 拉起的桥跨会话也不稳 ——
+    所以 verify 每次都自愈一遍。环境用 bootstrap_env() 补好的会话变量。
+    """
+    rc, out = run(["pgrep", "-a", "ibus-daemon"])
+    if rc == 0 and out.strip():
+        return True, out.strip().splitlines()[0][:70]
+    try:
+        exec_line = next(ln[len("Exec="):].strip() for ln in
+                         WAYLAND_DESKTOP.read_text(encoding="utf-8").splitlines()
+                         if ln.startswith("Exec="))
+        subprocess.Popen(shlex.split(exec_line), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, StopIteration) as e:
+        return False, f"拉不起 IM 桥：{e}"
+    for _ in range(15):
+        time.sleep(1)
+        rc, out = run(["pgrep", "-a", "ibus-daemon"])
+        if rc == 0 and out.strip():
+            return True, out.strip().splitlines()[0][:70]
+    return False, "daemon 没起来 —— 注销重登一次再看"
+
+
 def step_daemon():
     head("S2 IBus daemon")
+    # 🔴 双 daemon 卡口（2026-10-13 实测的「一会儿能用一会儿不能」根源）：
+    #    systemd 单元与 KWin 各拉一套 daemon，各有各的组件表/全局引擎，
+    #    谁抢到 Wayland role 看启动顺序。全机 ibus-daemon 必须恰好一个。
+    ok, info = ensure_daemon()
+    rc, out = run(["pgrep", "-a", "-f", "ibus-daemon"])
+    daemons = out.strip().splitlines() if rc == 0 else []
+    if len(daemons) == 1:
+        record(PASS, "S2 单一 daemon", daemons[0][:80])
+    elif not daemons:
+        record(FAIL, "S2 单一 daemon", f"一个都没有 —— {info}")
+    else:
+        record(FAIL, "S2 双 daemon 并存",
+               f"{len(daemons)} 个：{' / '.join(d[:60] for d in daemons)} —— "
+               "谁抢到 Wayland role 看时序，必闪红。"
+               "跑 install_kde_wayland.sh（它会把 ibus.service 挪走）")
     addr = ibus_address()
     if not addr:
         record(FAIL, "S2 IBus 地址",
@@ -565,10 +637,10 @@ def engine_pids():
 def engine_unit():
     """引擎进程**实际归属**的 systemd 用户单元 —— 决定它的 stderr 落在 journal 哪一格。
 
-    🔴 2026-10-13 起引擎由 IBus 按组件 xml 的 `<exec>` 拉起，进程在
-    `ibus.service` 的 cgroup 里（实测 `/proc/<pid>/cgroup` 就是它），日志跟着
-    走 `-u ibus.service`；旧的 systemd 直启部署才是 `dada-ibus.service`。
-    写死任何一个，S8/S9 的日志证据都会读成空、把好的判成坏的。
+    🔴 2026-10-13 起引擎由 IBus 按组件 xml 的 `<exec>` 拉起、daemon 归 KWin，
+    进程多半落在 `session.slice` 的某个 scope（不再有 ibus.service 单元）。
+    日志证据一律读引擎自己的 `~/.cache/dada-ibus.log`（ENGINE_LOG，按字节偏移），
+    不看 journal —— 这里只作 S3 的展示信息。
     """
     for pid in engine_pids():
         _rc, line = sh(f"sed -n 's#.*/\\([^/]*\\.service\\)$#\\1#p' "
@@ -650,8 +722,8 @@ def step_preferences_visible():
         record(FAIL, "S4 首选项可见",
                "组件表里没有 dada ⇒ 能打字但「添加输入法」列表找不到我们。"
                "修法：把 dada.xml 装进 **/usr/share/ibus/component/**"
-               "（install_dev.sh 第 5 步用 sudo 装）再 "
-               "`systemctl --user restart ibus.service`。"
+               "（install_dev.sh 第 5 步用 sudo 装），再 "
+               "`pkill ibus-daemon`（KWin 自动重拉）让组件表重扫。"
                "⚠️ 放 ~/.local/share/ibus/component/ 没用 —— 这台 ibus-1.5.34 "
                "不扫用户目录，2026-10-13 实测过两次")
         return
@@ -683,8 +755,12 @@ def step_global_engine(activate=True):
     # GlobalEngine 是 `v` 包一个 IBusEngineDesc；IBusEngineDesc 的第 3 个字段是引擎名。
     cur, out = _global_engine_name()
     if cur is None:
-        record(FAIL, "S5 GlobalEngine", "读属性失败", out[:300])
-        return False
+        # 🔴 "No global engine." 是属性读取的**正常错误**（还没设置过全局引擎），
+        #    不是读失败 —— 新起的 daemon 就是这个状态，应该往下走激活，不该直接红。
+        if "No global engine" not in out:
+            record(FAIL, "S5 GlobalEngine", "读属性失败", out[:300])
+            return False
+        cur = "(未设置)"
     if "dada" in cur:
         record(PASS, "S5 GlobalEngine", cur)
         return _engine_spawned_ok()
@@ -699,6 +775,31 @@ def step_global_engine(activate=True):
         return False
 
     print(f"        │ 当前是 {cur}，切到 dada（IBus 会顺便 spawn 引擎）…", flush=True)
+    # 🔴 冷启动竞态（2026-10-13 实测，daemon 日志抓的现行）：
+    #    引擎加载词库要 ~0.7s，daemon 的 SetGlobalEngine 等不了这么久 →
+    #    "Set global engine failed: 操作被取消"，且取消后 daemon 不再重发
+    #    CreateEngine，25 次重试全是冷引擎、全被取消（引擎唯一名 :1.7→:1.17 一路涨）。
+    #    真实桌面会话里 preload-engines 会先把引擎拉热，但它时灵时不灵 ——
+    #    所以这里自己预热：跑 launch 包装、等日志出现「已注册」再切。
+    if not engine_pids():
+        try:
+            subprocess.Popen([str(INSTALL_PREFIX / "bin" / "dada-ibus-launch.sh")],
+                             start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            record(WARN, "S5 预热", f"拉不起引擎包装：{e}")
+        mark = ENGINE_LOG.stat().st_size if ENGINE_LOG.is_file() else 0
+        warm = False
+        for _ in range(20):
+            time.sleep(1)
+            if ENGINE_LOG.is_file() and ENGINE_LOG.stat().st_size > mark:
+                with ENGINE_LOG.open("r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(mark)
+                    if "已注册到 IBus" in f.read():
+                        warm = True
+                        break
+        record(PASS if warm else WARN, "S5 预热",
+               "引擎已注册（热）" if warm else "20s 没等到注册行，硬切试试")
     deadline = time.time() + 25
     last_err = ""
     while time.time() < deadline:
