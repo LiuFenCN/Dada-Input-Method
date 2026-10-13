@@ -611,26 +611,41 @@ def ensure_panel():
     """确认自研候选面板 dada-panel 在跑（不主动拉起）。
 
     正常路径：KWin 拉起 IM 桥（desktop Exec），`--exec-daemon` 带出的
-    ibus-daemon 按 `--panel $PREFIX/bin/dada-panel` 把面板作为 lifeline 子进程
-    直接 spawn（2026-10-13 实测：--panel 才是面板的来源；旧包装
-    ibus-panel-x11 exec 的 stock ibus-ui-gtk3 已退役）。这里只做确认。
+    ibus-daemon 按 `--panel <面板路径>` 把面板作为 lifeline 子进程直接 spawn
+    （2026-10-13 实测：--panel 才是面板的来源；旧包装 ibus-panel-x11 exec 的
+    stock ibus-ui-gtk3 已退役）。这里只做确认。
     🔴 **绝不能杀占着 Panel 名的进程**（stock 裸面板也在内）：名字一消失
     daemon 就自杀退出（2026-10-13 实测：pkill 裸面板 → daemon 秒退 → KWin
     重拉整套栈 → 地址文件换新 → 半条 verify 连死 socket）。D-Bus 的
     REPLACE_EXISTING 也顶替不了没设 AllowReplacement 的 owner —— 「抢名换
     面板」这条路走不通，面板换血只能靠重启 IBus。
+
+    🔴 面板路径**不能写死**：RPM 装在 `/usr/bin/dada-panel`，开发装在
+    `$PREFIX/bin/dada-panel`，两条都是合法部署（2026-10-14 起 RPM 是主路径，
+    早先这里只认 `install/bin/` 会在装好 RPM 的机器上误判 S2b FAIL）。
+    以在跑的 daemon 命令行里的 `--panel` 为准来核对。
     """
-    rc, out = run(["pgrep", "-a", "-f", "install/bin/dada-panel"])
+    rc, out = run(["pgrep", "-a", "-x", "dada-panel"])
     pids = out.strip().splitlines() if rc == 0 and out.strip() else []
+    _rc, dline = run(["pgrep", "-a", "-f", "ibus-daemon"])
+    want = ""
+    for ln in dline.splitlines():
+        m = re.search(r"--panel[= ](\S+)", ln)
+        if m:
+            want = m.group(1)
+            break
+    paths = [p.split(None, 1)[1].strip() if len(p.split(None, 1)) > 1 else p
+             for p in pids]
+    if len(pids) == 1:
+        where = paths[0]
+        if want and want != where:
+            return False, f"面板是 {where}，但 daemon 的 --panel 指向 {want}（旧栈没重启）"
+        return True, f"dada-panel {pids[0].split()[0]} {where}"
     rc2, _ = run(["pgrep", "-f", r"^/usr/libexec/ibus-ui-gtk3$"])
     stock = rc2 == 0
-    if len(pids) == 1 and not stock:
-        return True, f"dada-panel {pids[0].split()[0]}"
-    if len(pids) == 1 and stock:
-        return True, (f"dada-panel {pids[0].split()[0]}；⚠️ stock 裸面板也在跑"
-                      "（它收不到调用但白占内存）")
     if len(pids) > 1:
-        return False, f"{len(pids)} 个面板实例：{' '.join(p.split()[0] for p in pids)}"
+        return False, (f"{len(pids)} 个面板实例：{' | '.join(paths)}"
+                       "（多半是开发装的那份 autostart 没关）")
     if stock:
         return False, ("面板还是 stock 的（--panel 还指向已退役的 ibus-panel-x11）"
                        "—— 跑 install_kde_wayland.sh 更新 desktop，verify 会自动换血")

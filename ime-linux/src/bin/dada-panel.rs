@@ -23,12 +23,17 @@
 //! 不会抢焦点，也不需要 zwp_input_popup_surface_v2（Plasma 不给 IM 这个
 //! surface，stock 面板也是这么干的）。候选词用 ab_glyph 光栅化
 //! Noto Sans CJK 画进 ARGB 缓冲，PutImage 上屏 —— 不引 GTK/Pango。
+//! 布局与配色对齐 Windows 端收起态（一行 9 项、选中项画圆角胶囊），
+//! 主题令牌读 `~/.config/dada/ui.conf`（见 `shared/ui_config.rs`）。
 //! 位置固定屏幕底部居中（Wayland 下 IM 拿不到全局光标坐标，与 candpos.py
 //! 时代同款布局，margin 沿用它的默认值 72px 避开 KDE dock）。
 //! 翻页（`-=`）与选词（1..9）都由引擎自己处理，面板不做任何按键。
 
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[path = "../shared/ui_config.rs"]
+mod ui_config;
 
 use ab_glyph::{Font as _, ScaleFont as _};
 use x11rb::connection::Connection as _;
@@ -337,21 +342,109 @@ impl PanelService {
 }
 
 // ---------------------------------------------------------------- X11 渲染
+//
+// 布局与配色逐项目对齐 Windows 端 `dada-tsf/src/cand_window.rs` 的收起态（一行 9 个）：
+// 项文本 `N.词`、项间距 12、pad_x 10、pad_y 6、行高 = 字高 + 6，
+// 高亮是**选中项自己的圆角胶囊**（左外扩 5、右外扩 8、上下各内缩 1，
+// GDI `RoundRect` 传的 10 是直径 ⇒ 圆角半径 5），不是整行通栏色带；
+// 底色按 `bg_style` 从主题色推导（纯色/毛玻璃/流光/星点，同 `theme::paint_surface`）。
 
-const FONT_PX: f32 = 22.0;
-const PAD: i32 = 14;
-const ROW_H: i32 = 36;
-const GAP: i32 = 10;
+/// 项间距 / 内边距：与 Windows `make_layout` 的 12 / pad_x 10 / pad_y 6 一致
+const GAP: i32 = 12;
+const PAD_X: i32 = 10;
+const PAD_Y: i32 = 6;
+/// 窗口圆角（Windows 用 DWM 系统圆角，这里自绘，视觉尺寸对齐）
+const CORNER_R: i32 = 6;
 
-fn dark_mode() -> bool {
-    if let Ok(v) = std::env::var("DADA_PANEL_DARK") {
-        return v == "1" || v.eq_ignore_ascii_case("true");
+fn rgb_px(c: u32) -> u32 {
+    0xFF00_0000 | c
+}
+
+/// 画候选窗底 + 1px 描边（bg_style 0..3 全部由主题色推导，不写死常量）。
+fn paint_bg(buf: &mut [u32], w: i32, h: i32, t: &ui_config::Tokens) {
+    use ui_config::{blend, mix, now_ms};
+    let p = t.pal.clone();
+    let solid = |buf: &mut [u32], c: u32| {
+        for v in buf.iter_mut() {
+            *v = rgb_px(c);
+        }
+    };
+    match t.bg_style {
+        1 => {
+            // 毛玻璃：底色提亮 + 上 2/3 高光带
+            solid(buf, blend(p.back, 18));
+            let band_bottom = (h * 2 / 3).max(8);
+            for py in 0..band_bottom {
+                for px in 0..w {
+                    buf[(py * w + px) as usize] = rgb_px(blend(p.back, 50));
+                }
+            }
+        }
+        2 => {
+            // 流光：主题底色压暗做底，扫过的光带取主题高亮色
+            solid(buf, blend(p.back, -14));
+            let phase = ((now_ms() % 8000) as f32 / 1000.0 * 60.0) as i32 % (w + 60) - 30;
+            let band = mix(p.back, p.hilited_back.max(p.comment), 0.45);
+            for py in 0..h {
+                for px in 0..w {
+                    if px >= phase && px < phase + 36 {
+                        buf[(py * w + px) as usize] = rgb_px(band);
+                    }
+                }
+            }
+        }
+        3 => {
+            // 星点：主题底色压暗 + 前景色小点（点色跟文字走，深浅主题都看得见）
+            solid(buf, blend(p.back, -20));
+            let dot = rgb_px(mix(p.text, p.back, 0.25));
+            for i in 0..16u32 {
+                let x = ((i.wrapping_mul(67) + 3) % (w.max(1) as u32)) as i32 + PAD_X / 2;
+                let y = ((i.wrapping_mul(37) + 9) % (h.max(1) as u32)) as i32 + 4;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        let (px, py) = (x + dx, y + dy);
+                        if px < w && py < h {
+                            buf[(py * w + px) as usize] = dot;
+                        }
+                    }
+                }
+            }
+        }
+        _ => solid(buf, p.back),
     }
-    std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("dark"))
-        .unwrap_or(false)
+    let edge = rgb_px(p.border);
+    for px in 0..w {
+        buf[px as usize] = edge;
+        buf[((h - 1) * w + px) as usize] = edge;
+    }
+    for py in 0..h {
+        buf[(py * w) as usize] = edge;
+        buf[(py * w + w - 1) as usize] = edge;
+    }
+}
+
+/// 圆角矩形填充（高亮胶囊 / 菜单选中行同一观感）
+fn fill_round_rect(
+    buf: &mut [u32],
+    win_w: i32,
+    win_h: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r: i32,
+    color: u32,
+) {
+    let (c, rad) = (rgb_px(color), r.max(0));
+    for py in y0.max(0)..y1.min(win_h) {
+        for px in x0.max(0)..x1.min(win_w) {
+            let dx = if px < x0 + rad { x0 + rad - px } else if px >= x1 - rad { px - (x1 - rad - 1) } else { 0 };
+            let dy = if py < y0 + rad { y0 + rad - py } else if py >= y1 - rad { py - (y1 - rad - 1) } else { 0 };
+            if dx * dx + dy * dy <= rad * rad {
+                buf[(py * win_w + px) as usize] = c;
+            }
+        }
+    }
 }
 
 /// 找一个能画 CJK 的字体。ttc 的子字体序（Noto Sans CJK）：
@@ -483,7 +576,7 @@ impl Xui {
         labels: &[String],
         cursor: usize,
         font: &ab_glyph::FontVec,
-        dark: bool,
+        t: &ui_config::Tokens,
     ) -> bool {
         use x11rb::protocol::xproto::*;
 
@@ -496,19 +589,17 @@ impl Xui {
             return true;
         }
 
-        let scale = ab_glyph::PxScale::from(FONT_PX);
+        let scale = ab_glyph::PxScale::from(t.font_px as f32);
         let scaled = font.as_scaled(scale);
-
-        let (bg, fg, hl_bg, hl_fg, label_fg, edge): (u32, u32, u32, u32, u32, u32) = if dark {
-            (0xF21A1A1A, 0xFFEEEEEE, 0xFF17BFCE, 0xFFFFFFFF, 0xFF17BFCE, 0xFF3A3A3A)
-        } else {
-            (0xF2F0F0F0, 0xFF1A1A1A, 0xFF17BFCE, 0xFFFFFFFF, 0xFF0E8FA0, 0xFFD2D6DE)
-        };
+        let ascent = scaled.ascent();
+        // 行高 = 字高 + 6（Windows `theme::line_h` 同式：tmHeight + 6）
+        let text_h = (ascent - scaled.descent()).ceil() as i32;
+        let line_h = text_h + 6;
 
         let default_labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
         // 步进宽度 = max(h_advance, ink 宽)。box 里这份 Noto Sans Mono CJK VF 经
         // ab_glyph 实例化后，h_advance 和 glyph_bounds 对 CJK 都只给约半宽（~13px），
-        // 直接用会让 "你好" 互相重叠、窗口算窄把高亮行裁掉；只有轮廓本身是对的，
+        // 直接用会让 "你好" 互相重叠、窗口算窄把高亮胶囊裁掉；只有轮廓本身是对的，
         // 所以 ink 宽从 outline 的 px_bounds（光栅化实际用的盒）量。
         let char_w = |gid| -> f32 {
             let adv = scaled.h_advance(gid);
@@ -525,114 +616,109 @@ impl Xui {
         let text_w = |s: &str| -> i32 {
             s.chars().map(|c| char_w(scaled.glyph_id(c))).sum::<f32>() as i32
         };
-        let row_ws: Vec<i32> = cands
+
+        // 每项一个字符串 "N.词"，项间留 12（Windows item_label + 12px 间距）
+        let items: Vec<String> = cands
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let label = labels.get(i).map(|s| s.as_str())
-                    .or(default_labels.get(i).copied()).unwrap_or("");
-                text_w(label) + GAP + text_w(c)
+                let label = labels
+                    .get(i)
+                    .map(|s| s.as_str())
+                    .or(default_labels.get(i).copied())
+                    .unwrap_or("");
+                format!("{label}.{c}")
             })
             .collect();
-        let w = row_ws.iter().copied().max().unwrap_or(100) + PAD * 2 + 6;
-        // ink 当步进用时没有右留白，逐字会累积溢出几 px；加 6px 余量兜住。
-        // 竖排 9 行的窗口天然很窄，压到最小宽度让它不那么像一根细条。
-        let w = w.max(140);
-        let h = ROW_H * cands.len() as i32 + PAD * 2 - 6;
+        let item_w: Vec<i32> = items.iter().map(|s| text_w(s)).collect();
+        let content_w = item_w.iter().sum::<i32>() + GAP * (items.len() as i32 - 1).max(0);
+        let w = (PAD_X * 2 + content_w.max(80)).max(120);
+        let h = (PAD_Y * 2 + line_h).max(32);
         let x = (self.sw - w) / 2;
         let y = self.sh - self.margin_bottom - h;
 
         let opaque = self.depth == 32;
-        let mut buf = vec![bg; (w * h) as usize];
+        let mut buf = vec![0u32; (w * h) as usize];
+        paint_bg(&mut buf, w, h, t);
 
-        // 圆角：四角抠掉 6px 的圆。
-        let r = 6;
-        for py in 0..h {
-            for px in 0..w {
-                let dx = if px < r { r - px } else if px >= w - r { px - (w - r - 1) } else { 0 };
-                let dy = if py < r { r - py } else if py >= h - r { py - (h - r - 1) } else { 0 };
-                if dx * dx + dy * dy > r * r {
-                    buf[(py * w + px) as usize] = 0;
-                }
-            }
-        }
-
-        let put = |buf: &mut [u32], px: i32, py: i32, color: u32| {
-            if px < 0 || py < 0 || px >= w || py >= h {
-                return;
-            }
-            let c = if opaque || color & 0xFF000000 != 0 { color | 0xFF000000 } else { color };
-            buf[(py * w + px) as usize] = c;
-        };
-
-        for (i, cand) in cands.iter().enumerate() {
-            let row_y = PAD + ROW_H * i as i32;
+        let row_y = PAD_Y;
+        let text_top = row_y + (line_h - text_h) / 2;
+        let baseline = text_top + ascent.ceil() as i32;
+        let mut item_x = PAD_X;
+        for (i, it) in items.iter().enumerate() {
             let selected = i == cursor;
             if selected {
-                for py in row_y..row_y + ROW_H {
-                    for px in 0..w {
-                        put(&mut buf, px, py, hl_bg);
-                    }
-                }
+                // 胶囊：左外扩 5、右外扩 8、上下各内缩 1，圆角半径 5
+                // （Windows `theme::pill(.., 10, ..)` 传的是直径）
+                fill_round_rect(
+                    &mut buf,
+                    w,
+                    h,
+                    item_x - 5,
+                    row_y + 1,
+                    item_x + item_w[i] + 8,
+                    row_y + line_h - 1,
+                    5,
+                    t.pal.hilited_back,
+                );
             }
-            let label = labels.get(i).map(|s| s.as_str())
-                .or(default_labels.get(i).copied()).unwrap_or("");
-            let baseline = row_y + PAD + FONT_PX as i32 - 4;
-            let mut pen_x = PAD;
-            for (text, color) in
-                [(label, label_fg), (cand.as_str(), if selected { hl_fg } else { fg })]
-            {
-                for ch in text.chars() {
-                    let gid = scaled.glyph_id(ch);
-                    let glyph = ab_glyph::Glyph {
-                        id: gid,
-                        scale,
-                        position: ab_glyph::point(pen_x as f32, baseline as f32),
-                    };
-                    if let Some(og) = font.outline_glyph(glyph) {
-                        // draw 回调坐标相对 px_bounds 左上角，而 px_bounds 与
-                        // Glyph::position 同一坐标系（position 已含在内）。
-                        // ⇒ 正确公式是 bounds.min + (gx,gy)，不能再加 pen_x/baseline，
-                        //    否则字整体下坠一个 ascent（选中行高亮与文字错行的根因）。
-                        let b = og.px_bounds();
-                        let bx = b.min.x as i32;
-                        let by = b.min.y as i32;
-                        og.draw(|gx, gy, cov| {
-                            let a = (cov * 255.0) as i32;
-                            if a <= 0 {
-                                return;
-                            }
-                            let px = gx as i32 + bx;
-                            let py = gy as i32 + by;
-                            if px < 0 || py < 0 || px >= w || py >= h {
-                                return;
-                            }
-                            let dst = buf[(py * w + px) as usize];
-                            let mix = |sc: u8, dc: u8| -> u8 {
-                                ((sc as i32 * a + dc as i32 * (255 - a)) / 255) as u8
-                            };
-                            let nr = mix((color >> 16) as u8, (dst >> 16) as u8);
-                            let ng = mix((color >> 8) as u8, (dst >> 8) as u8);
-                            let nb = mix(color as u8, dst as u8);
-                            buf[(py * w + px) as usize] = (dst & 0xFF000000)
-                                | ((nr as u32) << 16)
-                                | ((ng as u32) << 8)
-                                | nb as u32;
-                        });
-                    }
-                    pen_x += char_w(gid) as i32;
+            let color = if selected { t.pal.hilited_text } else { t.pal.text };
+            let mut pen_x = item_x;
+            for ch in it.chars() {
+                let gid = scaled.glyph_id(ch);
+                let glyph = ab_glyph::Glyph {
+                    id: gid,
+                    scale,
+                    position: ab_glyph::point(pen_x as f32, baseline as f32),
+                };
+                if let Some(og) = font.outline_glyph(glyph) {
+                    // draw 回调坐标相对 px_bounds 左上角，而 px_bounds 与
+                    // Glyph::position 同一坐标系（position 已含在内）。
+                    // ⇒ 正确公式是 bounds.min + (gx,gy)，不能再加 pen_x/baseline，
+                    //    否则字整体下坠一个 ascent（选中行高亮与文字错行的根因）。
+                    let b = og.px_bounds();
+                    let bx = b.min.x as i32;
+                    let by = b.min.y as i32;
+                    og.draw(|gx, gy, cov| {
+                        let a = (cov * 255.0) as i32;
+                        if a <= 0 {
+                            return;
+                        }
+                        let px = gx as i32 + bx;
+                        let py = gy as i32 + by;
+                        if px < 0 || py < 0 || px >= w || py >= h {
+                            return;
+                        }
+                        let dst = buf[(py * w + px) as usize];
+                        let mix = |sc: u8, dc: u8| -> u8 {
+                            ((sc as i32 * a + dc as i32 * (255 - a)) / 255) as u8
+                        };
+                        let nr = mix((color >> 16) as u8, (dst >> 16) as u8);
+                        let ng = mix((color >> 8) as u8, (dst >> 8) as u8);
+                        let nb = mix(color as u8, dst as u8);
+                        buf[(py * w + px) as usize] = (dst & 0xFF000000)
+                            | ((nr as u32) << 16)
+                            | ((ng as u32) << 8)
+                            | nb as u32;
+                    });
                 }
-                pen_x += GAP;
+                pen_x += char_w(gid) as i32;
             }
+            item_x += item_w[i] + GAP;
         }
 
-        for px in 0..w {
-            put(&mut buf, px, 0, edge);
-            put(&mut buf, px, h - 1, edge);
-        }
-        for py in 0..h {
-            put(&mut buf, 0, py, edge);
-            put(&mut buf, w - 1, py, edge);
+        // 圆角最后抠：先画内容再切角，否则高亮胶囊会把角补成直角。
+        if opaque {
+            let r = CORNER_R;
+            for py in 0..h {
+                for px in 0..w {
+                    let dx = if px < r { r - px } else if px >= w - r { px - (w - r - 1) } else { 0 };
+                    let dy = if py < r { r - py } else if py >= h - r { py - (h - r - 1) } else { 0 };
+                    if dx * dx + dy * dy > r * r {
+                        buf[(py * w + px) as usize] = 0;
+                    }
+                }
+            }
         }
 
         let bytes: Vec<u8> = buf.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -669,8 +755,19 @@ fn x_thread(rx: mpsc::Receiver<Msg>) {
         log::error!("[dada-panel] 找不到 CJK 字体，候选窗画不出文字（设 DADA_PANEL_FONT）");
         return;
     };
-    let dark = dark_mode();
-    log::info!("[dada-panel] 深色模式={dark}");
+    // 令牌（配色/字号/背景样式）来自 ~/.config/dada/ui.conf；文件一改（设置窗写回）
+    // 下一次重绘就生效，不用重启面板。
+    let mut tokens = ui_config::load();
+    log::info!(
+        "[dada-panel] 主题：dark={} bg_style={} font_px={} 高亮=#{:06X}",
+        tokens.dark,
+        tokens.bg_style,
+        tokens.font_px,
+        tokens.pal.hilited_back
+    );
+    let mut conf_mtime = std::fs::metadata(ui_config::conf_path())
+        .ok()
+        .and_then(|m| m.modified().ok());
 
     let mut last: Option<(Vec<String>, Vec<String>, usize)> = None;
     loop {
@@ -691,17 +788,26 @@ fn x_thread(rx: mpsc::Receiver<Msg>) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+            let now_mtime = std::fs::metadata(ui_config::conf_path())
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if now_mtime != conf_mtime {
+                conf_mtime = now_mtime;
+                tokens = ui_config::load();
+                log::info!("[dada-panel] 配置已更新：dark={} bg_style={}", tokens.dark, tokens.bg_style);
+            }
             let ok = match &last {
                 Some((cands, labels, cursor)) => {
-                    xui.render(cands, labels, *cursor, &font, dark)
+                    xui.render(cands, labels, *cursor, &font, &tokens)
                 }
-                None if xui.mapped => xui.render(&[], &[], 0, &font, dark),
+                None if xui.mapped => xui.render(&[], &[], 0, &font, &tokens),
                 None => true,
             };
             if !ok {
                 log::warn!("[dada-panel] X 渲染报错，重连 X");
                 break;
             }
+            // 流光背景要持续重绘（上面 150ms 一帧），其余样式重画同样内容也幂等。
             // Expose 不用重画：PutImage 的内容常驻，XWayland/合成器自己会补。
             match xui.conn.poll_for_event() {
                 Ok(ev) => {
