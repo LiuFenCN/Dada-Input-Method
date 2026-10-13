@@ -1,0 +1,158 @@
+# 哒哒输入法 · Fedora RPM 打包（对外发行路径，区别于开发路径 install_dev.sh）
+#
+# 🔴 设计决定（2026-10-13，均实测过，别凭直觉推翻）：
+#   * 词库默认路径已内建在引擎里（dada-ibus.rs dict_dir()）：/usr/share/dadashurufa/decoder
+#     —— RPM 就装这里，不需要 DADA_DICT_DIR。
+#   * 组件描述必须装 /usr/share/ibus/component/（这台 ibus 不扫用户目录，见 dada.xml 模板头注释）。
+#   * **不装 gtkpanel.xml**：它属于 ibus 包（rpm -qf 实测），RPM 覆盖 = 文件冲突。
+#     面板走主路径：desktop Exec 的 --panel 直接拉 /usr/bin/dada-panel（daemon 的行为，
+#     2026-10-13 实测 gtkpanel.xml 在这条路径下根本不参与）。
+#   * 引擎不装 systemd 服务：component xml 的 <exec> 让 IBus 自己拉，两份启动 = 重复注册。
+#   * %post 替用户做两件登记（KWin 虚拟键盘 + IBus preload-engines），用户装完重启
+#     IBus 就能切换到哒哒，不必去首选项里找——"装包时替他登记，不是教育用户"。
+#
+# 构建（在目标架构的 Fedora 机器上，仓库根目录执行 packaging/build_rpm.sh）：
+#   产物 ~/rpmbuild/RPMS/x86_64/dadashurufa-<ver>-<rel>.fcNN.<arch>.rpm
+
+Name:           dadashurufa
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        哒哒输入法 —— KDE Plasma Wayland 下的 IBus 中文输入法（全拼/双拼/英文）
+
+License:        AGPL-3.0-only AND MIT
+URL:            https://github.com/LiuFenCN/Dada-Input-Method
+Source0:        %{name}-%{version}.tar.gz
+
+# 自分发的 RPM 不出 debuginfo/-source 附属包（27MB 的 debuginfo 对用户没用）
+%define debug_package %{nil}
+
+ExclusiveArch:  x86_64
+# ibus-panel 提供 /usr/libexec/ibus-ui-gtk3（IM 服务端，实现 zwp_input_method_v2）
+# 与 org.freedesktop.IBus.Panel.Wayland.Gtk3.desktop（kwinrc 的默认回退项）
+Requires:       ibus
+Requires:       ibus-panel
+Requires:       kwin
+# dada-panel 光栅化候选字（实测这台机器只有这份 CJK 字体可用，dada-panel.rs load_font）
+Requires:       google-noto-sans-mono-cjk-vf-fonts
+
+%description
+哒哒输入法（Dadashurufa）：自研解码核的中文输入法，支持全拼、双拼（小鹤方案）
+与英文三种模式，Shift 循环切换。候选窗由随包的自研面板 dada-panel 绘制，
+不依赖任何第三方中文引擎。
+
+桌面集成：KWin 按虚拟键盘配置拉起 IBus（--panel 指向 dada-panel），
+IBus 按组件描述按需拉起引擎。解码逻辑与词库随包分发（词库 MIT，代码 AGPL）。
+
+%prep
+%setup -q
+
+%build
+# 依赖在构建机上已有 cargo 缓存；--offline 防止 rpmbuild 环境里悄悄联网。
+# 根包是 ime-core（workspace 根），必须 -p 指到 ime-linux，否则报 no bin target。
+cargo build --release --offline -p ime-linux --bin dada-ibus --bin dada-panel
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}%{_bindir} \
+         %{buildroot}%{_datadir}/dadashurufa/decoder \
+         %{buildroot}%{_datadir}/ibus/component \
+         %{buildroot}%{_datadir}/applications \
+         %{buildroot}%{_licensedir}/%{name}
+
+install -m 755 target/release/dada-ibus      %{buildroot}%{_bindir}/dada-ibus
+install -m 755 target/release/dada-panel     %{buildroot}%{_bindir}/dada-panel
+
+# 引擎包装：<exec> 拉起的就是它，负责给用户词库等环境变量固化默认值
+cat > %{buildroot}%{_bindir}/dada-ibus-launch.sh <<'EOF'
+#!/usr/bin/env bash
+# 由 dadashurufa RPM 安装：IBus 通过 component xml 的 <exec> 拉起引擎，
+# 它不会带用户环境变量，词库/个人词库路径在这里固化（引擎内建默认值同路径）。
+export DADA_DICT_DIR="${DADA_DICT_DIR:-/usr/share/dadashurufa/decoder}"
+export DADA_USER_DICT="${DADA_USER_DICT:-$HOME/user_dict.txt}"
+exec /usr/bin/dada-ibus "$@"
+EOF
+chmod 755 %{buildroot}%{_bindir}/dada-ibus-launch.sh
+
+# 词库：GPL 黑名单（wubi86/base/en_ext）与来源不明的 stroke 绝不进包，
+# 判据与 verify.py 的 SC 组、install_dev.sh、Windows 安装器一致。
+# 源码树里词库在安卓资产目录下（三端共用的唯一词库源）。
+for f in yuyanime/yuyansdk/src/main/assets/decoder/*.dict \
+         yuyanime/yuyansdk/src/main/assets/decoder/*.dict.yaml; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  case "$base" in
+    wubi86.dict|wubi86.dict.yaml|base.dict|base.dict.yaml|\
+    en_ext.dict|en_ext.dict.yaml|stroke.dict.yaml)
+      continue ;;
+  esac
+  install -m 644 "$f" %{buildroot}%{_datadir}/dadashurufa/decoder/"$base"
+done
+
+sed -e 's|@PREFIX@|/usr|g' -e 's|@VERSION@|%{version}|g' \
+    ime-linux/packaging/dada.xml \
+    > %{buildroot}%{_datadir}/ibus/component/dada.xml
+
+sed -e 's|@PREFIX@|/usr|g' \
+    ime-linux/packaging/dadashurufa-wayland.desktop \
+    > %{buildroot}%{_datadir}/applications/dadashurufa-wayland.desktop
+
+install -m 644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE.txt
+install -m 644 licenses/THIRD_PARTY.txt %{buildroot}%{_licensedir}/%{name}/THIRD_PARTY.txt
+
+%post
+# 替用户做两处登记（root 装包时替当前用户做；GUI 装包拿不到用户则打印指引）
+U="${SUDO_USER:-}"
+if [ -z "$U" ]; then
+  echo "dadashurufa: 未能确定桌面用户，请手动启用："
+  echo "  系统设置 → 键盘 → 虚拟键盘 → 选「哒哒输入法」"
+  exit 0
+fi
+UH="$(getent passwd "$U" | cut -d: -f6)"
+UID_N="$(id -u "$U")"
+RUNAS="runuser -u $U --"
+
+# 1) KWin 虚拟键盘：kwinrc [Wayland] InputMethod 指向我们的 desktop
+$RUNAS env HOME="$UH" bash -c '
+  KWINRC="$HOME/.config/kwinrc"; DST=/usr/share/applications/dadashurufa-wayland.desktop
+  mkdir -p "$HOME/.config"
+  [ -f "$KWINRC" ] || printf "[Wayland]\n" > "$KWINRC"
+  if grep -q "^InputMethod\[\$e\]" "$KWINRC"; then
+    sed -i "s|^InputMethod\[\$e\]=.*|InputMethod[\$e]=$DST|" "$KWINRC"
+  elif grep -q "^\[Wayland\]" "$KWINRC"; then
+    sed -i "0,/^\[Wayland\]/s//[Wayland]\nInputMethod[\$e]=$DST/" "$KWINRC"
+  else
+    printf "[Wayland]\nInputMethod[\$e]=%s\n" "$DST" >> "$KWINRC"
+  fi'
+echo "dadashurufa: kwinrc 已选哒哒为输入法（用户 $U）"
+
+# 2) IBus 预登记：preload-engines / engines-order 追加 dada（已登记则不动）。
+#    schema 不可重定位，直接用 id（gsettings get org.freedesktop.ibus.general 实测）。
+#    经用户会话总线写入；总线不通时 get 为空 → 分支全不命中 → 安全跳过。
+GS="runuser -u $U -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_N/bus gsettings"
+CUR="$($GS get desktop.ibus.general preload-engines 2>/dev/null)"
+case "$CUR" in
+  *dada*) ;;
+  *"@as []"*|"[]") $GS set desktop.ibus.general preload-engines "['dada']" ;;
+  *"["*) $GS set desktop.ibus.general preload-engines "${CUR%]*}, 'dada']" ;;
+esac
+CUR="$($GS get desktop.ibus.general engines-order 2>/dev/null)"
+case "$CUR" in
+  *dada*) ;;
+  *"@as []"*|"[]") $GS set desktop.ibus.general engines-order "['dada']" ;;
+  *"["*) $GS set desktop.ibus.general engines-order "${CUR%]*}, 'dada']" ;;
+esac
+echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登生效）"
+
+%files
+%license LICENSE.txt THIRD_PARTY.txt
+%{_bindir}/dada-ibus
+%{_bindir}/dada-panel
+%{_bindir}/dada-ibus-launch.sh
+%{_datadir}/dadashurufa/decoder/
+%{_datadir}/ibus/component/dada.xml
+%{_datadir}/applications/dadashurufa-wayland.desktop
+
+%changelog
+* Tue Oct 13 2026 LiuFenCN <792818521@qq.com> - 0.1.0-1
+- 首个 RPM：dada-ibus + dada-panel + 词库 + 组件描述 + KWin 桌面集成
+- %post 预登记 kwinrc 与 IBus preload-engines，装完即出现在切换列表
