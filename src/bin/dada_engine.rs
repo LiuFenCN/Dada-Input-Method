@@ -613,6 +613,70 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
     });
 }
 
+/// 个人词库落盘的合并窗口（ms），与安卓 3s、Linux 3.2s 同口径。
+const USER_DICT_SAVE_MERGE_MS: u64 = 3000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// 取一份到期该落盘的个人词库：判脏 + 序列化 + 清脏都在引擎锁内（构造文本约几毫秒），
+/// **写文件由调用方在锁外做**。返回 (会话 id, 路径, 内容)；没有到期项返回 None。
+fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, String)> {
+    let mut eng = engine.lock().ok()?;
+    let now = now_ms();
+    for (sid, s) in eng.sessions.iter_mut() {
+        if !s.user_dict_dirty || now.saturating_sub(s.last_save_ms) < USER_DICT_SAVE_MERGE_MS {
+            continue;
+        }
+        let (path, out) = s.dec.serialize_user_dict()?;
+        s.user_dict_dirty = false;
+        s.last_save_ms = now;
+        return Some((*sid, path, out));
+    }
+    None
+}
+
+/// 同步冲刷所有会话的未落盘自学习（进程退出前的最后机会，量小、不在按键路径上）。
+fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
+    if let Ok(mut eng) = engine.lock() {
+        for s in eng.sessions.values_mut() {
+            s.flush_user_dict();
+        }
+    }
+}
+
+/// 【自学习不丢尾部】个人词库的写盘统一由这条线程负责，按键路径只标脏。
+///
+/// 为什么非得单独有一条线程：打完最后一个词时，`dada-tsf` 明确**不发 Reset**
+/// （`after_select` 的「绝不 Reset：超时会把剩余分词冲掉」），于是这条学习只置了
+/// `user_dict_dirty`，要等到下一次失焦/换文档/新连接空闲 >5s 才落盘。期间引擎被
+/// 升级替换、进程被回收或注销，尾部词条就永远丢了（Linux 用同一口径的后台线程
+/// 解决，见 ime-linux 的 `schedule_user_dict_save`）。
+fn spawn_user_dict_saver(engine: Arc<Mutex<Engine>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let Some((sid, path, out)) = take_pending_user_dict(&engine) else {
+            continue;
+        };
+        match std::fs::write(&path, out.as_bytes()) {
+            Ok(_) => dlog_engine(&format!("user_dict saved: {} ({}B)", path, out.len())),
+            Err(e) => {
+                // 落盘失败要把脏标记还回去，否则这批学到下次 Reset 才会再写
+                if let Ok(mut eng) = engine.lock() {
+                    if let Some(s) = eng.sessions.get_mut(&sid) {
+                        s.user_dict_dirty = true;
+                    }
+                }
+                dlog_engine(&format!("user_dict save FAILED: {} ({})", path, e));
+            }
+        }
+    });
+}
+
 fn main() {
     // 【v191】启动前置守卫：已有实例在监听则立即退出。
     //
@@ -637,12 +701,6 @@ fn main() {
     }
     env_logger_maybe_init();
 
-    // 自更新 watchdog：检测同目录 dada_engine.new.exe（更新器放置的新版本）→
-    // 重命名旧 exe → 新 exe 就位 → 启动新进程 → 退出。TSF 断线后自动拉起，免重启。
-    if let Ok(exe) = std::env::current_exe() {
-        self_update_watchdog(exe);
-    }
-
     // 词库分层部署自检：缺 core_rare.dict 时显式报错，避免生僻词全丢的静默故障
     check_dict_layering();
     // 词库启用列表（注册表 EnabledDicts/CustomDicts）须在 load 之前
@@ -656,6 +714,12 @@ fn main() {
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
+    // 自更新 watchdog：检测同目录 dada_engine.new.exe（更新器放置的新版本）→
+    // 重命名旧 exe → 新 exe 就位 → 启动新进程 → 退出。TSF 断线后自动拉起，免重启。
+    // 放在 engine 创建之后：换件退出前要把未落盘的自学习冲刷掉（旧位置做不到）。
+    if let Ok(exe) = std::env::current_exe() {
+        self_update_watchdog(exe, engine.clone());
+    }
     #[cfg(windows)]
     // 托盘图标不再需要
     // tray::spawn(engine.clone());
@@ -670,6 +734,8 @@ fn main() {
     println!("[DadaEngine] listening on {}", LISTEN_ADDR);
     // 【启动优化】常用库已就绪、开始对外服务；偏僻库在后台分块追加（不阻塞按键）
     spawn_rare_loader(engine.clone());
+    // 自学习词库的写盘全部交给这条线程（按键路径只标脏），见其文档注释
+    spawn_user_dict_saver(engine.clone());
 
     for stream in listener.incoming() {
         match stream {
@@ -714,7 +780,7 @@ impl log::Log for SimpleLogger {
 ///      rename `new.exe` -> `dada_engine.exe`（正式名）
 ///   3. 启动新 exe，然后退出本进程
 /// TSF 的 dada_tsf.dll 在连接失败时会自动拉起 `dada_engine.exe`，因此打字进程无需重启。
-fn self_update_watchdog(exe: std::path::PathBuf) {
+fn self_update_watchdog(exe: std::path::PathBuf, engine: Arc<Mutex<Engine>>) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -730,6 +796,8 @@ fn self_update_watchdog(exe: std::path::PathBuf) {
                 let s2 = std::fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
                 if s2 == sz { stable += 1; } else { stable = 0; }
             }
+            // 换件即退出：合并窗（≤4s）内的自学习还只在内存里，先同步冲刷再走
+            flush_all_user_dict(&engine);
             let old = exe.with_extension("old.exe");
             let _ = std::fs::rename(&exe, &old);
             if std::fs::rename(&new_exe, &exe).is_ok() {
@@ -1037,4 +1105,163 @@ fn req_name(req: &TsfRequest) -> &'static str {
 fn chrono_lite() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     format!("{:.3}", t.as_secs_f64())
+}
+
+#[cfg(test)]
+mod user_dict_save_tests {
+    use super::*;
+    use ime_core::decoder::dict::pool_word;
+
+    /// 只够「打 nihao 出候选」的最小词库（同 tests/user_dict_test.rs 的形状）
+    fn mini_dict() -> Dict {
+        let mut d = Dict::default();
+        d.char_by_syll.insert("ni".to_string(), vec![("你".to_string(), 10u64)]);
+        d.char_by_syll.insert("hao".to_string(), vec![("好".to_string(), 10u64)]);
+        let (nh_idx, ni_hao_idx) = (
+            pool_word(&mut d.word_pool, "你号"),
+            pool_word(&mut d.word_pool, "你好"),
+        );
+        d.word_by_pinyin
+            .insert("nihao".to_string(), vec![(nh_idx, 50u64), (ni_hao_idx, 30u64)]);
+        d.word_to_pinyin
+            .insert("你好".to_string(), ("ni hao".to_string(), 30u64));
+        d.word_to_pinyin
+            .insert("你号".to_string(), ("ni hao".to_string(), 50u64));
+        d
+    }
+
+    fn temp_ud_path() -> std::path::PathBuf {
+        // 用例并发跑在同一个测试进程里，只带毫秒的时间戳会撞名（撞了就互相删目录、
+        // 断言假红），所以再叠一个进程内自增序号。
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dada_udtail_{}_{}_{}",
+            std::process::id(),
+            now_ms(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("user_dict.yaml")
+    }
+
+    /// 打完最后一个词就停手（TSF 此时明确不发 Reset）也必须落盘 —— 尾部学习不丢。
+    #[test]
+    fn tail_choice_lands_without_reset() {
+        let ud = temp_ud_path();
+        let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
+        engine
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&0)
+            .unwrap()
+            .dec
+            .load_user_dict(&ud.to_string_lossy());
+
+        let picked = {
+            let mut e = engine.lock().unwrap();
+            let mut last = TsfResponse::default();
+            for ch in "nihao".chars() {
+                last = e.handle(TsfRequest::KeyDown {
+                    sid: 0,
+                    vkey: ch.to_ascii_uppercase() as u32,
+                    ch,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+            assert!(
+                !last.candidates.is_empty(),
+                "mini 词库没能出候选，用例前提不成立"
+            );
+            let word = e.sessions[&0].candidates[0].0.clone();
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            assert!(
+                e.sessions[&0].user_dict_dirty,
+                "选词应把会话标脏（写盘交给后台线程）"
+            );
+            word
+        };
+        assert!(!ud.exists(), "标脏阶段按键路径不得写盘");
+
+        // 这就是 spawn_user_dict_saver 每 tick 做的那一次（不 sleep：全新引擎即时到期）
+        let (sid, path, out) = take_pending_user_dict(&engine).expect("到期脏数据必须能取出");
+        assert_eq!(sid, 0);
+        assert!(out.contains(&picked), "序列化内容应含 {picked}，实际={out}");
+        std::fs::write(&path, out.as_bytes()).unwrap();
+        assert!(ud.exists() && !engine.lock().unwrap().sessions[&0].user_dict_dirty);
+        assert!(
+            take_pending_user_dict(&engine).is_none(),
+            "取过一次就该干净，不该反复写"
+        );
+
+        // Reset 的立即 flush 语义保持不变（失焦/换文档仍当场落盘）
+        engine.lock().unwrap().sessions.get_mut(&0).unwrap().user_dict_dirty = true;
+        engine.lock().unwrap().handle(TsfRequest::Reset { sid: 0 });
+        assert!(!engine.lock().unwrap().sessions[&0].user_dict_dirty);
+
+        // 换件/退出前的同步冲刷（self_update_watchdog 走的就是这条）
+        engine.lock().unwrap().sessions.get_mut(&0).unwrap().user_dict_dirty = true;
+        flush_all_user_dict(&engine);
+        assert!(!engine.lock().unwrap().sessions[&0].user_dict_dirty);
+        assert!(std::fs::read_to_string(&ud).unwrap().contains(&picked));
+
+        let _ = std::fs::remove_file(&ud);
+        let _ = std::fs::remove_dir(ud.parent().unwrap());
+    }
+
+    /// 走真线程（不手工调取件函数）：打完最后一个词就停手，合并窗内文件必须出现。
+    #[test]
+    fn saver_thread_actually_writes() {
+        let ud = temp_ud_path();
+        let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
+        engine
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&0)
+            .unwrap()
+            .dec
+            .load_user_dict(&ud.to_string_lossy());
+
+        let picked = {
+            let mut e = engine.lock().unwrap();
+            for ch in "nihao".chars() {
+                e.handle(TsfRequest::KeyDown {
+                    sid: 0,
+                    vkey: ch.to_ascii_uppercase() as u32,
+                    ch,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+            let word = e.sessions[&0].candidates[0].0.clone();
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            word
+        };
+
+        spawn_user_dict_saver(engine);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(8) {
+            if ud.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let body = std::fs::read_to_string(&ud).unwrap_or_default();
+        assert!(
+            body.contains(&picked),
+            "后台线程未落盘（{picked}），耗时 {:?}",
+            t0.elapsed()
+        );
+        // 到点写一次就够，不该反复重写
+        let before = std::fs::metadata(&ud).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert_eq!(before, std::fs::metadata(&ud).unwrap().len(), "无变更时不得重复写盘");
+
+        let _ = std::fs::remove_file(&ud);
+        let _ = std::fs::remove_dir(ud.parent().unwrap());
+    }
 }

@@ -250,8 +250,9 @@ pub struct DesktopSession {
     pub last_handled: bool,
     /// 待上屏文本（选择候选/提交后暂存，由下一次响应带出）
     pub pending_commit: Option<String>,
-    /// 上次落盘个人词库的时间戳（ms）：选词即时生效走内存 apply_entry，磁盘写
-    /// 限频 3s，避免每次选词都在 daemon 全局锁内同步写 300KB 拖慢下一次按键。
+    /// 上次落盘个人词库的时间戳（ms）：按键路径只标脏不写盘，daemon 后台线程据此
+    /// 合并节流（见 dada_engine.rs 的 spawn_user_dict_saver），避免每次选词都在引擎
+    /// 全局锁内同步写 300KB 拖慢下一次按键。
     pub last_save_ms: u64,
     /// 自学习有未落盘变更
     pub user_dict_dirty: bool,
@@ -1191,11 +1192,9 @@ impl DesktopSession {
             self.last_choice_key = full_input.clone();
             self.last_choice_word = word.clone();
             self.last_choice_ms = now;
-            if now.saturating_sub(self.last_save_ms) > 3000 {
-                self.dec.save_user_dict();
-                self.last_save_ms = now;
-                self.user_dict_dirty = false;
-            }
+            // 按键路径【不写盘】：只标脏，由 daemon 的后台线程按 USER_DICT_SAVE_INTERVAL
+            // 合并落盘（Reset / 空闲复位仍会立即 flush）。此前这里同步 save 一次，
+            // 300KB 写盘发生在引擎全局锁内、直接拖慢下一次按键。
         }
         // 判断剩余拼音（选词续打）
         let remaining = self.dec.pinyin_input_remaining(&word);
