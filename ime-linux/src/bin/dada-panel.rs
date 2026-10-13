@@ -144,6 +144,8 @@ enum Msg {
         cursor_in_page: usize,
     },
     Hide,
+    /// 托盘左键/右键：开设置窗。
+    OpenSettings,
 }
 
 // ---------------------------------------------------------------- 候选表解码
@@ -339,6 +341,432 @@ impl PanelService {
 
     #[zbus(name = "SendMessageReceived")]
     async fn send_message_received(&mut self, _message: OwnedValue) {}
+}
+
+// ---------------------------------------------------------------- 托盘图标（SNI）
+//
+// 状态图标原本是 `ibus-ui-gtk3` 画的；我们用 dada-panel 替掉它之后图标就没了
+// （2026-10-14 用户报"重启后输入法状态图标不见了"）。KDE 托盘只认 freedesktop
+// **StatusNotifierItem**，而 SNI 就是一个挂在会话总线上的 D-Bus 对象 —— 不需要
+// GTK，用面板已有的 zbus 直接实现。
+//
+// 图标用 `IconPixmap` 自己画（中/双/英 三档），因为：
+// - `IconName` 要走主题，我们没随包发图标；
+// - 档位必须一眼分得出来，否则用户以为"英文档=输入法坏了"。
+//
+// 🔴 两个"不报错但不显示"的坑（2026-10-14 实测，Fedora Plasma 6.3）：
+// 1. **注册参数**只传唯一名，拼上路径会被静默丢弃 —— 见 `register_item`。
+// 2. **接口按规格全量声明**：KDE 的 watcher（`/usr/lib64/qt6/plugins/kf6/kded/
+//    statusnotifierwatcher.so`）用 Qt 生成的 `OrgKdeStatusNotifierItemInterface`
+//    代理比对我们的 introspection，签名对不上同样不报错。`IconThemePath` 规格里
+//    是单个 `s`（不是 `as`），`ToolTip`/`Menu`/`OverlayIcon*`/`AttentionMovieName`/
+//    `WindowId` 和 7 个 `New*` 信号、Plasma 6.3 新增的 `ProvideXdgActivationToken`
+//    都要占位（值给空即可），否则图标不出现。
+// dbusmenu（`com.canonical.dbusmenu`）是另一整套接口，`Menu` 回 `/` 表示没有菜单；
+// 左键/右键都走 `Activate`/`ContextMenu` → 开设置窗。
+
+use std::sync::{Arc, Mutex};
+use zbus::zvariant::ObjectPath;
+use zbus::Connection;
+
+/// 路径用 KDE 的默认值 `/StatusNotifierItem`（同会话里能正常显示的
+/// xwaylandvideobridge 用的就是这个路径；watcher 也把它当缺省值）。
+const SNI_PATH: &str = "/StatusNotifierItem";
+const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
+const SNI_WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+const SNI_WATCHER_PATH: &str = "/StatusNotifierWatcher";
+
+/// 把自己报给托盘（`RegisterStatusNotifierItem(s)`）。
+///
+/// 🔴 参数**只传本连接的唯一名**（`:1.253`），不要把对象路径拼在后面。
+/// 实测（2026-10-14，Fedora KDE Plasma 6.3 / kf6 statusnotifierwatcher kded 模块）：
+/// 传 `":1.253/StatusNotifierItem"` 时 watcher **不报错、不发信号、条目不进
+/// `RegisteredStatusNotifierItems`** —— 它把整个串当服务名去查，查不到就静默 return；
+/// 只传唯一名则立刻注册成功（列表里显示成 `:1.253/StatusNotifierItem`，路径是它
+/// 自己补的缺省值，所以我们必须把对象导出在 `/StatusNotifierItem`，见 SNI_PATH）。
+///
+/// 用 `conn.call_method` 而不是 `#[zbus::proxy]` 生成代理：这个宏在当前
+/// zbus 版本不认 `destination`/`path` 属性，而这里只有一个方法，手搓更省事。
+async fn register_item(conn: &Connection) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let unique = conn
+        .unique_name()
+        .map(|s| s.as_str().to_string())
+        .ok_or("拿不到本连接的唯一名")?;
+    conn.call_method(
+        Some(SNI_WATCHER_NAME),
+        SNI_WATCHER_PATH,
+        Some(SNI_WATCHER_NAME),
+        "RegisterStatusNotifierItem",
+        &(unique,),
+    )
+    .await
+    .map_err(|e| format!("RegisterStatusNotifierItem：{e}"))?;
+    Ok(())
+}
+
+/// SNI 的 `a(iiay)`：一组 (宽, 高, ARGB32 像素)。
+type Pixmap = Vec<(i32, i32, Vec<u8>)>;
+
+/// 画一枚 `size` 方的徽标：圆角底 + 居中的字，返回**网络字节序** ARGB32
+/// （每像素 a,r,g,b —— 不是 X11 那套 BGRA/小端）。
+fn badge_pixels(font: Option<&ab_glyph::FontVec>, glyph: &str, size: i32, bg: u32, fg: u32) -> Vec<u8> {
+    let mut buf = vec![0u32; (size * size) as usize];
+    let r = (size / 3).max(2);
+    for py in 0..size {
+        for px in 0..size {
+            let dx = if px < r { r - px } else if px >= size - r { px - (size - r - 1) } else { 0 };
+            let dy = if py < r { r - py } else if py >= size - r { py - (size - r - 1) } else { 0 };
+            if dx * dx + dy * dy <= r * r {
+                buf[(py * size + px) as usize] = rgb_px(bg);
+            }
+        }
+    }
+
+    if let Some(f) = font {
+        let scale = ab_glyph::PxScale::from(size as f32 * 0.76);
+        let scaled = f.as_scaled(scale);
+        // 先按基线 y=0 量出每个字的**墨迹框**，再把整块墨平移到徽标正中。
+        // 🔴 不能拿 ascent/descent 推基线：CJK 字体的 ascent 常常超过 1em，
+        // 那样算出的基线落到徽标底边之外，「中」被切掉半截（2026-10-14 实机截图所见）。
+        let mut ink: Vec<ab_glyph::OutlinedGlyph> = Vec::new();
+        let mut pen_x = 0f32;
+        for ch in glyph.chars() {
+            let gid = scaled.glyph_id(ch);
+            if let Some(og) = f.outline_glyph(ab_glyph::Glyph {
+                id: gid,
+                scale,
+                position: ab_glyph::point(pen_x, 0.0),
+            }) {
+                ink.push(og);
+            }
+            pen_x += scaled.h_advance(gid);
+        }
+        if !ink.is_empty() {
+            let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+            let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+            for og in &ink {
+                let b = og.px_bounds();
+                min_x = min_x.min(b.min.x);
+                min_y = min_y.min(b.min.y);
+                max_x = max_x.max(b.max.x);
+                max_y = max_y.max(b.max.y);
+            }
+            let off_x = (size as f32 - (max_x - min_x)) / 2.0 - min_x;
+            let off_y = (size as f32 - (max_y - min_y)) / 2.0 - min_y;
+            for og in &ink {
+                let b = og.px_bounds();
+                let (bx, by) = (b.min.x, b.min.y);
+                og.draw(|gx, gy, cov| {
+                    let a = (cov * 255.0) as i32;
+                    if a <= 0 {
+                        return;
+                    }
+                    let x = (gx as f32 + bx + off_x).floor() as i32;
+                    let y = (gy as f32 + by + off_y).floor() as i32;
+                    if x < 0 || y < 0 || x >= size || y >= size {
+                        return;
+                    }
+                    let i = (y * size + x) as usize;
+                    let dst = buf[i];
+                    let da = ((dst >> 24) & 0xFF) as i32;
+                    if da == 0 {
+                        // 徽标外的透明角：只留字形自己的 alpha
+                        buf[i] = ((a as u32) << 24) | (fg & 0xFFFFFF);
+                        return;
+                    }
+                    let mix = |sc: u32, dc: u32| -> u32 {
+                        ((sc * a as u32 + dc * (255 - a as u32)) / 255) as u32
+                    };
+                    buf[i] = 0xFF000000
+                        | (mix((fg >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                        | (mix((fg >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                        | mix(fg & 0xFF, dst & 0xFF);
+                });
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(buf.len() * 4);
+    for p in buf {
+        // 网络字节序：a,r,g,b
+        out.push(((p >> 24) & 0xFF) as u8);
+        out.push(((p >> 16) & 0xFF) as u8);
+        out.push(((p >> 8) & 0xFF) as u8);
+        out.push((p & 0xFF) as u8);
+    }
+    out
+}
+
+/// 按当前运行态 + 主题出图标。给两个尺寸，KDE 按面板 DPI 自己挑，避免放大发虚。
+fn build_icon(font: Option<&ab_glyph::FontVec>, st: &ui_config::State, t: &ui_config::Tokens) -> Pixmap {
+    let glyph = st.glyph();
+    vec![
+        (22, 22, badge_pixels(font, glyph, 22, t.pal.hilited_back, t.pal.hilited_text)),
+        (32, 32, badge_pixels(font, glyph, 32, t.pal.hilited_back, t.pal.hilited_text)),
+    ]
+}
+
+/// SNI 对象。左键 `Activate` → 通知 X 线程开设置窗。
+struct Tray {
+    tx: mpsc::Sender<Msg>,
+    icon: Arc<Mutex<Pixmap>>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl Tray {
+    /// 左键：开/唤设置窗（**这是设置功能的可见入口**，不能只留快捷键）。
+    fn activate(&self, x: i32, y: i32) {
+        let _ = (x, y);
+        log::info!("[dada-panel] 托盘 Activate → 打开设置窗");
+        if self.tx.send(Msg::OpenSettings).is_err() {
+            log::warn!("[dada-panel] X 线程已断，设置窗开不出来");
+        }
+    }
+
+    fn secondary_activate(&self, x: i32, y: i32) {
+        let _ = (x, y);
+    }
+
+    /// 右键：没有 dbusmenu 可弹，同样开设置窗（用户从右键期待"菜单/设置"）。
+    fn context_menu(&self, x: i32, y: i32) {
+        self.activate(x, y);
+    }
+
+    fn scroll(&self, delta: i32, orientation: String) {
+        let _ = (delta, &orientation);
+    }
+
+    /// Plasma 6.3 起，托盘在 `Activate` 之前会先推一个 xdg 激活令牌过来，
+    /// 让被唤醒的窗口能抢到前台。**声明里没有这个方法，watcher 就判
+    /// "接口声明不匹配"而静默丢弃整个条目**（实测），所以哪怕只是收下来不用。
+    fn provide_xdg_activation_token(&self, token: String) {
+        log::debug!("[dada-panel] 收到 xdg 激活令牌（长度 {}）", token.len());
+    }
+
+    // ---- 以下信号**只为声明而存在**（watcher 比对接口声明要看它们）：真正发出
+    // NewIcon 走 `emit_new_icon` 那套手搓 Message —— zbus 给信号方法生成的发射体
+    // 需要 `&SignalContext<'_>`，那个借用带不进我们的轮询循环（引擎侧同因，见
+    // `dada-ibus.rs::DadaEngine::emit`）。
+    #[zbus(signal)]
+    async fn new_icon(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_attention_icon(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_overlay_icon(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_tool_tip(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_title(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_menu(ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_status(
+        ctxt: &zbus::object_server::SignalContext<'_>,
+        status: String,
+    ) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        "dada".into()
+    }
+
+    #[zbus(property)]
+    fn category(&self) -> String {
+        "ApplicationStatus".into()
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> String {
+        "哒哒输入法".into()
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> String {
+        "Active".into()
+    }
+
+    /// false = "左键不是我负责的东西"，KDE 于是把左键作为 Activate 发给我们；
+    /// 置 true 会变成"左键弹菜单"，而我们没有菜单。
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Pixmap {
+        self.icon.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> String {
+        String::new()
+    }
+
+    /// 规格里是**单个** `s`（不是 `as`）。写成 `as` 会让 watcher 的 Qt 代理
+    /// 比对签名失败 ⇒ 整个条目被静默丢弃。
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_name(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_pixmap(&self) -> Pixmap {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_icon_name(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn attention_icon_pixmap(&self) -> Pixmap {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_movie_name(&self) -> String {
+        String::new()
+    }
+
+    /// `(sa(iiay)ss)` = (图标名, 图标像素, 标题, 副标题)。我们没有悬浮提示，
+    /// 但**必须按这个签名占位**，否则声明比对不过。
+    #[zbus(property)]
+    fn tool_tip(&self) -> (String, Pixmap, String, String) {
+        (String::new(), Vec::new(), String::new(), String::new())
+    }
+
+    /// dbusmenu 的对象路径；`/` = 没有菜单（我们右键直接走 `ContextMenu`）。
+    #[zbus(property)]
+    fn menu(&self) -> OwnedObjectPath {
+        OwnedObjectPath::from(ObjectPath::from_static_str_unchecked("/"))
+    }
+
+    #[zbus(property)]
+    fn window_id(&self) -> i32 {
+        0
+    }
+}
+
+/// 托盘常驻任务：会话总线断了/桌面重启都重来一轮。
+async fn serve_tray(tx: mpsc::Sender<Msg>, font: Option<Arc<ab_glyph::FontVec>>) {
+    loop {
+        if let Err(e) = tray_session(&tx, font.as_deref()).await {
+            log::warn!("[dada-panel] 托盘会话结束：{e}（3s 后重来）");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn tray_session(
+    tx: &mpsc::Sender<Msg>,
+    font: Option<&ab_glyph::FontVec>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let conn = Connection::session().await?;
+    let st = ui_config::read_state();
+    let tokens = ui_config::load();
+    log::info!("[dada-panel] 托盘初始档位={}", st.glyph());
+    let icon = Arc::new(Mutex::new(build_icon(font, &st, &tokens)));
+    conn.object_server()
+        .at(
+            SNI_PATH,
+            Tray {
+                tx: tx.clone(),
+                icon: Arc::clone(&icon),
+            },
+        )
+        .await?;
+
+    let dbus = zbus::fdo::DBusProxy::builder(&conn).build().await?;
+    let mut registered = match register_item(&conn).await {
+        Ok(()) => {
+            log::info!("[dada-panel] 托盘图标已注册（{SNI_WATCHER_NAME}）");
+            true
+        }
+        Err(e) => {
+            // 开机时 plasma 的托盘可能比面板晚起，这不是错误，轮询会补上。
+            log::warn!("[dada-panel] 托盘暂不可注册：{e}");
+            false
+        }
+    };
+    let mut watcher_owner = get_owner(&dbus).await;
+    let mut state_mtime = ui_config::state_mtime();
+    let mut conf_mtime = ui_config::conf_mtime();
+    let mut last_try = std::time::Instant::now();
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // 没注册上就每 3s 重试；watcher 换主人（plasmashell 重启）就重新注册。
+        let owner = get_owner(&dbus).await;
+        if owner != watcher_owner {
+            log::info!("[dada-panel] 托盘 watcher 换主人（{watcher_owner:?} → {owner:?}），重注册");
+            watcher_owner = owner;
+            registered = false;
+        }
+        if !registered && last_try.elapsed() >= Duration::from_secs(3) {
+            last_try = std::time::Instant::now();
+            match register_item(&conn).await {
+                Ok(()) => {
+                    registered = true;
+                    log::info!("[dada-panel] 托盘图标已注册");
+                }
+                Err(e) => log::debug!("[dada-panel] 托盘还没就绪：{e}"),
+            }
+        }
+
+        let s_mtime = ui_config::state_mtime();
+        let c_mtime = ui_config::conf_mtime();
+        if s_mtime == state_mtime && c_mtime == conf_mtime {
+            continue;
+        }
+        state_mtime = s_mtime;
+        conf_mtime = c_mtime;
+        let new = build_icon(font, &ui_config::read_state(), &ui_config::load());
+        *icon.lock().expect("图标锁中毒") = new;
+        // KDE 收到 NewIcon 会重新读 IconPixmap（PropertiesChanged 那套先不用：
+        // 属性签名写错会让整个 GetAll 失败，图标直接不出现）。
+        emit_new_icon(&conn).await;
+    }
+}
+
+/// `NewIcon` 信号（无参）。
+///
+/// 手搓 `Message::signal` 而不是 `#[zbus(signal)]`：后者的
+/// `SignalContext<'a>` 借用生命周期没法带到这个轮询循环里（引擎侧同因，见
+/// `dada-ibus.rs::DadaEngine::emit`）。
+async fn emit_new_icon(conn: &Connection) {
+    let built = zbus::Message::signal(SNI_PATH, SNI_IFACE, "NewIcon")
+        .and_then(|m| m.interface(SNI_IFACE))
+        .and_then(|m| m.member("NewIcon"))
+        .and_then(|m| m.build(&()));
+    match built {
+        Ok(msg) => {
+            if let Err(e) = conn.send(&msg).await {
+                log::warn!("[dada-panel] 托盘 NewIcon 信号发送失败：{e}");
+            }
+        }
+        Err(e) => log::warn!("[dada-panel] 托盘 NewIcon 构造失败：{e}"),
+    }
+}
+
+async fn get_owner(dbus: &zbus::fdo::DBusProxy<'_>) -> Option<String> {
+    let name = match zbus::names::BusName::try_from(SNI_WATCHER_NAME) {
+        Ok(n) => n,
+        Err(_) => return None,
+    };
+    dbus.get_name_owner(name).await.ok().map(|s| s.to_string())
 }
 
 // ---------------------------------------------------------------- X11 渲染
@@ -750,8 +1178,8 @@ impl Xui {
     }
 }
 
-fn x_thread(rx: mpsc::Receiver<Msg>) {
-    let Some(font) = load_font() else {
+fn x_thread(rx: mpsc::Receiver<Msg>, font: Option<Arc<ab_glyph::FontVec>>) {
+    let Some(font) = font else {
         log::error!("[dada-panel] 找不到 CJK 字体，候选窗画不出文字（设 DADA_PANEL_FONT）");
         return;
     };
@@ -785,6 +1213,9 @@ fn x_thread(rx: mpsc::Receiver<Msg>) {
                     last = Some((cands, labels, cursor_in_page));
                 }
                 Ok(Msg::Hide) => last = None,
+                Ok(Msg::OpenSettings) => {
+                    log::info!("[dada-panel] 托盘要求打开设置窗");
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -830,8 +1261,17 @@ async fn main() {
     log::set_max_level(log::LevelFilter::Info);
     log::info!("[dada-panel] 启动 pid={}", std::process::id());
 
+    // 字体只加载一次，X 线程和托盘共享（Noto CJK 一份十几 MB，不该有两份）。
+    let font: Option<Arc<ab_glyph::FontVec>> = load_font().map(Arc::new);
+
     let (tx, rx) = mpsc::channel::<Msg>();
-    std::thread::spawn(move || x_thread(rx));
+    {
+        let font = font.clone();
+        std::thread::spawn(move || x_thread(rx, font));
+    }
+    // 托盘挂在**会话总线**上，和 IBus 私有总线那条连接互不相干：
+    // IBus daemon 重启时图标不能跟着消失。
+    tokio::spawn(serve_tray(tx.clone(), font));
 
     loop {
         let Some(addr) = ibus_address() else {

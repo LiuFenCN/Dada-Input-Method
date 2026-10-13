@@ -20,6 +20,9 @@
 
     S1 环境自检          依赖齐不齐、能不能拿到图形会话环境、组件描述装上了没
     S2 IBus daemon       私有 socket 能否读到 Address 属性（这台没有 GetVersion）
+    S2b 候选面板         daemon 的 --panel 进程（自研 dada-panel）在跑
+    S2c 状态图标         桌面 StatusNotifierWatcher 的已注册列表里有面板 ——
+                         KDE 注册失败**不报错**，只能反查（详见 step_tray 注释）
     S3 引擎进程          引擎由 IBus 按 <exec> **按需拉起**，所以这里没进程是正常的；
                          要抓的是"别出现第二个"（重复实例会抢按键）
     S4 首选项可见        组件表 Engines 含 dada 且 language=zh_CN ——
@@ -738,6 +741,48 @@ def step_panel():
     record(PASS if ok else WARN, "S2b 候选面板", info)
 
 
+def step_tray():
+    """S2c 状态图标：托盘 StatusNotifierItem 有没有真的挂上桌面（#26 的回归位）。
+
+    🔴 必须**反查**，不能看面板日志说"已注册"就信。KDE 的 watcher 在注册参数或
+    接口声明对不上时**不报错、不发信号、条目不进列表**（2026-10-14 定位了两小时），
+    客户端拿到的却是方法调用成功 —— 日志只能证明"我们调过"。
+    所以判据是：拿 watcher 的 `RegisteredStatusNotifierItems`，逐个查条目主人的
+    pid，看是不是面板自己。
+    """
+    head("S2c 状态图标（托盘 StatusNotifierItem）")
+    rc, out = run(["pgrep", "-x", "dada-panel"])
+    if rc != 0 or not out.split():
+        record(WARN, "S2c 托盘图标", "面板没在跑，谈不上托盘")
+        return
+    panel_pids = {int(p) for p in out.split()}
+    watcher = "org.kde.StatusNotifierWatcher"
+    rc, out = sh(f"gdbus call --session --dest {watcher} --object-path "
+                 f"/StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get "
+                 f"{watcher} RegisteredStatusNotifierItems")
+    if rc != 0:
+        record(WARN, "S2c 托盘图标", "这个桌面没有 StatusNotifierWatcher（非 KDE），跳过")
+        return
+    for _ in range(4):                     # 面板是启动后异步注册的，给几秒
+        items = re.findall(r":\d+\.\d+/[A-Za-z0-9_/]*", out)
+        for it in items:
+            rc2, out2 = sh("gdbus call --session --dest org.freedesktop.DBus "
+                           "--object-path /org/freedesktop/DBus --method "
+                           f"org.freedesktop.DBus.GetConnectionUnixProcessID '{it.split('/')[0]}'")
+            m = re.search(r"\b(\d+)\b", out2)
+            if m and int(m.group(1)) in panel_pids:
+                record(PASS, "S2c 托盘图标", f"{it}（面板 pid {m.group(1)}）已注册")
+                return
+        time.sleep(2)
+        rc, out = sh(f"gdbus call --session --dest {watcher} --object-path "
+                     f"/StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get "
+                     f"{watcher} RegisteredStatusNotifierItems")
+    record(FAIL, "S2c 托盘图标",
+           f"watcher 里 {len(items)} 个条目没有一个是面板（pid {sorted(panel_pids)}）："
+           f"{items} —— 图标不会显示。查 register_item 的参数（只能传唯一名）"
+           f"和接口声明是否合 SNI 规格")
+
+
 def engine_pids():
     """当前在跑的引擎进程 pid 列表。"""
     rc, out = run(["pgrep", "-f", "dada-ibus"])
@@ -1167,6 +1212,7 @@ def main():
     if not step_daemon():
         return summary()
     step_panel()
+    step_tray()                 # 状态图标（#26）—— 注册失败在 D-Bus 上不报错，只能反查
     step_engine(not args.no_restart)
     step_preferences_visible()      # 组件表 —— 决定首选项列不列得出我们
     step_global_engine()            # 激活 = 同时触发 IBus 按需 spawn 引擎
