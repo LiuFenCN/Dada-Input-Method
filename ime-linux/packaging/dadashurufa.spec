@@ -15,7 +15,9 @@
 #   产物 ~/rpmbuild/RPMS/x86_64/dadashurufa-<ver>-<rel>.fcNN.<arch>.rpm
 
 Name:           dadashurufa
-Version:        0.1.0
+# ⚠️ 必须与 ime-linux/Cargo.toml 的 version 同步：build_rpm.sh 用后者拼源码 tar 名，
+# 对不上 rpmbuild 会找不到 Source0。
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        哒哒输入法 —— KDE Plasma Wayland 下的 IBus 中文输入法（全拼/双拼/英文）
 
@@ -153,6 +155,12 @@ echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登�
 %{_datadir}/applications/dadashurufa-wayland.desktop
 
 %changelog
+* Tue Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.1-1
+- 候选面板样式对齐 Windows（一行 9 项 + 圆角胶囊 + 主题令牌 conf）
+- 托盘自绘设置窗：写共享 conf，引擎与面板改配置不重启即生效
+- 状态图标按 SNI 规格全量声明，重启后不再隐形
+- 解码器：单字读音必须与字数对齐，修「整句分词被当成一个候选」
+
 * Tue Oct 13 2026 LiuFenCN <792818521@qq.com> - 0.1.0-1
 - 首个 RPM：dada-ibus + dada-panel + 词库 + 组件描述 + KWin 桌面集成
 - %post 预登记 kwinrc 与 IBus preload-engines，装完即出现在切换列表
