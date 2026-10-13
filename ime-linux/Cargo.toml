@@ -27,6 +27,11 @@ path = "src/bin/probe_ibus.rs"
 name = "probe-component"
 path = "src/bin/probe_component.rs"
 
+# 自研候选面板：实现 org.freedesktop.IBus.Panel，替换会崩的 ibus-ui-gtk3。
+[[bin]]
+name = "dada-panel"
+path = "src/bin/dada-panel.rs"
+
 # 按键状态机自测：不需要 IBus /图形会话，验证「键码 → 候选 → 上屏」链路。
 [[bin]]
 name = "diag-engine"
@@ -60,6 +65,14 @@ features = ["rt-multi-thread", "macros"]
 [dependencies.serde]
 version = "1"
 default-features = false
+
+# dada-panel 的 X11 自绘候选窗（override-redirect，经 XWayland，KWin 不管它）。
+[dependencies.x11rb]
+version = "0.13"
+
+# 文字光栅化：CJK 字形直接吃 Noto Sans CJK（系统已装），不引 GTK/Pango。
+[dependencies.ab_glyph]
+version = "0.2"
 
 [dev-dependencies]
 libloading = "0.8"

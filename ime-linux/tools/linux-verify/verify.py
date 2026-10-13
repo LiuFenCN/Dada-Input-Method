@@ -10,7 +10,10 @@
 
 被验证的链路（KDE Wayland，2026-10-10 从二进制里挖实的）：
 
-    KWin ──zwp_input_method_v2──▶ ibus-ui-gtk3 ──D-Bus──▶ dada-ibus ──▶ ime-core
+    KWin ──zwp_input_method_v2──▶ ibus-ui-gtk3(IM) ──D-Bus──▶ dada-ibus ──▶ ime-core
+    候选 UI 由自研 dada-panel 渲染（抢占 org.freedesktop.IBus.Panel）——
+    stock 面板 ibus-ui-gtk3 渲染我们的候选表必崩（SIGSEGV，2026-10-13 实测，
+    同 Fedora bugzilla 2437635），所以面板环节也是自己的代码。
 
 任何一环断了，症状都是"打不出中文"，但根因完全不同，所以检查项严格按
 链路顺序排 —— **第一个 FAIL 处就是断点**，它之前都是好的：
@@ -65,6 +68,7 @@ REPO = HERE.parent.parent.parent            # .../dadashurufa
 INSTALL_PREFIX = Path(os.environ.get("DADA_PREFIX",
                                      str(Path.home() / "dadashurufa-install")))
 ENGINE_BIN = INSTALL_PREFIX / "bin" / "dada-ibus"
+PANEL_BIN = INSTALL_PREFIX / "bin" / "dada-panel"
 UNIT = "dada-ibus.service"      # 旧部署的引擎单元；现在只用来判断"还在不在"
 WAYLAND_DESKTOP = (Path.home() / ".local/share/applications"
                    / "dadashurufa-wayland.desktop")
@@ -236,20 +240,37 @@ def ibus_get(prop):
     daemon 判成死的。
     ⚠️ 也**绝不能**用 GetAll —— `Engines` 属性里塞了全部 xkb 引擎描述，一次输出 540KB。
     """
-    addr = ibus_address()
-    dest = f"--address {shlex.quote(addr)}" if addr else "--session"
-    return sh(f"gdbus call {dest} --dest org.freedesktop.IBus "
-              f"--object-path /org/freedesktop/IBus "
-              f"--method org.freedesktop.DBus.Properties.Get "
-              f"org.freedesktop.IBus {prop}", timeout=25)
+    return _ibus_retry(lambda: sh(
+        f"gdbus call {_dest()} --dest org.freedesktop.IBus "
+        f"--object-path /org/freedesktop/IBus "
+        f"--method org.freedesktop.DBus.Properties.Get "
+        f"org.freedesktop.IBus {prop}", timeout=25))
 
 
 def ibus_call(method, args=""):
+    return _ibus_retry(lambda: sh(
+        f"gdbus call {_dest()} --dest org.freedesktop.IBus "
+        f"--object-path /org/freedesktop/IBus "
+        f"--method org.freedesktop.IBus.{method} {args}", timeout=25))
+
+
+def _dest():
     addr = ibus_address()
-    dest = f"--address {shlex.quote(addr)}" if addr else "--session"
-    return sh(f"gdbus call {dest} --dest org.freedesktop.IBus "
-              f"--object-path /org/freedesktop/IBus "
-              f"--method org.freedesktop.IBus.{method} {args}", timeout=25)
+    return f"--address {shlex.quote(addr)}" if addr else "--session"
+
+
+def _ibus_retry(fn):
+    """gdbus 连不上就歇 2s 用**新读的地址**再试一次。
+
+    daemon 被重拉的瞬间旧 socket 会消失（"无法连接：没有那个文件或目录"），
+    新地址文件要等它写完 —— 一次重试能吸收掉这个窗口期，别把瞬时抖动判成断链。
+    """
+    rc, out = fn()
+    if rc != 0 and ("无法连接" in out or "Failed to connect" in out
+                    or "Connection refused" in out or "没有那个文件" in out):
+        time.sleep(2)
+        rc, out = fn()
+    return rc, out
 
 
 class Journal:
@@ -299,12 +320,12 @@ def inject(seq, delay=0.09):
 class CandWatcher(threading.Thread):
     """后台扫 X 窗口，记录候选条是否出现过、出现在哪儿。
 
-    Plasma Wayland 下 ibus-ui-gtk3 的候选条是 override-redirect 的 X11 窗口
-    （KWin 不管它，所以 candpos.py 才能从外部挪它），Xlib 扫得到。
-    **必须与注入同时进行** —— 候选条只在组词期间存在，事后再扫必然扫不到。
+    dada-panel 画的是 override-redirect 的 X11 窗口（经 XWayland，KWin 不管，
+    Xlib 扫得到）。**必须与注入同时进行** —— 候选条只在组词期间存在，事后
+    再扫必然扫不到。
     """
 
-    CLASS_KEY = "ibus-ui-gtk3"
+    CLASS_KEY = "dada-panel"
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -334,8 +355,8 @@ class CandWatcher(threading.Thread):
             if not win.get_attributes().override_redirect:
                 return
             g = win.get_geometry()
-            # 与 candpos.py 同一套筛选：面板主窗 10x10、通知气泡 545x126 都要排除。
-            if g.width < 120 or g.height > 80:
+            # 候选条：竖排候选可到 9 行（~350px）；mono 字体下整条可能只有几十宽
+            if g.width < 40 or g.height > 500:
                 return
         except Exception:
             return
@@ -447,7 +468,7 @@ def step_build():
         record(SKIP, "S0 build", f"找不到仓库根 {REPO}，跳过构建")
         return
     rc, out = run(["cargo", "build", "--release", "-p", "ime-linux",
-                   "--bin", "dada-ibus"], timeout=1200)
+                   "--bin", "dada-ibus", "--bin", "dada-panel"], timeout=1200)
     if rc != 0:
         record(FAIL, "S0 cargo build", "编译失败", out)
         return
@@ -469,7 +490,23 @@ def step_build():
     #    构建后只需要换引擎二进制：杀引擎进程，daemon 会按 <exec> 重新拉起。
     #    daemon 真不在（冷启动/首次安装）才由 ensure_daemon() 兜底拉起。
     sh("systemctl --user disable --now ibus.service 2>/dev/null", timeout=30)
-    ok, info = ensure_daemon()
+    # 🔴 面板换血：--panel 改指 dada-panel 后，旧栈必须**整体**重启才生效 ——
+    #    只杀裸面板/daemon 没用：IM 服务端（KWin 的子进程）还攥着旧的
+    #    --daemon-args，会自己把带旧参数的 daemon 再拉起来（2026-10-13 实测）。
+    #    所以连 IM 服务端一起送走，然后等 KWin 按新 desktop Exec 重拉
+    #    （本机实测 ~50s），等不到才自己拉。此刻状态清零无所谓：S5 重新激活。
+    rc_stock, _ = run(["pgrep", "-f", r"^/usr/libexec/ibus-ui-gtk3$"])
+    rc_ours, _ = run(["pgrep", "-f", "install/bin/dada-panel"])
+    if rc_stock == 0 and rc_ours != 0:
+        run(["pkill", "-f", r"^/usr/libexec/ibus-ui-gtk3$"])
+        run(["pkill", "-f", r"ibus-ui-gtk3 --enable-wayland-im"])
+        run(["pkill", "-x", "ibus-daemon"])
+        time.sleep(1)
+        record(WARN, "S0 面板换血",
+               "旧栈在跑（--panel 还指向已退役的 ibus-panel-x11），整体重启等 KWin 重拉")
+        ok, info = ensure_daemon(wait_kwin=75)
+    else:
+        ok, info = ensure_daemon()
     record(PASS if ok else WARN, "S0 IBus 可用", info)
 
 
@@ -507,12 +544,13 @@ def step_env():
     record(PASS if comp.is_file() else FAIL, "S1 IBus 组件描述",
            str(comp) if comp.is_file() else
            "缺失 ⇒ 「添加输入法」列表里没有哒哒：跑 install_dev.sh（它会 sudo 装）")
-    # 候选条定位守护：KDE 下 IBus 面板拿不到光标坐标，只会画在 (0,0)，
-    # 靠 dada-candpos.service 挪到屏幕底部。它没跑的话候选框会"看不见"，
-    # 但输入其实是通的 —— 不查这一项就会把"看不见"误判成"打不出"。
-    rc, out = sh("systemctl --user is-active dada-candpos.service")
-    record(PASS if rc == 0 else WARN, "S1 candpos",
-           out.strip() + ("" if rc == 0 else "：候选框会画在屏幕左上角 (0,0)"))
+    panel_comp = Path("/usr/share/ibus/component/gtkpanel.xml")
+    if panel_comp.is_file() and "dada-panel" in panel_comp.read_text(errors="ignore"):
+        record(PASS, "S1 面板组件", "gtkpanel.xml → dada-panel（无 --panel 时的兜底）")
+    else:
+        record(WARN, "S1 面板组件",
+               "gtkpanel.xml 还指向 stock —— 正常路径走 desktop 的 --panel，"
+               "此项只是兜底；重跑 install_dev.sh 可改写")
 
 
 def step_release_contents():
@@ -569,17 +607,53 @@ def step_release_contents():
         print("        │ " + out.strip()[:300], flush=True)
 
 
-def ensure_daemon():
+def ensure_panel():
+    """确认自研候选面板 dada-panel 在跑（不主动拉起）。
+
+    正常路径：KWin 拉起 IM 桥（desktop Exec），`--exec-daemon` 带出的
+    ibus-daemon 按 `--panel $PREFIX/bin/dada-panel` 把面板作为 lifeline 子进程
+    直接 spawn（2026-10-13 实测：--panel 才是面板的来源；旧包装
+    ibus-panel-x11 exec 的 stock ibus-ui-gtk3 已退役）。这里只做确认。
+    🔴 **绝不能杀占着 Panel 名的进程**（stock 裸面板也在内）：名字一消失
+    daemon 就自杀退出（2026-10-13 实测：pkill 裸面板 → daemon 秒退 → KWin
+    重拉整套栈 → 地址文件换新 → 半条 verify 连死 socket）。D-Bus 的
+    REPLACE_EXISTING 也顶替不了没设 AllowReplacement 的 owner —— 「抢名换
+    面板」这条路走不通，面板换血只能靠重启 IBus。
+    """
+    rc, out = run(["pgrep", "-a", "-f", "install/bin/dada-panel"])
+    pids = out.strip().splitlines() if rc == 0 and out.strip() else []
+    rc2, _ = run(["pgrep", "-f", r"^/usr/libexec/ibus-ui-gtk3$"])
+    stock = rc2 == 0
+    if len(pids) == 1 and not stock:
+        return True, f"dada-panel {pids[0].split()[0]}"
+    if len(pids) == 1 and stock:
+        return True, (f"dada-panel {pids[0].split()[0]}；⚠️ stock 裸面板也在跑"
+                      "（它收不到调用但白占内存）")
+    if len(pids) > 1:
+        return False, f"{len(pids)} 个面板实例：{' '.join(p.split()[0] for p in pids)}"
+    if stock:
+        return False, ("面板还是 stock 的（--panel 还指向已退役的 ibus-panel-x11）"
+                       "—— 跑 install_kde_wayland.sh 更新 desktop，verify 会自动换血")
+    return False, "没有面板进程 —— daemon 没起来？看 S2"
+
+
+def ensure_daemon(wait_kwin=0):
     """确保 IBus daemon 在跑；不在就按 desktop 的 Exec 拉起。
 
     🔴 daemon 归 KWin（kwinrc InputMethod）。2026-10-13 下午实测：KWin **会**
     在 IM 死后自动重拉（kwin_wayland 直接 spawn ibus-ui-gtk3，本机延迟可达
-    ~50s 且时刻不可预知）——所以这里不等它，daemon 不在就直接按 desktop 的
-    Exec 拉起（同一入口，KWin 不会再生一份）。环境用 bootstrap_env() 补好。
+    ~50s 且时刻不可预知）。wait_kwin>0 时先等这么久（换血后用：让 KWin 自己
+    重拉，避免我们手拉的栈和 KWin 的重拉撞成双栈），等不到才自己按 desktop
+    的 Exec 拉。环境用 bootstrap_env() 补好。
     """
-    rc, out = run(["pgrep", "-a", "ibus-daemon"])
-    if rc == 0 and out.strip():
-        return True, out.strip().splitlines()[0][:70]
+    deadline = time.time() + wait_kwin
+    while True:
+        rc, out = run(["pgrep", "-a", "ibus-daemon"])
+        if rc == 0 and out.strip():
+            return True, out.strip().splitlines()[0][:70]
+        if time.time() >= deadline:
+            break
+        time.sleep(2)
     try:
         exec_line = next(ln[len("Exec="):].strip() for ln in
                          WAYLAND_DESKTOP.read_text(encoding="utf-8").splitlines()
@@ -626,6 +700,17 @@ def step_daemon():
         _rc, cur = ibus_get("CurrentInputContext")
         record(PASS, "S2 InputContext", cur.strip()[:60])
     return ok
+
+
+def step_panel():
+    head("S2b 候选面板（daemon 按 --panel 直接拉起，即 daemon 的 lifeline）")
+    ok, info = False, ""
+    for _ in range(5):
+        ok, info = ensure_panel()
+        if ok:
+            break
+        time.sleep(1)
+    record(PASS if ok else WARN, "S2b 候选面板", info)
 
 
 def engine_pids():
@@ -875,8 +960,8 @@ def check_case(title, slug, keys, expect, level_on_fail=FAIL, note=""):
         x, y, w, h = cand
         at00 = (x == 0 and y == 0)
         record(WARN if at00 else PASS, f"{title.split()[0]} 候选窗",
-               f"{w}x{h} @ ({x},{y})" + ("  ← 画在 (0,0)：KDE 下被顶到角落，"
-                                         "跑 candpos.py 挪到屏幕底部" if at00 else ""))
+               f"{w}x{h} @ ({x},{y})" + ("  ← 画在 (0,0)：面板没拿到屏幕尺寸，"
+                                         "看 ~/.cache/dada-panel.log" if at00 else ""))
     if got.strip() == expect:
         record(PASS, f"{title.split()[0]} 上屏", repr(got))
     elif got.strip() == keys.strip():
@@ -971,6 +1056,7 @@ def main():
     J.mark()
     if not step_daemon():
         return summary()
+    step_panel()
     step_engine(not args.no_restart)
     step_preferences_visible()      # 组件表 —— 决定首选项列不列得出我们
     step_global_engine()            # 激活 = 同时触发 IBus 按需 spawn 引擎

@@ -26,11 +26,13 @@ Comment=哒哒输入法 —— Wayland 输入法（组词由自研解码核完�
 #   和 global engine，谁抢到 Wayland role 看启动顺序），就是「一会儿能用一会儿
 #   不能」的根源，实测 verify.py 的 S5 因此闪红。
 #
-#   --panel 指向我们的包装脚本（强制 X11 后端画候选窗，见该脚本头注释）；
-#   自研候选面板（AGPL 决定的一部分）落地后这里换成真正的面板二进制。
+#   --panel @PREFIX@/bin/dada-panel（2026-10-13 起）：面板由 daemon 按 --panel
+#   参数直接拉起（实测 ibus-daemon 就是这么干的；gtkpanel.xml 组件表在这条
+#   路径下不参与）。旧的 ibus-panel-x11 包装（exec stock ibus-ui-gtk3）退役 ——
+#   stock 面板渲染我们的候选表必崩（SIGSEGV，Fedora bugzilla 2437635）。
 #
 #   ⚠️ 引擎**不能**写进这个 Exec：ibus-ui-gtk3 不认识我们的可执行文件。
-Exec=/usr/libexec/ibus-ui-gtk3 --enable-wayland-im --exec-daemon --daemon-args "--xim --panel @PREFIX@/bin/ibus-panel-x11"
+Exec=/usr/libexec/ibus-ui-gtk3 --enable-wayland-im --exec-daemon --daemon-args "--xim --panel @PREFIX@/bin/dada-panel"
 
 # 标记为 KWin 的「虚拟键盘」候选（KCM 靠这个 key 列出输入法）
 X-KDE-Wayland-VirtualKeyboard=true

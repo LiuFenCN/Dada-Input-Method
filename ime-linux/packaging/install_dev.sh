@@ -10,18 +10,24 @@
 # 用法：./install_dev.sh [安装前缀]
 #   前缀默认 ~/dadashurufa-install
 #
-# ⚠️ 必须先在源码树里 `cargo build --release --bin dada-ibus`。
+# ⚠️ 必须先在源码树里 `cargo build --release --bin dada-ibus --bin dada-panel`。
 set -euo pipefail
 
 PREFIX="${1:-$HOME/dadashurufa-install}"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 BIN_SRC="$SRC/target/release/dada-ibus"
+PANEL_SRC="$SRC/target/release/dada-panel"
 DICT_SRC="$SRC/yuyanime/yuyansdk/src/main/assets/decoder"
 
 if [ ! -x "$BIN_SRC" ]; then
   echo "错误：找不到 $BIN_SRC" >&2
   echo "请先执行：cargo build --release --bin dada-ibus" >&2
+  exit 1
+fi
+if [ ! -x "$PANEL_SRC" ]; then
+  echo "错误：找不到 $PANEL_SRC" >&2
+  echo "请先执行：cargo build --release --bin dada-panel" >&2
   exit 1
 fi
 if [ ! -d "$DICT_SRC" ]; then
@@ -34,6 +40,11 @@ mkdir -p "$PREFIX/bin" "$PREFIX/decoder" "$PREFIX/applications"
 
 # 1) 引擎
 install -m 755 "$BIN_SRC" "$PREFIX/bin/dada-ibus"
+
+# 1b) 自研候选面板 —— stock 面板 ibus-ui-gtk3 渲染我们的 UpdateLookupTable 必崩
+#     （2026-10-13 实测 SIGSEGV，同 Fedora bugzilla 2437635），面板也换成自己的：
+#     dada-panel 只管把候选画出来，选词/翻页全在引擎里。
+install -m 755 "$PANEL_SRC" "$PREFIX/bin/dada-panel"
 
 # 2) 词库（只拷运行必需的；开发目录里的 wubi86.dict.yaml 是 GPL-3.0，
 #    **绝不能**进分发包 —— 这里显式排除，只在开发安装时也一并排除以免误用）
@@ -159,6 +170,59 @@ if systemctl --user disable --now ibus.service 2>/dev/null; then
   echo "   已停用旧的 ibus.service（daemon 归 KWin 拉，不再双份）"
 fi
 
+# 6) 面板接管。🔴 面板的真正来源是 desktop Exec 里的 `--panel`（2026-10-13
+#    实测：ibus-daemon 直接 spawn 它，gtkpanel.xml 组件表在这条路径下不参与；
+#    旧的 ibus-panel-x11 包装 exec 的就是 stock ibus-ui-gtk3）。主路径见
+#    dadashurufa-wayland.desktop（--panel 指向 dada-panel，由
+#    install_kde_wayland.sh 装）。这里把组件表里的 gtkpanel.xml 也改指
+#    dada-panel，兜住"daemon 没带 --panel"的路径；stock 面板渲染我们的
+#    UpdateLookupTable 必崩（SIGSEGV，同 Fedora bugzilla 2437635）。
+#    ⚠️ ibus 包升级会还原此文件，还原只是兜底失效（verify.py S1 会 WARN）。
+PANEL_COMP_SRC="$PREFIX/ibus/component/gtkpanel.xml"
+mkdir -p "$PREFIX/ibus/component"
+cat > "$PANEL_COMP_SRC" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 install_dev.sh 生成：stock 面板渲染哒哒的候选表必崩（SIGSEGV，
+     Fedora bugzilla 2437635），故面板组件改指自研 dada-panel。 -->
+<component>
+	<name>org.freedesktop.IBus.Panel</name>
+	<description>Dadashurufa Panel Component</description>
+	<exec>$PREFIX/bin/dada-panel</exec>
+	<version>1.0.0</version>
+	<author>dadashurufa</author>
+	<license>AGPL-3.0</license>
+	<homepage>https://github.com/dadashurufa</homepage>
+	<textdomain>dadashurufa</textdomain>
+</component>
+EOF
+# 原始文件留底：第一次改写前备份一次，还原 cp 回去即可
+if sudo -n test -e /usr/share/ibus/component/gtkpanel.xml 2>/dev/null \
+   && ! sudo -n test -e /usr/share/ibus/component/gtkpanel.xml.stock 2>/dev/null; then
+  sudo -n cp /usr/share/ibus/component/gtkpanel.xml \
+             /usr/share/ibus/component/gtkpanel.xml.stock 2>/dev/null || true
+fi
+if sudo -n install -m 644 "$PANEL_COMP_SRC" \
+        /usr/share/ibus/component/gtkpanel.xml 2>/dev/null; then
+  echo "   /usr/share/ibus/component/gtkpanel.xml → dada-panel（原版备份在 gtkpanel.xml.stock）"
+else
+  echo "⚠️  写不进 /usr/share/ibus/component/gtkpanel.xml —— 面板仍是 stock 的，" >&2
+  echo "    组词时它渲染候选表会崩、整条链路跟着死。手动补： sudo install -m 644 \\" >&2
+  echo "        $PANEL_COMP_SRC /usr/share/ibus/component/gtkpanel.xml" >&2
+fi
+# 兼容过渡：KWin 把 desktop 解析结果缓存在进程里（kbuildsycoca6 + reconfigure
+# 都不刷新，2026-10-13 实测），重登前它仍按旧 Exec 的 --panel .../ibus-panel-x11
+# 拉面板。把这个我们自己生成的包装改成 exec dada-panel，旧参数也能拉起新面板。
+if [ -e "$PREFIX/bin/ibus-panel-x11" ]; then
+  cat > "$PREFIX/bin/ibus-panel-x11" <<EOF
+#!/bin/sh
+# 2026-10-13 起 stock 面板退役（渲染哒哒候选表必崩，SIGSEGV）：旧入口直接转新面板。
+# KWin 缓存的旧 desktop Exec 重登前仍按 --panel .../ibus-panel-x11 拉起这里。
+exec $PREFIX/bin/dada-panel "\$@"
+EOF
+  chmod 755 "$PREFIX/bin/ibus-panel-x11"
+  echo "   $PREFIX/bin/ibus-panel-x11 → dada-panel（兼容 KWin 缓存的旧 Exec）"
+fi
+
 echo "   $PREFIX/bin/dada-ibus-launch.sh"
 echo '   ⚠️ 组件表变了，需要重启 IBus 才会重新扫描：'
 echo '      pkill ibus-daemon; pkill ibus-ui-gtk3   # KWin 自动重拉，或注销重登'
@@ -167,6 +231,7 @@ cat <<EOF
 
 == 完成 ==
   引擎   : $PREFIX/bin/dada-ibus
+  面板   : $PREFIX/bin/dada-panel（自研候选 UI，daemon 按 gtkpanel.xml 拉起）
   词库   : $PREFIX/decoder
   入口   : $PREFIX/applications/dadashurufa-ibus.desktop
   组件   : $SYS_COMP_DIR/dada.xml（首选项列表的来源，暂存副本在 $PREFIX/ibus/component/）

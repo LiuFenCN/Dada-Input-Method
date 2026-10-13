@@ -129,7 +129,8 @@ cat <<'EOF'
   组件表只在 daemon 启动时扫描，装完必须重启一次：
       pkill ibus-daemon; pkill ibus-ui-gtk3
   （KWin 会按 kwinrc 的 InputMethod 自动重新拉起；不放心就注销重登。）
-  金标准：pgrep -a ibus-daemon 必须恰好一行，且参数里带 --panel $PREFIX/bin/ibus-panel-x11。
+  金标准：pgrep -a ibus-daemon 必须恰好一行；候选面板由 daemon 按 --panel
+  直接拉起，pgrep -f dada-panel 应有一个（裸 ibus-ui-gtk3 不应再出现）。
 
   然后在**正常入口**里选我们一次：
       系统设置 → 输入法 /「ibus 首选项」→ 添加输入法 → 中文 → 哒哒输入法
