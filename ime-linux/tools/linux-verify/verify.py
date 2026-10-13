@@ -37,6 +37,7 @@
     S7 双拼端到端        上屏「你好」
     S8 模式环无五笔      连按切换键的轨迹应是 全拼→双拼→英文（旧 4 档环会停在英文）
     S8b 配置热应用       改 ~/.config/dada/ui.conf 后不重启引擎就该换模式
+    S11 自学习           选第 3 候选 → 落盘 ~/user_dict.txt → 下次同串它顶到首位
     S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
     S10 截图存档
 
@@ -96,6 +97,24 @@ CONF_PATH = Path(os.environ.get("DADA_UI_CONF",
                                 str(Path(os.environ.get("XDG_CONFIG_HOME",
                                                         str(Path.home() / ".config")))
                                      / "dada" / "ui.conf")))
+
+# 个人词库（自学习落盘处）。路径由启动包装固化：`DADA_USER_DICT`，默认 `~/user_dict.txt`
+# —— 与 dadashurufa.spec / install_dev.sh 里那行 export 保持一致。
+USER_DICT_PATH = Path(os.environ.get("DADA_USER_DICT", str(Path.home() / "user_dict.txt")))
+
+# S11 自学习的靶子串：全拼输入。选第几候选**运行时从面板候选表里挑**
+# （见 step_user_dict），因为学一次之后该词就会往上挪，写死序号会点到别的词。
+# 条件：第 k 项（k≥2）必须是多字、且读音正好等于该串 —— `canonical_pinyin_key`
+# 会把单字重键到它自身的读音下。词库换了先跑 diag_cand_dump 确认。
+LEARN_INPUT = "laoshi"
+
+# 面板日志（`dada-panel.rs::log_file()`，`DADA_PANEL_LOG` 可覆盖）。里面每帧候选都有一条
+# `Show: cursor=… cands=["老师", "老世", …]` —— 这是唯一能拿到"引擎这一下到底给了哪些候选"
+# 的入口（X 窗口只给几何，不给文字）。
+PANEL_LOG = Path(os.environ.get("DADA_PANEL_LOG",
+                                str(Path(os.environ.get("XDG_CACHE_HOME",
+                                                        str(Path.home() / ".cache")))
+                                     / "dada-panel.log")))
 
 # 切模式用的键：**Shift+字母**才切（`handle_key` 判的是
 # `shift && is_ascii_letter(keyval)`），单按 Shift 无效。选 `N` 是因为
@@ -431,6 +450,66 @@ def type_and_commit(art_dir, tag, keys):
     cand = w.seen
     t.close()
     return got, cand
+
+
+def panel_mark():
+    """面板日志的当前字节偏移（同 `Journal.mark`：用偏移筛，不用时间筛）。"""
+    return PANEL_LOG.stat().st_size if PANEL_LOG.is_file() else 0
+
+
+def panel_candidates(since):
+    """取 `since` 之后**最后一条** `Show: … cands=[…]` 的候选列表。
+
+    面板每收到一次 `UpdateLookupTable` 就打一条，所以"最后一条"就是当前组词态的
+    候选表。列表是 Rust 的 `{:?}` 调试格式（`"老师", "老世"`），只取引号里的项。
+    """
+    if not PANEL_LOG.is_file():
+        return []
+    try:
+        with open(PANEL_LOG, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(since)
+            txt = f.read()
+    except OSError:
+        return []
+    frames = re.findall(r"cands=\[(.*?)\]", txt, re.S)
+    if not frames:
+        return []
+    return re.findall(r'"([^"]*)"', frames[-1])
+
+
+def compose_once(learn_input=LEARN_INPUT, settle=0.6):
+    """在**已打开**的窗口里组一次词，返回面板这一帧的候选表。
+
+    每次都要现读：选中一个词之后它会往上挪（进 USER_TIER 档），下一轮按老序号点
+    到的就是别的词。
+    """
+    mark = panel_mark()
+    inject(learn_input)
+    time.sleep(settle)
+    return panel_candidates(mark)
+
+
+def press_pick(index):
+    """按数字键选第 `index` 项（0 基）。🔴 串里不能有空格 —— uinject 把空格解析成
+    一次空格按键，`3 ` 会先把首位选走。"""
+    inject(f"{index + 1}")
+    time.sleep(0.3)
+
+
+def press_drop():
+    """Esc 丢组词：只看排序、不产生学习记录，也不把拼音留在文档里。"""
+    inject("<esc>")
+    time.sleep(0.3)
+
+
+def user_dict_rows(key=None, mode="P"):
+    """读个人词库的 TSV 行（`mode<TAB>key<TAB>word<TAB>count<TAB>[拼音]`）。"""
+    if not USER_DICT_PATH.is_file():
+        return []
+    rows = [l.split("\t") for l in
+            USER_DICT_PATH.read_text(errors="ignore").splitlines() if l.strip()]
+    rows = [f for f in rows if len(f) >= 3 and f[0] == mode]
+    return [f for f in rows if key is None or f[1] == key]
 
 
 def switch_mode(want, cur):
@@ -1205,6 +1284,97 @@ def check_conf_hot_apply(cur):
     return (after if after in MODE_ORDER else cur), ok
 
 
+def step_user_dict(cur):
+    """S11 自学习：把同一个非首位候选连续选到"次数超过该键历史最高"，它就该落盘并顶到首位。
+
+    三层判据缺一层就是"看起来学了其实没生效"：
+      1. **数字键选词选中的确实是候选表第 k 项**（文档里就是它，且不是首位那个词）；
+      2. `~/user_dict.txt` 出现 `P<TAB>laoshi<TAB><词><TAB>次数` 行（record + 后台合并写盘）；
+      3. 再打一遍 `laoshi`，候选表**首位就是那个词**（叠加进工作词典生效）。
+
+    🔴 序号每轮现读、不写死：选中一个词它就往上挪。写死 `laoshi3` 连选两次时，第二次
+    实际点到了「老世」，连带触发误选降权把第一条撤掉 —— 落盘只剩「老世」，看着像引擎
+    漏学，其实是用例自己踩了自己造成的排序变化（2026-10-14 实测）。
+
+    🔴 **次数要超过该键历史最高 count** 才检查置顶：权重是 `USER_TIER + count×USER_BUMP`，
+    而这台开发机的个人词库会被历次 S11 反复写脏（实测 `老世=3` `老师=3` 打平，打平时
+    按词库原序旧词仍在前 —— `diag_cand_dump --learn` 能离线复现）。所以开头先等一轮
+    合并写盘、读现状算出 `reps`；`finally` 还原词库文件（内存里这一条撤不掉，下次引擎
+    重启才回到还原后的状态 —— 与 S8b 还原 conf 同理）。
+
+    🔴 靶子必须是**多字、且读音正好等于输入串**的词，否则第 2/3 层会假红：
+    `canonical_pinyin_key` 把**单字**重键到它自身读音下，所以拿 `nihao` 选第 3 候选
+    「呢」（实测排序：你好/你/呢/…）会记成 `P<TAB>ne`，而「你好」本来就在首位、
+    学完仍在上位 —— 两层都"失败"却全是引擎的正确行为。现用 `laoshi`
+    （老师/老世/老是/…）：老是 = lao+shi，重键后仍是 `laoshi`。
+    词库换了就重跑 `diag_cand_dump <词库目录> laoshi` 确认排序。
+    """
+    head(f"S11 自学习  选非首位候选（词库 {USER_DICT_PATH}）")
+    if cur != "全拼":
+        if not switch_mode_focused("全拼", cur):
+            record(SKIP, "S11 自学习", "切不回全拼模式")
+            return
+    if not PANEL_LOG.is_file():
+        record(FAIL, "S11 候选表", f"面板日志不存在：{PANEL_LOG}"
+                                  "（S11 靠它的 Show: cands=[…] 拿候选表）")
+        return
+    time.sleep(3.5)  # 先让上一轮可能挂着的合并写线程落完，次数才算得准
+    before = user_dict_rows(LEARN_INPUT)
+    counts = [int(f[3]) for f in before if len(f) > 3 and f[3].isdigit()]
+    reps = max(counts or [0]) + 2
+    backup = USER_DICT_PATH.read_bytes() if USER_DICT_PATH.is_file() else None
+    t = Target(ART, "learn")
+    t.open()
+    try:
+        cands0 = compose_once()
+        # 靶子：非首位（i>=1）里第一个多字词
+        idx = next((i for i, w in enumerate(cands0) if i >= 1 and len(w) >= 2), None)
+        target = cands0[idx] if idx is not None else ""
+        positions = []
+        for r in range(reps if target else 0):
+            cands = cands0 if r == 0 else compose_once()
+            pos = cands.index(target) if target in cands else idx
+            positions.append(pos)
+            press_pick(pos)
+        inject("^s")                       # 文档落盘，好核对上屏内容
+        cands_top = compose_once()         # 收尾只看排序，不再学（Esc）
+        press_drop()
+        inject("^s")
+        doc = t.read().replace("\n", "").strip()
+        time.sleep(3.5)                    # 合并写盘的窗口（dada-ibus.rs::schedule_user_dict_save）
+        after = user_dict_rows(LEARN_INPUT)
+    finally:
+        t.close()
+        if backup is None:
+            USER_DICT_PATH.unlink(missing_ok=True)
+        else:
+            USER_DICT_PATH.write_bytes(backup)
+
+    top0 = cands0[0] if cands0 else ""
+    detail = (f"该键历史={before} → 要选 {reps} 次；扫描表={cands0[:5]}，"
+              f"靶子=第 {idx} 项 {target!r}，每轮实际序号={positions}，收尾表={cands_top[:4]}")
+    if not target:
+        record(FAIL, "S11 候选表", f"打 {LEARN_INPUT} 没拿到非首位多字候选：{detail}"
+                                  "（面板没出 Show 行？还是解码只给单字？）")
+        return
+    if doc != target * reps:
+        record(FAIL, "S11 选词", f"连选 {reps} 次上屏={doc!r}，期望 {target!r}×{reps}"
+                                f"（首位是 {top0!r}）{detail}")
+        return
+    record(PASS, "S11 选词", f"首位={top0!r}，第 {idx} 项={target!r} 连选 {reps} 次全部上屏")
+    hit = [f for f in after if f[2] == target]
+    got_cnt = int(hit[0][3]) if hit and hit[0][3].isdigit() else 0
+    if hit and got_cnt >= reps:
+        record(PASS, "S11 落盘", f"{USER_DICT_PATH.name} 有 P/{LEARN_INPUT}/{target}"
+                                 f" count={got_cnt}（≥{reps}）；该键现状={after}")
+    else:
+        record(FAIL, "S11 落盘", f"期望 {target!r} 次数≥{reps}，词库里 {LEARN_INPUT} 是 {after}")
+    if cands_top[:1] == [target]:
+        record(PASS, "S11 置顶", f"再打 {LEARN_INPUT} 首候选={target!r}（学过就上位）")
+    else:
+        record(FAIL, "S11 置顶", f"期望首候选 {target!r}，实际 {cands_top[:1]}（{detail}）")
+
+
 def step_key_evidence(committed):
     """S9「按键到达引擎」的证据分级。
 
@@ -1264,7 +1434,7 @@ def main():
                     help="先 cargo build --release + install_dev.sh 再验证")
     ap.add_argument("--no-restart", action="store_true",
                     help="不重启引擎服务（保留现场排查时用）")
-    ap.add_argument("--case", choices=["pinyin", "dp", "ring", "conf"],
+    ap.add_argument("--case", choices=["pinyin", "dp", "ring", "conf", "learn"],
                     help="只跑指定用例")
     args = ap.parse_args()
 
@@ -1348,6 +1518,9 @@ def main():
         # 引擎热应用后的模式以运行态文件为准（它才是"现在到底在哪个模式"的读数）。
         cur, applied_ok = check_conf_hot_apply(cur)
         committed |= applied_ok
+
+    if args.case in (None, "learn"):
+        step_user_dict(cur)
 
     step_key_evidence(committed)
     screenshot()

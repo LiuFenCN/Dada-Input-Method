@@ -41,7 +41,7 @@ pub mod ibus {
 #[path = "../shared/ui_config.rs"]
 mod ui_config;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -318,6 +318,10 @@ struct DadaEngine {
     conf: ui_config::EngineConf,
     /// 配置文件的 mtime，用来避免每次按键都重读 conf。
     conf_mtime: Option<SystemTime>,
+    /// 个人词库写盘调度标志：有定时器在等时不再另起（见 `schedule_user_dict_save`）。
+    save_pending: Arc<AtomicBool>,
+    /// 上一次"键→词"选择，用来识别误选（同键 30 秒内改选别的词 ⇒ 撤掉前一条）。
+    last_choice: Option<(String, String, u64)>,
 }
 
 impl DadaEngine {
@@ -336,6 +340,8 @@ impl DadaEngine {
             path,
             conf,
             conf_mtime,
+            save_pending: Arc::new(AtomicBool::new(false)),
+            last_choice: None,
         }
     }
 
@@ -480,6 +486,61 @@ impl DadaEngine {
                 Some(t)
             }
         })
+    }
+
+    /// 自学习：把上屏的候选词记进个人词库。
+    ///
+    /// 🔴 key 必须是**展开后的全拼**：三端共用同一份 user_dict 文件格式，
+    /// 双拼若记成键码 `nihc`，这份词库到安卓/Windows 上就查不到（反之亦然）。
+    /// 英文模式没有拼音 key，不记（英文自学习是 mode=3，Linux 端还没有那套候选语义）。
+    fn record_choice(&mut self, word: &str) {
+        let (mode, key, spaced) = self.with_state(|st| match st.mode {
+            Mode::Pinyin => {
+                let k: String = st.pinyin.chars().filter(|c| *c != '\'').collect();
+                (Mode::Pinyin, k, String::new())
+            }
+            Mode::DoublePinyin => {
+                let disp = st.double_pinyin_display.clone().unwrap_or_default();
+                (Mode::DoublePinyin, disp.replace('\'', ""), disp.replace('\'', " "))
+            }
+            Mode::English => (Mode::English, String::new(), String::new()),
+        });
+        if mode == Mode::English || word.is_empty() || key.is_empty() {
+            return;
+        }
+        let now = ui_config::now_ms();
+        // 误选降权：同一串 30 秒内改选了别的词，说明前一次是选错了，撤掉它，
+        // 免得垃圾词越学越牢（Windows 端 v-s1 的同一判据）。
+        let revoke = match &self.last_choice {
+            Some((k, w, ms)) if *k == key && *w != word && now.saturating_sub(*ms) < 30_000 => {
+                Some((k.clone(), w.clone()))
+            }
+            _ => None,
+        };
+        self.last_choice = Some((key.clone(), word.to_string(), now));
+        self.with_decode(|s| {
+            s.record_user_choice(0, &key, word, &spaced);
+            if let Some((k, w)) = revoke {
+                s.user_dict.remove(0, &k, &w);
+            }
+        });
+        log::debug!("[dada-ibus] 自学习：{key} -> {word}");
+        schedule_user_dict_save(&self.session, &self.save_pending);
+    }
+
+    /// 上屏"高亮候选，没有候选则上屏组字区原文"。只有前者算用户选词，记自学习。
+    async fn commit_highlighted(&mut self) -> bool {
+        let from_candidates = self.with_state(|st| !st.candidates.is_empty());
+        match self.take_commit_text() {
+            Some(t) => {
+                if from_candidates {
+                    self.record_choice(&t);
+                }
+                let _ = self.commit_and_reset(&t).await;
+                true
+            }
+            None => false,
+        }
     }
 
     // ---- 按键处理 ----
@@ -669,13 +730,7 @@ impl DadaEngine {
 
     /// 回车：上屏高亮候选（无候选则上屏组字区原文）。
     async fn on_return(&mut self) -> bool {
-        match self.take_commit_text() {
-            Some(t) => {
-                let _ = self.commit_and_reset(&t).await;
-                true
-            }
-            None => false,
-        }
+        self.commit_highlighted().await
     }
 
     /// 空格：组词中选首个候选并上屏；无组词则打空格（交给应用）。
@@ -683,13 +738,7 @@ impl DadaEngine {
         if !self.is_composing() {
             return false;
         }
-        match self.take_commit_text() {
-            Some(t) => {
-                let _ = self.commit_and_reset(&t).await;
-                true
-            }
-            None => false,
-        }
+        self.commit_highlighted().await
     }
 
     /// 数字键选词（1-9）：选的是**当前页**的第 n 个。
@@ -702,6 +751,7 @@ impl DadaEngine {
         });
         match picked {
             Some(w) => {
+                self.record_choice(&w);
                 let _ = self.commit_and_reset(&w).await;
                 true
             }
@@ -952,6 +1002,42 @@ fn debug_keys() -> bool {
     })
 }
 
+/// 个人词库落盘：3 秒合并一次，并且**放后台线程写**。
+///
+/// 两个坑都实测过：
+/// - 在按键路径上全量写盘（几百 KB）会让选词之后的按键没反应 —— 安卓端为此改成
+///   `postDelayed(3s)`（见 `DecoderEngine.scheduleUserDictSave`）；
+/// - 但"只在下次选词时才补写"会丢掉**最后几个词**（打完一段话就停手，永远没有
+///   下一次）。所以这里由定时器负责收尾，而不是等下一次记录。
+///
+/// 序列化在会话锁内完成（`serialize_user_dict`），写文件在锁外 —— 定时器持锁
+/// 的时间只有一次内存序列化，不挡按键。
+fn schedule_user_dict_save(session: &SharedSession, pending: &Arc<AtomicBool>) {
+    // 已有定时器在等就不再另起：burst 选词最终只写一次盘。
+    if pending.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = session.clone();
+    let p = pending.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("dada-user-dict-save".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3200));
+            // 先放行再写：这之后的一次选词会另起一轮，不会和本次写盘重叠。
+            p.store(false, Ordering::SeqCst);
+            let job = s.lock().expect("解码会话锁中毒").serialize_user_dict();
+            if let Some((path, text)) = job {
+                if let Err(e) = std::fs::write(&path, text) {
+                    log::warn!("[dada-ibus] 个人词库写盘失败 {path}: {e}");
+                }
+            }
+        })
+    {
+        pending.store(false, Ordering::SeqCst);
+        log::warn!("[dada-ibus] 起不了写盘线程，个人词库本次不落盘：{e}");
+    }
+}
+
 fn dict_dir() -> std::path::PathBuf {
     std::env::var("DADA_DICT_DIR")
         .map(std::path::PathBuf::from)
@@ -1153,13 +1239,18 @@ async fn main() -> zbus::Result<()> {
         session.set_fuzzy_config(fuzzy);
     }
 
-    // 个人词库（不存在就跳过，不算错误）。
+    // 个人词库。🔴 **必须无条件调用 load_user_dict**：它顺手把路径记进 session，
+    // 之后 save_user_dict 才知道往哪写。原先"文件存在才 load"等于第一次永远不记路径
+    // ⇒ 选词学了也落不了盘（文件当然就永远不存在，是个自锁）。文件不存在时
+    // UserDict::from_file 返回空表，不算错误。
     let user_dict = std::env::var("DADA_USER_DICT")
         .unwrap_or_else(|_| format!("{}/user_dict.txt", std::env::var("HOME").unwrap_or_default()));
-    if std::path::Path::new(&user_dict).exists() {
-        log::info!("[dada-ibus] 载入个人词库：{user_dict}");
-        session.load_user_dict(&user_dict);
-    }
+    log::info!(
+        "[dada-ibus] 个人词库：{}{}",
+        user_dict,
+        if std::path::Path::new(&user_dict).exists() { "" } else { "（还没有，首次选词时创建）" }
+    );
+    session.load_user_dict(&user_dict);
 
     let mode = parse_mode(&conf.mode);
     log::info!(
