@@ -162,6 +162,14 @@ fn test_stroke() {
 
 #[test]
 fn test_wubi() {
+    // 🔴 PC 端**不做五笔**（2026-10-12 定）：wubi86 码表已从随包词库移出
+    //（挪到 yuyanime/reference-dicts-NOT-SHIPPED/，只给安卓参考）。词表不在，
+    //  `dada_input_wubi` 必然返回空 —— 这是设计如此，不是坏了。留个常年红灯
+    // 会把「验证回路全绿」变成不可能，反而让人忽略真正的回归。
+    if !Path::new(&dict_dir()).join("wubi86.dict.yaml").is_file() {
+        eprintln!("跳过 test_wubi：PC 端不装五笔码表（2026-10-12 的决定，能力只在安卓保留）");
+        return;
+    }
     let dll = Dll::load();
     unsafe {
         assert!(dll.init(), "dada_init failed");
