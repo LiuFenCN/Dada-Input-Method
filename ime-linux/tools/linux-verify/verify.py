@@ -23,6 +23,8 @@
     S2b 候选面板         daemon 的 --panel 进程（自研 dada-panel）在跑
     S2c 状态图标         桌面 StatusNotifierWatcher 的已注册列表里有面板 ——
                          KDE 注册失败**不报错**，只能反查（详见 step_tray 注释）
+    S2d 设置窗           对面板的 SNI 发 Activate，X 窗口树里要出现 dada-settings，
+                         再发一次要收掉（自绘 override-redirect，KWin 不参与）
     S3 引擎进程          引擎由 IBus 按 <exec> **按需拉起**，所以这里没进程是正常的；
                          要抓的是"别出现第二个"（重复实例会抢按键）
     S4 首选项可见        组件表 Engines 含 dada 且 language=zh_CN ——
@@ -749,12 +751,14 @@ def step_tray():
     客户端拿到的却是方法调用成功 —— 日志只能证明"我们调过"。
     所以判据是：拿 watcher 的 `RegisteredStatusNotifierItems`，逐个查条目主人的
     pid，看是不是面板自己。
+
+    返回条目对应的总线名（给 S2d 设置窗当"点托盘"的入口），拿不到就返回 None。
     """
     head("S2c 状态图标（托盘 StatusNotifierItem）")
     rc, out = run(["pgrep", "-x", "dada-panel"])
     if rc != 0 or not out.split():
         record(WARN, "S2c 托盘图标", "面板没在跑，谈不上托盘")
-        return
+        return None
     panel_pids = {int(p) for p in out.split()}
     watcher = "org.kde.StatusNotifierWatcher"
     rc, out = sh(f"gdbus call --session --dest {watcher} --object-path "
@@ -762,17 +766,18 @@ def step_tray():
                  f"{watcher} RegisteredStatusNotifierItems")
     if rc != 0:
         record(WARN, "S2c 托盘图标", "这个桌面没有 StatusNotifierWatcher（非 KDE），跳过")
-        return
+        return None
     for _ in range(4):                     # 面板是启动后异步注册的，给几秒
         items = re.findall(r":\d+\.\d+/[A-Za-z0-9_/]*", out)
         for it in items:
+            bus = it.split('/')[0]
             rc2, out2 = sh("gdbus call --session --dest org.freedesktop.DBus "
                            "--object-path /org/freedesktop/DBus --method "
-                           f"org.freedesktop.DBus.GetConnectionUnixProcessID '{it.split('/')[0]}'")
+                           f"org.freedesktop.DBus.GetConnectionUnixProcessID '{bus}'")
             m = re.search(r"\b(\d+)\b", out2)
             if m and int(m.group(1)) in panel_pids:
                 record(PASS, "S2c 托盘图标", f"{it}（面板 pid {m.group(1)}）已注册")
-                return
+                return bus
         time.sleep(2)
         rc, out = sh(f"gdbus call --session --dest {watcher} --object-path "
                      f"/StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get "
@@ -781,6 +786,77 @@ def step_tray():
            f"watcher 里 {len(items)} 个条目没有一个是面板（pid {sorted(panel_pids)}）："
            f"{items} —— 图标不会显示。查 register_item 的参数（只能传唯一名）"
            f"和接口声明是否合 SNI 规格")
+    return None
+
+
+def settings_windows():
+    """当前**已映射**的自绘设置窗（WM_CLASS `dada-settings`）几何列表。
+
+    设置窗和候选窗一样是 override-redirect，KWin 不参与，只能自己扫 X 窗口树。
+    没装 python3-xlib 时返回 None（调用方按 WARN 处理，不能算 FAIL）。
+    """
+    try:
+        from Xlib import display
+        d = display.Display()
+        root = d.screen().root
+    except Exception:
+        return None
+    out = []
+    for c in root.query_tree().children:
+        try:
+            cls = c.get_wm_class()
+            if not cls or "dada-settings" not in (cls[0] or "").lower():
+                continue
+            a = c.get_attributes()
+            if a.map_state != 2:           # IsViewable
+                continue
+            g = c.get_geometry()
+            out.append((g.x, g.y, g.width, g.height))
+        except Exception:
+            continue
+    return out
+
+
+def step_settings(bus):
+    """S2d 设置窗（#25）：点托盘图标，设置窗要真的出现、再点一次要真的收掉。
+
+    判据取"窗口在不在"而不是日志：面板日志只能证明消息到了 X 线程，画没画出来、
+    有没有盖满整屏、坐标对不对，只有窗口树知道。点击用 SNI 的 `Activate`
+    （和用户在托盘上左键完全同一条路径），不用 xdotool 挪真鼠标 —— 那会干扰桌面。
+    """
+    head("S2d 设置窗（托盘点击 → 自绘设置窗）")
+    if not bus:
+        record(WARN, "S2d 设置窗", "S2c 没拿到面板的总线名，跳过")
+        return
+    if settings_windows() is None:
+        record(WARN, "S2d 设置窗", "没装 python3-xlib，扫不到窗口，跳过")
+        return
+    call = (f"gdbus call --session --dest '{bus}' --object-path /StatusNotifierItem "
+            f"--method org.kde.StatusNotifierItem.Activate 0 0")
+    sh(call)
+    geo = None
+    for _ in range(10):                    # 面板 150ms 一帧，最多等 2s
+        time.sleep(0.2)
+        wins = settings_windows() or []
+        if wins:
+            geo = wins[0]
+            break
+    if not geo:
+        record(FAIL, "S2d 设置窗", f"{bus} 的 Activate 之后没有 dada-settings 窗口"
+                                   f"（查 toggle_settings 是否建窗、日志 ~/.cache/dada-panel.log）")
+        return
+    x, y, w, h = geo
+    # 尺寸合理性：设置窗是固定宽 + 按行算高，画崩时通常表现为 0 宽或撑满整屏
+    ok_size = 300 <= w <= 900 and 150 <= h <= 900
+    record(PASS if ok_size else FAIL, "S2d 设置窗",
+           f"{w}x{h} @ ({x},{y})" + ("" if ok_size else " —— 尺寸不像设置窗"))
+    sh(call)                               # 再点一次收掉，别把窗留在用户桌面上
+    for _ in range(10):
+        time.sleep(0.2)
+        if not settings_windows():
+            break
+    else:
+        record(WARN, "S2d 关闭", "第二次 Activate 后窗口还在")
 
 
 def engine_pids():
@@ -1212,7 +1288,8 @@ def main():
     if not step_daemon():
         return summary()
     step_panel()
-    step_tray()                 # 状态图标（#26）—— 注册失败在 D-Bus 上不报错，只能反查
+    tray_bus = step_tray()       # 状态图标（#26）—— 注册失败在 D-Bus 上不报错，只能反查
+    step_settings(tray_bus)      # 设置窗（#25）—— 点图标要真开得出窗
     step_engine(not args.no_restart)
     step_preferences_visible()      # 组件表 —— 决定首选项列不列得出我们
     step_global_engine()            # 激活 = 同时触发 IBus 按需 spawn 引擎

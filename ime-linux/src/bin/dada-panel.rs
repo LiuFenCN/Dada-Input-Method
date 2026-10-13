@@ -28,6 +28,12 @@
 //! 位置固定屏幕底部居中（Wayland 下 IM 拿不到全局光标坐标，与 candpos.py
 //! 时代同款布局，margin 沿用它的默认值 72px 避开 KDE dock）。
 //! 翻页（`-=`）与选词（1..9）都由引擎自己处理，面板不做任何按键。
+//!
+//! ## 设置窗
+//!
+//! 托盘图标左键/右键开合同一套画法画出来的设置窗（WM_CLASS `dada-settings`）：
+//! 外观（背景样式 / 深浅色 / 候选字号）+ 引擎认的三项（方案 / 双拼方案 / 模糊音），
+//! 写回同一份 `~/.config/dada/ui.conf`。见下面「设置窗（#25）」一节。
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -875,6 +881,89 @@ fn fill_round_rect(
     }
 }
 
+/// 单字步进宽 = max(h_advance, 墨迹宽)。box 里这份 Noto Sans Mono CJK VF 经
+/// ab_glyph 实例化后，h_advance 和 glyph_bounds 对 CJK 都只给约半宽（~13px），
+/// 直接用会让 "你好" 互相重叠、窗口算窄把高亮胶囊裁掉；只有轮廓本身是对的，
+/// 所以 ink 宽从 outline 的 px_bounds（光栅化实际用的盒）量。
+fn char_step(font: &ab_glyph::FontVec, scale: ab_glyph::PxScale, c: char) -> f32 {
+    let scaled = font.as_scaled(scale);
+    let gid = scaled.glyph_id(c);
+    let adv = scaled.h_advance(gid);
+    let probe = ab_glyph::Glyph {
+        id: gid,
+        scale,
+        position: ab_glyph::point(0.0, 0.0),
+    };
+    match font.outline_glyph(probe) {
+        Some(og) => adv.max(og.px_bounds().width()),
+        None => adv,
+    }
+}
+
+/// 量一段文字的占宽（与 `draw_text` 推进的宽度一致）
+fn measure(font: &ab_glyph::FontVec, scale: ab_glyph::PxScale, s: &str) -> i32 {
+    s.chars().map(|c| char_step(font, scale, c)).sum::<f32>() as i32
+}
+
+/// 把一段字画进缓冲（左端 x、基线 baseline），返回画完后的推进 x。
+/// 候选窗和设置窗共用这一份 —— 两端必须是同一个字形算法，否则同一字号
+/// 在两扇窗里错位半像素。
+fn draw_text(
+    font: &ab_glyph::FontVec,
+    scale: ab_glyph::PxScale,
+    buf: &mut [u32],
+    w: i32,
+    h: i32,
+    text: &str,
+    x: i32,
+    baseline: i32,
+    color: u32,
+) -> i32 {
+    let scaled = font.as_scaled(scale);
+    let mut pen_x = x;
+    for ch in text.chars() {
+        let gid = scaled.glyph_id(ch);
+        let glyph = ab_glyph::Glyph {
+            id: gid,
+            scale,
+            position: ab_glyph::point(pen_x as f32, baseline as f32),
+        };
+        if let Some(og) = font.outline_glyph(glyph) {
+            // draw 回调坐标相对 px_bounds 左上角，而 px_bounds 与
+            // Glyph::position 同一坐标系（position 已含在内）。
+            // ⇒ 正确公式是 bounds.min + (gx,gy)，不能再加 pen_x/baseline，
+            //    否则字整体下坠一个 ascent（选中行高亮与文字错行的根因）。
+            let b = og.px_bounds();
+            let bx = b.min.x as i32;
+            let by = b.min.y as i32;
+            og.draw(|gx, gy, cov| {
+                let a = (cov * 255.0) as i32;
+                if a <= 0 {
+                    return;
+                }
+                let px = gx as i32 + bx;
+                let py = gy as i32 + by;
+                if px < 0 || py < 0 || px >= w || py >= h {
+                    return;
+                }
+                let dst = buf[(py * w + px) as usize];
+                let mix = |sc: u8, dc: u8| -> u8 {
+                    ((sc as i32 * a + dc as i32 * (255 - a)) / 255) as u8
+                };
+                let nr = mix((color >> 16) as u8, (dst >> 16) as u8);
+                let ng = mix((color >> 8) as u8, (dst >> 8) as u8);
+                let nb = mix(color as u8, dst as u8);
+                buf[(py * w + px) as usize] = (dst & 0xFF000000)
+                    | ((nr as u32) << 16)
+                    | ((ng as u32) << 8)
+                    | nb as u32;
+            });
+        }
+        pen_x += char_step(font, scale, ch) as i32;
+    }
+    pen_x
+}
+
 /// 找一个能画 CJK 的字体。ttc 的子字体序（Noto Sans CJK）：
 /// 0=JP 1=KR 2=SC 3=TC 4=HK，优先 SC。
 fn load_font() -> Option<ab_glyph::FontVec> {
@@ -905,6 +994,39 @@ fn load_font() -> Option<ab_glyph::FontVec> {
     None
 }
 
+/// WM_CLASS：verify.py 的窗口扫描与 xprop 排障都靠它认窗口
+/// （候选窗 `dada-panel`、设置窗 `dada-settings`）。
+fn set_wm_class(
+    conn: &x11rb::rust_connection::RustConnection,
+    win: x11rb::protocol::xproto::Window,
+    class: &[u8],
+) -> Result<(), String> {
+    use x11rb::protocol::xproto::*;
+    let atom = conn
+        .intern_atom(false, b"WM_CLASS")
+        .map_err(|e| format!("intern_atom: {e}"))?
+        .reply()
+        .map_err(|e| format!("intern_atom reply: {e}"))?
+        .atom;
+    conn.change_property8(PropMode::REPLACE, win, atom, AtomEnum::STRING, class)
+        .map_err(|e| format!("change_property: {e}"))?
+        .check()
+        .map_err(|e| format!("change_property reply: {e}"))
+}
+
+/// 圆角抠角：**先画内容再切角**，否则高亮胶囊会把角补成直角。
+fn round_corners(buf: &mut [u32], w: i32, h: i32, r: i32) {
+    for py in 0..h {
+        for px in 0..w {
+            let dx = if px < r { r - px } else if px >= w - r { px - (w - r - 1) } else { 0 };
+            let dy = if py < r { r - py } else if py >= h - r { py - (h - r - 1) } else { 0 };
+            if dx * dx + dy * dy > r * r {
+                buf[(py * w + px) as usize] = 0;
+            }
+        }
+    }
+}
+
 struct Xui {
     conn: x11rb::rust_connection::RustConnection,
     win: x11rb::protocol::xproto::Window,
@@ -914,6 +1036,14 @@ struct Xui {
     sh: i32,
     margin_bottom: i32,
     mapped: bool,
+    /// 建第二扇窗（设置窗）要复用的三样：根窗、视觉、 colormap。
+    /// 深度跟根窗不一样的窗口没有显式 colormap 会 BadMatch。
+    root: x11rb::protocol::xproto::Window,
+    visual: x11rb::protocol::xproto::Visualid,
+    cmap: Option<x11rb::protocol::xproto::Colormap>,
+    /// 设置窗（#25）。懒建：第一次点托盘图标才建；X 重连时随本结构一起丢弃
+    /// （窗口 id 已经连着旧连接死了，复用会打到不存在的窗口上）。
+    settings: Option<Settings>,
 }
 
 impl Xui {
@@ -938,6 +1068,7 @@ impl Xui {
         let (sw, sh) = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
 
         // ARGB 视觉：32 位深度优先（半透明圆角）；没有就退回根视觉（强制不透明）。
+        let root = screen.root;
         let depth32 = screen.allowed_depths.iter().find(|d| d.depth == 32);
         let (visual_id, depth) = match depth32 {
             Some(d) => (d.visuals[0].visual_id, 32u8),
@@ -950,16 +1081,18 @@ impl Xui {
             // 深度与父窗口（根，通常 24 位）不同的窗口必须显式给 border pixel，
             // 否则 CreateWindow 直接 BadMatch（XWayland 实测踩过）。
             .border_pixel(0);
+        let mut cmap = None;
         if depth == 32 {
             let cm = conn.generate_id().map_err(|e| format!("generate_id: {e}"))?;
-            conn.create_colormap(ColormapAlloc::NONE, cm, screen.root, visual_id)
+            conn.create_colormap(ColormapAlloc::NONE, cm, root, visual_id)
                 .map_err(|e| format!("create_colormap: {e}"))?
                 .check()
                 .map_err(|e| format!("create_colormap reply: {e}"))?;
             aux = aux.colormap(cm);
+            cmap = Some(cm);
         }
         let win = conn.generate_id().map_err(|e| format!("generate_id: {e}"))?;
-        conn.create_window(depth, win, screen.root, -200, -200, 10, 10, 0,
+        conn.create_window(depth, win, root, -200, -200, 10, 10, 0,
             WindowClass::INPUT_OUTPUT, visual_id, &aux)
             .map_err(|e| format!("create_window: {e}"))?
             .check()
@@ -969,24 +1102,7 @@ impl Xui {
             .map_err(|e| format!("create_gc: {e}"))?
             .check()
             .map_err(|e| format!("create_gc reply: {e}"))?;
-        // WM_CLASS：verify.py 的候选窗扫描与排障工具都靠它认窗口。
-        let wm_class = conn
-            .intern_atom(false, b"WM_CLASS")
-            .map_err(|e| format!("intern_atom: {e}"))?
-            .reply()
-            .map_err(|e| format!("intern_atom reply: {e}"))?
-            .atom;
-        let class_bytes: &[u8] = b"dada-panel\0dada-panel\0";
-        conn.change_property8(
-            PropMode::REPLACE,
-            win,
-            wm_class,
-            x11rb::protocol::xproto::AtomEnum::STRING,
-            class_bytes,
-        )
-        .map_err(|e| format!("change_property: {e}"))?
-        .check()
-        .map_err(|e| format!("change_property reply: {e}"))?;
+        set_wm_class(&conn, win, b"dada-panel\0dada-panel\0")?;
         conn.flush().map_err(|e| format!("flush: {e}"))?;
 
         let margin_bottom = std::env::var("DADA_CAND_BOTTOM_MARGIN")
@@ -994,7 +1110,20 @@ impl Xui {
             .and_then(|v| v.parse().ok())
             .unwrap_or(72);
 
-        Ok(Self { conn, win, gc, depth, sw, sh, margin_bottom, mapped: false })
+        Ok(Self {
+            conn,
+            win,
+            gc,
+            depth,
+            sw,
+            sh,
+            margin_bottom,
+            mapped: false,
+            root,
+            visual: visual_id,
+            cmap,
+            settings: None,
+        })
     }
 
     /// 返回 false = X 连接已坏，调用方应重连（重连期间 last 缓存保证恢复后能补画）。
@@ -1025,26 +1154,6 @@ impl Xui {
         let line_h = text_h + 6;
 
         let default_labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-        // 步进宽度 = max(h_advance, ink 宽)。box 里这份 Noto Sans Mono CJK VF 经
-        // ab_glyph 实例化后，h_advance 和 glyph_bounds 对 CJK 都只给约半宽（~13px），
-        // 直接用会让 "你好" 互相重叠、窗口算窄把高亮胶囊裁掉；只有轮廓本身是对的，
-        // 所以 ink 宽从 outline 的 px_bounds（光栅化实际用的盒）量。
-        let char_w = |gid| -> f32 {
-            let adv = scaled.h_advance(gid);
-            let probe = ab_glyph::Glyph {
-                id: gid,
-                scale,
-                position: ab_glyph::point(0.0, 0.0),
-            };
-            match font.outline_glyph(probe) {
-                Some(og) => adv.max(og.px_bounds().width()),
-                None => adv,
-            }
-        };
-        let text_w = |s: &str| -> i32 {
-            s.chars().map(|c| char_w(scaled.glyph_id(c))).sum::<f32>() as i32
-        };
-
         // 每项一个字符串 "N.词"，项间留 12（Windows item_label + 12px 间距）
         let items: Vec<String> = cands
             .iter()
@@ -1058,7 +1167,7 @@ impl Xui {
                 format!("{label}.{c}")
             })
             .collect();
-        let item_w: Vec<i32> = items.iter().map(|s| text_w(s)).collect();
+        let item_w: Vec<i32> = items.iter().map(|s| measure(font, scale, s)).collect();
         let content_w = item_w.iter().sum::<i32>() + GAP * (items.len() as i32 - 1).max(0);
         let w = (PAD_X * 2 + content_w.max(80)).max(120);
         let h = (PAD_Y * 2 + line_h).max(32);
@@ -1091,62 +1200,13 @@ impl Xui {
                 );
             }
             let color = if selected { t.pal.hilited_text } else { t.pal.text };
-            let mut pen_x = item_x;
-            for ch in it.chars() {
-                let gid = scaled.glyph_id(ch);
-                let glyph = ab_glyph::Glyph {
-                    id: gid,
-                    scale,
-                    position: ab_glyph::point(pen_x as f32, baseline as f32),
-                };
-                if let Some(og) = font.outline_glyph(glyph) {
-                    // draw 回调坐标相对 px_bounds 左上角，而 px_bounds 与
-                    // Glyph::position 同一坐标系（position 已含在内）。
-                    // ⇒ 正确公式是 bounds.min + (gx,gy)，不能再加 pen_x/baseline，
-                    //    否则字整体下坠一个 ascent（选中行高亮与文字错行的根因）。
-                    let b = og.px_bounds();
-                    let bx = b.min.x as i32;
-                    let by = b.min.y as i32;
-                    og.draw(|gx, gy, cov| {
-                        let a = (cov * 255.0) as i32;
-                        if a <= 0 {
-                            return;
-                        }
-                        let px = gx as i32 + bx;
-                        let py = gy as i32 + by;
-                        if px < 0 || py < 0 || px >= w || py >= h {
-                            return;
-                        }
-                        let dst = buf[(py * w + px) as usize];
-                        let mix = |sc: u8, dc: u8| -> u8 {
-                            ((sc as i32 * a + dc as i32 * (255 - a)) / 255) as u8
-                        };
-                        let nr = mix((color >> 16) as u8, (dst >> 16) as u8);
-                        let ng = mix((color >> 8) as u8, (dst >> 8) as u8);
-                        let nb = mix(color as u8, dst as u8);
-                        buf[(py * w + px) as usize] = (dst & 0xFF000000)
-                            | ((nr as u32) << 16)
-                            | ((ng as u32) << 8)
-                            | nb as u32;
-                    });
-                }
-                pen_x += char_w(gid) as i32;
-            }
+            draw_text(font, scale, &mut buf, w, h, it, item_x, baseline, color);
             item_x += item_w[i] + GAP;
         }
 
         // 圆角最后抠：先画内容再切角，否则高亮胶囊会把角补成直角。
         if opaque {
-            let r = CORNER_R;
-            for py in 0..h {
-                for px in 0..w {
-                    let dx = if px < r { r - px } else if px >= w - r { px - (w - r - 1) } else { 0 };
-                    let dy = if py < r { r - py } else if py >= h - r { py - (h - r - 1) } else { 0 };
-                    if dx * dx + dy * dy > r * r {
-                        buf[(py * w + px) as usize] = 0;
-                    }
-                }
-            }
+            round_corners(&mut buf, w, h, CORNER_R);
         }
 
         let bytes: Vec<u8> = buf.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -1175,6 +1235,449 @@ impl Xui {
             self.mapped = true;
         }
         self.conn.flush().is_ok()
+    }
+}
+
+// ---------------------------------------------------------------- 设置窗（#25）
+//
+// 对齐 Windows 端能对齐的部分：外观（背景样式/深浅色/候选字号）+ 引擎真正认的
+// 三项（方案 / 双拼方案 / 模糊音）。**没有**放"自学习词条"这类改了没用的假开关 ——
+// Linux 引擎还没移植自学习（任务 #28），摆了就是不生效。
+//
+// 形态沿用本文件既有的自绘路线（和候选窗、Windows 端主题化方案菜单同一个观感）：
+// override-redirect 窗口 + ab_glyph + PutImage，不引 GTK/Qt。代价是没有 WM 给的
+// 标题栏与拖动，所以窗内自绘 × 关闭；好处是不会抢输入焦点 —— 输入法设置窗一旦
+// 抢焦点，用户点完就没法接着打字了。
+
+/// 设置窗定宽：内容最多的一行（7 个双拼方案）按 15px 排下来 ~420，留余量
+const SET_W: i32 = 460;
+const SET_PAD: i32 = 14;
+/// 标签列宽：四字标签（"双拼方案"）@15px ≈ 60px，再留 8 的间距
+const SET_LABEL_W: i32 = 74;
+const CHIP_PAD_X: i32 = 9;
+const CHIP_GAP: i32 = 6;
+/// 一行放不下时的换行行距（比 CHIP_GAP 大，让两行胶囊分得开）
+const CHIP_LINE_GAP: i32 = 6;
+const ROW_GAP: i32 = 10;
+/// 设置窗自己的字号：跟"候选字号"解耦，否则用户把字号调到 48 会把设置窗撑散架
+const SET_FONT_PX: i32 = 15;
+
+/// 一颗可点胶囊对应的动作。值就是写进 conf 的字符串（与 dada-ibus 的
+/// `parse_mode` / `parse_scheme` / `parse_fuzzy` 认的形式完全一致）。
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Mode(&'static str),
+    Scheme(&'static str),
+    Fuzzy(&'static str),
+    Bg(u32),
+    Dark(bool),
+    /// 候选字号增量；0 只用于"显示当前值"那颗（点了不改）
+    Font(i32),
+    Close,
+}
+
+/// 命中测试用的一颗胶囊（绝对坐标，随每次排版重建）
+struct Chip {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: String,
+    on: bool,
+    act: Act,
+}
+
+struct Settings {
+    win: x11rb::protocol::xproto::Window,
+    gc: x11rb::protocol::xproto::Gcontext,
+    /// 用户要它显示吗（false 时 render 负责 unmap）
+    shown: bool,
+    /// 需要重画（开合、点击、conf 变了、Expose 都会置位；静止时一帧不画）
+    dirty: bool,
+    hits: Vec<Chip>,
+}
+
+/// 一行 = 标签 + 胶囊组：`(标签, [(文字, 动作, 是否当前值)])`
+type Row = (&'static str, Vec<(String, Act, bool)>);
+
+/// 按当前 conf 现场排一遍设置窗的内容。
+///
+/// 🔴 读的是 **conf（用户的意图）**，不是引擎运行态文件：运行态要等下一次按键
+/// 才和 conf 对齐，拿它回显就变成"点了一下没反应"。
+/// 开发机上 `DADA_MODE` 等环境变量优先级更高（见 `ui_config::engine_conf`），
+/// 那种情况下会出现"写进 conf 但显示不动"—— 桌面会话不设这些变量，不为此加代码。
+fn settings_rows(t: &ui_config::Tokens) -> Vec<Row> {
+    let ec = ui_config::engine_conf();
+    let on = |k: &str| {
+        ec.fuzzy
+            .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+            .any(|x| x.eq_ignore_ascii_case(k))
+    };
+    let mode = ec.mode.as_str();
+    let scheme = ec.dp_scheme.as_str();
+
+    vec![
+        (
+            "输入方案",
+            vec![
+                ("全拼".into(), Act::Mode("pinyin"), mode == "pinyin"),
+                ("双拼".into(), Act::Mode("double"), mode == "double"),
+                ("英文".into(), Act::Mode("english"), mode == "english"),
+            ],
+        ),
+        (
+            "双拼方案",
+            [
+                ("flypy", "小鹤"),
+                ("natural", "自然码"),
+                ("abc", "ABC"),
+                ("mspy", "微软"),
+                ("sogou", "搜狗"),
+                ("ziguang", "紫光"),
+                ("ls17", "LS17"),
+            ]
+            .into_iter()
+            .map(|(id, name)| (name.into(), Act::Scheme(id), scheme == id))
+            .collect(),
+        ),
+        (
+            "模糊音",
+            [
+                ("zh", "zh=z"),
+                ("ch", "ch=c"),
+                ("sh", "sh=s"),
+                ("ng", "ng=n"),
+                ("hf", "h=f"),
+            ]
+            .into_iter()
+            .map(|(id, name)| (name.into(), Act::Fuzzy(id), on(id)))
+            .collect(),
+        ),
+        (
+            "候选窗背景",
+            [("纯色", 0u32), ("毛玻璃", 1), ("流光", 2), ("星点", 3)]
+                .into_iter()
+                .map(|(name, v)| (name.into(), Act::Bg(v), t.bg_style == v))
+                .collect(),
+        ),
+        (
+            "主题",
+            vec![
+                ("浅色".into(), Act::Dark(false), !t.dark),
+                ("深色".into(), Act::Dark(true), t.dark),
+            ],
+        ),
+        (
+            "候选字号",
+            vec![
+                ("−".into(), Act::Font(-1), false),
+                (format!("{} px", t.font_px), Act::Font(0), true),
+                ("＋".into(), Act::Font(1), false),
+            ],
+        ),
+    ]
+}
+
+/// 写一项配置。key/value 全部走 conf，和 Windows 端"写注册表→引擎重读"同构。
+fn apply(act: Act, t: &ui_config::Tokens) {
+    let (key, value) = match act {
+        Act::Mode(v) => ("mode", v.to_string()),
+        Act::Scheme(v) => ("dp_scheme", v.to_string()),
+        Act::Bg(n) => ("bg_style", n.to_string()),
+        Act::Dark(b) => ("dark", if b { "1" } else { "0" }.to_string()),
+        Act::Font(d) => {
+            if d == 0 {
+                return;
+            }
+            ("font_px", (t.font_px + d).clamp(11, 48).to_string())
+        }
+        Act::Fuzzy(f) => {
+            // 模糊音是**可叠加的集合**：在现有列表里增删这一项，其它项原样留着
+            let mut items: Vec<String> = ui_config::engine_conf()
+                .fuzzy
+                .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            match items.iter().position(|x| x.eq_ignore_ascii_case(f)) {
+                Some(i) => {
+                    items.remove(i);
+                }
+                None => items.push(f.to_string()),
+            }
+            ("fuzzy", items.join(","))
+        }
+        Act::Close => return,
+    };
+    if let Err(e) = ui_config::set_value(key, &value) {
+        log::error!("[dada-panel] 设置窗写 {key}={value} 失败：{e}");
+        return;
+    }
+    log::info!("[dada-panel] 设置窗：{key} = {value}");
+    if matches!(act, Act::Mode(_)) {
+        // 托盘徽章（中/双/英）读的是**运行态**文件，引擎要等下一次按键才回写；
+        // 这里按刚写进 conf 的意图先补一份，点完图标立刻变色。引擎随后
+        // `apply_conf_if_changed` 也会把模式对齐 conf，两边不会互相踩。
+        let mut ec = ui_config::engine_conf();
+        ec.mode = value.clone();
+        ui_config::write_state(&ec.to_state());
+    }
+}
+
+impl Xui {
+    /// 懒建设置窗（第二扇 override-redirect 窗，复用候选窗的视觉与 colormap）。
+    fn ensure_settings(&mut self) -> Result<(), String> {
+        use x11rb::protocol::xproto::*;
+        if self.settings.is_some() {
+            return Ok(());
+        }
+        let win = self.conn.generate_id().map_err(|e| format!("generate_id: {e}"))?;
+        let mut aux = CreateWindowAux::new()
+            // BUTTON_PRESS 是这扇窗和候选窗唯一多出来的事件位：设置窗要靠它点胶囊。
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            )
+            .override_redirect(1)
+            .border_pixel(0);
+        if let Some(cm) = self.cmap {
+            aux = aux.colormap(cm);
+        }
+        self.conn
+            .create_window(
+                self.depth,
+                win,
+                self.root,
+                -400,
+                -400,
+                SET_W as u16,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                self.visual,
+                &aux,
+            )
+            .map_err(|e| format!("create_window(设置窗): {e}"))?
+            .check()
+            .map_err(|e| format!("create_window(设置窗) reply: {e}"))?;
+        let gc = self.conn.generate_id().map_err(|e| format!("generate_id: {e}"))?;
+        self.conn
+            .create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
+            .map_err(|e| format!("create_gc: {e}"))?
+            .check()
+            .map_err(|e| format!("create_gc reply: {e}"))?;
+        set_wm_class(&self.conn, win, b"dada-settings\0dada-settings\0")?;
+        self.settings = Some(Settings {
+            win,
+            gc,
+            shown: false,
+            dirty: true,
+            hits: Vec::new(),
+        });
+        log::info!("[dada-panel] 设置窗已建（窗口 id {win}）");
+        Ok(())
+    }
+
+    /// 托盘点击：开 ↔ 合。
+    fn toggle_settings(&mut self) {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        if let Err(e) = self.ensure_settings() {
+            log::error!("[dada-panel] 设置窗建不出来：{e}");
+            return;
+        }
+        let (win, shown) = match self.settings.as_ref() {
+            Some(s) => (s.win, s.shown),
+            None => return,
+        };
+        let Some(s) = self.settings.as_mut() else { return };
+        s.shown = !shown;
+        s.dirty = true;
+        if !s.shown {
+            // 关掉就立刻 unmap：留着盖住屏幕中间的候选区，用户会以为面板坏了
+            let _ = self.conn.unmap_window(win);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// 命中测试：点中的胶囊 → 写配置 → 重排。返回 false = 连接已断。
+    fn settings_click(&mut self, px: i32, py: i32, t: &ui_config::Tokens) -> bool {
+        let act = match self.settings.as_ref() {
+            Some(s) => s
+                .hits
+                .iter()
+                .find(|c| c.x <= px && px < c.x + c.w && c.y <= py && py < c.y + c.h)
+                .map(|c| c.act),
+            None => None,
+        };
+        let Some(act) = act else { return true };
+        if act == Act::Close {
+            log::info!("[dada-panel] 设置窗：关闭");
+            self.toggle_settings();
+            return self.conn.flush().is_ok();
+        }
+        apply(act, t);
+        if let Some(s) = self.settings.as_mut() {
+            s.dirty = true;
+        }
+        self.conn.flush().is_ok()
+    }
+
+    /// 画设置窗。返回 false = X 连接已坏（调用方重连）。
+    fn render_settings(&mut self, font: &ab_glyph::FontVec, t: &ui_config::Tokens) -> bool {
+        use x11rb::protocol::xproto::*;
+        let Some(s) = self.settings.as_ref() else {
+            return true;
+        };
+        let (win, gc, dirty, shown) = (s.win, s.gc, s.dirty, s.shown);
+        if !dirty {
+            return true;
+        }
+        if !shown {
+            if let Some(s) = self.settings.as_mut() {
+                s.dirty = false;
+                s.hits.clear();
+            }
+            return true;
+        }
+
+        let scale = ab_glyph::PxScale::from(SET_FONT_PX as f32);
+        let scaled = font.as_scaled(scale);
+        let ascent = scaled.ascent();
+        let text_h = (ascent - scaled.descent()).ceil() as i32;
+        let line_h = text_h + 6;
+        let chip_h = line_h + 2;
+
+        // ---- 排版（第 1 遍：只量不改 X）----
+        let rows = settings_rows(t);
+        let mut chips: Vec<Chip> = Vec::new();
+        let mut labels: Vec<(&'static str, i32)> = Vec::new();
+        let title_y = SET_PAD;
+        let mut y = title_y + line_h + ROW_GAP;
+        let x0 = SET_PAD + SET_LABEL_W;
+        for (label, items) in &rows {
+            let mut x = x0;
+            let mut first = true;
+            for (text, act, on) in items {
+                let cw = measure(font, scale, text) + CHIP_PAD_X * 2;
+                if !first && x + cw > SET_W - SET_PAD {
+                    x = x0;
+                    y += chip_h + CHIP_LINE_GAP;
+                }
+                chips.push(Chip {
+                    x,
+                    y,
+                    w: cw,
+                    h: chip_h,
+                    text: text.clone(),
+                    on: *on,
+                    act: *act,
+                });
+                x += cw + CHIP_GAP;
+                first = false;
+            }
+            labels.push((*label, y));
+            y += chip_h + ROW_GAP;
+        }
+        let hint = "改动写进 ui.conf：配色/字号即时生效，方案与模糊音在下一次按键时对齐引擎";
+        let hint_y = y + 2;
+        let h = hint_y + chip_h + SET_PAD;
+        let w = SET_W;
+
+        // 关闭按钮：右上角一颗 ×（override-redirect 没有 WM 标题栏，只能自绘）
+        let close_w = measure(font, scale, "×") + CHIP_PAD_X * 2;
+        chips.push(Chip {
+            x: w - SET_PAD - close_w,
+            y: title_y,
+            w: close_w,
+            h: chip_h,
+            text: "×".into(),
+            on: false,
+            act: Act::Close,
+        });
+
+        // ---- 绘制 ----
+        let opaque = self.depth == 32;
+        let mut buf = vec![0u32; (w * h) as usize];
+        paint_bg(&mut buf, w, h, t);
+        let pal = &t.pal;
+        let off_bg = ui_config::blend(pal.back, if t.dark { 20 } else { -12 });
+
+        // 一行文字的基线：胶囊内上下各留 (chip_h - text_h)/2，再走一个 ascent。
+        let base_at = |cy: i32| -> i32 { cy + (chip_h - text_h) / 2 + ascent.ceil() as i32 };
+        draw_text(font, scale, &mut buf, w, h, "哒哒输入法 · 设置", SET_PAD, base_at(title_y), pal.text);
+        for (label, ly) in &labels {
+            draw_text(font, scale, &mut buf, w, h, label, SET_PAD, base_at(*ly), pal.text);
+        }
+        for c in &chips {
+            let (bg, fg) = if c.on {
+                (pal.hilited_back, pal.hilited_text)
+            } else {
+                (off_bg, pal.text)
+            };
+            fill_round_rect(&mut buf, w, h, c.x, c.y, c.x + c.w, c.y + c.h, 5, bg);
+            draw_text(font, scale, &mut buf, w, h, &c.text, c.x + CHIP_PAD_X, base_at(c.y), fg);
+        }
+        draw_text(font, scale, &mut buf, w, h, hint, SET_PAD, base_at(hint_y), pal.comment);
+        if opaque {
+            round_corners(&mut buf, w, h, CORNER_R);
+        }
+
+        let bytes: Vec<u8> = buf.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let x = (self.sw - w) / 2;
+        let yy = (self.sh - h) / 3;
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(yy)
+                .width(w as u32)
+                .height(h as u32),
+        );
+        let _ = self.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            win,
+            gc,
+            w as u16,
+            h as u16,
+            0,
+            0,
+            0,
+            self.depth,
+            &bytes,
+        );
+        let _ = self.conn.map_window(win);
+        let alive = self.conn.flush().is_ok();
+        if let Some(s) = self.settings.as_mut() {
+            s.hits = chips;
+            s.dirty = false;
+        }
+        alive
+    }
+
+    /// 分发一条 X 事件。返回 false = 连接已断，调用方重连。
+    ///
+    /// 候选窗不用处理 Expose：PutImage 的内容常驻，XWayland/合成器自己会补。
+    fn handle_event(&mut self, ev: &x11rb::protocol::Event, t: &ui_config::Tokens) -> bool {
+        use x11rb::protocol::Event;
+        match ev {
+            Event::ButtonPress(b) => {
+                let hit = self.settings.as_ref().map(|s| s.win) == Some(b.event);
+                if hit && b.detail == 1 {
+                    return self.settings_click(b.event_x as i32, b.event_y as i32, t);
+                }
+                true
+            }
+            Event::Expose(e) => {
+                if self.settings.as_ref().map(|s| s.win) == Some(e.window) {
+                    if let Some(s) = self.settings.as_mut() {
+                        s.dirty = true;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
     }
 }
 
@@ -1214,7 +1717,8 @@ fn x_thread(rx: mpsc::Receiver<Msg>, font: Option<Arc<ab_glyph::FontVec>>) {
                 }
                 Ok(Msg::Hide) => last = None,
                 Ok(Msg::OpenSettings) => {
-                    log::info!("[dada-panel] 托盘要求打开设置窗");
+                    log::info!("[dada-panel] 托盘点击 → 开合设置窗");
+                    xui.toggle_settings();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1226,28 +1730,39 @@ fn x_thread(rx: mpsc::Receiver<Msg>, font: Option<Arc<ab_glyph::FontVec>>) {
                 conf_mtime = now_mtime;
                 tokens = ui_config::load();
                 log::info!("[dada-panel] 配置已更新：dark={} bg_style={}", tokens.dark, tokens.bg_style);
+                // 设置窗里每一颗胶囊的选中态都来自这些令牌，必须跟着重排
+                if let Some(s) = xui.settings.as_mut() {
+                    s.dirty = true;
+                }
             }
-            let ok = match &last {
+            let mut ok = match &last {
                 Some((cands, labels, cursor)) => {
                     xui.render(cands, labels, *cursor, &font, &tokens)
                 }
                 None if xui.mapped => xui.render(&[], &[], 0, &font, &tokens),
                 None => true,
             };
+            ok = xui.render_settings(&font, &tokens) && ok;
             if !ok {
                 log::warn!("[dada-panel] X 渲染报错，重连 X");
                 break;
             }
             // 流光背景要持续重绘（上面 150ms 一帧），其余样式重画同样内容也幂等。
-            // Expose 不用重画：PutImage 的内容常驻，XWayland/合成器自己会补。
-            match xui.conn.poll_for_event() {
-                Ok(ev) => {
-                    let _ = ev;
+            // 事件一次排空：设置窗的点击要是攒到下一帧才处理，连点两下会丢一颗。
+            let mut alive = true;
+            loop {
+                match xui.conn.poll_for_event() {
+                    Ok(Some(ev)) => alive = xui.handle_event(&ev, &tokens),
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!("[dada-panel] X 事件循环报错：{e}，重连 X");
+                        alive = false;
+                        break;
+                    }
                 }
-                Err(e) => {
-                    log::warn!("[dada-panel] X 事件循环报错：{e}，重连 X");
-                    break;
-                }
+            }
+            if !alive {
+                break;
             }
         }
     }

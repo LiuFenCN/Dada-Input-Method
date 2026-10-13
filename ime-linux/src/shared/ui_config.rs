@@ -227,6 +227,27 @@ impl Default for EngineConf {
     }
 }
 
+/// conf 里的档位（`pinyin`/`double`/`english`）→ 运行态与界面用的中文名。
+/// 与 `dada-ibus.rs::Mode::name()` 逐串一致 —— 托盘按这个名字取"中/双/英"。
+pub fn mode_display(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "double" | "dp" | "双拼" => "双拼",
+        "english" | "en" | "英文" => "英文",
+        _ => "全拼",
+    }
+}
+
+impl EngineConf {
+    /// 设置窗改完方案后直接按 conf 补一份运行态（不等引擎下一次按键回写）。
+    pub fn to_state(&self) -> State {
+        State {
+            mode: mode_display(&self.mode).to_string(),
+            dp_scheme: self.dp_scheme.clone(),
+            fuzzy: self.fuzzy.clone(),
+        }
+    }
+}
+
 /// 读引擎配置。环境变量优先（开发/打包入口用），其次 conf，最后默认值。
 pub fn engine_conf() -> EngineConf {
     let kv = read_kv(&conf_path());
