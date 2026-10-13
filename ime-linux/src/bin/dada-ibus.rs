@@ -56,6 +56,10 @@ const ENGINE_IFACE: &str = "org.freedesktop.IBus.Engine";
 pub const ENGINE_NAME: &str = "dada";
 pub const ENGINE_LABEL: &str = "哒哒输入法";
 
+/// 🔴 组件名，必须与 `packaging/dada.xml` 的 `<name>` 完全一致：
+/// IBus 的首选项列表来自组件文件，运行时注册再报一个别名就会被当成第二个组件。
+pub const COMPONENT_NAME: &str = "org.freedesktop.IBus.Dada";
+
 /// 引擎版本（注册时随`IBusEngineDesc` 上报，便于 `ibus list` 排查）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -801,17 +805,66 @@ impl DadaFactory {
     /// 表现为"注册成功了但切过去没反应、打不出字"。
 
 /// 极简日志器（避免为一个 `log` 后端再引依赖）。
+///
+/// 🔴 **同时写 stderr 和日志文件**，因为 2026-10-13 起引擎由 IBus 按组件 xml 的
+/// `<exec>` 拉起，而 **IBus 会收掉子进程的 stderr** —— 实测：切到 dada 之后
+/// `journalctl --user -u ibus.service` 里我们一行都没有。只靠 stderr 的话，
+/// verify.py 的模式环（S8）、按键到达证据（S9）、默认模式（S5b）全部读空，
+/// 好的链路会被报成坏的。文件路径固定 ⇒ 取证不再依赖"谁拉起了我们"。
 struct SimpleLogger;
 impl log::Log for SimpleLogger {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
     }
     fn log(&self, r: &log::Record) {
-        eprintln!("[{}] {}", r.level(), r.args());
+        let line = format!("[{}] {}\n", r.level(), r.args());
+        eprint!("{line}");
+        log_to_file(&line);
     }
     fn flush(&self) {}
 }
 static LOGGER: SimpleLogger = SimpleLogger;
+
+/// 引擎日志文件：`$DADA_LOG`，否则 `$XDG_CACHE_HOME/dada-ibus.log`，
+/// 再否则 `~/.cache/dada-ibus.log`。
+fn log_file() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("DADA_LOG") {
+        return std::path::PathBuf::from(p);
+    }
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                .join(".cache")
+        });
+    base.join("dada-ibus.log")
+}
+
+/// 追加一行；失败就算了 —— 日志不能把输入法带崩。
+fn log_to_file(line: &str) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let slot = FILE.get_or_init(|| {
+        let opened = log_file()
+            .parent()
+            .and_then(|dir| {
+                std::fs::create_dir_all(dir).ok()?;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_file())
+                    .ok()
+            });
+        std::sync::Mutex::new(opened)
+    });
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(f) = guard.as_mut() {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+}
 
 /// 词库目录：优先 `$DADA_DICT_DIR`，其次标准安装路径。
 /// 是否把**每个按键**都打进日志（`DADA_DEBUG_KEYS=1` 开启）。
@@ -819,7 +872,8 @@ static LOGGER: SimpleLogger = SimpleLogger;
 /// 默认关闭：日常输入每个键会有 2 条（按下 + 抬起），一天下来能把 journal 刷爆。
 /// 但排查"按键到底进没进来 / 进的是哪个引擎实例 / 是不是抬起事件"时，它是**唯一**
 /// 能拿到的证据（2026-10-10 定位"每字符输入两次"就是靠它），所以留个开关。
-/// 需要时：`systemctl --user set-environment DADA_DEBUG_KEYS=1 && systemctl --user restart dada-ibus`
+/// 需要时：写进启动包装 `$PREFIX/bin/dada-ibus-launch.sh`（install_dev.sh 生成的那个），
+/// 或临时手跑 `DADA_DEBUG_KEYS=1 ~/.dadashurufa-install/bin/dada-ibus`。
 fn debug_keys() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1089,61 +1143,29 @@ async fn main() -> zbus::Result<()> {
     //    原因：IBus daemon 可能比引擎晚就绪（重登时 KWin 拉起 IBus 有延迟），
     //    引擎若注册失败后继续运行，就再也没机会注册了 —— 表现为「进程在、
     //    但输入法永远不出候选」，极难定位。
-    //    退出后由 systemd 的 `Restart=on-failure` 反复重试，覆盖这个竞态。
+    //    退出没关系：组件 xml 的 `<exec>` 让 daemon 在下次要用 dada 时重新拉起
+    //    我们（2026-10-13 实测：新进程直接落在 ibus.service 的 cgroup 里）。
     if let Err(e) = ibus::serializable::register_component(&conn).await {
         log::error!(
-            "[dada-ibus] 注册失败：{e} —— 退出并交由守护进程重启重试"
+            "[dada-ibus] 注册失败：{e} —— 退出，等 IBus 下次按需重新拉起"
         );
         log::error!(
             "[dada-ibus] 排查：IBUS_ADDRESS / ~/.config/ibus/bus/*-unix-0 是否指向 running 的 daemon？"
         );
         std::process::exit(1);
     }
-    log::info!("[dada-ibus] 已注册到 IBus（ibus list 里应能看到 dada）");
+    log::info!("[dada-ibus] 已注册到 IBus（component 表由 /usr/share/ibus/component/dada.xml 提供）");
 
-    // 🔴 **全局引擎自愈**（2026-10-10 实测定位：这是"打不出中文"的第二个根因）。
+    // 🔴 **不要**在这里抢设 global engine。
     //
-    //   现象：引擎进程明明在跑、`ActiveEngines` 里也有 dada，但
-    //   `GetGlobalEngine` 回的是 **`No global engine`**（或退化成
-    //   `xkb:us::eng`）⇒ 所有应用拿不到我们的引擎，按键**原样进编辑器**，
-    //   候选窗也不出。用户看到的就是"输入法坏了"。
-    //
-    //   触发条件：**每次引擎进程重启**（systemd restart、崩溃重拉、重登）。
-    //   daemon 在引擎的 bus name 消失时会把它从 global engine 上摘掉，而
-    //   `org.freedesktop.ibus.general` 里**没有任何"记住全局引擎"的键**
-    //   （只有 `use-global-engine` / `preload-engines`），所以没人能帮我们恢复。
-    //
-    //   办法：引擎自己在**启动阶段**把 global engine 抢回来。只抢前 ~12 秒
-    //   （8 次 × 1.5s，成功即止）——之后用户手动切到别的引擎我们**不再插手**，
-    //   避免和用户抢设置。
-    tokio::spawn({
-        let conn = conn.clone();
-        async move {
-            for i in 1..=8u32 {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                match conn
-                    .call_method(
-                        Some("org.freedesktop.IBus"),
-                        "/org/freedesktop/IBus",
-                        Some("org.freedesktop.IBus"),
-                        "SetGlobalEngine",
-                        &("dada",),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        log::info!("[dada-ibus] 全局引擎已设为 dada（第 {i} 次尝试）");
-                        break;
-                    }
-                    Err(e) => {
-                        if i == 8 {
-                            log::warn!("[dada-ibus] 设置全局引擎最终失败：{e}（可在设置里手动选）");
-                        }
-                    }
-                }
-            }
-        }
-    });
+    //   2026-10-10 加过一个"启动后 8×1.5s 里反复 SetGlobalEngine("dada")"的自愈
+    //   补丁，用来治当时「引擎在跑、ActiveEngines 有 dada，但 global engine 是
+    //   `No global engine` ⇒ 打不出中文」。现在它必须删掉，两个原因：
+    //     1. 引擎改由 IBus 按需拉起（component `<exec>`）后，只有用户已经选中
+    //        dada 才会启动我们 —— global engine 天然就是 dada，没东西可"自愈"；
+    //     2. 它会把用户/测试刚切走的引擎在 12 秒内抢回来，制造"一会儿能用
+    //        一会儿不能"，也让 verify.py 里主动切引擎的用例自己打自己。
+    //   真正治本的是组件描述进 `/usr/share/ibus/component/`，见 install_dev.sh。
 
     // 保持运行。
     std::future::pending::<()>().await;

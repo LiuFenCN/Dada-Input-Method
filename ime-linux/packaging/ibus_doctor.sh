@@ -125,7 +125,6 @@ fi
 
 # 🔴 注册成功 ≠ 能用。GlobalEngine 不是 dada 时，按键直接进应用，
 # 而其它检查项**全都绿** —— 这是最难查的一种"看起来坏了却查不出哪坏"。
-# 引擎只在启动阶段自愈抢 global engine（8 次 × 1.5s），被 libpinyin 抢回去就再也拿不到。
 sec "5b. 全局引擎（真正决定按键给谁）"
 GE=$(ibus_get GlobalEngine | head -c 200)
 GN=$(echo "$GE" | grep -o "'[A-Za-z][A-Za-z0-9_-]*', '[^']*'" | head -1 | cut -d"'" -f2)
@@ -133,23 +132,41 @@ if echo "$GE" | grep -q dada; then
   ok "GlobalEngine = dada"
 else
   bad "GlobalEngine = ${GN:-?} —— 按键不会进我们的引擎"
-  echo "     修：./ibus_doctor.sh --fix（重启引擎重跑自愈），或在 KDE 输入法设置里选「哒哒输入法」"
+  echo "     修：./ibus_doctor.sh --fix，或在 KDE 输入法设置里选「哒哒输入法」"
 fi
 
-sec "6. 引擎进程"
-if pgrep -f dada-ibus >/dev/null 2>&1; then
-  ok "dada-ibus 在跑：$(pgrep -f dada-ibus | tr '\n' ' ')"
+# 🔴 反方向的坑（2026-10-13 用户实测报的）：ActiveEngines 有我们 ⇒ 命令行能切、
+# 能打，但「输入偏好设置 → 添加输入法」**读的是组件表(Engines)**，那里没有就
+# 列不出来。两张表各有各的用途，必须分开查。
+sec "5c. 首选项能不能列出哒哒（组件表 Engines）"
+N=$(ibus_get Engines | grep -c "'dada',")
+if [ "${N:-0}" -ge 1 ]; then
+  ok "组件表里有 dada（$N 条）—— 首选项的「中文」分组里能选到"
+  [ "$N" -gt 1 ] && bad "  多于 1 条 ⇒ 首选项会出现重复项，检查 /usr/share/ibus/component/*.xml"
 else
-  warn "dada-ibus 未运行（注册失败会 exit(1) 被 systemd 重启循环）"
+  bad "组件表里没有 dada ⇒ 用户在图形界面**找不到哒哒**（只能靠命令行/虚拟键盘）"
+  echo "     修：sudo install -m 644 -D ~/.dadashurufa-install/ibus/component/dada.xml \\"
+  echo "           /usr/share/ibus/component/dada.xml && systemctl --user restart ibus.service"
 fi
-# systemd 注册失败计数：高说明一直在空转
-if command -v systemctl >/dev/null 2>&1; then
-  N=$(systemctl --user show dada-ibus.service -p NRestarts --value 2>/dev/null || echo "?")
-  if [ "$N" = "0" ] || [ "$N" = "?" ]; then
-    ok "NRestarts=$N（注册稳定）"
-  else
-    bad "NRestarts=$N（注册反复失败→退出→重启，确认 bus 地址是否对）"
-  fi
+
+sec "6. 引擎进程与组件描述"
+# 🔴 2026-10-13 起引擎由 IBus 按组件 xml 的 <exec> **按需拉起**，不再有
+#    dada-ibus.service。所以「没有进程」不等于坏了 —— 只要没人选中 dada 就该没有。
+#    真正要看的是：有没有**多于一个**（重复实例会抢按键）+ 组件描述在不在。
+PIDS=$(pgrep -f 'bin/dada-ibus' | tr '\n' ' ')
+case "$(echo $PIDS | wc -w)" in
+  0) ok  "引擎没在跑（正常：还没应用选中 dada，IBus 不会提前拉起）" ;;
+  1) ok  "引擎在跑：$PIDS" ;;
+  *) bad "有**多个**引擎实例：$PIDS —— 同名引擎注册两次，谁拿到按键看时序；"
+     bad "  十有八九是旧部署残留的 systemd 单元还在拉一份："
+     bad "  systemctl --user disable --now dada-ibus.service" ;;
+esac
+if [ -f /usr/share/ibus/component/dada.xml ]; then
+  ok "/usr/share/ibus/component/dada.xml（首选项列表的来源）"
+else
+  bad "缺 /usr/share/ibus/component/dada.xml —— 「添加输入法」里**找不到哒哒**。"
+  bad "  修法：跑 install_dev.sh（它 sudo 装这份），再 systemctl --user restart ibus.service"
+  bad "  ⚠️ 放 ~/.local/share/ibus/component/ 无效：这台 ibus 不扫用户目录（实测）"
 fi
 
 sec "7. 运行时组件"
@@ -179,23 +196,33 @@ else
 fi
 
 if [ "$FIX" = "1" ]; then
-  sec "8. 修复：重启 dada-ibus 引擎服务"
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user restart dada-ibus.service
-    sleep 3
-    if pgrep -f dada-ibus >/dev/null 2>&1; then
-      ok "引擎已重启且在跑"
-    else
-      bad "引擎重启后仍不在 —— 看日志：journalctl --user -u dada-ibus.service -n 50"
+  sec "8. 修复：重扫组件 + 让 IBus 按需拉起引擎"
+  # 🔴 没有"重启引擎服务"这回事了：引擎由 IBus 按组件 xml 的 <exec> 拉起，
+  #    所以能做的是 ① 清掉重复实例 ② 重启 daemon 让它重扫组件表
+  #    ③ 把全局引擎切到 dada —— 这一步本身就会触发 spawn。
+  pkill -f 'bin/dada-ibus' 2>/dev/null
+  systemctl --user disable --now dada-ibus.service 2>/dev/null
+  systemctl --user restart ibus.service 2>/dev/null || warn "重启 ibus.service 失败（可能不叫这个名）"
+  sleep 5
+  # 首次 SetGlobalEngine 常常回「操作被取消」—— 那时 daemon 正在异步 spawn 我们，
+  # 等 2 秒再试就行（2026-10-13 实测）。
+  for i in 1 2 3 4 5; do
+    ibus_call org.freedesktop.IBus.SetGlobalEngine dada >/dev/null 2>&1
+    sleep 2
+    if ibus_get GlobalEngine | grep -q dada; then
+      ok "全局引擎已是 dada（第 $i 次）"
+      break
     fi
-    N=$(systemctl --user show dada-ibus.service -p NRestarts --value 2>/dev/null || echo "?")
-    ok "当前 NRestarts=$N（重启后应为 0 或小数字）"
+  done
+  if pgrep -f 'bin/dada-ibus' >/dev/null 2>&1; then
+    ok "引擎已由 IBus 拉起：$(pgrep -f 'bin/dada-ibus' | tr '\n' ' ')"
   else
-    warn "systemctl 不可用，请手动重启引擎进程"
+    bad "引擎仍不在 —— 组件表里没 dada？看 "
+    bad "  /usr/share/ibus/component/dada.xml 的 <exec> 指向的脚本能不能执行"
   fi
 else
   sec "8. 修复"
-  echo "  加 --fix 参数重启 dada-ibus 服务：./ibus_doctor.sh --fix"
+  echo "  加 --fix 参数：重扫组件表并让 IBus 重新拉起引擎：./ibus_doctor.sh --fix"
 fi
 
 echo

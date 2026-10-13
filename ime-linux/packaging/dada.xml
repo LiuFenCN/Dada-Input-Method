@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+ 哒哒输入法 · IBus 组件描述（模板：install_dev.sh 把 @PREFIX@ / @VERSION@ 换成实际值）
+
+ 🔴 为什么必须有这个文件（2026-10-13 在 fedora66 实测定位，不是猜的）：
+   IBus 有**三处**互不相通的登记表：
+     bus 的 Engines 属性 / list_engines() ← 只来自组件 xml
+                                   **「首选项 → 添加输入法」只读这张表**
+     ActiveEngines ← 引擎进程运行时 RegisterComponent 进来的
+     KWin「虚拟键盘」列表 ← 读带 X-KDE-Wayland-VirtualKeyboard=true 的 .desktop
+   我们以前只有第二张：`ibus engine dada`、GlobalEngine、打字全都能生效（verify.py
+   的 S4 查的就是它），但设置界面里根本找不到「哒哒」——用户能看到的入口只剩
+   KWin 的虚拟键盘（用户 2026-10-13 正是只在那儿看到了我们）。
+   ⇒ 要让用户从正常入口选到我们，必须声明式地登记组件。
+
+ 🔴 这份文件**必须装到 /usr/share/ibus/component/**，放用户目录无效。
+   同日实测：`~/.local/share/ibus/component/dada.xml` + 重启 ibus.service 之后
+   Engines 里仍然没有 dada；同一份文件复制到 /usr/share/ibus/component/ 再重启
+   就出现了。这台 ibus-1.5.34 不扫 XDG 用户数据目录，别照着旧文档再试第二遍。
+
+ 字段与标签名照 /usr/share/ibus/component/chewing.xml 抄（同一版本 ibus-1.5.34
+ 里能正常出现在首选项的引擎）；引擎描述字段的语义顺序另按上游
+ src/ibusenginedesc.c 的 ibus_engine_desc_serialize 核对过。
+-->
+<component>
+    <name>org.freedesktop.IBus.Dada</name>
+    <description>哒哒输入法（全拼 / 双拼 / 英文）</description>
+    <version>@VERSION@</version>
+    <license>DadaIME Custom License</license>
+    <author>LiuFenCN &lt;792818521@qq.com&gt;</author>
+    <homepage>https://github.com/LiuFenCN/Dada-Input-Method</homepage>
+
+    <!-- 由 IBus 在桌面会话里亲自拉起：进程天然属于会话 scope，正好绕开
+         「从 SSH 手动跑被塞进 SSH scope、连不上桌面 bus」那个实测踩过的坑。
+         包装脚本负责导出 DADA_DICT_DIR（词库装在用户前缀里，不是 /usr/share）。 -->
+    <exec>@PREFIX@/bin/dada-ibus-launch.sh</exec>
+    <textdomain>dada-ibus</textdomain>
+
+    <engines>
+        <engine>
+            <name>dada</name>
+            <longname>哒哒输入法</longname>
+            <description>自研解码：全拼 / 双拼 / 英文，Shift+字母循环切换</description>
+            <language>zh_CN</language>
+            <license>DadaIME Custom License</license>
+            <author>LiuFenCN</author>
+            <layout>default</layout>
+            <version>@VERSION@</version>
+            <!-- rank 影响列表里的排序（libpinyin=99，chewing=80），不给 0 免得垫底。 -->
+            <rank>90</rank>
+            <!-- 面板上显示的字符；没有随包 png 图标，先只用 symbol。 -->
+            <symbol>哒</symbol>
+        </engine>
+    </engines>
+</component>

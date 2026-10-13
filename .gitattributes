@@ -8,3 +8,6 @@
 
 # 随包许可文本走 Linux/桌面两端，LF 入库；install 脚本另外做了 tr -d '\r' 兜底。
 licenses/*.txt text eol=lf
+# IBus 组件描述：libxml 对 CRLF 宽容，但它由 install_dev.sh 用 sed 生成，
+# 带着 \r 会写进 <exec> 路径 ⇒ 只声明这一个目录，不动仓库里其它 xml。
+ime-linux/packaging/*.xml text eol=lf

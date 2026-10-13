@@ -17,9 +17,10 @@
 #       KWin ──▶ ibus-ui-gtk3（Wayland 协议）──D-Bus──▶ dada-ibus（解码核）
 #     引擎写进 desktop 的 Exec 是**错的**（ibus-ui-gtk3 不认识我们的可执行文件）。
 #
-#   ⚠️ 引擎必须随**桌面会话**启动：从 SSH 手动跑会被塞进 SSH 的 `session-*.scope`，
-#     连不上桌面会话的 bus（实测踩过，表现为注册成功但界面毫无反应）。
-#     ⇒ 这里用 **systemd --user 服务**，它属于 `user@1000.service`，会话正确。
+#   ⚠️ 引擎进程**由 IBus 自己拉起**（组件 xml 的 `<exec>`，见 install_dev.sh）：
+#     这样它天生属于桌面会话的 cgroup。从 SSH 手动跑会被塞进 SSH 的
+#     `session-*.scope`，连不上桌面会话的 bus（实测踩过，注册成功但界面毫无反应）。
+#     2026-10-13 起不再用 systemd --user 服务，两份启动 = 同名引擎重复注册。
 #
 # 用法：
 #   ./install_kde_wayland.sh              # 安装 + 启用
@@ -47,6 +48,18 @@ if [ "${1:-}" = "--uninstall" ]; then
     echo "  kwinrc 已还原"
   fi
   [ -f "$DESKTOP_DST" ] && mv "$DESKTOP_DST" "$DESKTOP_DST.disabled" && echo "  desktop 已停用"
+  # 组件表里的条目也要摘掉，否则首选项里留一个点不动的「哒哒输入法」
+  if [ -f /usr/share/ibus/component/dada.xml ]; then
+    sudo -n mv /usr/share/ibus/component/dada.xml \
+        /usr/share/ibus/component/dada.xml.disabled 2>/dev/null \
+      && echo "  IBus 组件描述已停用（重启 ibus.service 后从首选项列表消失）" \
+      || echo "⚠️  请手动： sudo mv /usr/share/ibus/component/dada.xml{,.disabled}" >&2
+  fi
+  if [ -f "$HOME/.local/share/ibus/component/dada.xml" ]; then
+    mv "$HOME/.local/share/ibus/component/dada.xml" \
+       "$HOME/.local/share/ibus/component/dada.xml.disabled"
+    echo "  用户目录里的旧组件描述已停用"
+  fi
   echo "  ⚠️ 需注销重登才完全生效"
   exit 0
 fi
@@ -71,68 +84,60 @@ else
 fi
 echo "  ✓ kwinrc 已配置"
 
-# ---- 3. 引擎注册成 systemd 用户服务（属于桌面会话的 scope）----
-mkdir -p "$UNIT_DIR"
-cat > "$UNIT" <<EOF
-[Unit]
-Description=哒哒输入法 IBus 引擎
-# 🔴 等 IBus daemon 的 D-Bus **对象**就绪（不是名字！名字可能先到）。
-#    重登时 KWin 拉起 IBus 有延迟，引擎若先跑就会注册失败并一直卡着
-#    （实测踩过：重登后引擎是上一会话的残留，错过 daemon 就绪时机）。
-#    靠 systemd 的 Restart=on-failure 反复重试即可覆盖这个竞态。
-After=dbus.service
-Wants=dbus.service
+# ---- 3. 引擎生命周期交给 IBus（不再用 systemd 用户服务）----
+# 🔴 2026-10-13 实测改的设计：组件 xml 里有 <exec>，IBus 会在应用第一次要用
+#    dada 时自己拉起引擎（新进程直接落在 ibus.service 的 cgroup 里，会话天然
+#    正确 —— 这正好是当年上 systemd 想解决的问题，现在不需要我们自己解决了）。
+#    两边都拉 = 同名引擎注册两次，daemon 报
+#    "Engine dada is already registered by other component"，谁拿到按键看时序，
+#    就是用户说的「一会儿能用一会儿不能」。
+if systemctl --user disable --now dada-ibus.service 2>/dev/null; then
+  echo "  ✓ 已停用 dada-ibus.service"
+fi
+[ -f "$UNIT" ] && mv "$UNIT" "$UNIT.disabled" && echo "  旧服务文件已挪走：$UNIT.disabled"
 
-[Service]
-Type=simple
-Environment=DADA_DICT_DIR=$DICT
-Environment=DADA_USER_DICT=%h/user_dict.txt
-Environment=DADA_MODE=pinyin
-Environment=DADA_DP_SCHEME=flypy
-# 🔴 Wayland 下这三个必须不设（IBus 官方要求），设了反而绕开 Wayland 协议
-UnsetEnvironment=GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE
-ExecStart=$ENGINE
-# 注册失败时引擎会打印 ERROR 但进程仍存活 ⇒ 用日志判定失败并重启重试
-Restart=on-failure
-RestartSec=3
-# 给足重试次数（覆盖 IBus 慢启动）
-StartLimitIntervalSec=0
-
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload
-systemctl --user enable dada-ibus.service 2>&1 | tail -2
-echo "  ✓ systemd 用户服务已启用"
+# 组件描述：决定「首选项 → 添加输入法」里有没有哒哒。只有 /usr/share 那份会被
+# 扫描（同 install_dev.sh 第 5 步的实测记录）。
+SYS_COMP_DIR=/usr/share/ibus/component
+if [ -f "$PREFIX/ibus/component/dada.xml" ]; then
+  if sudo -n install -m 644 -D "$PREFIX/ibus/component/dada.xml" \
+          "$SYS_COMP_DIR/dada.xml" 2>/dev/null; then
+    echo "  ✓ $SYS_COMP_DIR/dada.xml"
+  else
+    echo "⚠️  写不进 $SYS_COMP_DIR/dada.xml —— 首选项里看不到哒哒： " >&2
+    echo "   sudo install -m 644 -D $PREFIX/ibus/component/dada.xml $SYS_COMP_DIR/dada.xml" >&2
+  fi
+else
+  echo "⚠️  缺 $PREFIX/ibus/component/dada.xml（先跑 install_dev.sh）" >&2
+fi
 
 # ---- 4. 校验 ----
 echo
 echo "== 当前配置 =="
 grep -A2 '^\[Wayland\]' "$KWINRC" | head -4
-echo "  服务状态: $(systemctl --user is-enabled dada-ibus.service 2>/dev/null || echo '?')"
+echo "  组件描述: $(ls -l /usr/share/ibus/component/dada.xml 2>/dev/null || echo '缺失 ⇒ 首选项看不到哒哒')"
 
 cat <<'EOF'
 
-== 下一步（必须注销重登）==
-  KWin 只在**会话启动时**按 kwinrc 拉起输入法，改配置不会即时生效。
-  当前会话里 KWin 已经启动了旧的输入法，所以必须：
+== 下一步（必须让 IBus 重新扫组件表）==
+  组件表只在 daemon 启动时扫描，装完必须重启一次：
+      systemctl --user restart ibus.service
+  （或直接注销重登。KWin 只在会话启动时按 kwinrc 拉起输入法。）
 
-    1) 注销图形会话，重新登录
-    2) 重新登录后检查：
-         grep -A2 '^\[Wayland\]' ~/.config/kwinrc
-         systemctl --user status dada-ibus.service
-         pgrep -a dada-ibus
-    3) 引擎注册情况（金标准：查对象，不是查名字）：
-         gdbus call --session --dest org.freedesktop.IBus \
-           --object-path /org/freedesktop/IBus \
-           --method org.freedesktop.IBus.GetVersion
-       引擎是否注册：
-         gdbus call --session --dest org.freedesktop.IBus \
-           --object-path /org/freedesktop/IBus \
-           --method org.freedesktop.IBus.ListEngines | grep -o dada
-    4) 切引擎并测试：
-         ibus engine dada
-         Shift（无组词时）切换：全拼 → 双拼 → 英文
+  然后在**正常入口**里选我们一次：
+      系统设置 → 输入法 /「ibus 首选项」→ 添加输入法 → 中文 → 哒哒输入法
+  金标准是查 daemon 的两张表（不是查进程）：
+      # 首选项能不能看到（组件表）
+      gdbus call --address "$(sed -n 's/^IBUS_ADDRESS=//p' \
+        ~/.config/ibus/bus/*-unix-wayland-0)" --dest org.freedesktop.IBus \
+        --object-path /org/freedesktop/IBus --method \
+        org.freedesktop.DBus.Properties.Get org.freedesktop.IBus Engines \
+        | grep -c "'dada'"
+      # 运行时注册上了没有
+      ... Get org.freedesktop.IBus ActiveEngines | grep -o dada
+  选中之后 IBus 会按需拉起引擎，不用手动跑任何命令：
+      pgrep -a dada-ibus          # 应当只有一个
+  Shift（无组词时）切换：全拼 → 双拼 → 英文
 
   若系统设置 → 键盘 → 虚拟键盘 里看不到「哒哒输入法」，
   说明 desktop 文件没被扫到，检查 ~/.local/share/applications/ 权限。

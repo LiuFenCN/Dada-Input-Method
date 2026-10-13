@@ -3,8 +3,8 @@
 
 目的只有一个：**一条命令回答「链路通不通、断在哪一环」**。
 
-之前每改一次要在 Fedora 上手动跑构建、装、重启服务、开 KWrite、手打、
-看候选框、翻 journalctl —— 十几步、每步都可能记错，一轮十几分钟，而且
+之前每改一次要在 Fedora 上手动跑构建、装、重启 IBus、开 KWrite、手打、
+看候选框、翻引擎日志 —— 十几步、每步都可能记错，一轮十几分钟，而且
 "这次比上次好还是坏"没有可比对的输出。本脚本把这条回路固化成带编号的
 检查项，每项 PASS/FAIL/WARN/SKIP，外加一份可存档的证据目录。
 
@@ -15,14 +15,19 @@
 任何一环断了，症状都是"打不出中文"，但根因完全不同，所以检查项严格按
 链路顺序排 —— **第一个 FAIL 处就是断点**，它之前都是好的：
 
-    S1 环境自检          依赖齐不齐、能不能拿到图形会话环境
+    S1 环境自检          依赖齐不齐、能不能拿到图形会话环境、组件描述装上了没
     S2 IBus daemon       私有 socket 能否读到 Address 属性（这台没有 GetVersion）
-    S3 引擎进程          活着、没在崩溃重启循环
-    S4 引擎注册          ActiveEngines 属性含 dada
-    S5 引擎激活          GlobalEngine 是 dada
+    S3 引擎进程          引擎由 IBus 按 <exec> **按需拉起**，所以这里没进程是正常的；
+                         要抓的是"别出现第二个"（重复实例会抢按键）
+    S4 首选项可见        组件表 Engines 含 dada 且 language=zh_CN ——
+                         「输入偏好设置 → 添加输入法」只读这张表
+    S5 引擎激活          GlobalEngine 切到 dada（这一步本身会触发 IBus spawn 引擎），
+                         并且此刻**恰好一个**引擎进程
+    S5a 运行时注册       ActiveEngines 含 dada（必须排在 S5 之后：没 spawn 之前它是空的）
+    S5b 当前模式         从引擎日志的启动行读，不靠"默认应该是全拼"猜
     S6 全拼端到端        候选窗出现 + 上屏「你好」
     S7 双拼端到端        上屏「你好」
-    S8 模式环无五笔      连按 3 次 Shift 应回到全拼（旧 4 档环会停在英文）
+    S8 模式环无五笔      连按切换键的轨迹应是 全拼→双拼→英文（旧 4 档环会停在英文）
     S9 按键到达引擎      证据分级：端到端上屏 > 「切换模式 ->」> CreateEngine
     S10 截图存档
 
@@ -33,7 +38,7 @@
 
     ./verify.py                 # 只验证（假定已跑过 install_dev.sh）
     ./verify.py --build         # 先 cargo build --release + install_dev.sh 再验证
-    ./verify.py --no-restart    # 不重启引擎服务（保留现场排查时用）
+    ./verify.py --no-restart    # 不清场（不 stop 旧服务、不 kill 引擎进程，保留现场排查时用）
     ./verify.py --case pinyin   # 只跑一个用例
 
 **SSH 里也能跑**：`bootstrap_env()` 从 kwin_wayland 的命令行反推
@@ -59,7 +64,13 @@ REPO = HERE.parent.parent.parent            # .../dadashurufa
 INSTALL_PREFIX = Path(os.environ.get("DADA_PREFIX",
                                      str(Path.home() / "dadashurufa-install")))
 ENGINE_BIN = INSTALL_PREFIX / "bin" / "dada-ibus"
-UNIT = "dada-ibus.service"
+UNIT = "dada-ibus.service"      # 旧部署的引擎单元；现在只用来判断"还在不在"
+
+# 引擎自己追加写的日志文件（和 dada-ibus.rs 的 log_file() 保持同一套回退顺序）。
+ENGINE_LOG = Path(os.environ.get(
+    "DADA_LOG",
+    str(Path(os.environ.get("XDG_CACHE_HOME",
+                            str(Path.home() / ".cache"))) / "dada-ibus.log")))
 
 # 引擎的模式循环顺序，必须与 dada-ibus.rs 的 Mode::next() 一致。
 MODE_ORDER = ["全拼", "双拼", "英文"]
@@ -217,25 +228,33 @@ def ibus_call(method, args=""):
 
 
 class Journal:
-    """从某个时间点起读引擎 journal，用来找按键/模式切换的证据。
+    """从某个时间点起读**引擎自己的日志文件**，用来找按键/模式切换的证据。
 
-    不用 `DADA_DEBUG_KEYS` 的逐键日志：那要改用户服务的环境变量，而且
-    无条件 INFO 的「切换模式 ->」已经足够证明按键到了引擎。
+    🔴 2026-10-13 换了来源：引擎现在由 IBus 按组件 xml 的 `<exec>` 拉起，而
+    **IBus 会收掉子进程的 stderr** —— 实测 `journalctl --user -u ibus.service`
+    里我们一行都没有，S5b/S8/S9 全靠这些行，全绿链路会被读成空。
+    ⇒ 改读引擎自己追加写的 `~/.cache/dada-ibus.log`（见 dada-ibus.rs 的
+    `log_file()`，`DADA_LOG` 可覆盖）。
+
+    切片用**字节偏移**而不是时间：同一秒里的多个动作、时钟精度、时区都会让
+    时间筛误判，而偏移是精确的。
     """
 
     def __init__(self):
-        self.since = ""
+        self.since = 0
 
     def mark(self):
-        _rc, out = run(["date", "+%Y-%m-%d %H:%M:%S"])
-        self.since = out.strip()
+        self.since = ENGINE_LOG.stat().st_size if ENGINE_LOG.is_file() else 0
 
     def text(self):
-        if not self.since:
+        if not ENGINE_LOG.is_file():
             return ""
-        _rc, out = sh(f"journalctl --user -u {UNIT} --since {shlex.quote(self.since)} "
-                      "--no-pager 2>&1", timeout=30)
-        return out
+        try:
+            with open(ENGINE_LOG, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self.since)
+                return f.read()
+        except OSError:
+            return ""
 
 
 # ---------------------------------------------------------------- 注入 / 探针
@@ -408,15 +427,20 @@ def step_build():
         record(FAIL, "S0 cargo build", "编译失败", out)
         return
     record(PASS, "S0 cargo build", "")
-    # 🔴 先停服务再拷二进制：Linux 覆盖**正在运行的可执行文件**会 ETXTBSY
-    # （"文本文件忙"），install_dev.sh 直接失败。这条是踩过记下来的。
-    sh(f"systemctl --user stop {UNIT}", timeout=40)
+    # 🔴 先停掉在跑的引擎再拷二进制：Linux 覆盖**正在运行的可执行文件**会 ETXTBSY
+    # （"文本文件忙"），install_dev.sh 直接失败。2026-10-13 起引擎由 IBus 按
+    # <exec> 按需拉起、不再有 systemd 服务，所以只能按进程名清（旧部署的单元
+    # 也顺手 disable，免得它和 IBus 各拉一份、两个引擎抢按键）。
+    sh(f"systemctl --user disable --now {UNIT} 2>/dev/null", timeout=40)
+    run(["pkill", "-f", "dada-ibus"])
     time.sleep(0.5)
     rc, out = sh(f"bash {REPO / 'ime-linux/packaging/install_dev.sh'} "
                  f"{shlex.quote(str(INSTALL_PREFIX))}", timeout=600)
     record(PASS if rc == 0 else FAIL, "S0 install_dev",
            "" if rc == 0 else "部署失败", out)
-    sh(f"systemctl --user start {UNIT}", timeout=40)
+    # 组件表只在 daemon 启动时扫描 ⇒ 装完必须重启 IBus，否则 S4 永远红。
+    sh("systemctl --user restart ibus.service", timeout=40)
+    time.sleep(3)
 
 
 def step_env():
@@ -429,7 +453,7 @@ def step_env():
         record(PASS, "S1 图形会话", f"WAYLAND={wl or '-'} DISPLAY={xs or '-'} "
                                     f"SESSION={os.environ.get('XDG_SESSION_TYPE', '?')}")
 
-    missing = [t for t in ("kwrite", "gdbus", "journalctl", "pgrep") if shutil.which(t) is None]
+    missing = [t for t in ("kwrite", "gdbus", "pgrep") if shutil.which(t) is None]
     for t in missing:
         record(FAIL, f"S1 缺 {t}", "PATH 里找不到")
 
@@ -447,9 +471,12 @@ def step_env():
         record(FAIL, "S1 引擎二进制", f"{ENGINE_BIN} 不存在：先 --build 或跑 install_dev.sh")
     else:
         record(PASS, "S1 引擎二进制", str(ENGINE_BIN))
-    rc, out = sh(f"systemctl --user is-active {UNIT}")
-    record(PASS if rc == 0 else WARN, "S1 systemd 单元",
-           (out.strip() or "?") + ("" if rc == 0 else f"：{UNIT} 没起来"))
+    # 🔴 组件描述文件在不在 —— 它就是用户「首选项里找不到哒哒」的那一条。
+    #    只有 /usr/share 这份会被扫（用户目录不扫，2026-10-13 实测）。
+    comp = Path("/usr/share/ibus/component/dada.xml")
+    record(PASS if comp.is_file() else FAIL, "S1 IBus 组件描述",
+           str(comp) if comp.is_file() else
+           "缺失 ⇒ 「添加输入法」列表里没有哒哒：跑 install_dev.sh（它会 sudo 装）")
     # 候选条定位守护：KDE 下 IBus 面板拿不到光标坐标，只会画在 (0,0)，
     # 靠 dada-candpos.service 挪到屏幕底部。它没跑的话候选框会"看不见"，
     # 但输入其实是通的 —— 不查这一项就会把"看不见"误判成"打不出"。
@@ -529,47 +556,118 @@ def step_daemon():
     return ok
 
 
+def engine_pids():
+    """当前在跑的引擎进程 pid 列表。"""
+    rc, out = run(["pgrep", "-f", "dada-ibus"])
+    return out.split() if rc == 0 else []
+
+
+def engine_unit():
+    """引擎进程**实际归属**的 systemd 用户单元 —— 决定它的 stderr 落在 journal 哪一格。
+
+    🔴 2026-10-13 起引擎由 IBus 按组件 xml 的 `<exec>` 拉起，进程在
+    `ibus.service` 的 cgroup 里（实测 `/proc/<pid>/cgroup` 就是它），日志跟着
+    走 `-u ibus.service`；旧的 systemd 直启部署才是 `dada-ibus.service`。
+    写死任何一个，S8/S9 的日志证据都会读成空、把好的判成坏的。
+    """
+    for pid in engine_pids():
+        _rc, line = sh(f"sed -n 's#.*/\\([^/]*\\.service\\)$#\\1#p' "
+                       f"/proc/{pid}/cgroup 2>/dev/null | tail -1")
+        u = line.strip()
+        if u:
+            return u
+    return UNIT
+
+
 def step_engine(restart):
     head("S3 引擎进程")
+    # 🔴 生命周期变了：引擎**不再**由 systemd 直启，组件 xml 的 <exec> 让 IBus 在
+    #    应用真要用 dada 时才拉起它。所以这一步「没有进程」是正常的，不能判失败；
+    #    必须在 S5 激活之后出现，而且**只能有一个**。
     if restart:
-        sh(f"systemctl --user restart {UNIT}", timeout=40)
-        time.sleep(3)
-    rc, out = run(["pgrep", "-f", "dada-ibus"])
-    if rc != 0:
-        _rc2, log = sh(f"journalctl --user -u {UNIT} -n 25 --no-pager 2>&1")
-        record(FAIL, "S3 引擎在跑",
-               "进程不存在（注册失败会 exit(1)，被 systemd 反复重启）", log)
-        return False
-    record(PASS, "S3 引擎在跑", " ".join(out.split()))
-    rc, out = sh(f"systemctl --user show {UNIT} -p NRestarts --value")
-    n = out.strip()
-    if n.isdigit() and int(n) > 5:
-        record(WARN, "S3 NRestarts", f"{n} —— 之前有注册失败/崩溃循环")
+        sh(f"systemctl --user disable --now {UNIT} 2>/dev/null", timeout=30)
+        run(["pkill", "-f", "dada-ibus"])
+        time.sleep(1)
+    pids = engine_pids()
+    if not pids:
+        record(PASS, "S3 引擎按需启动", "还没被拉起（正常，S5 激活后 IBus 会 spawn）")
+    elif len(pids) == 1:
+        record(PASS, "S3 引擎在跑", f"{pids[0]}（unit={engine_unit()}）")
     else:
-        record(PASS, "S3 NRestarts", n or "?")
+        record(FAIL, "S3 引擎重复实例",
+               f"{len(pids)} 个：{' '.join(pids)} —— 自己拉的 + IBus 按 <exec> 拉的"
+               "同时存在 = 同名引擎注册两次，谁拿到按键看时序"
+               "（就是「一会儿能用一会儿不能」的来源之一）")
     return True
 
 
 def step_registered():
-    head("S4 引擎注册")
+    head("S5a 运行时注册（ActiveEngines）")
     # 🔴 判"注册上了没有"只能读 **ActiveEngines 属性**。
     # `ListEngines` / `GetEnginesByNames` 读的是系统 XML 注册表，
     # **永远查不到运行时注册的引擎** —— 用它们会把成功的注册判成失败，白调好几天
     #（这条是 2026-10-10 在真机上踩出来的，别再改回去）。
+    #
+    # 但反过来也成立，而且代价更大（2026-10-13 用户报「首选项里加不到哒哒」）：
+    # 两张表各有各的用途，**「输入偏好设置 → 添加输入法」只读组件表(Engines)**。
+    # 只有 ActiveEngines 的话 = 能打字、命令行 `ibus engine dada` 能用，
+    # 但用户在图形界面里根本找不到我们 ⇒ 所以 S4 专门盯组件表。
+    #
+    # 🔴 这一项**必须在 S5 激活之后**跑：引擎现在由 IBus 按需 spawn，没选中之前
+    #    ActiveEngines 本来就是空的 —— 放在前面会把正常的部署判成"没注册"。
     rc, out = ibus_get("ActiveEngines")
     if rc != 0:
-        record(FAIL, "S4 ActiveEngines", "读属性失败（daemon 不可达？）", out)
+        record(FAIL, "S5a ActiveEngines", "读属性失败（daemon 不可达？）", out)
         return False
     hit = re.search(r"'(dada[\w\-]*)'", out)
     if hit:
-        record(PASS, "S4 ActiveEngines", f"已注册：{hit.group(1)}")
-        return True
-    # 只列名字，别把整坨 IBusEngineDesc 打进日志（Engines 属性能到 540KB）。
-    names = sorted(set(re.findall(r"^\s*'<[^>]+>'\s*=>\s*<<'([^']+)'>", out)))
-    record(FAIL, "S4 ActiveEngines",
-           "没有 dada —— 连错 bus / 缺 Factory / daemon 未就绪；当前 "
-           f"{names or out[:120]}")
-    return False
+        record(PASS, "S5a ActiveEngines", f"已注册：{hit.group(1)}")
+    else:
+        # 只列名字，别把整坨 IBusEngineDesc 打进日志（Engines 属性能到 540KB）。
+        names = sorted(set(re.findall(r"^\s*'<[^>]+>'\s*=>\s*<<'([^']+)'>", out)))
+        record(FAIL, "S5a ActiveEngines",
+               "没有 dada —— 连错 bus / 缺 Factory / daemon 未就绪；当前 "
+               f"{names or out[:120]}")
+
+    return bool(hit)
+
+
+def step_preferences_visible():
+    """S4：「输入偏好设置 / ibus-setup 的添加面板」能不能列出哒哒。
+
+    判据取自组件表 `Engines` 属性（= `bus.list_engines()`，fedora66 实测 1364 项，
+    libpinyin / chewing 都在里面）。以前这里查不到我们，因为运行时
+    RegisterComponent 只进 ActiveEngines —— 用户看到的"找不到哒哒"就是这个。
+    language 必须是 `zh_CN`（下划线），否则不进「中文」分组。
+    """
+    head("S4 首选项可见（组件表 Engines）")
+    rc, out = ibus_get("Engines")
+    if rc != 0:
+        record(WARN, "S4 首选项可见", f"读 Engines 失败：{out[:120]}")
+        return
+    i = out.find("'dada',")
+    if i < 0:
+        record(FAIL, "S4 首选项可见",
+               "组件表里没有 dada ⇒ 能打字但「添加输入法」列表找不到我们。"
+               "修法：把 dada.xml 装进 **/usr/share/ibus/component/**"
+               "（install_dev.sh 第 5 步用 sudo 装）再 "
+               "`systemctl --user restart ibus.service`。"
+               "⚠️ 放 ~/.local/share/ibus/component/ 没用 —— 这台 ibus-1.5.34 "
+               "不扫用户目录，2026-10-13 实测过两次")
+        return
+    seg = out[i:i + 260]
+    dup = out.count("'dada',")
+    if dup > 1:
+        record(FAIL, "S4 组件表查重",
+               f"组件表里有 {dup} 条 dada ⇒ 首选项会出现两个（或点不动的那个）。"
+               "检查 /usr/share/ibus/component/ 下是不是有多个我们的 xml"
+               "（比如旧文件没删干净）")
+        return
+    if "zh_CN" not in seg:
+        record(FAIL, "S4 首选项可见",
+               f"组件表里有 dada，但 language 不是 zh_CN ⇒ 不会归进「中文」：{seg[:200]}")
+        return
+    record(PASS, "S4 首选项可见", "组件表含 dada，language=zh_CN（设置里能加）")
 
 
 def _global_engine_name():
@@ -580,7 +678,7 @@ def _global_engine_name():
     return (m.group(1) if m else "?"), out
 
 
-def step_global_engine(heal=True):
+def step_global_engine(activate=True):
     head("S5 引擎激活（全局引擎）")
     # GlobalEngine 是 `v` 包一个 IBusEngineDesc；IBusEngineDesc 的第 3 个字段是引擎名。
     cur, out = _global_engine_name()
@@ -589,29 +687,45 @@ def step_global_engine(heal=True):
         return False
     if "dada" in cur:
         record(PASS, "S5 GlobalEngine", cur)
-        return True
+        return _engine_spawned_ok()
 
-    # 🔴 引擎只在**启动阶段**自愈抢 global engine（8 次 × 1.5s，见 dada-ibus.rs 的
-    # SetGlobalEngine 循环）。一旦被 libpinyin 抢回去，进程虽然活着却永远收不到按键，
-    # 而所有其他检查项依然全绿 —— 这就是"看起来坏了但查不出哪坏"的那个坑。
-    # 所以失败时主动重启一次，给自愈循环一个完整窗口。
-    if heal:
-        print(f"        │ 当前是 {cur}，重启引擎让它重跑自愈（最多等 16s）…", flush=True)
-        sh(f"systemctl --user restart {UNIT}", timeout=40)
-        deadline = time.time() + 16
-        while time.time() < deadline:
-            time.sleep(1.5)
-            cur2, _o2 = _global_engine_name()
-            if cur2 and "dada" in cur2:
-                record(PASS, "S5 GlobalEngine", f"{cur} → {cur2}（重启后自愈成功）")
-                return True
+    # 🔴 2026-10-13：这里改成**由 verify 自己切**，不再等引擎"自愈抢回来"。
+    #   那个自愈补丁（引擎启动后 8×1.5s 反复 SetGlobalEngine）已经删掉：引擎现在
+    #   由 IBus 按需拉起，只有用户选中我们才会启动，global engine 天然就是 dada；
+    #   而补丁留着会把用户/本脚本刚切走的引擎抢回来，制造假红和「时好时坏」。
+    if not activate:
         record(FAIL, "S5 GlobalEngine",
-               f"重启并等 16s 后仍是 {cur2} —— 引擎没抢到/被别人抢回，"
-               "按键会原样进应用，S6~S8 必然失败")
+               f"当前是 {cur} —— 按键会原样进应用，我们的引擎永远不出候选", out[:300])
         return False
 
+    print(f"        │ 当前是 {cur}，切到 dada（IBus 会顺便 spawn 引擎）…", flush=True)
+    deadline = time.time() + 25
+    last_err = ""
+    while time.time() < deadline:
+        _rc, last_err = ibus_call("SetGlobalEngine", "dada")
+        time.sleep(2)
+        cur2, _o2 = _global_engine_name()
+        if cur2 and "dada" in cur2:
+            record(PASS, "S5 GlobalEngine", f"{cur} → {cur2}")
+            return _engine_spawned_ok()
     record(FAIL, "S5 GlobalEngine",
-           f"当前是 {cur} —— 按键会原样进应用，我们的引擎永远不出候选", out[:300])
+           f"切了 25s 仍是 {cur2}：{last_err[:160]} —— "
+           "组件表里没有 dada / 引擎起不来（S4c、S3）都会导致这个")
+    return False
+
+
+def _engine_spawned_ok():
+    """激活之后必须**恰好一个**引擎进程 —— 多了会抢按键，少了说明没 spawn 起来。"""
+    pids = engine_pids()
+    if len(pids) == 1:
+        record(PASS, "S5 引擎实例", f"{pids[0]}（unit={engine_unit()}）")
+        return True
+    if not pids:
+        record(FAIL, "S5 引擎实例",
+               "全局引擎是 dada 但没有引擎进程 —— IBus 没按 <exec> 拉起我们，"
+               "检查 /usr/share/ibus/component/dada.xml 的 <exec> 路径可不可执行")
+        return False
+    record(FAIL, "S5 引擎实例", f"{len(pids)} 个：{' '.join(pids)} —— 重复实例会抢按键")
     return False
 
 
@@ -677,7 +791,8 @@ def step_key_evidence(committed):
     else:
         record(FAIL, "S9 按键到达",
                "没看到「切换模式」，且没有用例上屏 —— 键可能根本没进引擎。"
-               "要逐键确认：给 dada-ibus.service 加 Environment=DADA_DEBUG_KEYS=1 再跑", txt)
+               "要逐键确认：在启动包装 dada-ibus-launch.sh 里 export "
+               "DADA_DEBUG_KEYS=1 再 pkill -f dada-ibus（IBus 会重新拉起）", txt)
 
 
 def screenshot():
@@ -728,8 +843,9 @@ def main():
     if not step_daemon():
         return summary()
     step_engine(not args.no_restart)
-    step_registered()
-    step_global_engine()
+    step_preferences_visible()      # 组件表 —— 决定首选项列不列得出我们
+    step_global_engine()            # 激活 = 同时触发 IBus 按需 spawn 引擎
+    step_registered()               # ActiveEngines 只有在引擎跑起来之后才有内容
 
     mode = detect_default_mode()
     head(f"S5b 引擎当前模式 = {mode}（journal 启动行，由 DADA_MODE 决定）")
@@ -798,7 +914,7 @@ def summary():
         if len(fails) > 1:
             print(f"     后面还连带失败了：{fails[1:]}", flush=True)
     print(f"  证据目录：{ART}", flush=True)
-    print(f"  引擎日志：journalctl --user -u {UNIT} -n 200 --no-pager", flush=True)
+    print(f"  引擎日志：{ENGINE_LOG}（stderr 被 IBus 收掉，journal 里没有我们的行）", flush=True)
     return 0 if not fails else 1
 
 

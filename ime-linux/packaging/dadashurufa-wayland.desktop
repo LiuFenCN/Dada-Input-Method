@@ -17,9 +17,16 @@ Comment=哒哒输入法 —— Wayland 输入法（组词由自研解码核完�
 #                         ▼
 #     dada-ibus（我们的引擎：按键→解码核→候选/上屏）
 #
-#   `--exec-daemon` 会顺带把 ibus-daemon 拉起来；我们的引擎则由
-#   systemd 用户服务 `dada-ibus.service` 启动并向 daemon 注册
-#   （见 install_kde_wayland.sh）。
+#   `--exec-daemon` 会顺带把 ibus-daemon 拉起来；我们的引擎**不需要**任何人
+#   提前启动 —— IBus 在应用选中 dada 时按组件 xml 的 <exec>
+#   （/usr/share/ibus/component/dada.xml）自己拉起它（2026-10-13 实测）。
+#
+#   ⚠️ 遗留矛盾（还没定方案）：这个 desktop 的 Exec 会拉起**一套**
+#   `ibus-ui-gtk3 + ibus-daemon`，而我们另装了用户单元 `ibus.service` 做同样的事
+#   （区别只是 panel 换成我们的 ibus-panel-x11）。两份 daemon 各有各的组件表和
+#   global engine，谁抢到 Wayland 的 input-method role 看启动顺序 —— 这是
+#   「一会儿能用一会儿不能」的头号嫌疑。修它要先定"IM 服务端归 KWin 还是归
+#   systemd 单元"，不是删一行就完事，见 memory 的 linux-known-gaps。
 #
 #   ⚠️ 引擎**不能**写进这个 Exec：ibus-ui-gtk3 不认识我们的可执行文件。
 Exec=/usr/libexec/ibus-ui-gtk3 --enable-wayland-im --exec-daemon --daemon-args "--xim --panel disable"

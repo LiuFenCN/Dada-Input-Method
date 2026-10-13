@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # 哒哒输入法（Linux / IBus）开发安装脚本
 #
-# 只做开发环境安装（不走系统打包）—— 把引擎、词库、desktop 入口装到用户目录，
-# 无需 root。生产分发应该另做 RPM/deb（会装到 /usr 并注册系统级组件）。
+# 只做开发环境安装 —— 把引擎、词库、desktop 入口装到用户目录。
+# ⚠️ 唯一需要 root 的地方是 IBus 组件描述：这台 ibus 只扫
+#    /usr/share/ibus/component/，不扫 ~/.local/share（详见第 5 步的实测记录），
+#    所以脚本会用 `sudo -n` 装那一个文件；装不上只是首选项看不到我们，不报错退出。
+#    生产分发应该另做 RPM/deb。
 #
 # 用法：./install_dev.sh [安装前缀]
 #   前缀默认 ~/dadashurufa-install
@@ -100,25 +103,78 @@ for pair in "LICENSE:$PREFIX/LICENSE.txt" "licenses/THIRD_PARTY.txt:$PREFIX/THIR
   echo "   $rel -> $dst"
 done
 
+# 5) IBus 组件描述 + 启动包装（🔴 决定「首选项 → 添加输入法」里能不能看到哒哒）
+#    IBus 的引擎有两张表：组件文件里的（首选项读它）和运行时 RegisterComponent
+#    进来的（ActiveEngines）。只靠运行时注册 = 能打但设置界面找不到我们。
+#
+#    🔴 组件文件**只能装进 /usr/share/ibus/component/**（需要 sudo）。
+#    2026-10-13 在 fedora66（ibus-1.5.34）实测：把 dada.xml 放进
+#    `~/.local/share/ibus/component/` 并重启 ibus.service，`Engines` 属性里
+#    **仍然没有** dada；同一份文件放进 `/usr/share/ibus/component/` 重启后立刻
+#    出现 —— 这台 IBus 不扫 XDG 用户数据目录。别再拿"用户级安装更干净"说服
+#    自己走那条路，那样首选项永远看不到我们。
+echo "-- IBus 组件"
+cat > "$PREFIX/bin/dada-ibus-launch.sh" <<EOF
+#!/usr/bin/env bash
+# 由 install_dev.sh 生成：IBus 通过 component xml 的 <exec> 拉起引擎，
+# 它不会带我们的环境变量，所以词库路径必须在这里固化（默认值指向 /usr/share）。
+export DADA_DICT_DIR="\${DADA_DICT_DIR:-$PREFIX/decoder}"
+export DADA_USER_DICT="\${DADA_USER_DICT:-\$HOME/user_dict.txt}"
+exec "$PREFIX/bin/dada-ibus" "\$@"
+EOF
+chmod 755 "$PREFIX/bin/dada-ibus-launch.sh"
+
+IBUS_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$SRC/ime-linux/Cargo.toml" | head -1)"
+mkdir -p "$PREFIX/ibus/component"
+sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@VERSION@|${IBUS_VER:-0.1.0}|g" \
+    "$SRC/ime-linux/packaging/dada.xml" > "$PREFIX/ibus/component/dada.xml"
+chmod 644 "$PREFIX/ibus/component/dada.xml"
+
+SYS_COMP_DIR=/usr/share/ibus/component
+if sudo -n install -m 644 -D "$PREFIX/ibus/component/dada.xml" \
+        "$SYS_COMP_DIR/dada.xml" 2>/dev/null; then
+  echo "   $SYS_COMP_DIR/dada.xml"
+else
+  echo "⚠️  写不进 $SYS_COMP_DIR/dada.xml —— 首选项里将**看不到**哒哒。" >&2
+  echo "   手动补一次： sudo install -m 644 -D \\" >&2
+  echo "                 $PREFIX/ibus/component/dada.xml $SYS_COMP_DIR/dada.xml" >&2
+fi
+
+# 早先版本把组件装在用户目录（那里根本不扫），留着只会让人以为装成功了。
+if [ -e "$HOME/.local/share/ibus/component/dada.xml" ]; then
+  mv "$HOME/.local/share/ibus/component/dada.xml" \
+     "$HOME/.local/share/ibus/component/dada.xml.stale"
+  echo "   已挪走不被扫描的旧文件 ~/.local/share/ibus/component/dada.xml.stale"
+fi
+
+# 🔴 引擎**不再**装成 systemd 服务：组件里有 <exec>，应用第一次要用 dada 时
+#    IBus 会自己拉起引擎（实测新进程落在 ibus.service 的 cgroup 里，且只有一个
+#    实例）。自己再拉一份 = 同名引擎重复注册，daemon 报
+#    "Engine dada is already registered by other component"，谁拿到按键看时序，
+#    这正是「一会儿能用一会儿不能」的来源之一。
+if systemctl --user disable --now dada-ibus.service 2>/dev/null; then
+  echo "   已停用旧的 dada-ibus.service（改由 IBus 按 <exec> 拉起）"
+fi
+
+echo "   $PREFIX/bin/dada-ibus-launch.sh"
+echo '   ⚠️ 组件表变了，需要 `systemctl --user restart ibus.service`（或注销重登）才会重新扫描'
+
 cat <<EOF
 
 == 完成 ==
   引擎   : $PREFIX/bin/dada-ibus
   词库   : $PREFIX/decoder
   入口   : $PREFIX/applications/dadashurufa-ibus.desktop
+  组件   : $SYS_COMP_DIR/dada.xml（首选项列表的来源，暂存副本在 $PREFIX/ibus/component/）
   许可   : $PREFIX/LICENSE.txt, $PREFIX/THIRD_PARTY.txt
 
-== 启动（图形会话里）==
-  # 1) 先确保 IBus daemon 在跑
-  ibus-daemon --daemonize --xim
+== 让改动生效 ==
+  # 组件表只在 daemon 启动时扫描，改完必须重启 IBus（或注销重登）
+  systemctl --user restart ibus.service
 
-  # 2) 装desktop 入口并重启 daemon（否则读不到新引擎）
-  cp "$PREFIX/applications/dadashurufa-ibus.desktop" \
-     ~/.local/share/applications/
-  ibus restart
-
-  # 3) 直接跑引擎（看实时日志）
-  DADA_DICT_DIR="$PREFIX/decoder" "$PREFIX/bin/dada-ibus"
+  # 然后到 系统设置 → 输入法 / ibus 首选项 →「添加输入法」→ 中文 →
+  # **哒哒输入法**，选一次即可。之后 IBus 会在应用第一次用它时自动拉起引擎，
+  # 不需要任何手工启动。
 
 == 环境变量 ==
   DADA_DICT_DIR   词库目录（默认 /usr/share/dadashurufa/decoder）

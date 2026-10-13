@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 use zbus::Connection;
 
-use super::super::{ENGINE_LABEL, ENGINE_NAME, VERSION};
+use super::super::{COMPONENT_NAME, ENGINE_LABEL, ENGINE_NAME, VERSION};
 
 /// 把任意可编码的值转成 `OwnedValue`。
 ///
@@ -151,19 +151,21 @@ pub fn lookup_table(candidates: &[String], cursor: usize) -> OwnedValue {
 
 /// 引擎描述（`IBusEngineDesc`）—— 注册时随 component 一起发给 daemon。
 ///
-/// ⚠️ 字段顺序/数量/类型**必须**对齐 IBus 1.5.34 的真实 D-Bus 结构，
-/// 这是 `gdbus ListEngines` 在 fedora66 上实测得到的（不是记忆）：
+/// ⚠️ 字段顺序/数量/类型**必须**对齐 IBus 1.5.34 的真实 D-Bus 结构。
+/// 2026-10-13 直接拉上游 `src/ibusenginedesc.c: ibus_engine_desc_serialize`
+/// 逐字段核对（注释里写明了"顺序不得改动，ibus-qt 之类也按这个顺序解"）：
 ///
 /// ```text
 /// ('IBusEngineDesc', a{sv},
-///   name(s), longname(s), description(s), language(s), license(s),
-///   author(s), icon(s), layout(s),
-///   rank(u32),                         ← 第 9 个字段是 uint32（rank）
-///   '', '', '', '', '', '', '', '')    ← 扩展字段，全 string、填空即可
-/// )
+///   name, longname, description, language, license, author, icon, layout,   1-8  s
+///   rank,                                                                    9   u32
+///   hotkeys, symbol, setup, layout_variant, layout_option,                   10-13 s
+///   version, textdomain, icon_prop_key)                                      14-17 s
 /// ```
-/// 共 **17 个 dbus 字段**（不含最外层类型名与属性表）。第 9 个是 `uint32`，
-/// 其余是 string。类型名必须是 `IBusEngineDesc`（IBus 据此匹配 GType）。
+///
+/// 🔴 `language` 必须是 **`zh_CN`（下划线）**。之前写的 `zh-CN`：打字不受影响，
+/// 但所有按语言分组展示引擎的界面（`IBus.get_language_name()` / 首选项的语言树）
+/// 都归不进「中文」，等于自己把入口藏起来了。
 fn engine_desc() -> OwnedValue {
     own(
         StructureBuilder::new()
@@ -171,21 +173,23 @@ fn engine_desc() -> OwnedValue {
             .add_field(empty_attachments())    // a{sv} 属性表
             .add_field(ENGINE_NAME.to_string()) // 1 name
             .add_field(ENGINE_LABEL.to_string()) // 2 longname
-            .add_field(ENGINE_LABEL.to_string()) // 3 description
-            .add_field("zh-CN".to_string())    // 4 language
-            .add_field(String::new())          // 5 license
-            .add_field(String::new())          // 6 author
-            .add_field(String::new())          // 7 icon
-            .add_field("us".to_string())       // 8 layout
-            .add_field(0u32)                   // 9 rank (uint32)
-            .add_field(String::new())          // 10
-            .add_field(String::new())          // 11
-            .add_field(String::new())          // 12
-            .add_field(String::new())          // 13
-            .add_field(String::new())          // 14
-            .add_field(String::new())          // 15
-            .add_field(String::new())          // 16
-            .add_field(String::new())          // 17
+            .add_field("自研解码：全拼 / 双拼 / 英文，Shift+字母循环切换".to_string()) // 3 description
+            .add_field("zh_CN".to_string())    // 4 language（下划线，见上方红字）
+            .add_field("DadaIME Custom License".to_string()) // 5 license
+            .add_field("LiuFenCN <792818521@qq.com>".to_string()) // 6 author
+            .add_field(String::new())          // 7 icon（桌面端没有随包 png，用 symbol）
+            .add_field("default".to_string())  // 8 layout（libpinyin 也是 default）
+            // 9 rank：影响列表排序（libpinyin 99 / chewing 80），0 会垫底
+            .add_field(90u32)
+            // 10 hotkeys：故意留空。Super+Space 已被桌面占用，绑键容易和用户抢
+            .add_field(String::new())
+            .add_field("哒".to_string())       // 11 symbol：面板上显示的字
+            .add_field(String::new())          // 12 setup（Linux 端设置程序还没有）
+            .add_field(String::new())          // 13 layout_variant
+            .add_field(String::new())          // 14 layout_option
+            .add_field(VERSION.to_string())    // 15 version
+            .add_field(String::new())          // 16 textdomain
+            .add_field(String::new())          // 17 icon_prop_key
             .build(),
     )
 }
@@ -218,14 +222,21 @@ fn component_desc() -> OwnedValue {
         StructureBuilder::new()
             .add_field("IBusComponent")                  // 0 可序列化类型名
             .add_field(empty_attachments())              // 1 a{sv} 属性表
-            .add_field(format!("{ENGINE_NAME}-component")) // 2 name
-            .add_field(ENGINE_LABEL.to_string())         // 3 description
+            // 2 name：🔴 必须与 packaging/dada.xml 的 <name> 一字不差。
+            //    组件表（首选项读的那张）来自 xml，运行时注册走的是这个名字；
+            //    两边不一致就会被当成两个组件，界面上出现重复项、daemon 也不知道
+            //    CreateEngine 该发给谁。libpinyin 就是这么对齐的。
+            .add_field(COMPONENT_NAME.to_string())
+            .add_field("哒哒输入法（全拼 / 双拼 / 英文）".to_string()) // 3 description
             .add_field(VERSION.to_string())              // 4 version
-            .add_field(String::new())                     // 5 license
-            .add_field(String::new())                     // 6 author
-            .add_field(String::new())                     // 7 homepage
-            .add_field(String::new())                     // 8 exec（启动命令，留空）
-            .add_field(String::new())                     // 9 textdomain
+            .add_field("DadaIME Custom License".to_string()) // 5 license
+            .add_field("LiuFenCN <792818521@qq.com>".to_string()) // 6 author
+            .add_field("https://github.com/LiuFenCN/Dada-Input-Method".to_string()) // 7 homepage
+            // 8 exec 故意留空：真正负责"由 IBus 拉起"的是 xml 里的 <exec>，它指向
+            //   包装脚本（要导出 DADA_DICT_DIR）。这里填裸二进制路径的话，
+            //   daemon 一旦按它重启引擎就会找不到用户前缀里的词库。
+            .add_field(String::new())
+            .add_field(String::new())                    // 9 textdomain
             .add_field(observed_paths)                    // 10 observed_paths (av)
             .add_field(engines)                           // 11 engines (av)
             .build(),
