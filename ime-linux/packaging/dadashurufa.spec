@@ -17,7 +17,7 @@
 Name:           dadashurufa
 # ⚠️ 必须与 ime-linux/Cargo.toml 的 version 同步：build_rpm.sh 用后者拼源码 tar 名，
 # 对不上 rpmbuild 会找不到 Source0。
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        哒哒输入法 —— KDE Plasma Wayland 下的 IBus 中文输入法（全拼/双拼/英文）
 
@@ -155,6 +155,11 @@ echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登�
 %{_datadir}/applications/dadashurufa-wayland.desktop
 
 %changelog
+* Tue Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.2-1
+- 引擎接入自学习：选词即记进个人词库（DADA_USER_DICT），3 秒合并后台写盘，
+  键统一用展开后的全拼 —— 与 Windows / 安卓共用同一份词库文件
+- 移植 Windows 的「误选降权」：同一串 30 秒内改选别的词，撤掉前一条
+- 载入个人词库改成无条件（原先"文件存在才 load"会让首次选词落不了盘）
 * Tue Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.1-1
 - 候选面板样式对齐 Windows（一行 9 项 + 圆角胶囊 + 主题令牌 conf）
 - 托盘自绘设置窗：写共享 conf，引擎与面板改配置不重启即生效
