@@ -135,7 +135,7 @@ gradlew assembleRelease
 
 ## 📄 协议与致谢
 
-- **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（个人/非商业免费，**商用需书面授权**）。
+- **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（**GNU AGPL-3.0**；允许商用，但衍生作品与**网络服务**须同样以 AGPL-3.0 开源，见许可证第 13 条）。
 - **发行组件**（`dada-tsf` / `dada_engine` / `ime_core` 解码核 / 自建词库）适用上述许可证。
 - 词库生成数据源：THUOCL（MIT）、jieba（MIT）、pinyin-data / phrase-pinyin-data（MIT）等，详见 `docs/THIRD_PARTY.md`。
 - Android 参考 [YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause）。

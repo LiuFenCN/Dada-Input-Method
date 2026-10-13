@@ -106,8 +106,8 @@ class AboutFragment : PreferenceFragmentCompat() {
                 findNavController().navigate(R.id.action_aboutFragment_to_privacyPolicyFragment)
             }
             // 【关于页修正】原先源码项只显示泛称「GitHub 仓库」、许可项写死
-            // "GPL-3.0 license " —— 后者与本项目实际许可不符（实为自定义许可，
-            // 基于语燕输入法 BSD-3-Clause）。这里改为展示具体仓库地址与真实许可名。
+            // "GPL-3.0 license " —— 后者与本项目实际许可不符。2026-10-13 换约
+            // AGPL-3.0 后，展示名以 CustomConstant.LICENSE_NAME 为准（恰好更名正言顺）。
             addPreference(R.string.source_code, "LiuFenCN/Dada-Input-Method") {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CustomConstant.YUYAN_IME_REPO)))
             }
@@ -117,7 +117,7 @@ class AboutFragment : PreferenceFragmentCompat() {
             //  provided with the distribution"。
             // 只给一个 GitHub 网址【不构成 reproduce】（离线 / 链接失效即取不到），
             // 故改为展示**随包分发**的全文（res/raw），并保留"打开仓库"入口。
-            // 本项目自定义许可证第 3(d) 条同样要求分发时保留许可证完整副本。
+            // AGPL-3.0 同样要求随二进制分发许可全文；展示 res/raw 里的完整文本。
             addPreference(R.string.license, CustomConstant.LICENSE_NAME) {
                 showLicenseDialog(R.string.license, R.raw.dada_license)
             }

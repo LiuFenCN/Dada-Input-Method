@@ -36,11 +36,11 @@ if (Test-Path $gplLic) {
     Move-Item -LiteralPath $gplLic -Destination (Join-Path $Backup "LICENSE_DADA.txt") -Force
     Write-Host "moved LICENSE_DADA.txt (GPL)"
 }
-# 放入统一自定义许可
+# 放入统一许可（AGPL-3.0 全文，2026-10-13 换约）
 $srcLic = Join-Path (Split-Path $PSScriptRoot -Parent) "LICENSE"
 if (Test-Path $srcLic) {
     Copy-Item $srcLic (Join-Path $Dir "LICENSE.txt") -Force
-    Write-Host "installed LICENSE.txt (custom non-commercial)"
+    Write-Host "installed LICENSE.txt (AGPL-3.0)"
 }
 
 Write-Host "DONE moved=$moved  backup=$Backup"

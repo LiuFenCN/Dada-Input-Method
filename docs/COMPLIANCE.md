@@ -1,15 +1,21 @@
-# 合规说明（禁止商用 / GPL 隔离）
+# 合规说明（AGPL-3.0 / GPL 隔离）
 
-> 最后实测：2026-10-07 21:15（对 `yuyanime/app/build/outputs/apk/debug/dadashurufa-ime_10071950_debug.apk` 逐文件核对）
+> 最后实测：2026-10-13 换约 AGPL-3.0（此前为自定义"禁商用"许可，2026-08-01 ~ 2026-10-13）
 
 ## 许可证
 
-- 主许可证：仓库根目录 `LICENSE`
-  **个人与非商业免费；商业用途须原作者书面授权。**
+- **主许可证：仓库根目录 `LICENSE` = GNU AGPL-3.0 官方全文**（2026-10-13 换约，
+  由原"哒哒自定义许可证 v1.0（禁商用）"整体替换，用户拍板）。
+  - 允许任何使用（含商用），条件是衍生作品与**网络服务**（AGPL §13）同样以 AGPL-3.0 开源。
+  - 三份全文同步：根 `LICENSE`、安卓模块 `yuyanime/LICENSE`、APK 随包
+    `yuyansdk/src/main/res/raw/dada_license.txt`。
 - 安装包内应只含 `LICENSE.txt`（同一文本），不得附带 GPL 的 `LICENSE_DADA.txt`。
-- ⚠️ 自定义许可**只能约束自研部分**（`dada-tsf` / `dada_engine` / `ime-core` / `ime-settings` / `dada_keyviz`）。
-  上游 BSD-3 部分**已不可撤回地授予含商用在内的权利**，不能再叠加"商用需授权"。
-  广州知产法院 (2019)粤73知民初207号明确：**无权在适用开源协议的项目中添加商业使用限制保留条款**。
+- **换约合法性**：上游语燕输入法为 **BSD-3**（宽松许可，非 copyleft），衍生作品可以换许可；
+  原 BSD-3 授权对**语燕继承的那部分代码**不可撤回（他人仍可按 BSD-3 使用该部分），
+  其版权与免责声明保留在随包第三方声明中。项目不再含任何"商用需授权"条款，
+  广州知产法院 (2019)粤73知民初207号（开源项目中不得叠加商用限制）的冲突随之消除。
+- **商标**（待办）：品牌"哒哒"未注册商标；"他人 fork 后不得叫哒哒"目前无法律抓手，
+  靠 AGPL 的署名条款与仓库声明，注册商标（中国 9 类/42 类）是唯一正解。
 
 ## 发行组件（适用本许可证）
 
@@ -173,7 +179,8 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 ## 文档口径
 
 - 避免写「基于 Rime/Weasel」；可写「功能参考公开实现，代码自研」。
-- About 页**不要**写「基于语燕输入法」，也不要写「开放许可」（禁商用 ⇒ source-available，非开源许可）。
+- About 页**要写**「GNU AGPL-3.0」（真开源，光明正大）；「基于语燕输入法」按 BSD-3
+  署名要求**保留**（AboutFragment 已有上游许可入口，别删）。
 - 致谢保留 MIT/BSD 来源链接（见 `THIRD_PARTY.md`）。
 
 ## 待决策清单
@@ -189,6 +196,7 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 | 7 | `stroke.dict.yaml`（3.5 MB） | ⏸ **2026-10-12：暂保留 + 文档留证；且桌面端不装**。Windows 安装器早已 Delete 它，Linux `install_dev.sh` 同日对齐（跳过 + 清理旧安装残留）⇒ 该文件**现在只随安卓包发行**，故许可落定的必要性只针对**安卓对外发行**。主码表（CNS11643 全字库）为台湾政府开放数据可用（**署名已进随包 `third_party_license.txt` 第 4 条**）；附码表 / Rime stroke 方案整理 / Ext J 扩充三部分无许可声明，来源与**原文头部已照抄留档**在 `THIRD_PARTY.md`。**无替代品前不能删**（安卓笔画输入依赖） |
 | 8 | `core_rare.dict` 来源 | ✅ **2026-10-12 已澄清**：不是独立数据源，就是 dictgen 把同一批词按词频阈值切出的低频分层，许可随 `core.dict` 的输入（见 `THIRD_PARTY.md`） |
 | 9 | Windows **没有可用的打包脚本** | ⚠️ **2026-10-13 发现**：`DadaIME_setup.nsi` 还是 weasel 时代的架构（前端 `weaselx64.dll`、后端 `WeaselServer.exe` + `WinSparkle.dll`，`!define SRC .../weasel/output`），而当前前端是自研 `dada-tsf`。它引用的 `weasel/` 目录**本机已不存在**（`.gitignore` 隔离），所以照现在这样是**编不出包**（`File` 找不到就报错，属于"响亮地坏"，不会偷偷发 GPL）；安装目录里的 weasel 产物也已搬进 `_gpl_removed/`。**待决策**：要对外发 Windows 包，得先有一个装 `dada_tsf_vNNN.dll + dada_engine.exe + ime_settings.exe + data/ + LICENSE.txt/THIRD_PARTY.txt` 的新 nsi；顺带把 `_deploy.py` 的注册表逻辑收进安装包，别再靠散落的 `_reg_v*_admin.cmd`。在它有替代品之前，**不要**把这个 nsi 当成发行路径 |
+| 10 | 整体许可路线 | ✅ **2026-10-13 决定：AGPL-3.0**（用户拍板）。同批决定：**自研候选面板替换 ibus-ui-gtk3 的 UI**（品牌化候选窗）；`dadashurufa-wayland.desktop` **保留**并改指自研面板。连带口径：Linux 发行包对 ibus 写 `Requires` 不 bundle；随包文本三处同步已换 AGPL 全文；"注册商标"列为本文件待办 |
 
 移出物存放位置（**只 `os.rename`，未删除，可随时挪回**；三处均已 `.gitignore`）：
 - `yuyanime/yuyansdk/libs-removed/{arm64-v8a,armeabi-v7a,x86,x86_64}/libyuyanime.so`

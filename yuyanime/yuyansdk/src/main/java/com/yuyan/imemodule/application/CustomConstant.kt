@@ -21,7 +21,7 @@ object CustomConstant {
     /** 上游项目：语燕输入法（本项目的 Android 端派生自它，BSD-3-Clause 要求保留署名） */
     const val UPSTREAM_REPO = "https://github.com/gurecn/YuyanIme"
     /** 本项目实际采用的许可（不是 GPL —— 曾在此处误写为 GPL-3.0） */
-    const val LICENSE_NAME = "哒哒输入法自定义许可证 v1.0"
+    const val LICENSE_NAME = "GNU Affero General Public License v3.0"
     const val UPSTREAM_LICENSE_NAME = "语燕输入法 YuyanIME · BSD-3-Clause"
 
     // 花漾字状态

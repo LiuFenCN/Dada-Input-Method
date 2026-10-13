@@ -26,7 +26,7 @@
     <name>org.freedesktop.IBus.Dada</name>
     <description>哒哒输入法（全拼 / 双拼 / 英文）</description>
     <version>@VERSION@</version>
-    <license>DadaIME Custom License</license>
+    <license>AGPL-3.0-only</license>
     <author>LiuFenCN &lt;792818521@qq.com&gt;</author>
     <homepage>https://github.com/LiuFenCN/Dada-Input-Method</homepage>
 
@@ -42,7 +42,7 @@
             <longname>哒哒输入法</longname>
             <description>自研解码：全拼 / 双拼 / 英文，Shift+字母循环切换</description>
             <language>zh_CN</language>
-            <license>DadaIME Custom License</license>
+            <license>AGPL-3.0-only</license>
             <author>LiuFenCN</author>
             <layout>default</layout>
             <version>@VERSION@</version>

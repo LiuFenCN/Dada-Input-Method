@@ -175,7 +175,7 @@ fn engine_desc() -> OwnedValue {
             .add_field(ENGINE_LABEL.to_string()) // 2 longname
             .add_field("自研解码：全拼 / 双拼 / 英文，Shift+字母循环切换".to_string()) // 3 description
             .add_field("zh_CN".to_string())    // 4 language（下划线，见上方红字）
-            .add_field("DadaIME Custom License".to_string()) // 5 license
+            .add_field("AGPL-3.0-only".to_string()) // 5 license
             .add_field("LiuFenCN <792818521@qq.com>".to_string()) // 6 author
             .add_field(String::new())          // 7 icon（桌面端没有随包 png，用 symbol）
             .add_field("default".to_string())  // 8 layout（libpinyin 也是 default）
@@ -229,7 +229,7 @@ fn component_desc() -> OwnedValue {
             .add_field(COMPONENT_NAME.to_string())
             .add_field("哒哒输入法（全拼 / 双拼 / 英文）".to_string()) // 3 description
             .add_field(VERSION.to_string())              // 4 version
-            .add_field("DadaIME Custom License".to_string()) // 5 license
+            .add_field("AGPL-3.0-only".to_string()) // 5 license
             .add_field("LiuFenCN <792818521@qq.com>".to_string()) // 6 author
             .add_field("https://github.com/LiuFenCN/Dada-Input-Method".to_string()) // 7 homepage
             // 8 exec 故意留空：真正负责"由 IBus 拉起"的是 xml 里的 <exec>，它指向

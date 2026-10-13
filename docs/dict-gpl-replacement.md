@@ -27,4 +27,4 @@
 
 - 发行包不得包含 **rime-ice / weasel / librime(GPL 部分)**  
 - 文档避免写「基于 Rime/Weasel」，改为「功能参考、实现自研」  
-- 自研部分适用 `LICENSE`（禁商用 + 署名）  
+- 自研部分适用 `LICENSE`（AGPL-3.0，2026-10-13 换约）  

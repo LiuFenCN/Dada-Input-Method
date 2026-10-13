@@ -76,7 +76,7 @@ dex = b''.join(z.read(n) for n in names if n.endswith('.dex'))
 for lab, nd in [
     ('第三方组件与数据源', '第三方组件与数据源'.encode('utf-8')),
     ('上游项目', '上游项目'.encode('utf-8')),
-    ('许可名（自定义许可）', '哒哒输入法自定义许可证 v1.0'.encode('utf-8')),
+    ('许可名（AGPL-3.0，2026-10-13 换约）', 'GNU Affero General Public License v3.0'.encode('utf-8')),
     ('许可条目标题', '开放许可'.encode('utf-8')),
     ('九键 active= 日志（本次 Kotlin 修复）', b'active='),
     ('旧的 GPL-3.0 文案（应无）', b'GPL-3.0 license'),
