@@ -177,3 +177,4 @@ build_log*.txt
 /*.err
 # 用户词库备份（用户数据，禁止入库/禁止随包分发）
 /data/
+packaging-win/staging/

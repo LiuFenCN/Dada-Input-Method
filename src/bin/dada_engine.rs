@@ -19,8 +19,26 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 const LISTEN_ADDR: &str = "127.0.0.1:5557";
-const DICT_DIR: &str = r"D:\Program Files\DadaIME\data\decoder";
-const USER_DICT: &str = r"D:\Program Files\DadaIME\data\user_dict.yaml";
+
+/// 安装目录 = 本 exe 所在目录（打包安装到任意路径都能找到词库/日志）。
+fn install_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn data_dir() -> std::path::PathBuf {
+    install_dir().join("data")
+}
+
+fn dict_dir() -> std::path::PathBuf {
+    data_dir().join("decoder")
+}
+
+fn user_dict_path() -> std::path::PathBuf {
+    data_dir().join("user_dict.yaml")
+}
 
 /// 读 HKCU\Software\Dadashurufa\DadaIME DWORD
 fn reg_dword(name: &str, default: u32) -> u32 {
@@ -144,8 +162,8 @@ fn start_keyviz_if_enabled() {
     if reg_dword("KeyvizEnabled", 0) == 0 {
         return;
     }
-    let exe = r"D:\Program Files\DadaIME\dada_keyviz.exe";
-    if !std::path::Path::new(exe).exists() {
+    let exe = install_dir().join("dada_keyviz.exe");
+    if !exe.exists() {
         return;
     }
     use std::os::windows::process::CommandExt;
@@ -172,10 +190,11 @@ impl Engine {
         // 文件不存在时 from_file 返回空词典但路径已设 → 首次选词 save 才能落盘。
         // 旧版 if exists 判断导致文件从未生成（桌面自学习全部丢失）。
         let t_ud = std::time::Instant::now();
-        dec.load_user_dict(USER_DICT);
+        let user_dict = user_dict_path();
+        dec.load_user_dict(&user_dict.to_string_lossy());
         log::info!(
             "[Startup] load_user_dict({}) = {:?}",
-            USER_DICT,
+            user_dict.display(),
             t_ud.elapsed()
         );
         let mut e = Self {
@@ -405,7 +424,7 @@ impl Engine {
 }
 
 fn dlog_engine(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_engine.log") {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("dada_engine.log")) {
         let _ = writeln!(f, "[{}] {}", chrono_lite(), msg);
     }
 }
@@ -460,7 +479,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                             // 做文件 open/append/close，直接串进"收到键→发出回复"的延迟里。
                             // 回复先走，日志后补，按键路径少一次同步文件 I/O。
                             use std::io::Write as _IoWrite;
-                            if let Ok(mut lf) = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_req.log") {
+                            if let Ok(mut lf) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("dada_req.log")) {
                                 let commit_show: String = resp.commit_text.chars().take(24).collect();
                                 let _ = writeln!(lf, "{} req={} handled={} composing={} preedit={:?} candidates={} commit={:?}", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len(), commit_show);
                             }
@@ -497,7 +516,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
 ///   分层版 约 2.4MB   完整版 约 13.5MB（阈值取 3MB）
 /// 一旦「偏小却无 rare」，说明装包漏文件，直接报 error。
 fn check_dict_layering() {
-    let dir = std::path::Path::new(DICT_DIR);
+    let dir = dict_dir();
     let core = dir.join("core.dict");
     let rare = dir.join("core_rare.dict");
     let sz = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -541,7 +560,7 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
         return;
     }
     std::thread::spawn(move || {
-        let path = std::path::Path::new(DICT_DIR).join("core_rare.dict");
+        let path = dict_dir().join("core_rare.dict");
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(_) => {
@@ -612,7 +631,7 @@ fn main() {
     }
 
     // 简易日志到文件
-    let log_path = r"D:\Program Files\DadaIME\data\dada_engine.log";
+    let log_path = data_dir().join("dada_engine.log");
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = f;
     }
@@ -630,9 +649,10 @@ fn main() {
     apply_dict_enables();
     start_keyviz_if_enabled();
     // 加载词库（单进程一次性）
-    println!("[DadaEngine] loading dict from {}", DICT_DIR);
+    let dict_dir = dict_dir();
+    println!("[DadaEngine] loading dict from {}", dict_dir.display());
     let t = std::time::Instant::now();
-    let dict = Dict::from_rime_dict_dir(std::path::Path::new(DICT_DIR));
+    let dict = Dict::from_rime_dict_dir(&dict_dir);
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
@@ -678,7 +698,7 @@ impl log::Log for SimpleLogger {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(r"D:\Program Files\DadaIME\data\dada_engine.log")
+            .open(data_dir().join("dada_engine.log"))
         {
             use std::io::Write;
             let _ = f.write_all(msg.as_bytes());
@@ -771,7 +791,7 @@ mod tray {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(r"D:\Program Files\DadaIME\data\dada_tray.log")
+            .open(crate::data_dir().join("dada_tray.log"))
         {
             let _ = writeln!(f, "{}", msg);
         }

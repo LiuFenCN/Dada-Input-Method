@@ -104,7 +104,7 @@ fn play_typing_sound() {
         return;
     }
     let wav = if cfg.sound_wav.is_empty() {
-        r"D:\Program Files\DadaIME\data\key_tick.wav".to_string()
+        data_dir().join("key_tick.wav").to_string_lossy().into_owned()
     } else {
         cfg.sound_wav.clone()
     };
@@ -125,10 +125,23 @@ fn play_typing_sound() {
 pub static LAST_CSPACE_MS: AtomicU64 = AtomicU64::new(0);
 pub static UI_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// 安装目录 = 本 DLL 所在目录（regsvr32 注册指向哪，这里就解析到哪）。
+pub fn install_dir() -> std::path::PathBuf {
+    let p = crate::register::dll_path();
+    match std::path::Path::new(&p).parent() {
+        Some(d) => d.to_path_buf(),
+        None => std::path::PathBuf::from("."),
+    }
+}
+
+pub fn data_dir() -> std::path::PathBuf {
+    install_dir().join("data")
+}
+
 /// 启动设置程序（语言栏右键 / ITfFnConfigure 属性入口共用）
 pub fn launch_settings() {
     // CREATE_NO_WINDOW：设置程序是 GUI，标志无害；spawn 不阻塞调用线程
-    let _ = std::process::Command::new(r"D:\Program Files\DadaIME\ime_settings.exe")
+    let _ = std::process::Command::new(install_dir().join("ime_settings.exe"))
         .creation_flags(0x08000000)
         .spawn();
 }
@@ -171,7 +184,7 @@ pub fn dlog(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+        .open(data_dir().join("dada_tsf.log"))
     {
         let _ = writeln!(f, "[{}] pid={} {}", chrono_lite(), std::process::id(), msg);
     }
@@ -260,7 +273,7 @@ fn is_game_proc_name(exe: &str) -> bool {
         return true;
     }
     // 鐢ㄦ埛閰嶇疆锛歞ata/game_procs.txt 姣忚涓€涓繘绋嬪悕锛堝拷鐣ュぇ灏忓啓锛?
-    if let Ok(content) = std::fs::read_to_string(r"D:\Program Files\DadaIME\data\game_procs.txt") {
+    if let Ok(content) = std::fs::read_to_string(data_dir().join("game_procs.txt")) {
         for line in content.lines() {
             let line = line.trim().to_lowercase();
             if !line.is_empty() && !line.starts_with('#') && line == exe {
@@ -491,7 +504,7 @@ impl DadaTsf {
                     // CREATE_NO_WINDOW=0x08000000锛歞aemon 鏄帶鍒跺彴绋嬪簭锛屼笉寮归粦绐?
                     // 【v81】spawn+等待全部移入后台线程，杜绝 UI 线程 sleep 卡死宿主
                     std::thread::spawn(|| {
-                    let _ = std::process::Command::new(r"D:\Program Files\DadaIME\dada_engine.exe")
+                    let _ = std::process::Command::new(install_dir().join("dada_engine.exe"))
                         .creation_flags(0x08000000)
                         .spawn();
                     // 绛夊緟 daemon 灏辩华鍚庨噸杩?

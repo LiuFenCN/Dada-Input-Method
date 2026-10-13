@@ -157,6 +157,9 @@ unsafe extern "system" {
 
 static FF_INSTALLED: AtomicBool = AtomicBool::new(false);
 static FF_LOG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+// 崩溃日志路径在 ATTACH 时解析好（本 DLL 同目录\data\failfast.log，ANSI + \0 结尾）。
+// VEH 里零分配零查找，直接取指针。
+static FF_LOG_PATH: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 // 预分配堆暂存区：VEH 处理栈溢出（STATUS_STACK_OVERFLOW）时自身不能再申请栈，
 // 否则 __chkstk 二次崩溃、日志丢失（v26 教训：85KB 栈帧正是这么炸的）。
 static FF_SCRATCH: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
@@ -166,6 +169,13 @@ const FF_SCRATCH_SIZE: usize = 96 * 1024;
 pub fn install_failfast_diag() {
     if FF_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
+    }
+    // 预解析崩溃日志路径（跟随安装目录）；解析失败则 VEH 直接跳过落盘
+    let dir = crate::tsf::install_dir();
+    if !dir.as_os_str().is_empty() {
+        let s = format!("{}\0", dir.join("data").join("failfast.log").display());
+        let bytes: Box<[u8]> = s.into_bytes().into_boxed_slice();
+        FF_LOG_PATH.store(Box::leak(bytes).as_mut_ptr(), Ordering::SeqCst);
     }
     unsafe {
         let scratch = VirtualAlloc(std::ptr::null(), FF_SCRATCH_SIZE, 0x1000 /*MEM_COMMIT*/, 4 /*PAGE_READWRITE*/);
@@ -205,9 +215,12 @@ unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
         let param1 = if (*rec).nparams > 1 { (*rec).info[1] } else { 0 };
         let mut h = FF_LOG.load(Ordering::SeqCst);
         if h.is_null() {
-            let path = b"D:\\Program Files\\DadaIME\\data\\failfast.log\0";
+            let path = FF_LOG_PATH.load(Ordering::SeqCst);
+            if path.is_null() {
+                return 0;
+            }
             let f = CreateFileA(
-                path.as_ptr() as *const i8,
+                path as *const i8,
                 0x40000000, // GENERIC_WRITE
                 1 | 2,      // SHARE_READ|SHARE_WRITE
                 std::ptr::null(),

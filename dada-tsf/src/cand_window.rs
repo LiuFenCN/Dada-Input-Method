@@ -80,7 +80,7 @@ fn dlog_exit(msg: &str) {
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+        .open(crate::tsf::data_dir().join("dada_tsf.log"))
         .and_then(|mut f| {
             use std::io::Write;
             let _ = writeln!(f, "[cand thread] {}", msg);
@@ -117,7 +117,7 @@ impl CandidateWindow {
         let thread = std::thread::spawn(move || {
             let _ = unsafe { window_thread(state_t, stop_t, done_t, hwnd_t) };
             // 线程退出痕迹（卡死排查：若 Drop 前无此日志=窗口线程卡死）
-            let _ = std::fs::OpenOptions::new().create(true).append(true).open(r"D:\Program Files\DadaIME\data\dada_tsf.log")
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(crate::tsf::data_dir().join("dada_tsf.log"))
                 .and_then(|mut f| { use std::io::Write; f.write_all(b"[cand thread exit]\n") });
         });
         Self {
