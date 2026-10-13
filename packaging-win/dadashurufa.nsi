@@ -89,9 +89,25 @@ Section "哒哒输入法" SecMain
   CreateDirectory "$INSTDIR\data\decoder"
   SetOutPath "$INSTDIR"
 
-  ; ---- 后端 / 设置（进程已杀，可直接覆盖）----
-  File "${SRCDIR}\dada_engine.exe"
+  ; ---- 后端 / 设置 ----
+  ; 引擎：TSF 会在 taskkill 后 ~150ms 内把它重拉（每个按键进程都会自愈），
+  ; 直接覆盖必被锁。改投 dada_engine.new.exe，由引擎自带 watchdog 完成
+  ; rename 换件 + 重启（见 src/bin/dada_engine.rs::self_update_watchdog）。
+  ClearErrors
+  IfFileExists "$INSTDIR\dada_engine.exe" 0 engine_direct
+    File "/oname=$INSTDIR\dada_engine.new.exe" "${SRCDIR}\dada_engine.exe"
+    Goto engine_done
+  engine_direct:
+    File "${SRCDIR}\dada_engine.exe"
+  engine_done:
+  ; 设置程序：开着会锁文件 → 先把在跑的旧文件改名挪开（Windows 允许重命名
+  ; 运行中 exe），再落新文件；旧名残留由卸载器清理。
+  ClearErrors
+  Rename "$INSTDIR\ime_settings.exe" "$INSTDIR\ime_settings.old.exe"
   File "${SRCDIR}\ime_settings.exe"
+  ${If} ${FileExists} "$INSTDIR\ime_settings.old.exe"
+    Delete "$INSTDIR\ime_settings.old.exe"
+  ${EndIf}
 
   ; ---- TSF 前端：全新安装写固定名；升级写版本化新名（老文件被进程锁住不覆盖）----
   ClearErrors
@@ -123,8 +139,14 @@ Section "哒哒输入法" SecMain
   File "${SRCDIR}\dada_en_dark.ico"
   File "${SRCDIR}\dada_en_light.ico"
   File "/oname=$INSTDIR\data\key_tick.wav" "${SRCDIR}\data\key_tick.wav"
-  File "${SRCDIR}\vcruntime140.dll"
-  File "${SRCDIR}\vcruntime140_1.dll"
+  ; VC 运行库：系统级可再分发组件，被在跑进程锁住是常态；存在即跳过
+  ; （Rust 只要求 vcruntime140 ABI 向后兼容，旧版能用）。
+  ClearErrors
+  IfFileExists "$INSTDIR\vcruntime140.dll" +3 0
+    File "${SRCDIR}\vcruntime140.dll"
+  ClearErrors
+  IfFileExists "$INSTDIR\vcruntime140_1.dll" +2 0
+    File "${SRCDIR}\vcruntime140_1.dll"
   File "/oname=$INSTDIR\LICENSE.txt" "${SRCDIR}\LICENSE.txt"
   File "/oname=$INSTDIR\THIRD_PARTY.txt" "${SRCDIR}\THIRD_PARTY.txt"
 
@@ -194,7 +216,10 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMEEngine"
 
   Delete "$INSTDIR\dada_engine.exe"
+  Delete "$INSTDIR\dada_engine.new.exe"
+  Delete "$INSTDIR\dada_engine.old.exe"
   Delete "$INSTDIR\ime_settings.exe"
+  Delete "$INSTDIR\ime_settings.old.exe"
   Delete "$INSTDIR\dada_zh.ico"
   Delete "$INSTDIR\dada_zh_dark.ico"
   Delete "$INSTDIR\dada_zh_light.ico"
