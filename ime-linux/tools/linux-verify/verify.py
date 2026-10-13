@@ -463,15 +463,14 @@ def step_build():
                  f"{shlex.quote(str(INSTALL_PREFIX))}", timeout=600)
     record(PASS if rc == 0 else FAIL, "S0 install_dev",
            "" if rc == 0 else "部署失败", out)
-    # 组件表只在 daemon 启动时扫描 ⇒ 装完必须重启 IBus，否则 S4 永远红。
-    # 🔴 daemon 归 KWin（kwinrc 的 InputMethod → dadashurufa-wayland.desktop），
-    #    没有 systemd 单元可 restart —— 杀掉后用 ensure_daemon() 拉回来。
+    # 🔴 daemon **不能杀**（2026-10-13 下午实测）：杀掉后 KWin 会在不可预知的
+    #    时刻（本机实测 51s 后）重拉一整套全新栈，GlobalEngine/组件表全部清零，
+    #    S5 刚设置好的激活状态作废，S6 注入的按键全进真空 —— 上屏恒为空。
+    #    构建后只需要换引擎二进制：杀引擎进程，daemon 会按 <exec> 重新拉起。
+    #    daemon 真不在（冷启动/首次安装）才由 ensure_daemon() 兜底拉起。
     sh("systemctl --user disable --now ibus.service 2>/dev/null", timeout=30)
-    run(["pkill", "-f", "ibus-daemon"])
-    run(["pkill", "-f", "ibus-ui-gtk3"])
-    time.sleep(1)
     ok, info = ensure_daemon()
-    record(PASS if ok else WARN, "S0 IBus 重启", info)
+    record(PASS if ok else WARN, "S0 IBus 可用", info)
 
 
 def step_env():
@@ -573,9 +572,10 @@ def step_release_contents():
 def ensure_daemon():
     """确保 IBus daemon 在跑；不在就按 desktop 的 Exec 拉起。
 
-    🔴 daemon 归 KWin（kwinrc InputMethod），但 KWin **不会**在 IM 死后自动重拉
-    （reconfigure 也不行，2026-10-13 实测），而 SSH 拉起的桥跨会话也不稳 ——
-    所以 verify 每次都自愈一遍。环境用 bootstrap_env() 补好的会话变量。
+    🔴 daemon 归 KWin（kwinrc InputMethod）。2026-10-13 下午实测：KWin **会**
+    在 IM 死后自动重拉（kwin_wayland 直接 spawn ibus-ui-gtk3，本机延迟可达
+    ~50s 且时刻不可预知）——所以这里不等它，daemon 不在就直接按 desktop 的
+    Exec 拉起（同一入口，KWin 不会再生一份）。环境用 bootstrap_env() 补好。
     """
     rc, out = run(["pgrep", "-a", "ibus-daemon"])
     if rc == 0 and out.strip():
@@ -816,8 +816,36 @@ def step_global_engine(activate=True):
 
 
 def _engine_spawned_ok():
-    """激活之后必须**恰好一个**引擎进程 —— 多了会抢按键，少了说明没 spawn 起来。"""
+    """激活之后必须**恰好一个**引擎进程 —— 多了会抢按键，少了说明没 spawn 起来。
+
+    多实例的典型来源是 S5 预热：预热引擎注册到当时的 daemon，之后 daemon 若
+    被换掉（KWin 重拉 / 首次激活），新 daemon 会按 <exec> 再拉一个自己的，
+    预热那个就成了孤儿（ppid=1 或 ppid=verify）。凡是**不是 daemon 亲生**的
+    引擎都清掉，只留 daemon 的那一个。
+    """
+    def strays(pids):
+        rc, out = run(["pgrep", "-o", "ibus-daemon"])
+        dpid = out.strip() if rc == 0 else ""
+        out2 = []
+        for p in pids:
+            try:
+                ppid = next(ln.split()[1] for ln in
+                            Path(f"/proc/{p}/status").read_text().splitlines()
+                            if ln.startswith("PPid:"))
+            except (OSError, StopIteration):
+                continue
+            if dpid and ppid == dpid:
+                continue
+            out2.append((p, ppid))
+        return out2
+
     pids = engine_pids()
+    if len(pids) > 1:
+        for p, ppid in strays(pids):
+            run(["kill", p])
+            record(WARN, "S5 清场", f"杀掉孤儿引擎 {p}（ppid={ppid}，非 daemon 亲生）")
+        time.sleep(1)
+        pids = engine_pids()
     if len(pids) == 1:
         record(PASS, "S5 引擎实例", f"{pids[0]}（unit={engine_unit()}）")
         return True
