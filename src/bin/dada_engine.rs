@@ -642,11 +642,17 @@ fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, S
 
 /// 同步冲刷所有会话的未落盘自学习（进程退出前的最后机会，量小、不在按键路径上）。
 fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
+    let mut dirty = 0usize;
     if let Ok(mut eng) = engine.lock() {
         for s in eng.sessions.values_mut() {
+            if s.user_dict_dirty {
+                dirty += 1;
+            }
             s.flush_user_dict();
         }
     }
+    // 换件退出走的就是这条；留一行取证，否则"升级有没有吃掉尾部词条"无从判断
+    dlog_engine(&format!("user_dict flush before exit (dirty_sessions={})", dirty));
 }
 
 /// 【自学习不丢尾部】个人词库的写盘统一由这条线程负责，按键路径只标脏。
