@@ -103,3 +103,25 @@ fn import_rime_dict_merges() {
     assert!(sess.dict.char_by_syll.contains_key("wo"));
     let _ = std::fs::remove_file(&tmp);
 }
+
+/// #23 回归：全拼打「整串」却只选了一个单字时，不能把整串的分词挂到这个字上。
+/// 污染后九键会把 12 键当成「一段」的读音（左栏首项变成 "chen bai jin qu"）。
+#[test]
+fn single_char_never_gets_phrase_pinyin() {
+    let mut d = mini_dict();
+    d.char_by_syll
+        .insert("zhong".to_string(), vec![("终".to_string(), 10u64)]);
+    d.rebuild_char_readings();
+    let mut sess = DecoderSession::new(d);
+
+    // 上层把整个输入缓冲当拼音传进来（"zhongmodi" 选「终」）
+    sess.record_user_choice(0, "zhongmodi", "终", "zhong mo di");
+
+    let p = sess
+        .dict
+        .word_to_pinyin
+        .get("终")
+        .map(|(p, _)| p.clone())
+        .unwrap_or_default();
+    assert_eq!(p, "zhong", "单字读音被写成整串分词: {p}");
+}

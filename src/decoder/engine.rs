@@ -3027,11 +3027,14 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         seg_alts.push(alts.clone());
         seg_extended.push(extended);
         // seg_pinyin 仍取精确最高频单字拼音，保持自动分词/顶部拼音串稳定。
+        // 丢弃"带空格的多音节读音"：一段只能是一个音节，否则整串分词会被当成一段的
+        // 读音显示在左栏（#23，来源是 user_dict 把整串输入挂到单字上）。
         let seg_pinyin = dict
             .char_by_t9
             .get(s)
             .and_then(|cs| cs.first())
-            .and_then(|(c, _)| dict.word_to_pinyin.get(c).map(|(p, _)| p.clone()));
+            .and_then(|(c, _)| dict.word_to_pinyin.get(c).map(|(p, _)| p.clone()))
+            .filter(|p| !p.contains(' '));
         let a = seg_forced
             .get(i)
             .filter(|f| {

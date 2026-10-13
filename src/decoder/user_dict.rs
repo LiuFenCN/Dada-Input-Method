@@ -619,7 +619,7 @@ impl UserDict {
         {
             // word_to_pinyin 权重也要抬上去：否则排序仍用静态词频，
             // 自学习「选了一次」在按词频比较时顶不掉旧词（用户：学习太慢）。
-            let sp = spaced
+            let raw = spaced
                 .get(word)
                 .cloned()
                 // 无拼音列时按音节切分重建（"xingne" → "xing ne"）：
@@ -627,7 +627,23 @@ impl UserDict {
                 // 回退到最高频字读音（行→hang），rank 按错误读音删掉行呢/行么。
                 .or_else(|| split_pinyin_sylls(dict, &key))
                 .unwrap_or_else(|| key.to_string());
-            insert_word_pinyin(&mut dict.word_to_pinyin, word, sp, w);
+            // 【#23 九键"整句分词当一个候选"】读音的音节数必须与字数对齐。
+            // 全拼打 "zhongmodi" 选单字「终」时，key 是【整串输入】，split_pinyin_sylls
+            // 会切出 "zhong mo di" 挂到一个字上。九键据此把 12 键当成一段的读音
+            // （左栏首项变成 "chen bai jin qu"、顶部拼音串同步错乱）。
+            // 单字退回本次规范化出的 eff_key（已验证是 char_by_syll 的真音节）；
+            // 多字退回逐字重建；重建不出来就不写，让基础词库的读音保留。
+            let n_chars = word.chars().count();
+            let sp = if raw.split_whitespace().count() == n_chars {
+                raw
+            } else if n_chars == 1 {
+                eff_key.clone()
+            } else {
+                Self::rebuild_spaced_pinyin(dict, word)
+            };
+            if !sp.is_empty() {
+                insert_word_pinyin(&mut dict.word_to_pinyin, word, sp, w);
+            }
         }
     }
 
