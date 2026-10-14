@@ -740,8 +740,11 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     private fun updateCandidate() {
         DecodingInfo.updateDecodingCandidate()
+        // 左栏显示的是【分词拼音】，与"本键有没有候选"无关。原先只在候选非空时刷新，
+        // 空候选那一键就会把旧快照留在屏上：下一次点击按旧序列打到新状态（点 A 选 B），
+        // 而且刚选定的读音要等再按一键才显示出来。
+        (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
         if (!DecodingInfo.isCandidatesEmpty) {
-            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
             updateCandidateBar()
         } else {
             // 解码器仍有未完成输入（双拼/全拼/笔画的不完整音节缓冲非空）时保留缓冲，
@@ -774,6 +777,21 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             updateCandidateBar()
             (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
         }
+    }
+
+    /** 九键左侧栏点击：按【拼音文本】锁定指定段（T9ClickTarget.Segment 走这条）。
+     *  返回 false 多因左栏快照已落后于引擎（段重排/备选序列变了）——这时必须立刻重画左栏，
+     *  否则用户对着旧内容反复点同一格都没反应。 */
+    fun selectT9SyllableBySeg(segment: Int, pinyin: String) {
+        DevicesUtils.tryPlayKeyDown()
+        DevicesUtils.tryVibrate(this)
+        if (!DecoderEngine.selectT9SyllableBySeg(segment, pinyin)) {
+            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
+            return
+        }
+        DecodingInfo.updateDecodingCandidate()
+        updateCandidateBar()
+        (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
     }
 
     /** 九键左侧栏点击某段的额外读音（短音/单字母）：整串重切分并刷新候选与左栏。

@@ -523,7 +523,11 @@ object DecoderEngine {
     fun onDeleteKey() {
         if (!ensureInit()) return
         // 联想态下按退格：先把联想候选收掉（此时输入缓冲本就是空的，没有可删的内容）
-        if (association.isNotEmpty()) { association = emptyList(); return }
+        if (association.isNotEmpty()) {
+            association = emptyList()
+            android.util.Log.d("DadaT9", "del 收联想 pend=$pendingDigits")
+            return
+        }
         when (mode) {
             Mode.T9 -> deleteT9()
             Mode.QUANPIN -> deletePinyin()
@@ -681,29 +685,10 @@ object DecoderEngine {
             showCandidates = t9Candidates()
             showComposition = DecoderNative.t9Composition()
             syncT9SegExtra()
-            // 若这次清空后 forced 已无残留且还有数字串：一步到位继续删一位数字。
-            // 否则用户清完选音后连按删除只见拼音/候选微变（"删除键按了没用"）。
-            if (t9Forced.none { it.isNotEmpty() } && pendingDigits.isNotEmpty()) {
-                pendingDigits = pendingDigits.dropLast(1)
-                if (pendingDigits.isEmpty()) {
-                    DecoderNative.resetSafe()
-                    t9SyllableAlts = emptyList(); t9Forced = emptyArray(); t9ActiveSegment = 0; showSyllables = emptyArray(); t9SegExtraList = emptyList()
-                    prefixsArr = emptyArray()
-                    showCandidates = emptyList(); showComposition = ""
-                    t9WordSessionText.clear(); t9WordSessionDigits = ""
-                } else {
-                    DecoderNative.t9SetPending(pendingDigits)
-                    val seg = DecoderNative.t9SegmentSyllables()
-                    t9SyllableAlts = seg.map { it.split('|') }
-                    t9Forced = Array(t9SyllableAlts.size) { "" }
-                    val pendingAlts = DecoderNative.t9GetPendingAlts()
-                    t9ActiveSegment = if (pendingAlts.isNotEmpty()) t9SyllableAlts.size - 1 else 0
-                    showSyllables = t9SyllableAlts.map { it.firstOrNull() ?: "" }.toTypedArray()
-                    showComposition = DecoderNative.t9Composition()
-                    showCandidates = t9Candidates()
-                    syncT9SegExtra()
-                }
-            }
+            android.util.Log.d("DadaT9", "del 撤销选音 seg=$lastForced pend=$pendingDigits comp=$showComposition cand=${showCandidates.size}")
+            // 一次退格只做一件事：只撤销刚才那次选音，**不顺手再删一位数字**。
+            // 旧写法在这里"一步到位"连删一位数字，症状即用户报的"后边的拼音被吞一个
+            // 字母"——按一下删除，选音和数字同时没了。下一次退格自然走删数字分支。
             applyCase()
             return
         }
@@ -731,6 +716,7 @@ object DecoderEngine {
                 showComposition = DecoderNative.t9Composition()
                 syncT9SegExtra()
             }
+            android.util.Log.d("DadaT9", "del 删数字 pend=$pendingDigits comp=$showComposition cand=${showCandidates.size}")
         }
         applyCase()
     }
@@ -742,6 +728,25 @@ object DecoderEngine {
      */
     fun selectT9Syllable(altIndex: Int): Boolean {
         return selectT9SyllableAt(t9ActiveSegment, altIndex)
+    }
+
+    /**
+     * 九键左侧栏点击：按【拼音文本】锁定某一段。
+     *
+     * 为什么不用下标：左栏的 items/targets 是某一次刷新的快照，而 native 会在选音、
+     * 退格、空候选那一键之后重排段与备选（`t9SegmentSyllables` 序列可变）。旧快照里的
+     * `alts[2]` 在新序列里可能已是另一个读音 ⇒ "我点的和显示选的不一致"。
+     * 文本在当前序列里找不到就明确不响应（并留一行取证），绝不按位置猜。
+     */
+    fun selectT9SyllableBySeg(seg: Int, pinyin: String): Boolean {
+        if (t9SyllableAlts.isEmpty()) return false
+        val s = seg.coerceIn(0, t9SyllableAlts.size - 1)
+        val altIndex = t9SyllableAlts[s].indexOf(pinyin)
+        if (altIndex < 0) {
+            android.util.Log.i("DadaT9", "tap stale seg=$s want=$pinyin now=${t9SyllableAlts[s]}")
+            return false
+        }
+        return selectT9SyllableAt(s, altIndex)
     }
 
     /**

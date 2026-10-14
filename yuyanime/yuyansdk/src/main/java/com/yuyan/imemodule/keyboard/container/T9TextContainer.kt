@@ -31,8 +31,15 @@ import splitties.views.dsl.core.margin
 
 /** 九键左侧栏可点击项 */
 private sealed class T9ClickTarget {
-    /** 某段的同长度备选拼音（含当前生效音 alts[0]）：点中锁定该段并推进到下一段 */
-    data class Segment(val segment: Int, val altIndex: Int) : T9ClickTarget()
+    /**
+     * 某段的同长度备选拼音（含当前生效音 alts[0]）：点中锁定该段并推进到下一段。
+     *
+     * ⚠️ 携带的是【拼音文本】而不是【备选下标】：左栏只在候选非空那一键才刷新，
+     * 引擎段数/备选序列一旦先变了（空候选键、native 重切分），旧下标就会打到新序列的
+     * 另一个读音上 —— 用户症状"左边分词我点的和显示选的不一致"就是这么来的。
+     * 按文本在当前序列里重新定位，找不到就什么都不做，绝不猜。
+     */
+    data class Segment(val segment: Int, val pinyin: String) : T9ClickTarget()
     /** 某段的额外读音（短音/单字母，如 424242 的 "424" 段点 "ha"）：整串按该读音重切分 */
     data class SegOpt(val segment: Int, val pinyin: String) : T9ClickTarget()
 }
@@ -50,8 +57,6 @@ private sealed class T9ClickTarget {
 @SuppressLint("ViewConstructor")
 open class T9TextContainer(context: Context?, inputView: InputView, skbValue: Int = 0) : InputBaseContainer(context, inputView) {
     private var mSkbValue: Int = 0
-    /** 左侧栏每一项对应的 (段, 备选) 目标；段头为 null。与 updateSymbolListView 的 items 数组一一对应。 */
-    private var mClickTargets: Array<T9ClickTarget> = emptyArray()
     private val mSideSymbolsPinyin:List<SideSymbol>
     // 键盘、候选词界面上符号(T9左侧、手写右侧)、候选拼音ListView
     private val mRVLeftPrefix : SwipeRecyclerView = inflate(getContext(), R.layout.sdk_view_rv_prefix, null) as SwipeRecyclerView
@@ -140,15 +145,17 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
             if (alts.isNotEmpty()) {
                 // 当前生效拼音 alts[0]：可点 = 确认此音并推进下一段（用户：haha 想选第一段的 ha）
                 disp.add(alts.first())
-                tgt.add(T9ClickTarget.Segment(segIdx, 0))
+                tgt.add(T9ClickTarget.Segment(segIdx, alts.first()))
                 // 同长度备选：可点，锁定该段并推进到下一段
                 alts.forEachIndexed { ai, syl ->
                     if (ai == 0) return@forEachIndexed // 当前音已展示，跳过避免重复
                     disp.add(syl)
-                    tgt.add(T9ClickTarget.Segment(segIdx, ai))
+                    tgt.add(T9ClickTarget.Segment(segIdx, syl))
                 }
-                // 额外读音（短音/单字母）：可点，整串按该读音重切分
+                // 额外读音（短音/单字母）：可点，整串按该读音重切分。
+                // 与上面重名的不重复列（同标签两种含义=用户看不出点的是哪个）。
                 extra.forEach { (syl, _) ->
+                    if (alts.contains(syl)) return@forEach
                     disp.add(syl)
                     tgt.add(T9ClickTarget.SegOpt(segIdx, syl))
                 }
@@ -174,15 +181,17 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
                 mRVLeftPrefix.addFooterView(mLlAddSymbol)
             }
         }
-        mClickTargets = clickTargets
+        // 派发用【本次构建的局部快照】，不读可变字段：字段可能在下一帧才更新，
+        // 而旧 ViewHolder 还显示着上一批内容，那一次点击就会把新目标配到旧文字上。
+        val targetsForThisPaint = clickTargets
         val adapter = PrefixAdapter(context, items)
         mRVLeftPrefix.setAdapter(null)
         mRVLeftPrefix.setOnItemClickListener{ _: View?, position: Int ->
             if (isPinyin) {
                 // 点击某项的派发：同长度(含当前音)锁定该段并推进；额外读音(短音/单字母)整串重切分
-                val t = mClickTargets.getOrNull(position) ?: return@setOnItemClickListener
+                val t = targetsForThisPaint.getOrNull(position) ?: return@setOnItemClickListener
                 when (t) {
-                    is T9ClickTarget.Segment -> inputView.selectT9SyllableAt(t.segment, t.altIndex)
+                    is T9ClickTarget.Segment -> inputView.selectT9SyllableBySeg(t.segment, t.pinyin)
                     is T9ClickTarget.SegOpt -> inputView.selectT9SegOption(t.segment, t.pinyin)
                 }
             } else {
