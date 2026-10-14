@@ -1903,6 +1903,80 @@ pub fn delete_user_dict_entry(mode: &str, key: &str, word: &str) -> bool {
     write_user_dict_entries(&entries)
 }
 
+// ---- 直接命令在跑的 dada_engine 改自学习词库 ----------------------------------
+//
+// 【为何要这一组】原先「删除词条 / 清空词库」是 `stop_engine()` → 改文件 →
+// `start_engine()`，因为引擎内存里持有一份 user_dict，下次 flush 会把内存态
+// **整个写回**（删了等于没删）。但实机 `dada_engine.exe` 由 `DadaIME_GuardSvc`
+// （`StartName=LocalSystem`）看着拉起，`TerminateProcess`/`taskkill` 全都拒绝
+// 访问 ⇒ 那条路在真实安装上根本不成立。引擎是**全机唯一一份内存词库**
+// （单会话模型：`create_session()` 恒返回 0），所以让引擎自己删才是可靠口径。
+//
+// 帧格式与 `src/tsf_proto.rs` 一致（magic "DADA" + 版本 + 长度 + JSON）。
+// 这里不依赖 ime-core（本 crate 是独立 workspace，只吃这条本地协议）。
+const ENGINE_PORT: u16 = 5557;
+const ENGINE_MAGIC: u32 = 0x4441_4441;
+const ENGINE_PROTO_VER: u32 = 1;
+
+/// 词库文件里的 mode 字母 → 引擎内部 mode 编号（见 `src/decoder/user_dict.rs::remove`）
+fn user_dict_mode_id(letter: &str) -> Option<u8> {
+    Some(match letter {
+        "P" => 0, // 全拼/双拼（拼音串）
+        "T" => 1, // 九键
+        "A" => 2, // 字间关联
+        "E" => 3, // 英文
+        _ => return None,
+    })
+}
+
+/// 发一帧请求给引擎，取响应里的 `ok`。
+/// 返回 `None` = 连不上/协议不合 —— 调用方据此回退到"直接改文件"。
+fn engine_request(body: &serde_json::Value) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let json = serde_json::to_vec(body).ok()?;
+    let mut s = TcpStream::connect(("127.0.0.1", ENGINE_PORT)).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
+    // 删除会让引擎重建工作词典（约 0.7s，见 session.rs 的 remove_user_dict_entry）
+    s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    let mut frame = Vec::with_capacity(12 + json.len());
+    frame.extend_from_slice(&ENGINE_MAGIC.to_le_bytes());
+    frame.extend_from_slice(&ENGINE_PROTO_VER.to_le_bytes());
+    frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&json);
+    s.write_all(&frame).ok()?;
+
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).ok()?;
+    if u32::from_le_bytes(head[0..4].try_into().ok()?) != ENGINE_MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(head[8..12].try_into().ok()?) as usize;
+    if len == 0 || len > (1 << 20) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    s.read_exact(&mut buf).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+}
+
+/// 让引擎删一条自学习词条（内存 + 落盘一次完成）。`None` = 引擎没在跑。
+pub fn engine_delete_user_dict_entry(mode: &str, key: &str, word: &str) -> Option<bool> {
+    let m = user_dict_mode_id(mode)?;
+    engine_request(&serde_json::json!({
+        "DeleteUserEntry": { "mode": m, "key": key, "word": word }
+    }))
+}
+
+/// 让引擎清空整个自学习词库。`None` = 引擎没在跑。
+pub fn engine_clear_user_dict() -> Option<bool> {
+    engine_request(&serde_json::json!({ "ClearUserDict": {} }))
+}
+
 /// 结束并重启同目录 WeaselServer.exe（Toolhelp32 枚举，禁用外部命令）。
 /// 返回是否成功拉起。
 pub fn restart_server() -> bool {

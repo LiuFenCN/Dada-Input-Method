@@ -185,6 +185,10 @@ impl Engine {
         // 整体启动要数十秒，差距必须定位清楚，不能靠推算。
         let t_new = std::time::Instant::now();
         let mut dec = DecoderSession::new(dict);
+        // 记录基础词库目录：`remove_user_dict_entry` / `reset_user_dict` 靠它**重建工作
+        // 词典**（叠加进 Dict 的权重撤销不了）。安卓与 Linux 都设了，Windows 之前漏了
+        // ⇒ 删除只去掉了 user_dict 记录，候选里那个词照旧在。
+        dec.set_dict_dir(&dict_dir().to_string_lossy());
         log::info!("[Startup] DecoderSession::new = {:?}", t_new.elapsed());
         // 【v53】无条件 load：load_user_dict 同时记录 user_dict_path，
         // 文件不存在时 from_file 返回空词典但路径已设 → 首次选词 save 才能落盘。
@@ -412,6 +416,34 @@ impl Engine {
                 r.handled = true;
                 r
             }
+            TsfRequest::DeleteUserEntry { mode, key, word } => {
+                let mut r = TsfResponse::default();
+                if let Some(s) = self.sessions.get_mut(&0) {
+                    r.ok = s.dec.remove_user_dict_entry(mode, &key, &word);
+                    // 该方法内部已同步 save_user_dict：清掉脏标，别让后台线程再写一遍
+                    s.user_dict_dirty = false;
+                    if r.ok {
+                        drop_composition(s);
+                    }
+                }
+                dlog_engine(&format!(
+                    "DeleteUserEntry mode={} key={} word={} -> ok={}",
+                    mode, key, word, r.ok
+                ));
+                r
+            }
+            TsfRequest::ClearUserDict => {
+                if let Some(s) = self.sessions.get_mut(&0) {
+                    s.dec.reset_user_dict();
+                    s.user_dict_dirty = false;
+                    drop_composition(s);
+                }
+                dlog_engine("ClearUserDict -> user_dict emptied");
+                let mut r = TsfResponse::default();
+                r.handled = true;
+                r.ok = true;
+                r
+            }
             TsfRequest::GetState { sid } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
@@ -421,6 +453,29 @@ impl Engine {
             }
         }
     }
+}
+
+/// 丢掉当前组词状态。词典被**整体换掉**后（删除/清空自学习词条会重建工作词典），
+/// 会话里那批按旧词典算出来的候选、翻页位置、待上屏文本一律作废 —— 继续用就是把
+/// 用户眼前那几个字挂在一段已经不存在的输入上。
+fn drop_composition(s: &mut DesktopSession) {
+    s.pinyin.clear();
+    s.dec.reset();
+    s.candidates.clear();
+    s.page_offset = 0;
+    s.pending_commit = None;
+}
+
+/// 取引擎全局锁 —— **毒化也必须继续服务**。
+///
+/// 实机事故：删除自学习词条会让工作词典整体换掉（`from_rime_dict_dir`），过程中
+/// 任何一次 panic 都会毒化这把锁；原先 `handle_client` 两处都是 `lock().unwrap()`，
+/// 于是之后**每条新连接**一进来就在这行炸掉线程 → socket 被立刻关闭（客户端只看到
+/// ConnectionReset）。进程还活着、端口还在 Listen，但输入法彻底失能，除非重启进程
+/// ——而引擎由 LocalSystem 的 guard 看着，普通程序根本重启不了它。
+/// 按键服务不能因为一次内部 panic 就永久变砖，所以这里显式接受 `into_inner()`。
+fn engine_lock(engine: &Arc<Mutex<Engine>>) -> std::sync::MutexGuard<'_, Engine> {
+    engine.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn dlog_engine(msg: &str) {
@@ -441,7 +496,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut eng = engine.lock().unwrap();
+        let mut eng = engine_lock(&engine);
         let idle = now.saturating_sub(eng.last_req_ms);
         if eng.last_req_ms == 0 || idle > 5000 {
             if let Some(s) = eng.sessions.get_mut(&0u64) {
@@ -468,7 +523,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                         Some((req, consumed)) => {
                             buf.drain(..consumed);
                             let resp = {
-                                let mut eng = engine.lock().unwrap();
+                                let mut eng = engine_lock(&engine);
                                 eng.handle(req.clone())
                             };
                             let frame = encode_response(&resp);
@@ -706,6 +761,11 @@ fn main() {
         let _ = f;
     }
     env_logger_maybe_init();
+    // panic 默认只写 stderr，而守护拉起的进程 stderr 等于丢掉 ⇒ 实机那次"输入法整体
+    // 失能但日志一片干净"根本无从下手。把 panic 落到同一个日志文件里。
+    std::panic::set_hook(Box::new(|info| {
+        dlog_engine(&format!("PANIC: {info}"));
+    }));
 
     // 词库分层部署自检：缺 core_rare.dict 时显式报错，避免生僻词全丢的静默故障
     check_dict_layering();
@@ -1105,6 +1165,8 @@ fn req_name(req: &TsfRequest) -> &'static str {
         TsfRequest::CycleSchema => "CycleSchema",
         TsfRequest::SetSchema { .. } => "SetSchema",
         TsfRequest::ReloadConfig => "ReloadConfig",
+        TsfRequest::DeleteUserEntry { .. } => "DeleteUserEntry",
+        TsfRequest::ClearUserDict => "ClearUserDict",
         TsfRequest::GetState { .. } => "GetState",
     }
 }
@@ -1269,5 +1331,134 @@ mod user_dict_save_tests {
 
         let _ = std::fs::remove_file(&ud);
         let _ = std::fs::remove_dir(ud.parent().unwrap());
+    }
+
+    /// 【#30】设置窗「删除自学习词条 / 清空词库」走引擎 RPC：内存与磁盘必须一次到位。
+    ///
+    /// 这条 RPC 存在的理由就是引擎**杀不掉**（LocalSystem 的 guard 看着），所以
+    /// "改文件前先停引擎"的老口径在真实安装上会「删了等于没删」。用例盯的是
+    /// 删除后**文件里确实没有**且**没留脏标**（留脏标就等于交给后台线程再写一遍）。
+    #[test]
+    fn delete_and_clear_user_dict_rpc_take_effect_immediately() {
+        let ud = temp_ud_path();
+        let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
+        {
+            let mut e = engine.lock().unwrap();
+            let s = e.sessions.get_mut(&0).unwrap();
+            // 指向临时空目录：重建工作词典时读到空词库，用例才不会去加载真实 64 万词
+            s.dec.set_dict_dir(ud.parent().unwrap().to_str().unwrap());
+            s.dec.load_user_dict(&ud.to_string_lossy());
+        }
+
+        // 先学一个词，并按后台线程的口径写盘
+        let picked = {
+            let mut e = engine.lock().unwrap();
+            for ch in "nihao".chars() {
+                e.handle(TsfRequest::KeyDown {
+                    sid: 0,
+                    vkey: ch.to_ascii_uppercase() as u32,
+                    ch,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+            let word = e.sessions[&0].candidates[0].0.clone();
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            word
+        };
+        if let Some((_, path, out)) = take_pending_user_dict(&engine) {
+            std::fs::write(&path, out.as_bytes()).unwrap();
+        }
+        assert!(std::fs::read_to_string(&ud).unwrap().contains(&picked));
+
+        let ok = engine
+            .lock()
+            .unwrap()
+            .handle(TsfRequest::DeleteUserEntry {
+                mode: 0,
+                key: "nihao".into(),
+                word: picked.clone(),
+            })
+            .ok;
+        assert!(ok, "删除已存在的词条应回 ok=true");
+        assert!(
+            !engine.lock().unwrap().sessions[&0].user_dict_dirty,
+            "RPC 内部已同步落盘，不该留脏标让后台再写一遍"
+        );
+        assert!(
+            !std::fs::read_to_string(&ud).unwrap().contains(&picked),
+            "{picked} 删掉后文件里不该还有"
+        );
+
+        // 【实机事故回归】删除会把工作词典整体换掉，会话里按旧词典算出来的组词状态
+        // （选词后那批联想候选、翻页位置）必须当场作废；并且删完继续按键不得 panic。
+        // 实机就是这一步之后 panic 毒化了引擎全局锁 ⇒ 每条新连接都在 `lock().unwrap()`
+        // 上炸掉线程 ⇒ 端口还在 Listen、进程还活着，但输入法彻底失能。
+        assert!(
+            engine.lock().unwrap().sessions[&0].candidates.is_empty(),
+            "词典已整体换掉，旧的组词状态必须作废"
+        );
+        let mut e = engine.lock().unwrap();
+        for ch in "nihao".chars() {
+            e.handle(TsfRequest::KeyDown {
+                sid: 0,
+                vkey: ch.to_ascii_uppercase() as u32,
+                ch,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+        }
+        drop(e);
+
+        // 删不存在的词：ok=false，且不碰文件
+        let again = engine
+            .lock()
+            .unwrap()
+            .handle(TsfRequest::DeleteUserEntry {
+                mode: 0,
+                key: "nihao".into(),
+                word: "不存在".into(),
+            })
+            .ok;
+        assert!(!again, "删不存在的词条必须回 ok=false");
+
+        // 清空：整个个人词库归零
+        let cleared = engine.lock().unwrap().handle(TsfRequest::ClearUserDict).ok;
+        assert!(cleared, "ClearUserDict 应回 ok=true");
+        let body = std::fs::read_to_string(&ud).unwrap_or_default();
+        assert!(
+            !body.contains('\t'),
+            "清空后不该还剩词条行:\n{body}"
+        );
+
+        let _ = std::fs::remove_file(&ud);
+        let _ = std::fs::remove_dir(ud.parent().unwrap());
+    }
+
+    /// 【实机事故的兜底】引擎全局锁被毒化之后，按键服务必须照常应答。
+    ///
+    /// 原先 `handle_client` 两处 `lock().unwrap()`：一次 panic 毒化锁 ⇒ 之后每条
+    /// 新连接一进来就炸掉线程 ⇒ socket 立刻关闭，而进程还活着、端口还在 Listen，
+    /// 外部看一切正常，输入法却彻底失能（引擎由 LocalSystem 的 guard 看着，普通
+    /// 程序连重启它都做不到）。这条用例钉住"绝不永久变砖"。
+    #[test]
+    fn poisoned_engine_lock_still_serves_requests() {
+        let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
+        let poison = engine.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _g = poison.lock().unwrap();
+            panic!("模拟持锁期间 panic");
+        });
+        assert!(
+            engine.lock().is_err(),
+            "前提不成立：这把锁没被毒化，用例没测到东西"
+        );
+
+        let r = engine_lock(&engine).handle(TsfRequest::Ping);
+        assert!(r.handled, "毒化后仍要能应答，不能让连接一进来就死");
+        let s = engine_lock(&engine);
+        assert!(s.sessions.contains_key(&0), "会话状态还得继续可用");
     }
 }

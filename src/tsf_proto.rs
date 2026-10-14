@@ -49,6 +49,17 @@ pub enum TsfRequest {
     ToggleTradMode { sid: u64 },
     /// 从注册表重载引擎侧设置（模糊音/回车/每页等）
     ReloadConfig,
+    /// 删除一条自学习词条（内存 + 磁盘同时生效）。
+    ///
+    /// 【为何要有这条】`ime_settings` 的「删除自学习词条/清空词库」原先靠
+    /// "先杀 dada_engine，再改文件"来避免内存态把词写回，但实机引擎由
+    /// `DadaIME_GuardSvc`（LocalSystem）看着拉起，普通权限甚至管理员都杀不掉
+    /// ⇒ 那两个功能在真实安装上是「删了等于没删」。改成走引擎自己删：
+    /// 内存唯一一份（单会话模型，见 dada_engine.rs 的 `create_session`），
+    /// 删完立刻落盘，没有任何写回者。
+    DeleteUserEntry { mode: u8, key: String, word: String },
+    /// 清空整个自学习词库（同上，内存 + 磁盘）
+    ClearUserDict,
     /// 切换输入方案（全拼 ⇄ 双拼；PC 端不做五笔/笔画/九键，2026-10-12 定）
     CycleSchema,
     /// 设置输入方案 id：0 全拼 1 双拼（2 五笔 / 3 笔画已退役，序号保留空档不复用）
@@ -91,6 +102,9 @@ pub struct TsfResponse {
     /// 候选高亮下标（方向键/Tab）
     #[serde(default)]
     pub highlight: usize,
+    /// 管理类请求（DeleteUserEntry / ClearUserDict）的成功标志；按键路径恒为 false
+    #[serde(default)]
+    pub ok: bool,
 }
 
 impl Default for TsfResponse {
@@ -111,6 +125,7 @@ impl Default for TsfResponse {
             trad_mode: false,
             schema: "全拼".into(),
             highlight: 0,
+            ok: false,
         }
     }
 }

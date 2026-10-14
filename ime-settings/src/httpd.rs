@@ -533,28 +533,32 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             match body.and_then(|b| serde_json::from_str::<DictEntryDeleteReq>(&b).ok()) {
                 Some(d) => {
                     if d.browse_id.is_empty() {
-                        // 【v195】自学习词条删除。
-                        // 必须先停掉 dada_engine：它内存里持有 user_dict，
-                        // 失焦(Reset) 或空闲>5s 会把内存态 flush 回文件 ——
-                        // 不停它，这次删除会被写回来（「删了等于没删」）。
-                        // 详见 config::stop_engine 的注释。
-                        let _ = config::stop_engine();
-                        let ok = if !d.mode.is_empty() && !d.key.is_empty() && !d.word.is_empty() {
-                            // 新版前端：按内容精确删除（抗索引错位，且不抹掉新学条目）
-                            config::delete_user_dict_entry(&d.mode, &d.key, &d.word)
+                        // 【v195】按内容定位；旧前端只给索引时，按**当前文件**解析出内容
+                        //（索引本身不可信：快照之后 daemon 可能又学了词）。
+                        let target = if !d.mode.is_empty()
+                            && !d.key.is_empty()
+                            && !d.word.is_empty()
+                        {
+                            Some((d.mode.clone(), d.key.clone(), d.word.clone()))
                         } else {
-                            // 旧版前端：回退按索引删除（读的是当前文件内容）
-                            let mut entries = config::user_dict_entries();
-                            if d.index >= entries.len() {
-                                // 即使失败也要把引擎起回来，不能让它一直停着
-                                let _ = config::start_engine();
-                                return fail_resp(200, "词条不存在");
-                            }
-                            entries.remove(d.index);
-                            config::write_user_dict_entries(&entries)
+                            let entries = config::user_dict_entries();
+                            entries
+                                .get(d.index)
+                                .cloned()
+                                .map(|e| (e.mode, e.key, e.word))
                         };
-                        // 起回引擎，让它加载改后的词库
-                        let _ = config::start_engine();
+                        let Some((mode, key, word)) = target else {
+                            return fail_resp(200, "词条不存在");
+                        };
+                        // 【#30】先命令**在跑的**引擎删（它内存里有唯一一份 user_dict，
+                        // 删完自己落盘）。旧做法是 stop_engine → 改文件 → start_engine，
+                        // 但引擎由 LocalSystem 的 DadaIME_GuardSvc 拉起，杀不掉 ⇒
+                        // 内存态下次 flush 就把词写回来了。引擎没在跑时才直接改文件
+                        //（那时内存里没有词库，改文件就是正确口径）。
+                        let ok = match config::engine_delete_user_dict_entry(&mode, &key, &word) {
+                            Some(ok) => ok,
+                            None => config::delete_user_dict_entry(&mode, &key, &word),
+                        };
                         write_and_apply(ok)
                     } else {
                         match config::delete_custom_dict_entry(&d.browse_id, d.index) {
@@ -567,12 +571,12 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             }
         }
         (Method::Post, "/api/dict/clear") => {
-            // 清空自学习词库。
-            // 【v195】必须先停 dada_engine：否则它会在下次 flush 把内存里的旧词库
-            // **整个写回**，用户看到的就是「清空后词条全部复活」。
-            let _ = config::stop_engine();
-            let ok = config::write_user_dict_entries(&[]);
-            let _ = config::start_engine();
+            // 清空自学习词库。【#30】同 entry_delete：优先让引擎自己清（内存 + 磁盘），
+            // 连不上引擎才写空文件。
+            let ok = match config::engine_clear_user_dict() {
+                Some(ok) => ok,
+                None => config::write_user_dict_entries(&[]),
+            };
             write_and_apply(ok)
         }
         (Method::Post, "/api/dict/import") => {
