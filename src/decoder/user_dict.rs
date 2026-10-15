@@ -599,7 +599,10 @@ impl UserDict {
                 } else {
                     list.push((wi, w));
                 }
-                list.sort_by(|a, b| b.1.cmp(&a.1));
+                // 等权时按词池序号定序：基础词库先入池（序号小）、自学习新词后入池，
+                // 于是「同一次学习次数」的真词（第一发）压过组句噪声（的一发），
+                // 且顺序不再随 HashMap 迭代序漂移。
+                list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             } else {
                 dict.word_by_pinyin.insert(ek.clone(), vec![(wi, w)]);
             }
@@ -634,7 +637,21 @@ impl UserDict {
             // 单字退回本次规范化出的 eff_key（已验证是 char_by_syll 的真音节）；
             // 多字退回逐字重建；重建不出来就不写，让基础词库的读音保留。
             let n_chars = word.chars().count();
-            let sp = if raw.split_whitespace().count() == n_chars {
+            // 【读音校验】split_pinyin_sylls 只按「合法音节表」贪婪切分，残键的尾巴
+            // 可能被切成另一个真音节：`P nengbun 尼奥你` 切出 "neng bu n"（n=嗯 是合法
+            // 音节），3 音节恰好对上 3 个字，于是把假读音写进 word_to_pinyin
+            // （尼奥你 真读音 niaoni）。假读音让「尼奥你」在 nengbun 上通过键位校验、
+            // 顶着 MAX/2 常驻首位。校验每个切出的音节确实是对应汉字的读音，
+            // 不一致就逐字重建。
+            let sylls_match_word = |s: &str| -> bool {
+                let sylls: Vec<&str> = s.split_whitespace().collect();
+                sylls.len() == n_chars
+                    && word
+                        .chars()
+                        .zip(sylls)
+                        .all(|(ch, syl)| dict.syllable_readings_of(&ch.to_string()).iter().any(|r| r == syl))
+            };
+            let sp = if sylls_match_word(&raw) {
                 raw
             } else if n_chars == 1 {
                 eff_key.clone()

@@ -799,6 +799,32 @@ impl Dict {
         self.char_readings.get(&ch).cloned().unwrap_or_default()
     }
 
+    /// 词的读音与查询键是否「互相是前缀」——即这个词确实可能由该键打出来。
+    /// 用于**不完整键**（用户当时打的残串）上的自学习提权：旧版把"打到一半的选择"
+    /// 记在残键上（`P nengbun 能不不能`，词真实读音 nengbubuneng），解码按残键查词
+    /// 时会把它提到 u64::MAX/2，表现为「打 nengbun 首位永远多一个不」。
+    /// 规范化后的学习（wuh→芜湖：wuhu 以 wuh 开头）不受影响。
+    /// 查不到读音时不否决，避免误杀生僻字组成的词。
+    pub fn pinyin_key_plausible(&self, word: &str, key: &str) -> bool {
+        let full: String = match self.word_to_pinyin.get(word) {
+            Some((sp, _)) => sp.split_whitespace().collect(),
+            None => {
+                let mut out = String::new();
+                for ch in word.chars() {
+                    match self.syllable_readings_of(&ch.to_string()).first() {
+                        Some(r) => out.push_str(r),
+                        None => return true,
+                    }
+                }
+                out
+            }
+        };
+        if full.is_empty() {
+            return true;
+        }
+        full.starts_with(key) || key.starts_with(&full)
+    }
+
     /// 由 `char_by_syll` 重建**字 → 读音**反向索引（见字段 `char_readings` 的说明）。
     ///
     /// 调用时机：`from_rime_dict_dir` 收尾、以及生僻库 `reap_after_append` 之后

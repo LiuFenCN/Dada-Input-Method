@@ -404,7 +404,12 @@ pub fn sentence_candidates(
         }
         let sub: String = b[i..i + l].iter().collect();
         let list = dict.word_by_pinyin.get(sub.as_str())?;
-        let (wi, _) = list.first()?;
+        // 组句走的是【输入的连续子串】当键，残串（nengbun）也是键；旧自学习记错
+        // 键位的词（能不不能 真读音 nengbubuneng）会在这里被当成整串词组进句子，
+        // 再被桌面端 DP 序钉回首位 →「打 nengbun 永远多一个不」。取第一个读音相符的词。
+        let (wi, _) = list
+            .iter()
+            .find(|(wi, _)| dict.pinyin_key_plausible(&dict.word_pool[*wi as usize], &sub))?;
         let mut w = dict.word_pool[*wi as usize].clone();
         if w.chars().count() == 1 {
             if let Some(c) = pick_char(i, l) {
@@ -415,7 +420,11 @@ pub fn sentence_candidates(
     };
 
     if let Some(list) = dict.word_by_pinyin.get(raw) {
-        for (wi, _) in list.iter().take(4) {
+        for (wi, _) in list
+            .iter()
+            .filter(|(wi, _)| dict.pinyin_key_plausible(&dict.word_pool[*wi as usize], raw))
+            .take(4)
+        {
             push(&mut exact, &mut seen, &dict.word_pool[*wi as usize]);
         }
     }
@@ -550,6 +559,13 @@ fn pick_dp_word(dict: &Dict, sub: &str, is_full_input: bool) -> Option<(String, 
         const EXACT_FLOOR: u64 = 50;
         const HIGH_FREQ_CHAR: u64 = 8_000_000;
         const USER_TIER_CAP: u64 = 1_000_000_000;
+        let w = dict.word_pool[*wi as usize].clone();
+        // 分段 DP 拿【输入子串】当键查词，残串（nengbun）同样能命中记错键位的历史
+        // 学习词（能不不能 真读音 nengbubuneng），命中后被当整句钉回候选首位。
+        // 读音与子串不相符的词直接跳过，让下一个相符的词来覆盖这段。
+        if !dict.pinyin_key_plausible(&w, sub) {
+            continue;
+        }
         let floor = if is_full_input { EXACT_FLOOR } else { WORD_FLOOR };
         if *wt < floor {
             continue;
@@ -573,7 +589,6 @@ fn pick_dp_word(dict: &Dict, sub: &str, is_full_input: bool) -> Option<(String, 
                 continue;
             }
         }
-        let w = dict.word_pool[*wi as usize].clone();
         return Some((w, *wt));
     }
     None
@@ -945,7 +960,42 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 let mut cands: Vec<(String, u64)> = Vec::new();
                 let mut seen: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
-                // ① 整句层：整串组词结果置顶（word_lattice 合成的完整词句）
+                // 枚举所有连续音节子串匹配到的词典词（整串/前缀/中段/后缀）
+                let mut spans: Vec<(usize, String, u64, usize)> = Vec::new();
+                for i in 0..m {
+                    let mut key = String::new();
+                    for j in i..m {
+                        key.push_str(&sylls_pinyin[j]);
+                        if let Some(list) = dict.word_by_pinyin.get(&key) {
+                            for (wi, wt) in list {
+                                let w = &dict.word_pool[*wi as usize];
+                                if w.chars().count() > 1 {
+                                    // (span_len, word, weight, start_idx)
+                                    spans.push((j - i + 1, w.clone(), *wt, i));
+                                }
+                            }
+                        }
+                    }
+                }
+                // 前缀（从首音节起）优先，再长 span、词频——防「wozhidaole+哈哈…」
+                // 被尾部哈词淹没前缀「我知道/知道」
+                spans.sort_by(|a, b| {
+                    a.3.cmp(&b.3)
+                        .then(b.0.cmp(&a.0))
+                        .then(b.2.cmp(&a.2))
+                });
+                // ① 整句层·整串精确命中：整个拼音正好是某个词典/自学习词
+                //    （diyifa → 第一发）。排在自由组句结果之前——自由组句（的+一+发
+                //    =「的一发」）不是真词，此前被无条件钉在 MAX/2 首位，把真实整词
+                //    挤到第 2 位且永远顶不掉（用户报「打 diyifa 首位是一发的一发」）。
+                for (len, w, wt, _st) in &spans {
+                    if *len == m && seen.insert(w.clone()) {
+                        cands.push((w.clone(), u64::MAX / 2 + *wt));
+                    }
+                }
+                // ① 整句层：整串组词结果（word_lattice 合成的完整词句，如 呜呼起飞）。
+                //    没有整串精确命中时它仍是首位；有则让位（上面已 push 过同词的话，
+                //    seen 会在这里把它去重，权重取精确命中的 MAX/2+词频）。
                 if composed.chars().count() > 1 && seen.insert(composed.clone()) {
                     cands.push((composed.clone(), u64::MAX / 2));
                 }
@@ -986,38 +1036,7 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                         }
                     }
                 };
-                // 枚举所有连续音节子串匹配到的词典词（整串/前缀/中段/后缀）
-                let mut spans: Vec<(usize, String, u64, usize)> = Vec::new();
-                for i in 0..m {
-                    let mut key = String::new();
-                    for j in i..m {
-                        key.push_str(&sylls_pinyin[j]);
-                        if let Some(list) = dict.word_by_pinyin.get(&key) {
-                            for (wi, wt) in list {
-                                let w = &dict.word_pool[*wi as usize];
-                                if w.chars().count() > 1 {
-                                    // (span_len, word, weight, start_idx)
-                                    spans.push((j - i + 1, w.clone(), *wt, i));
-                                }
-                            }
-                        }
-                    }
-                }
-                // 前缀（从首音节起）优先，再长 span、词频——防「wozhidaole+哈哈…」
-                // 被尾部哈词淹没前缀「我知道/知道」
-                spans.sort_by(|a, b| {
-                    a.3.cmp(&b.3)
-                        .then(b.0.cmp(&a.0))
-                        .then(b.2.cmp(&a.2))
-                });
-                // 【整串精确命中置顶】span 长度 == 输入音节数：整个拼音正好是某个词
-                // （xiadao → 吓倒/下到/侠盗/下刀）。紧跟组词/自学习子串之后给出，
-                // 不被首音节 40 个单字淹没（修复"打短拼音看不到整词、要翻好多页"）。
-                for (len, w, wt, _st) in &spans {
-                    if *len == m && seen.insert(w.clone()) {
-                        cands.push((w.clone(), u64::MAX / 2 + *wt));
-                    }
-                }
+                // 【整串精确命中已在 ① 之前给出】，此处只剩非整串子串词（下方组合词层）
                 // 【全拼跨切分枚举】最少音节切分（shi|jiao|tu）会压过跨切分组合
                 // （shi|ji|ao|tu），导致「实际凹凸」永远组不出来。枚举全部合法音节
                 // 切分并组词，多字词更多者胜（实际凹凸 压过 时间图/是叫突）。
@@ -1121,7 +1140,14 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 let key = format!("{}{}", pinyin_so_far, remainder);
                 if let Some(words) = dict.word_by_pinyin.get(&key) {
                     for (wi, wt) in words.iter().take(3) {
-                        cand.push(dict.word_at(*wi, u64::MAX / 2 + *wt));
+                        let (w, wwt) = dict.word_at(*wi, *wt);
+                        // 同 raw 键分支：remainder 本身可能是「完整音节」（如 n=嗯），
+                        // 拼出来的键却是用户当时的残串（nengbun），记错键位的历史词条
+                        // 不能靠这条钉到首位。
+                        if !dict.pinyin_key_plausible(&w, &key) {
+                            continue;
+                        }
+                        cand.push((w, u64::MAX / 2 + wwt));
                     }
                 }
             }
@@ -1131,7 +1157,11 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             let raw_key = format!("{}{}", pinyin_so_far, remainder);
             if let Some(words) = dict.word_by_pinyin.get(&raw_key) {
                 for (wi, wt) in words.iter().take(6) {
-                    cand.push(dict.word_at(*wi, u64::MAX / 2 + *wt));
+                    let (w, wwt) = dict.word_at(*wi, *wt);
+                    if !dict.pinyin_key_plausible(&w, &raw_key) {
+                        continue;
+                    }
+                    cand.push((w, u64::MAX / 2 + wwt));
                 }
             }
         }
@@ -1335,7 +1365,12 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         for k in 4..=raw.len().min(8) {
             let head: &str = &raw[..k];
             if let Some(list) = dict.word_by_pinyin.get(head) {
-                if let Some((wi, wt)) = list.first() {
+                // 取【读音与残键相符】的最高权词：列表按权重降序，跳过记错键位的历史
+                // 脏词条（nengbun 下的「能不不能」），否则脏词会被永久钉在首位。
+                let best = list.iter().find(|(wi, _)| {
+                    dict.pinyin_key_plausible(&dict.word_pool[*wi as usize], head)
+                });
+                if let Some((wi, wt)) = best {
                     let w = &dict.word_pool[*wi as usize];
                     if w.chars().count() >= 2 && seen.insert(w.clone()) {
                         pins.push((k, w.clone(), u64::MAX / 2 + *wt));
@@ -1930,10 +1965,15 @@ fn tolerant_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
     let lattice = |sylls: &[String]| -> (Vec<(String, u64)>, String) {
         let path_word = |i: usize, k: usize| -> Option<(String, u64)> {
             let key: String = sylls[i..i + k].concat();
-            dict.word_by_pinyin
-                .get(&key)
-                .and_then(|l| l.first())
-                .map(|(wi, wt)| dict.word_at(*wi, *wt))
+            // 容错把残段（nengbu + n）展开成音节串后直接拿拼出来的键查词，而"n"
+            // 本身就是合法音节（嗯），于是 neng|bu|n 拼出残键 "nengbun"——旧自学习
+            // 记错键位的词条（能不不能 真读音 nengbubuneng）会被当成整串词命中。
+            // 取第一个「读音与键相符」的词，而不是权重最高的脏词。
+            dict.word_by_pinyin.get(&key).and_then(|l| {
+                l.iter()
+                    .find(|(wi, _)| dict.pinyin_key_plausible(&dict.word_pool[*wi as usize], &key))
+                    .map(|(wi, wt)| dict.word_at(*wi, *wt))
+            })
         };
         let path_char = |i: usize| -> Option<(String, u64)> {
             dict.char_by_syll.get(&sylls[i]).and_then(|l| l.first().cloned())

@@ -461,6 +461,10 @@ impl DesktopSession {
                 if w.is_empty() || cands.iter().any(|(x, _)| x == &w) {
                     continue;
                 }
+                // raw 是用户当时的缓冲串（打到一半也算），读音不符的脏词条不露出
+                if !self.dec.dict.pinyin_key_plausible(&w, &raw) {
+                    continue;
+                }
                 let c = self
                     .dec
                     .dict
@@ -594,13 +598,17 @@ impl DesktopSession {
         // 自学习：同一拼音下，选中次数最高的词排最前（覆盖长度只作次级）
         {
             let raw = self.pinyin.replace(' ', "");
-            let mut maps: Vec<&std::collections::HashMap<String, u64>> = Vec::new();
+            // (学习键, 该键下的词→次数)。带上键是为了逐条校验「词的读音 ↔ 键」：
+            // 旧版把"打到一半的选择"记在残键上（`P nengbun 能不不能`，真读音
+            // nengbubuneng），下面的"互为前缀即收"会把这种脏词条请进 boosted 插到首位
+            // （用户：打 nengbun 首位永远是多了个「不」的能不不能）。
+            let mut maps: Vec<(String, &std::collections::HashMap<String, u64>)> = Vec::new();
             if let Some(m) = self.dec.user_dict.pinyin.get(&self.pinyin) {
-                maps.push(m);
+                maps.push((self.pinyin.clone(), m));
             }
             if raw != self.pinyin {
                 if let Some(m) = self.dec.user_dict.pinyin.get(&raw) {
-                    maps.push(m);
+                    maps.push((raw.clone(), m));
                 }
             }
             // 前缀键（zhidao→zhidaol）也要吃到；单键 l 必须吃到 le→了(52)，
@@ -608,14 +616,14 @@ impl DesktopSession {
             if raw.len() >= 3 {
                 for i in (3..raw.len()).rev() {
                     if let Some(m) = self.dec.user_dict.pinyin.get(&raw[..i]) {
-                        maps.push(m);
+                        maps.push((raw[..i].to_string(), m));
                     }
                 }
             }
             // 所有与输入互为前缀的学习键：l ↔ le/lai/…，weimei ↔ wei
             for (k, m) in self.dec.user_dict.pinyin.iter() {
                 if k.starts_with(raw.as_str()) || raw.starts_with(k.as_str()) {
-                    maps.push(m);
+                    maps.push((k.clone(), m));
                 }
             }
             // 【单键自学习排序修复】必须让「精确键」的学习压过「仅前缀相关」的学习。
@@ -630,10 +638,17 @@ impl DesktopSession {
             // 精确键没有记录时，仍退回原有的前缀 max 语义（多音节输入如 zhidaol 依赖它）。
             let exact_map = self.dec.user_dict.pinyin.get(&raw);
             let user_score = |w: &str| -> u64 {
-                let exact = exact_map.and_then(|m| m.get(w).copied()).unwrap_or(0);
+                // 只承认「读音与该学习键相符」的次数：残键上学到的词（能不不能 ↔ nengbun）
+                // 不参与提权，否则它一旦被收进 maps 就永远钉在首位。
+                let plausible = |k: &str| self.dec.dict.pinyin_key_plausible(w, k);
+                let exact = exact_map
+                    .filter(|_| plausible(&raw))
+                    .and_then(|m| m.get(w).copied())
+                    .unwrap_or(0);
                 let mut s = maps
                     .iter()
-                    .filter_map(|m| m.get(w).copied())
+                    .filter(|(k, _)| plausible(k))
+                    .filter_map(|(_, m)| m.get(w).copied())
                     .max()
                     .unwrap_or(0);
                 if exact > 0 {

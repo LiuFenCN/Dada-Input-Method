@@ -171,7 +171,8 @@ impl DecoderSession {
     }
 
     /// 从词典反推 `word` 的完整拼音作规范化 key（优先 word_to_pinyin，其次调用方给的
-    /// 带空格拼音；都取不到则保留原 key）。只取多音节/单音节的连续拼接（去空格）。
+    /// 带空格拼音，再退到逐字读音重建）。只取多音节/单音节的连续拼接（去空格）；
+    /// 三者都取不到才保留原 key。
     fn canonical_pinyin_key(&self, word: &str, key: &str, pinyin_spaced: &str) -> String {
         // 单字多音字（如 行=xing/hang、长=chang/zhang）：优先选与【本次输入】一致的读音，
         // 避免 word_to_pinyin 只存"词频最高/最先"的一个读音导致张冠李戴——
@@ -203,7 +204,40 @@ impl DecoderSession {
                 return full;
             }
         }
+        // 【自学习脏键修复】词不在 word_to_pinyin（lattice 现组出来的句子，如
+        // 「能不不能」）时，旧实现直接返回用户当时打的【原始缓冲】当 key——
+        // 打到一半（nengbun）选它就记成 `P nengbun 能不不能`，而解码的 raw 前缀钉词
+        // 会把这条提到 u64::MAX/2，于是「多一个不」的长词永远霸占 nengbun 首位。
+        // 改为逐字重建真实读音（neng+bu+bu+neng），学习落到词自己的键上。
+        if let Some(full) = self.rebuild_pinyin_from_chars(word, key) {
+            return full;
+        }
         key.to_string()
+    }
+
+    /// 逐字把词的读音拼成连续拼音（word_to_pinyin 缺失时的兜底，与九键侧
+    /// `word_t9_digits` 同一思路）。每个字优先取与【本次输入剩余部分】一致的读音
+    /// （多音字张冠李戴防护），否则取词频最高读音；任一字无读音返回 None。
+    fn rebuild_pinyin_from_chars(&self, word: &str, key: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = key;
+        for ch in word.chars() {
+            let readings = self.dict.syllable_readings_of(&ch.to_string());
+            let pick = readings
+                .iter()
+                .find(|r| !rest.is_empty() && rest.starts_with(r.as_str()))
+                .or_else(|| readings.iter().find(|r| r.starts_with(rest)))
+                .or_else(|| readings.first())?
+                .clone();
+            if !rest.is_empty() && rest.starts_with(pick.as_str()) {
+                rest = &rest[pick.len()..];
+            }
+            out.push_str(&pick);
+        }
+        if out.is_empty() {
+            return None;
+        }
+        Some(out)
     }
 
     /// 重置个人词库：清空记录、丢弃叠加、从基础词库目录重建 `dict`。
