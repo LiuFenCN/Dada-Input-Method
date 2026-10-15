@@ -396,7 +396,7 @@ fn build_core(
     let mut added_jieba = 0usize;
     let mut added_char = 0usize;
 
-    // ---- 单字：多音字展开为多行（每个读音一行，权重相同，与旧 8105 字表约定一致）----
+    // ---- 单字：多音字展开为多行（每读音一行，权重按读音先验分账，见 reading_weight）----
     // 只收「常用字」（jieba/词组表真正用到的字）。pypinyin 单字表含 4.2 万字
     // （大量扩展区生僻字），全量入库会让每个音节的单字候选暴增
     // （实测 char_by_syll 8652 -> 50567），每按一键都要遍历全部候选 → 打字卡顿。
@@ -409,7 +409,7 @@ fn build_core(
             out.push(Entry {
                 word: c.to_string(),
                 pinyin: r.clone(),
-                weight: w,
+                weight: reading_weight(w, *c, r, readings, prior),
             });
             added_char += 1;
         }
@@ -567,6 +567,30 @@ fn phonize_word(
         i += 1;
     }
     Some(out)
+}
+
+/// 多音字各读音的权重分账：整字字频按「词组表里该字实际用这个读音的次数」切分
+/// （拉普拉斯平滑：该读音计数 +1，除以所有读音计数之和 + 读音数）。
+///
+/// 旧版每个读音直接沿用整字字频（与旧 8105 字表约定一致），于是「的」在 `di` 上
+/// 顶满 747 万、压过「第」的 147 万 —— 用户打**完整**音节 `diyifa` 时首位组出「的一发」。
+/// 分账后次要读音回落到它真实的使用量级；单读音字原样返回，任何读音权重 ≥1
+/// （翻几页仍能找到），且不会超过整字权重。
+fn reading_weight(
+    char_w: u64,
+    c: char,
+    r: &str,
+    readings: &[String],
+    prior: &HashMap<char, HashMap<String, u32>>,
+) -> u64 {
+    if readings.len() <= 1 {
+        return char_w;
+    }
+    let m = prior.get(&c);
+    let cnt = |x: &str| m.and_then(|mm| mm.get(x)).copied().unwrap_or(0) as u64;
+    let total: u64 = readings.iter().map(|x| cnt(x)).sum();
+    let share = (cnt(r) + 1) as f64 / (total + readings.len() as u64) as f64;
+    ((char_w as f64 * share).round() as u64).clamp(1, char_w)
 }
 
 /// 多音字消歧：按词组表统计的读音先验取最高；无先验则取单字表首项（最常用）。
