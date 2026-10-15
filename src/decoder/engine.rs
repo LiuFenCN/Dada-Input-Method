@@ -460,9 +460,12 @@ pub fn sentence_candidates(
                 sent.push_str(&w);
                 i += l;
             }
-            None => {
-                i += 1;
-            }
+            // 【跳字即终止】原来跳过覆盖不了的字母继续往后组词，候选就成了谎话：
+            // 打 dyifa 首位出「依法」、打 dyanjing 出「眼睛」——首字母 d 凭空消失。
+            // 只允许【尾部】剩半截音节（nengbun 的 n → 能不，覆盖的是打出来的前缀），
+            // 中途覆盖不了就到此为止；真打错的串另有容错通道（tolerant_candidates、
+            // 桌面端转置纠错），不该由整句通道假装打对了。
+            None => break,
         }
     }
     if sent.chars().count() >= 2 {
