@@ -85,10 +85,20 @@ fn type_then_key(stream: &mut TcpStream, input: &str, vkey: u32, ch: char) -> St
 }
 
 fn main() {
-    let rounds: u32 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `engine_verify --type <拼音>...`：只把串打给**正在运行的引擎**并打印候选，
+    // 用于复现「离线诊断正常、实机却出垃圾词」这类差异（词库开关/模糊音位/个人词库
+    // 都是引擎启动时读的，离线进程未必一样）。
+    if argv.first().map(|s| s.as_str()) == Some("--type") {
+        let mut stream = TcpStream::connect("127.0.0.1:5557").expect("connect engine");
+        stream.set_nodelay(true).unwrap();
+        for input in &argv[1..] {
+            let c = type_input(&mut stream, input);
+            println!("{input} -> {:?}", &c[..c.len().min(9)]);
+        }
+        return;
+    }
+    let rounds: u32 = argv.first().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut stream = TcpStream::connect("127.0.0.1:5557").expect("connect engine");
     stream.set_nodelay(true).unwrap();
     let mut fail = 0u32;

@@ -1383,6 +1383,45 @@ mod tests {
         let _ = std::fs::remove_file(&ud_path);
     }
 
+    /// 回归测试：**组合只能用「现有词库里的常用词」，不许拿偏僻库的冷僻词拼话**。
+    ///
+    /// 用户 2026-10-17：「zhenbucuo 就有问题，禁止直接给我编造词库」——首位出的是
+    /// 「振怖挫」，即用偏僻库的 振怖(词频 245) + 挫 拼出来的，把正确的 真+不错 挤了下去。
+    /// 实机引擎启动后会并 `core_rare.dict`（45.7 万条），所以这条必须**带着偏僻库**跑，
+    /// 否则测的就不是实机那份库（上一版离线诊断正是漏了这步才没发现问题）。
+    #[test]
+    fn test_composition_never_uses_rare_words() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let ud_path = std::env::temp_dir().join("dada_rare_compose_test.tsv");
+        std::fs::write(&ud_path, "P\tzhenbucuo\t真不错\t2\t\n").unwrap();
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        dec.load_user_dict(ud_path.to_string_lossy().as_ref());
+        // 与引擎同序：常用库 → 个人词库 → 偏僻库并进 → 重排
+        if let Ok(content) = std::fs::read_to_string(dir.join("core_rare.dict")) {
+            let mut idx = dec.dict.word_pool_index();
+            let lines: Vec<&str> = content.lines().collect();
+            for chunk in lines.chunks(20_000) {
+                let block: String = chunk.iter().map(|l| format!("{l}\n")).collect();
+                crate::decoder::dict::parse_dict_lines(&mut dec.dict, &mut idx, &block);
+            }
+            dec.dict.reap_after_append();
+        }
+        let mut sess = DesktopSession::new(dec);
+
+        let cands = type_pinyin(&mut sess, "zhenbucuo");
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("真不错"),
+            "zhenbucuo 首位应是 真+不错 的组合，不许是冷僻词拼的振怖挫: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        let _ = std::fs::remove_file(&ud_path);
+    }
+
     /// 回归测试：**选中单字后必须保留剩余拼音**（用户报「kuaile 无法单个分别选字组词」）。
     ///
     /// 场景：输入 kuaile（音节 kuai + le），想先选「快/块」再选「了」拼出"快了"。

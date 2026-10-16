@@ -578,13 +578,22 @@ pub fn word_weight_on_key(dict: &Dict, key: &str, w: &str) -> u64 {
     0
 }
 
-/// 该拼音键下第一个「静态词库里真实存在」的词条（跳过纯自学习串）。
+/// 该拼音键下第一个「静态词库里真实存在、且常用」的词条（跳过纯自学习串）。
+///
+/// 【词频门槛必须有】实机引擎会把 `core_rare.dict`（45.7 万条，词频中位数只有几十）
+/// 并进词库。不加门槛时，打 zhenbucuo 的组合结果是「振怖(245) + 挫」——用冷僻词
+/// 拼出用户从没说过的话，反而把正确的「真 + 不错」挤下去（用户 2026-10-17：
+/// 「禁止直接给我编造词库」）。门槛取 4000，与分段 DP 的 `WORD_FLOOR` 同口径。
 fn first_static_word(dict: &Dict, list: &[(u32, u64)], key: &str) -> Option<(String, u64)> {
+    const STATIC_WORD_FLOOR: u64 = 4000;
     list.iter()
         .map(|(wi, wt)| (dict.word_at(*wi, *wt), dict.word_pool.get(*wi as usize).cloned()))
         .filter_map(|((w, wt), pool)| {
             let text = pool.unwrap_or_default();
-            if dict.learned_only.contains(&text) || !dict.pinyin_key_plausible(&w, key) {
+            if dict.learned_only.contains(&text) || wt < STATIC_WORD_FLOOR {
+                return None;
+            }
+            if !dict.pinyin_key_plausible(&w, key) {
                 return None;
             }
             Some((w, wt))
