@@ -548,6 +548,116 @@ fn pick_syll_char<'a>(list: &'a [(String, u64)]) -> Option<&'a (String, u64)> {
         .or_else(|| list.first())
 }
 
+/// 【薄证据、无静态词库支撑的自学习词】——「叶凯士」这类：个人词库里有（选过 1~2 次），
+/// 静态词库里查无此词，于是组词时它把整串占成一个"词"，压过用现有词库组合出来的
+/// 「也 + 开始」。用户 2026-10-17：「词库没有就应该用现有词去组合，不该给我整出
+/// 一个垃圾词」。
+///
+/// 判据两条都要满足：选中次数 < [`LEARN_MIN_EVIDENCE`]，且 [`Dict::learned_only`]
+/// 里有它（静态词库支撑过的词——例如 唯美 294 被选 2 次——不受影响）。
+/// 只把它从**整句/整词首位**通道里让位（DP 分段、贪心组词、整串精确命中），
+/// 候选列表里照常露出；再选一次攒到 3 次即自动转正。
+pub const LEARN_MIN_EVIDENCE: u64 = 3;
+pub fn thin_learned_junk(dict: &Dict, w: &str, wt: u64) -> bool {
+    crate::decoder::user_dict::user_learn_count(wt).map_or(false, |c| c < LEARN_MIN_EVIDENCE)
+        && dict.learned_only.contains(w)
+}
+
+/// 该拼音键下某个词的权重（找不到返回 0）。自学习词经 `UserDict::apply_pinyin`
+/// 写进 `word_by_pinyin`，所以这里拿到的就是 `USER_TIER + 次数×USER_BUMP`，
+/// 配合 `thin_learned_junk` 能判出「只被选过 1~2 次的自学习串」。
+pub fn word_weight_on_key(dict: &Dict, key: &str, w: &str) -> u64 {
+    let Some(list) = dict.word_by_pinyin.get(key) else {
+        return 0;
+    };
+    for (wi, wt) in list.iter() {
+        if dict.word_pool.get(*wi as usize).map(|s| s.as_str()) == Some(w) {
+            return *wt;
+        }
+    }
+    0
+}
+
+/// 该拼音键下第一个「静态词库里真实存在」的词条（跳过纯自学习串）。
+fn first_static_word(dict: &Dict, list: &[(u32, u64)], key: &str) -> Option<(String, u64)> {
+    list.iter()
+        .map(|(wi, wt)| (dict.word_at(*wi, *wt), dict.word_pool.get(*wi as usize).cloned()))
+        .filter_map(|((w, wt), pool)| {
+            let text = pool.unwrap_or_default();
+            if dict.learned_only.contains(&text) || !dict.pinyin_key_plausible(&w, key) {
+                return None;
+            }
+            Some((w, wt))
+        })
+        .next()
+}
+
+/// 【静态词库能不能组词】只用**静态词库里真实存在**的词做最长匹配覆盖
+/// （`Dict::learned_only` 里的纯自学习串不当词用），返回
+/// (覆盖文本, 被词典词覆盖的字数, 段数)。
+///
+/// 用途：判断这段拼音「用现有词库组合」能组合出什么——`yekaishi` → 也 + 开始
+/// （2 字由真词覆盖、2 段）。段数必须 ≥2 才算"组合"：`weimei` 只盖出一个冷僻单词
+/// 微没（词频 3689），那不算现有词的组合，不该把用户学过的 唯美 挤下去。
+/// 薄证据的自学习垃圾词（叶凯士）只有被这种组合压过时才让位。
+pub fn static_word_composition(dict: &Dict, sylls: &[String]) -> Option<(String, usize, usize)> {
+    let m = sylls.len();
+    if m < 2 {
+        return None;
+    }
+    const MAX_W: usize = 8;
+    let mut out = String::new();
+    let mut word_chars = 0usize;
+    let mut seg_count = 0usize;
+    let mut i = 0usize;
+    while i < m {
+        let mut hit: Option<(String, usize)> = None;
+        for k in (2..=MAX_W.min(m - i)).rev() {
+            let key: String = sylls[i..i + k].concat();
+            if let Some((w, _)) = dict
+                .word_by_pinyin
+                .get(&key)
+                .and_then(|l| first_static_word(dict, l, &key))
+            {
+                hit = Some((w, k));
+                break;
+            }
+        }
+        match hit {
+            Some((w, k)) => {
+                word_chars += w.chars().count();
+                out.push_str(&w);
+                i += k;
+            }
+            None => {
+                let c = dict
+                    .char_by_syll
+                    .get(&sylls[i])
+                    .and_then(|l| l.first())
+                    .map(|(c, _)| c.clone())?;
+                out.push_str(&c);
+                i += 1;
+            }
+        }
+        seg_count += 1;
+    }
+    Some((out, word_chars, seg_count))
+}
+
+/// 【薄证据自学习串该不该让位】`thin_learned_junk`（选过 <3 次、静态词库查无此词）
+/// 只是必要条件；还要求**现有词库能把它组合成另一个多段结果**（`yekaishi` → 也+开始），
+/// 才判该让位。组合不出多段结果的一律维持原样——静态 core.dict 很稀疏，
+/// 「词库没有」不等于「垃圾词」（用户学过的 唯美 只能盖出冷僻单词 微没，不让位）。
+pub fn learned_junk_outranked(dict: &Dict, sylls: &[String], w: &str, wt: u64) -> bool {
+    if !thin_learned_junk(dict, w, wt) {
+        return false;
+    }
+    match static_word_composition(dict, sylls) {
+        Some((composed, wc, segs)) => wc > 0 && segs >= 2 && composed != w,
+        None => false,
+    }
+}
+
 /// 选多字词：跳过单音节同音碰撞（提案/天、即安/见）；
 /// 过弱词（<4000）不进分段 DP；**整串精确命中**（输入=词拼音）则放行低频词
 /// （唯美 294 也必须能成词，否则永远出不来、也学不上）。

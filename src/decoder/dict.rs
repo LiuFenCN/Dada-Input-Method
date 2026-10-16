@@ -81,6 +81,15 @@ pub struct Dict {
     /// 候选字母排序时按此频率降序（选 l 多 → 按 5 默认先出 l）。
     /// 来源：UserDict 的 t9 表 "L{数字}" 特殊键（word 为单字母）。
     pub t9_letter_freq: HashMap<char, HashMap<char, u64>>,
+    /// 【只存在于个人词库的词条】静态词库里查无此词、纯靠自学习进来的多字词。
+    ///
+    /// 判定用**词池序号**：静态词库先把全部词条入池，自学习新词只会追加在池尾
+    /// （`UserDict::apply_pinyin` 取 `pool_word*` 时比较入池前的长度）。不能用
+    /// `word_to_pinyin` 判——它在加载末尾做过 `trim_word_to_pinyin(300)` 降采样，
+    /// 低频真词（唯美 294）本来就不在表里，会被误判成「学来的垃圾词」。
+    /// 用途：薄证据（选过不到 3 次）又没有静态词库支撑的词条，不许占整句/整词首位
+    /// 去压过「用现有词库组合出来的话」——见 `engine::thin_learned_junk`。
+    pub learned_only: HashSet<String>,
 }
 
 const CHAR_PER_T9: usize = 60;

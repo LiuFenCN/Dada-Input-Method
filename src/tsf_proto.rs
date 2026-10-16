@@ -374,8 +374,36 @@ impl DesktopSession {
             let segs = crate::decoder::engine::best_cover_segments(&raw, &self.dec.dict);
             let sent = segs.concat();
             let mut e: Vec<String> = Vec::new();
-            if sent.chars().count() >= 2 {
-                e.push(sent.clone());
+            // 【整句头名不能是"薄证据自学习串"】DP 的整串精确命中短路会把只被选过
+            // 1~2 次、静态词库查无此词的串（yekaishi →「叶凯士」）当成整句占住首位，
+            // 压过现有词库组合得出的「也 + 开始」。用户 2026-10-17：「词库没有就应该
+            // 用现有词去组合，不该给我整出一个垃圾词」。
+            // 只在**比较成立**时让位：现有词库能组合出另一个多段结果（≥2 段、含真词）。
+            // 全单字拆分的 DP 结果不动——core.dict 稀疏，贪心最长匹配常把冷僻词
+            // （泥金/天池）摆在常用字之上，改了反而更差（nijintianchileshenme 回归过）。
+            let mut sent_head = sent.clone();
+            let junk_head = segs.len() == 1
+                && self.dec.last_pinyin.as_ref().map_or(false, |r| {
+                    r.remainder.is_empty()
+                        && crate::decoder::engine::learned_junk_outranked(
+                            &self.dec.dict,
+                            &r.syllables_pinyin,
+                            &sent,
+                            crate::decoder::engine::word_weight_on_key(&self.dec.dict, &raw, &sent),
+                        )
+                });
+            if junk_head {
+                if let Some(r) = &self.dec.last_pinyin {
+                    if let Some((sc, _, _)) = crate::decoder::engine::static_word_composition(
+                        &self.dec.dict,
+                        &r.syllables_pinyin,
+                    ) {
+                        sent_head = sc;
+                    }
+                }
+            }
+            if sent_head.chars().count() >= 2 {
+                e.push(sent_head.clone());
             }
             for w in &segs {
                 if !e.contains(w) {
@@ -677,9 +705,29 @@ impl DesktopSession {
                 s
             };
             // 自学习：仅把选过的词插到最前，不按覆盖长度重排（会破坏整句顺序）
+            // 提权闸门用的音节切分：只在整串无残键时参与比较
             let mut boosted: Vec<(String, String)> = Vec::new();
+            let boost_sylls: Vec<String> = self
+                .dec
+                .last_pinyin
+                .as_ref()
+                .filter(|r| r.remainder.is_empty())
+                .map(|r| r.syllables_pinyin.clone())
+                .unwrap_or_default();
             for c in self.candidates.iter() {
-                if user_score(&c.0) > 0 {
+                // 薄证据（选过 <3 次）+ 静态词库查无此词 + 现有词库能把它组合成另一个
+                // 多段结果（叶凯士 → 也+开始）时不参与提权：它留在候选里（整串曝光层
+                // 给得出），但不许把现有词组合挤下首位；选满 3 次自动转正。
+                // 组合不出多段结果的（唯美 只能盖出冷僻单词 微没）不提权。
+                let wwt = crate::decoder::engine::word_weight_on_key(&self.dec.dict, &raw, &c.0);
+                if user_score(&c.0) > 0
+                    && !crate::decoder::engine::learned_junk_outranked(
+                        &self.dec.dict,
+                        &boost_sylls,
+                        &c.0,
+                        wwt,
+                    )
+                {
                     boosted.push(c.clone());
                 }
             }
@@ -1288,6 +1336,51 @@ mod tests {
             r = sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
         }
         r.candidates
+    }
+
+    /// 回归测试：**薄证据的自学习垃圾词不得占整句首位**（用户 2026-10-17：打
+    /// yekaishi 首位是「叶凯士」，词库根本没有这个词，应该用现有词组合出
+    /// 「也 + 开始」）。个人词库用临时文件构造，不依赖机器上的 user_dict.yaml。
+    #[test]
+    fn test_learned_junk_yields_head_to_existing_words() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let ud_path = std::env::temp_dir().join("dada_learned_junk_test.tsv");
+        std::fs::write(
+            &ud_path,
+            "P\tyekaishi\t叶凯士\t2\t\nP\tyekaishi\t也开始\t1\t\nP\tweimei\t唯美\t2\t\n",
+        )
+        .unwrap();
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        dec.load_user_dict(ud_path.to_string_lossy().as_ref());
+        let mut sess = DesktopSession::new(dec);
+
+        let cands = type_pinyin(&mut sess, "yekaishi");
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("也开始"),
+            "yekaishi 首位应由现有词组合得出: {:?}",
+            &cands[..cands.len().min(8)]
+        );
+        assert!(
+            cands.iter().take(4).any(|c| c == "叶凯士"),
+            "叶凯士 仍应留在候选里（他还要能选它）: {:?}",
+            &cands[..cands.len().min(8)]
+        );
+
+        // 反面：现有词库组合不出多段结果时不得误伤已学词 —— weimei 只盖得出冷僻
+        // 单词 微没，用户学过的 唯美 必须仍在首位。
+        let cands = type_pinyin(&mut sess, "weimei");
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("唯美"),
+            "weimei 不该被组合规则误伤: {:?}",
+            &cands[..cands.len().min(8)]
+        );
+        let _ = std::fs::remove_file(&ud_path);
     }
 
     /// 回归测试：**选中单字后必须保留剩余拼音**（用户报「kuaile 无法单个分别选字组词」）。

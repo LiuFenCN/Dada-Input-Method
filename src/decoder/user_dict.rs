@@ -26,6 +26,12 @@ const USER_BUMP: u64 = 1_000;
 /// 用户权重上限（远低于 T9 整串短语哨兵 u64::MAX/2，避免喧宾夺主）。
 const USER_CAP: u64 = u64::MAX / 4;
 
+/// 权重落在自学习档（`USER_TIER` 之上）时反查它的选中次数；静态词返回 `None`。
+/// 静态词频上限远低于 `USER_TIER`（`core.dict` 最大 2000 万），两者不会混淆。
+pub fn user_learn_count(wt: u64) -> Option<u64> {
+    wt.checked_sub(USER_TIER).map(|x| x / USER_BUMP)
+}
+
 /// 词库同步条目（跨端双向对等合并的最小单元，序列化传输用）。
 /// `mode`: 0=全拼, 1=九键, 2=字间关联度。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -588,10 +594,17 @@ impl UserDict {
         }
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
         // 【启动性能修复】有反查表时走 O(1)，否则退回线性（运行时单条场景）
+        let pool_len_before = dict.word_pool.len() as u32;
         let wi = match idx {
             Some(ix) => crate::decoder::dict::pool_word_fast(&mut dict.word_pool, ix, word),
             None => crate::decoder::dict::pool_word(&mut dict.word_pool, word),
         };
+        // 词池只追加：入池前没有、现在拿到尾部序号的，就是静态词库里查无此词的
+        // 自学习串（叶凯士）。记下来给 `engine::thin_learned_junk` 用——低频真词
+        // （唯美 294）不能误记，`word_to_pinyin` 被 trim 降采样过，不能拿它判存在性。
+        if wi >= pool_len_before && word.chars().count() >= 2 {
+            dict.learned_only.insert(word.to_string());
+        }
         for ek in &eff_keys {
             if let Some(list) = dict.word_by_pinyin.get_mut(ek) {
                 if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {

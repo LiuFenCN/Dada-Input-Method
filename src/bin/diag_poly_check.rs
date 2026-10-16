@@ -6,11 +6,16 @@ use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = Path::new(args.first().map(|s| s.as_str()).unwrap_or("tools/dictgen/out"));
-    let udp = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let dir_s = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "tools/dictgen/out".to_string());
+    let dir = Path::new(&dir_s);
+    let udp = args.get(1).cloned().unwrap_or_default();
+    let udp = udp.as_str();
     let dict = Dict::from_rime_dict_dir(dir);
     println!("[diag] dict = {}", dir.display());
-    for input in [
+    let mut inputs: Vec<String> = [
         "dyifa",
         "dyanjing",
         "diyifa",
@@ -21,7 +26,14 @@ fn main() {
         "jintiantianqi",
         "nihao",
         "dashu",
-    ] {
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // 第 3 个参数起是要临时加的输入串：diag_poly_check <词库目录> <user_dict> yekaishi ...
+    inputs.extend_from_slice(&args.into_iter().skip(2).collect::<Vec<_>>());
+    for input in &inputs {
+        let input = input.as_str();
         let r = decode_pinyin(input, &dict);
         print!(
             "\n== {input}  composition={:?} syllables={:?} remainder={:?}",
