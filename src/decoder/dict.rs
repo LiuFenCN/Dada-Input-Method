@@ -815,13 +815,14 @@ impl Dict {
     /// 规范化后的学习（wuh→芜湖：wuhu 以 wuh 开头）不受影响。
     /// 查不到读音时不否决，避免误杀生僻字组成的词。
     pub fn pinyin_key_plausible(&self, word: &str, key: &str) -> bool {
-        let full: String = match self.word_to_pinyin.get(word) {
-            Some((sp, _)) => sp.split_whitespace().collect(),
+        // 逐音节而不是逐字母：下面两条否决都要看"每个字各自用掉哪个音节"。
+        let sylls: Vec<String> = match self.word_to_pinyin.get(word) {
+            Some((sp, _)) => sp.split_whitespace().map(|s| s.to_string()).collect(),
             None => {
-                let mut out = String::new();
+                let mut out: Vec<String> = Vec::with_capacity(word.chars().count());
                 for ch in word.chars() {
                     match self.syllable_readings_of(&ch.to_string()).first() {
-                        Some(r) => out.push_str(r),
+                        Some(r) => out.push(r.clone()),
                         None => {
                             // 【拉丁片段不是拼音】旧版把组句噪声整串学成了
                             // `P nibuzhidao 你不祖哟玩hi到`，那个 `hi` 没有汉字读音。
@@ -838,16 +839,27 @@ impl Dict {
                 out
             }
         };
+        let full: String = sylls.concat();
         if full.is_empty() {
             return true;
         }
-        // 【一个汉字至少吃掉一个字母】`P buz 不祖哟玩`（真读音 buzuoyowan）是旧版把
-        // 打到一半的残键当成词学进去的：3 个字母配 4 个字。它靠 `full.starts_with(key)`
-        // 混过校验，被分段 DP 当成"bu+z 这一段"的整词，拼出「你不祖哟玩hi」。
-        let key_letters = key.chars().count();
         let n_chars = word.chars().count();
-        if n_chars > 1 && key_letters < n_chars {
-            return false;
+        if n_chars > 1 {
+            // 【单个辅音字母不成一个音节】嗯(n/ng)、呣(m) 这类字被塞进多字学习词，
+            // 是旧版把残尾当音节学的产物：`P nengbun 能不嗯`（用户报"打 nengbun 首位
+            // 一直多一个字"）。真拼音里音节最少含一个元音，a/e/o 可单独成音。
+            if sylls
+                .iter()
+                .any(|s| s.chars().count() == 1 && !matches!(s.as_str(), "a" | "e" | "o"))
+            {
+                return false;
+            }
+            // 【一个汉字至少吃掉一个字母】`P buz 不祖哟玩`（真读音 buzuoyowan）是旧版把
+            // 打到一半的残键当成词学进去的：3 个字母配 4 个字。它靠 `full.starts_with(key)`
+            // 混过校验，被分段 DP 当成"bu+z 这一段"的整词，拼出「你不祖哟玩hi」。
+            if key.chars().count() < n_chars {
+                return false;
+            }
         }
         full.starts_with(key) || key.starts_with(&full)
     }

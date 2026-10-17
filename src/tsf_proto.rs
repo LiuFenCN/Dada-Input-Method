@@ -1426,7 +1426,7 @@ mod tests {
     ///
     /// 用户 2026-10-17：打 nibuzhidao 出现「你不祖哟玩hi到」。个人词库里那条是旧版
     /// 把组句噪声整串学进去的脏数据（`P nibuzhidao 你不祖哟玩hi到`），同族还有
-    /// `P buz 不祖哟玩`（3 个字母配 4 个字）。清掉它们之后又暴露出第二个问题：
+    /// `P buz 不祖哟玩`（3 个字母配 4 个字）、`P nengbun 能不嗯`（残尾 n 被当音节）。清掉它们之后又暴露出第二个问题：
     /// DP 的词频项原来**按段累加**，段越多白拿的分越多，于是
     /// 你不(学 2 次)+只(学 38 次)+到(学 109 次) 三段拆字压过 你+不知道(学 111 次)，
     /// 首位成了「你不只到」。现在一条路径的频率只取最强的一段。
@@ -1445,7 +1445,8 @@ mod tests {
              P\tdao\t到\t109\t\n\
              P\tnibu\t你不\t2\t\n\
              P\tbuzhidao\t不知道\t111\t\n\
-             P\tbuzhidao\t不知到\t12\t\n",
+             P\tbuzhidao\t不知到\t12\t\n\
+             P\tnengbun\t能不嗯\t1\t\n",
         )
         .unwrap();
         let dict = Dict::from_rime_dict_dir(dir);
@@ -1463,6 +1464,17 @@ mod tests {
             cands.first().map(|s| s.as_str()),
             Some("你不知道"),
             "nibuzhidao 首位应是学过 111 次的 你+不知道，不是拆成 你不+只+到: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+
+        // 同一份脏词库里的 `P nengbun 能不嗯`：打到一半的残尾 n 被当成一个音节
+        // 吃掉（嗯读作 n），于是"打 nengbun 首位一直多一个字"（用户报过两次）。
+        // 单个辅音字母不成音节，这条必须在首位消失。
+        let cands = type_pinyin(&mut sess, "nengbun");
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("能不"),
+            "nengbun 首位应是打出来的前缀 能不，不该有 嗯: {:?}",
             &cands[..cands.len().min(9)]
         );
         let _ = std::fs::remove_file(&ud_path);
