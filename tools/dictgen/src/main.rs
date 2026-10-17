@@ -11,6 +11,7 @@
 //!   - `mapull_word.txt`    `词\t读1 读2 ...`       （mapull 词表 + pypinyin 重注音，MIT）
 //!                          **只用来补注音，不整表收词**（词表本身混入大量拼音拼合伪词）
 //!   - `data/blocklist.txt` `词`（一行一词）         手工垃圾黑名单（随代码入库，不从网络采集）
+//!   - `data/reading_overrides.txt` `字\t读音1,读音2` 手工读音修正（整行替换单字表读音）
 //!
 //! 管线：合并去重 → 注音（词组最长匹配 + 单字读音先验）→ 多音字展开 → 词频归一
 //! 输出：
@@ -98,8 +99,14 @@ fn main() {
     println!("[dictgen] 原始数据目录：{}", raw_dir.display());
     println!("[dictgen] 输出目录　　：{}", out_dir.display());
 
-    let chars = load_char_table(&raw_dir.join("pinyin_char.txt"));
-    println!("[dictgen] 单字注音表：{} 字", chars.len());
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut chars = load_char_table(&raw_dir.join("pinyin_char.txt"));
+    let overrides = load_reading_overrides(&manifest_dir.join("data/reading_overrides.txt"));
+    let n_overrides = overrides.len();
+    for (c, rs) in overrides {
+        chars.insert(c, rs);
+    }
+    println!("[dictgen] 单字注音表：{} 字（读音修正 {} 条）", chars.len(), n_overrides);
 
     let phrases = load_phrase_table(&raw_dir.join("pinyin_phrase.txt"));
     println!("[dictgen] 词组注音表：{} 词", phrases.len());
@@ -151,7 +158,6 @@ fn main() {
         thuocl_words.len()
     );
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let blocklist = load_blocklist(&manifest_dir.join("data/blocklist.txt"));
 
     // 单字读音先验：词组表里逐字统计真实用读音，供多音字消歧。
@@ -262,6 +268,38 @@ fn load_char_table(path: &Path) -> HashMap<char, Vec<String>> {
         let rs = it.next().unwrap_or("");
         let mut list: Vec<String> = Vec::new();
         for r in rs.split(',') {
+            let r = r.trim().to_lowercase();
+            if valid_reading(&r) && !list.contains(&r) {
+                list.push(r);
+            }
+        }
+        if !list.is_empty() {
+            m.insert(ch, list);
+        }
+    }
+    m
+}
+
+/// 手工读音修正：`字\t读音1,读音2`（整行替换单字表读音；文件可缺省）。
+/// 单字表对个别字与现代输入习惯不一致（「嗯」只有 n，实际按 en 打），读音错了
+/// 会让 DP 拿它当相邻音节的填充字往整句里插。
+fn load_reading_overrides(path: &Path) -> HashMap<char, Vec<String>> {
+    let mut m: HashMap<char, Vec<String>> = HashMap::new();
+    if !path.exists() {
+        return m;
+    }
+    for line in read_lines(path) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(2, '\t');
+        let ch = match it.next().and_then(|s| s.chars().next()) {
+            Some(c) => c,
+            None => continue,
+        };
+        let mut list: Vec<String> = Vec::new();
+        for r in it.next().unwrap_or("").split(',') {
             let r = r.trim().to_lowercase();
             if valid_reading(&r) && !list.contains(&r) {
                 list.push(r);
