@@ -12,7 +12,7 @@ use crate::decoder::keypad::pinyin_to_t9;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Dict {
     pub syll_set: std::collections::HashSet<String>,
     pub char_by_syll: HashMap<String, Vec<(String, u64)>>,
@@ -822,7 +822,17 @@ impl Dict {
                 for ch in word.chars() {
                     match self.syllable_readings_of(&ch.to_string()).first() {
                         Some(r) => out.push_str(r),
-                        None => return true,
+                        None => {
+                            // 【拉丁片段不是拼音】旧版把组句噪声整串学成了
+                            // `P nibuzhidao 你不祖哟玩hi到`，那个 `hi` 没有汉字读音。
+                            // 原来"查不到读音就不否决"正好被它钻过去，让垃圾串在所有
+                            // 提权通道上都是"读音相符"的（用户 2026-10-17 报首位是它）。
+                            // 汉字生僻字仍放行（char_readings 可能没收全），字母不放。
+                            if ch.is_ascii_alphabetic() {
+                                return false;
+                            }
+                            return true;
+                        }
                     }
                 }
                 out
@@ -830,6 +840,14 @@ impl Dict {
         };
         if full.is_empty() {
             return true;
+        }
+        // 【一个汉字至少吃掉一个字母】`P buz 不祖哟玩`（真读音 buzuoyowan）是旧版把
+        // 打到一半的残键当成词学进去的：3 个字母配 4 个字。它靠 `full.starts_with(key)`
+        // 混过校验，被分段 DP 当成"bu+z 这一段"的整词，拼出「你不祖哟玩hi」。
+        let key_letters = key.chars().count();
+        let n_chars = word.chars().count();
+        if n_chars > 1 && key_letters < n_chars {
+            return false;
         }
         full.starts_with(key) || key.starts_with(&full)
     }

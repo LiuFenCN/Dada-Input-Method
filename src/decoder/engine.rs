@@ -748,6 +748,12 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
     #[derive(Clone)]
     struct St {
         score: i64,
+        /// 路径中**最强那一段**的词频得分。原来每段各加一次 `ln(wt)*25`，于是
+        /// 段数越多、白拿的频率分越多：`P zhi 只 38`、`P dao 到 109` 这类高频单字
+        /// 拆成三段，能盖过整段命中的 `P buzhidao 不知道 111`，打 nibuzhidao 首位
+        /// 就成了「你不只到」（用户 2026-10-17）。频率是「这条路径有多可信」的证据，
+        /// 不该随切分碎片数量复利，所以取路径上的最大值。
+        freq: i64,
         prev: usize,
         word: String,
         wlen: usize,
@@ -755,6 +761,7 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
     let mut dp: Vec<Option<St>> = vec![None; n + 1];
     dp[0] = Some(St {
         score: 0,
+        freq: 0,
         prev: 0,
         word: String::new(),
         wlen: 0,
@@ -776,16 +783,17 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
                 let content_bonus: i64 = if ends_func { 0 } else { 40 };
                 let sc = cur.score + (l as i64) * 250
                     + (w.chars().count() as i64) * 80
-                    + ((wt as f64).ln() as i64) * 25
                     + content_bonus
                     - SEG_PEN;
+                let freq = cur.freq.max((wt as f64).ln() as i64 * 25);
                 let better = match &dp[i + l] {
-                    Some(s) => sc > s.score,
+                    Some(s) => sc + freq > s.score + s.freq,
                     None => true,
                 };
                 if better {
                     dp[i + l] = Some(St {
                         score: sc,
+                        freq,
                         prev: i,
                         word: w,
                         wlen: l,
@@ -802,17 +810,18 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
                     // 更长音节加成：整音节要压过被拆成两段的高词频单字
                     let syl_bonus = if l >= 3 { (l as i64) * 80 } else { 0 };
                     let sc = cur.score + (l as i64) * 200
-                        + ((*wt as f64).ln() as i64) * 25
                         + common
                         + syl_bonus
                         - SEG_PEN;
+                    let freq = cur.freq.max((*wt as f64).ln() as i64 * 25);
                     let better = match &dp[i + l] {
-                        Some(s) => sc > s.score,
+                        Some(s) => sc + freq > s.score + s.freq,
                         None => true,
                     };
                     if better {
                         dp[i + l] = Some(St {
                             score: sc,
+                            freq,
                             prev: i,
                             word: c.clone(),
                             wlen: l,

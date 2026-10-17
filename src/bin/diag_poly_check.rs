@@ -72,10 +72,16 @@ fn main() {
     let dir = Path::new(&dir_s);
     let udp = rest.get(1).cloned().unwrap_or_default();
 
-    let mut dict = Dict::from_rime_dict_dir(dir);
-    if rare {
-        merge_rare(&mut dict, dir);
+    // 只建一份库，口径与实机引擎完全一致：常用库 → 个人词库 → 偏僻库（引擎是后台线程并的）。
+    // 会话层每条输入要一个干净的 DecoderSession，所以建好 master 再逐条 clone。
+    let mut mdec = DecoderSession::new(Dict::from_rime_dict_dir(dir));
+    if !udp.is_empty() {
+        mdec.load_user_dict(&udp);
     }
+    if rare {
+        merge_rare(&mut mdec.dict, dir);
+    }
+    let dict = mdec.dict;
     println!(
         "[diag] dict = {}  偏僻库合并={}  模糊bits={:?}",
         dir.display(),
@@ -122,14 +128,9 @@ fn main() {
         // 才并进偏僻库**。先并库再学词，`learned_only`（按入池序号判定）和词条权重都会变，
         // 离线就会得到一个实机根本不存在的首位 —— zhenbucuo 首次离线复现出「真不错」而
         // 实机是「振怖挫」，差的就是这个顺序。
-        let sdict = Dict::from_rime_dict_dir(dir);
+        // 建库太慢（core+rare 约 45 万条）， master 只建一次，每条输入 clone 一份。
+        let sdict = dict.clone();
         let mut dec = DecoderSession::new(sdict);
-        if !udp.is_empty() {
-            dec.load_user_dict(&udp);
-        }
-        if rare {
-            merge_rare(&mut dec.dict, dir);
-        }
         dec.set_fuzzy_config(match fuzzy_bits {
             Some(b) => fuzzy_from_bits(b),
             None => FuzzyConfig::all(),

@@ -1422,6 +1422,52 @@ mod tests {
         let _ = std::fs::remove_file(&ud_path);
     }
 
+    /// 回归测试：**整句首位要给用户学过的「词」，不是他学过的「字」串**。
+    ///
+    /// 用户 2026-10-17：打 nibuzhidao 出现「你不祖哟玩hi到」。个人词库里那条是旧版
+    /// 把组句噪声整串学进去的脏数据（`P nibuzhidao 你不祖哟玩hi到`），同族还有
+    /// `P buz 不祖哟玩`（3 个字母配 4 个字）。清掉它们之后又暴露出第二个问题：
+    /// DP 的词频项原来**按段累加**，段越多白拿的分越多，于是
+    /// 你不(学 2 次)+只(学 38 次)+到(学 109 次) 三段拆字压过 你+不知道(学 111 次)，
+    /// 首位成了「你不只到」。现在一条路径的频率只取最强的一段。
+    #[test]
+    fn test_learned_word_beats_learned_char_split() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let ud_path = std::env::temp_dir().join("dada_dp_freq_test.tsv");
+        std::fs::write(
+            &ud_path,
+            "P\tnibuzhidao\t你不祖哟玩hi到\t1\t\n\
+             P\tbuz\t不祖哟玩\t1\t\n\
+             P\tzhi\t只\t38\t\n\
+             P\tdao\t到\t109\t\n\
+             P\tnibu\t你不\t2\t\n\
+             P\tbuzhidao\t不知道\t111\t\n\
+             P\tbuzhidao\t不知到\t12\t\n",
+        )
+        .unwrap();
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        dec.load_user_dict(ud_path.to_string_lossy().as_ref());
+        let mut sess = DesktopSession::new(dec);
+
+        let cands = type_pinyin(&mut sess, "nibuzhidao");
+        assert!(
+            !cands.iter().any(|c| c.contains('祖')),
+            "字母片段/字母数不够的脏学习词条不得进候选: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("你不知道"),
+            "nibuzhidao 首位应是学过 111 次的 你+不知道，不是拆成 你不+只+到: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        let _ = std::fs::remove_file(&ud_path);
+    }
+
     /// 回归测试：**选中单字后必须保留剩余拼音**（用户报「kuaile 无法单个分别选字组词」）。
     ///
     /// 场景：输入 kuaile（音节 kuai + le），想先选「快/块」再选「了」拼出"快了"。
