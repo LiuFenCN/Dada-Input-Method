@@ -665,23 +665,38 @@ impl DesktopSession {
             // 修法：精确键命中时额外加大常数，使其必然高于任何"仅前缀相关"的项；
             // 精确键没有记录时，仍退回原有的前缀 max 语义（多音节输入如 zhidaol 依赖它）。
             let exact_map = self.dec.user_dict.pinyin.get(&raw);
-            let user_score = |w: &str| -> u64 {
-                // 只承认「读音与该学习键相符」的次数：残键上学到的词（能不不能 ↔ nengbun）
-                // 不参与提权，否则它一旦被收进 maps 就永远钉在首位。
-                let plausible = |k: &str| self.dec.dict.pinyin_key_plausible(w, k);
-                let exact = exact_map
-                    .filter(|_| plausible(&raw))
-                    .and_then(|m| m.get(w).copied())
-                    .unwrap_or(0);
-                let mut s = maps
-                    .iter()
-                    .filter(|(k, _)| plausible(k))
-                    .filter_map(|(_, m)| m.get(w).copied())
-                    .max()
-                    .unwrap_or(0);
-                if exact > 0 {
-                    s = s.max(exact.saturating_add(EXACT_LEARN_PRIORITY));
+            // 【首键卡顿】旧写法对每个候选遍历全部 maps 再逐键 plausible()：
+            // 单键 z 有 963 候选 × 788 个 z* 学习键 ≈ 76 万次（每次分配音节表），
+            // 实测首键 380ms、zh 214ms，直接顶穿 TSF 的 200ms 超时吞键。
+            // 反过来只扫一遍 maps 里的词条，先按候选集过滤，再做读音校验；
+            // 与「候选 × 键」结果等价，开销降到「学习词条数」。
+            let cand_set: std::collections::HashSet<&str> =
+                self.candidates.iter().map(|(w, _)| w.as_str()).collect();
+            let mut learned: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
+            let plausible = |w: &str, k: &str| self.dec.dict.pinyin_key_plausible(w, k);
+            for (k, m) in &maps {
+                for (w, cnt) in m.iter() {
+                    if !cand_set.contains(w.as_str()) || !plausible(w, k) {
+                        continue;
+                    }
+                    let e = learned.entry(w.clone()).or_insert(0);
+                    if *cnt > *e {
+                        *e = *cnt;
+                    }
                 }
+            }
+            if let Some(m) = exact_map {
+                for (w, cnt) in m.iter() {
+                    if !cand_set.contains(w.as_str()) || !plausible(w, &raw) {
+                        continue;
+                    }
+                    let e = learned.entry(w.clone()).or_insert(0);
+                    *e = (*e).max(cnt.saturating_add(EXACT_LEARN_PRIORITY));
+                }
+            }
+            let user_score = |w: &str| -> u64 {
+                let mut s = learned.get(w).copied().unwrap_or(0);
                 // 词的拼音是当前输入前缀也算（women 词 → womenzuguo）
                 if s == 0 {
                     if let Some(v) = self.dec.dict.word_to_pinyin.get(w) {
@@ -719,15 +734,16 @@ impl DesktopSession {
                 // 多段结果（叶凯士 → 也+开始）时不参与提权：它留在候选里（整串曝光层
                 // 给得出），但不许把现有词组合挤下首位；选满 3 次自动转正。
                 // 组合不出多段结果的（唯美 只能盖出冷僻单词 微没）不提权。
+                if user_score(&c.0) == 0 {
+                    continue;
+                }
                 let wwt = crate::decoder::engine::word_weight_on_key(&self.dec.dict, &raw, &c.0);
-                if user_score(&c.0) > 0
-                    && !crate::decoder::engine::learned_junk_outranked(
-                        &self.dec.dict,
-                        &boost_sylls,
-                        &c.0,
-                        wwt,
-                    )
-                {
+                if !crate::decoder::engine::learned_junk_outranked(
+                    &self.dec.dict,
+                    &boost_sylls,
+                    &c.0,
+                    wwt,
+                ) {
                     boosted.push(c.clone());
                 }
             }
