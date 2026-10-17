@@ -9,6 +9,8 @@
 //!   - `pinyin_phrase.txt`  `词\t读1 读2 ...`       （pypinyin / phrase-pinyin-data，MIT）
 //!   - `thuocl/*.txt`       `词\t词频`              （THUOCL 清华开放词库，MIT）
 //!   - `mapull_word.txt`    `词\t读1 读2 ...`       （mapull 词表 + pypinyin 重注音，MIT）
+//!                          **只用来补注音，不整表收词**（词表本身混入大量拼音拼合伪词）
+//!   - `data/blocklist.txt` `词`（一行一词）         手工垃圾黑名单（随代码入库，不从网络采集）
 //!
 //! 管线：合并去重 → 注音（词组最长匹配 + 单字读音先验）→ 多音字展开 → 词频归一
 //! 输出：
@@ -36,30 +38,11 @@ const RARE_SPLIT_WEIGHT: u64 = 1000;
 /// 仅见于词组注音表（不在 jieba 词表）的词条权重：约等于 jieba 词频 20 的词。
 /// 这类词多为成语/固定短语，收录但不喧宾夺主。
 const PHRASE_ONLY_WEIGHT: u64 = 120;
-/// 仅见于 mapull 词语表（jieba / 词组表都没有）的词条权重下限。
-/// 该表是词典型词表、无词频，故借「字频代理」打分：取词中最生僻字的字频
-/// （字频代理 ≈ 该字在 jieba 词频中的加权出现量，上限 MAX_WEIGHT），
-/// 除以 CHAR_FREQ_DIV 后钳制到 [下限, 上限]。
-/// 效果：微信（微 36.9万 / 信 93.3万 → 3689）压过 危心（危 18.2万 → 1825）、
-/// 为薪（薪 6.5万 → 654）；含生僻字的组合自然沉底。
-const MAPULL_ONLY_WEIGHT: u64 = 150;
-const MAPULL_MAX_WEIGHT: u64 = 6_000;
-const CHAR_FREQ_DIV: u64 = 100;
-
-/// mapull 补充词的权重（按字频代理的最生僻字打分）。
-fn mapull_weight(word: &str, char_weight: &HashMap<char, u64>) -> u64 {
-    let mut min_w = u64::MAX;
-    for c in word.chars() {
-        let w = *char_weight.get(&c).unwrap_or(&0);
-        if w < min_w {
-            min_w = w;
-        }
-    }
-    if min_w == u64::MAX {
-        return MAPULL_ONLY_WEIGHT;
-    }
-    (min_w / CHAR_FREQ_DIV).clamp(MAPULL_ONLY_WEIGHT, MAPULL_MAX_WEIGHT)
-}
+/// mapull 独有词经「前缀/精确证据」确认后的权重。
+/// mapull 是无词频的辞海型词表，独有 21.4 万条；只有被更长真实词借用作前缀
+/// （微信 → 微信支付）或被 THUOCL 精确收录的词才算真词，给一个低于常用库门槛的
+/// 权重，保证能打出来但不压过语料里有频次的词。
+const MAPULL_CONFIRMED_WEIGHT: u64 = 300;
 /// 可选分类词库的权重上限：保证分类词排在核心常用词之后，只作领域补充。
 const CATEGORY_MAX_WEIGHT: u64 = 3_000;
 /// 词条最大字数：超长词对候选无益，且会撑大字间关联（bigram）表。
@@ -137,7 +120,10 @@ fn main() {
     // 先算：mapull 补充词（无词频）借它按「最生僻字」打分。
     let char_weight = build_char_weight(&words, &chars);
 
-    // 补充词条：jieba 未收录的词，按来源与字频分层给权重。
+    // 补充词条：jieba 未收录、但词组注音表确认过的成语/固定短语。
+    // mapull 只进上面的 lookup_phrases 补注音，**不整表收词**：该表 31.8 万词里
+    // 21.4 万条只出现在 mapull（jieba / 词组表都没有），抽样多为「一上手 / 一书 /
+    // 案土 / 振怖」这类拼音拼合伪词，且按字频代理打分能顶到 6000、挤进常用库首位。
     let mut extras: HashMap<String, (Vec<String>, u64)> = HashMap::new();
     for (w, r) in &phrases {
         if words.contains_key(w) {
@@ -145,12 +131,28 @@ fn main() {
         }
         extras.insert(w.clone(), (r.clone(), PHRASE_ONLY_WEIGHT));
     }
+
+    // mapull 独有词只保留有「真词证据」的少数（约 1 万条）：被 THUOCL 精确收录，
+    // 或作为更长真实词的前缀（微信 → 微信支付）。权重压在常用库门槛之下。
+    let thuocl_words = load_thuocl_words(&raw_dir.join("thuocl"));
+    let confirmed = confirm_mapull_words(&mapull, &words, &phrases, &thuocl_words);
     for (w, r) in &mapull {
-        if words.contains_key(w) || extras.contains_key(w) {
-            continue;
+        if confirmed.contains(w) {
+            extras.insert(w.clone(), (r.clone(), MAPULL_CONFIRMED_WEIGHT));
         }
-        extras.insert(w.clone(), (r.clone(), mapull_weight(w, &char_weight)));
     }
+    println!(
+        "[dictgen] mapull：独有词 {} 条，真词证据保留 {} 条（THUOCL {} 词）",
+        mapull
+            .keys()
+            .filter(|w| !words.contains_key(*w) && !phrases.contains_key(*w))
+            .count(),
+        confirmed.len(),
+        thuocl_words.len()
+    );
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let blocklist = load_blocklist(&manifest_dir.join("data/blocklist.txt"));
 
     // 单字读音先验：词组表里逐字统计真实用读音，供多音字消歧。
     let prior = build_reading_prior(&lookup_phrases);
@@ -179,6 +181,7 @@ fn main() {
         &lookup_phrases,
         &extras,
         &prior,
+        &blocklist,
     );
     println!("[dictgen] 核心词库：{} 条", core.len());
 
@@ -189,7 +192,14 @@ fn main() {
     write_core_split(&out_dir, &core, RARE_SPLIT_WEIGHT);
 
     for (id, files) in CATEGORY_SOURCES {
-        let entries = build_category(&raw_dir.join("thuocl"), files, &chars, &lookup_phrases, &prior);
+        let entries = build_category(
+            &raw_dir.join("thuocl"),
+            files,
+            &chars,
+            &lookup_phrases,
+            &prior,
+            &blocklist,
+        );
         println!("[dictgen] 分类词库 {}：{} 条", id, entries.len());
         write_dict(&out_dir.join(format!("{}.dict", id)), &entries);
     }
@@ -293,7 +303,7 @@ fn load_phrase_table(path: &Path) -> HashMap<String, Vec<String>> {
     m
 }
 
-/// 载入 jieba 词表：`词 词频 词性`（同词取最大词频）。
+/// 载入 jieba 词表：`词 词频 词性`（同词取最大词频；词性不参与筛选，见文件头说明）。
 fn load_jieba(path: &Path) -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = HashMap::new();
     for line in read_lines(path) {
@@ -311,6 +321,24 @@ fn load_jieba(path: &Path) -> HashMap<String, u64> {
         if freq > *e {
             *e = freq;
         }
+    }
+    m
+}
+
+/// 手工垃圾黑名单（`blocklist.txt`，一行一词，`#` 开头为注释；文件可缺省）。
+/// jieba 长尾里仍有个别读音键位都成立、但在中文里不成词的条目（如「叶凯士」），
+/// 无法用通用规则识别，只能按用户反馈逐条收录。
+fn load_blocklist(path: &Path) -> HashSet<String> {
+    let mut m: HashSet<String> = HashSet::new();
+    if !path.exists() {
+        return m;
+    }
+    for line in read_lines(path) {
+        let w = line.trim();
+        if w.is_empty() || w.starts_with('#') {
+            continue;
+        }
+        m.insert(w.to_string());
     }
     m
 }
@@ -335,6 +363,53 @@ fn load_thuocl(path: &Path) -> HashMap<String, u64> {
         }
     }
     m
+}
+
+/// 汇总全部 THUOCL 词表，供 mapull 独有词做「被真实词表收录」的证据。
+fn load_thuocl_words(dir: &Path) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for (_, files) in CATEGORY_SOURCES {
+        for name in *files {
+            out.extend(load_thuocl(&dir.join(format!("{}.txt", name))).into_keys());
+        }
+    }
+    out
+}
+
+/// mapull 独有词的真词证据：被 THUOCL 精确收录，或作为更长真实词的前缀
+/// （微信 → 微信支付 / 官网 → 官方网站）。
+///
+/// 只认「前缀」：后缀和任意子串证据误伤太大 —— 实测「德举」「一世界」都能被后缀
+/// 救回，而「案土 / 振怖 / 一上手」不会被前缀救回。
+fn confirm_mapull_words(
+    mapull: &HashMap<String, Vec<String>>,
+    words: &HashMap<String, u64>,
+    phrases: &HashMap<String, Vec<String>>,
+    thuocl: &HashSet<String>,
+) -> HashSet<String> {
+    let only: HashSet<&str> = mapull
+        .keys()
+        .filter(|w| !words.contains_key(*w) && !phrases.contains_key(*w))
+        .map(|w| w.as_str())
+        .collect();
+
+    let mut confirmed: HashSet<String> = HashSet::new();
+    for w in &only {
+        if thuocl.contains(*w) {
+            confirmed.insert((*w).to_string());
+        }
+    }
+    for w in words.keys().chain(thuocl.iter()) {
+        let bounds: Vec<usize> = w.char_indices().map(|(i, _)| i).collect();
+        // 前缀至少 2 字，且必须是**更短**的严格前缀（k < 字数）
+        for k in 2..bounds.len() {
+            let p = &w[..bounds[k]];
+            if only.contains(p) {
+                confirmed.insert(p.to_string());
+            }
+        }
+    }
+    confirmed
 }
 
 /// 单字读音先验：词组表中每个字实际用到的读音计数（多音字消歧依据）。
@@ -381,7 +456,7 @@ fn build_char_weight(
     out
 }
 
-/// 构建核心词库：单字（多音字展开）+ jieba 词（带词频）+ 补充词（词组表 / mapull）。
+/// 构建核心词库：单字（多音字展开）+ jieba 词（带词频）+ 补充词（词组表 / 少量 mapull）。
 fn build_core(
     chars: &HashMap<char, Vec<String>>,
     common_chars: &HashSet<char>,
@@ -390,9 +465,11 @@ fn build_core(
     lookup: &HashMap<String, Vec<String>>,
     extras: &HashMap<String, (Vec<String>, u64)>,
     prior: &HashMap<char, HashMap<String, u32>>,
+    blocklist: &HashSet<String>,
 ) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     let mut skipped_no_reading = 0usize;
+    let mut skipped_blocked = 0usize;
     let mut added_jieba = 0usize;
     let mut added_char = 0usize;
 
@@ -423,6 +500,10 @@ fn build_core(
         if n < 2 || n > MAX_WORD_LEN {
             continue;
         }
+        if blocklist.contains(w) {
+            skipped_blocked += 1;
+            continue;
+        }
         match phonize_word(w, lookup, chars, prior) {
             Some(s) => {
                 added_jieba += 1;
@@ -437,13 +518,17 @@ fn build_core(
         }
     }
 
-    // ---- 补充词：jieba 未收录（词组表补成语/惯用语，mapull 补现代词汇广度）----
+    // ---- 补充词：jieba 未收录（词组表补成语/惯用语，mapull 只留真词证据）----
     let mut ekeys: Vec<&String> = extras.keys().collect();
     ekeys.sort();
     let mut added_extra = 0usize;
     for w in ekeys {
         let n = w.chars().count();
         if n < 2 || n > MAX_WORD_LEN {
+            continue;
+        }
+        if blocklist.contains(w) {
+            skipped_blocked += 1;
             continue;
         }
         let (sylls, weight) = &extras[w];
@@ -456,11 +541,8 @@ fn build_core(
     }
 
     println!(
-        "[dictgen] 核心：单字读音 {} 条 / jieba 词 {} 条 / 补充词 {} 条（跳过无注音 {} 条）",
-        added_char,
-        added_jieba,
-        added_extra,
-        skipped_no_reading
+        "[dictgen] 核心：单字读音 {} 条 / jieba 词 {} 条 / 补充词 {} 条（跳过无注音 {} 条 / 黑名单 {} 条）",
+        added_char, added_jieba, added_extra, skipped_no_reading, skipped_blocked
     );
 
     sort_entries(&mut out);
@@ -474,6 +556,7 @@ fn build_category(
     chars: &HashMap<char, Vec<String>>,
     phrases: &HashMap<String, Vec<String>>,
     prior: &HashMap<char, HashMap<String, u32>>,
+    blocklist: &HashSet<String>,
 ) -> Vec<Entry> {
     let mut merged: HashMap<String, u64> = HashMap::new();
     for name in files {
@@ -499,7 +582,7 @@ fn build_category(
     keys.sort();
     for w in keys {
         let n = w.chars().count();
-        if n < 2 || n > MAX_WORD_LEN {
+        if n < 2 || n > MAX_WORD_LEN || blocklist.contains(w) {
             continue;
         }
         if let Some(s) = phonize_word(w, phrases, chars, prior) {
