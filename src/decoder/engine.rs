@@ -2509,10 +2509,13 @@ fn initials_candidates(input: &str, dict: &Dict) -> Vec<(String, u64)> {
     // 不再受"每字母枚举音节 → 组合数连乘"的 4096 上限约束，
     // 所以 nzbc / wsm 这种 3~6 字母简拼也能直接出「你真不错 / 为什么」。
     if let Some(words) = dict.initials_index.get(input) {
+        // 真词要压过下面那些"逐字母/字间关联拼出来的伪整词"（本例的 `你这不出`
+        // 就是 assoc 拼的）：它们同样落在 MAX/2 档，靠尾数分不出高下，
+        // 所以索引命中的整词统一再加 100 万档位（最多 1e6 的词频也不会越界）。
         for (wi, wt) in words.iter() {
             let w = &dict.word_pool[*wi as usize];
             if seen.insert(w.clone()) {
-                out.push((w.clone(), u64::MAX / 2 + *wt));
+                out.push((w.clone(), u64::MAX / 2 + 1_000_000 + (*wt).min(1_000_000)));
             }
         }
     }
