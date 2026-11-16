@@ -12,6 +12,9 @@ pub mod config_api;
 pub mod decoder;
 /// 密码保险箱（KeePass kdbx4 存储 + 主密码解锁 + 条目/分组管理）
 pub mod vault;
+// 密码保险箱 ↔ 数字身份（DAA）双向搬运；桌面端才有（rusqlite 不进 Android APK）
+#[cfg(not(target_os = "android"))]
+pub mod vault_daa;
 /// TSF ↔ DadaEngine 本地协议（二进制帧 + 桌面会话状态机）
 pub mod tsf_proto;
 /// 游戏兼容输入通道（全局低级键盘钩子 + 自带候选窗 + SendInput 上屏）

@@ -775,6 +775,10 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
         (Method::Post, "/api/vault/group") => proxy_vault(req, "POST", "/vault/group"),
         (Method::Delete, "/api/vault/group") => proxy_vault(req, "DELETE", "/vault/group"),
         (Method::Post, "/api/vault/save") => proxy_vault(req, "POST", "/vault/save"),
+        // ---- 数字身份（DAA）联动：保险箱条目与 DAA 加密库互导 ----
+        (Method::Get, "/api/vault/daa/status") => proxy_vault(req, "GET", "/vault/daa/status"),
+        (Method::Post, "/api/vault/daa/export") => proxy_vault(req, "POST", "/vault/daa/export"),
+        (Method::Post, "/api/vault/daa/import") => proxy_vault(req, "POST", "/vault/daa/import"),
         _ => {
             if path.starts_with("/api/") {
                 fail_resp(404, "接口不存在")

@@ -652,6 +652,14 @@ struct VaultPasswordReq {
     password: String,
 }
 
+/// DAA 联动请求：目标 DAA 库路径 + 该库主密码（可为空 → 用默认路径）
+#[derive(Deserialize)]
+struct VaultDaaReq {
+    #[serde(default)]
+    path: String,
+    password: String,
+}
+
 #[derive(Deserialize)]
 struct VaultEntryReq {
     #[serde(default)]
@@ -867,6 +875,123 @@ async fn handle_vault_request(
             Ok(()) => ok(serde_json::json!({"saved": true, "synced": true})),
             Err(e) => err("500 Internal Server Error", e),
         },
+        // ---- 数字身份（DAA）联动：保险箱条目与 DAA 加密库双向搬运 ----
+        #[cfg(not(target_os = "android"))]
+        ("GET", "/vault/daa/status") => {
+            let path = crate::vault_daa::default_daa_path();
+            ok(serde_json::json!({
+                "available": true,
+                "default_path": path.display().to_string(),
+                "exists": path.exists(),
+            }))
+        }
+        #[cfg(not(target_os = "android"))]
+        ("POST", "/vault/daa/export") => {
+            let req: VaultDaaReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            let path = if req.path.trim().is_empty() {
+                crate::vault_daa::default_daa_path()
+            } else {
+                std::path::PathBuf::from(req.path.trim())
+            };
+            // 解锁状态下把所有条目（含密码）取出来
+            let collected = vault.with_ref(|v| {
+                let list = v.list_entries()?;
+                let mut full = Vec::with_capacity(list.len());
+                for info in list {
+                    full.push(v.get_entry(&info.group_path, &info.title)?);
+                }
+                Ok::<Vec<crate::vault::EntryFull>, crate::vault::VaultError>(full)
+            });
+            let entries = match collected {
+                Ok(Ok(e)) => e,
+                Ok(Err(e)) => return err("409 Conflict", e.to_string()),
+                Err(e) => return err("409 Conflict", e.to_string()),
+            };
+            match crate::vault_daa::export_entries(&path, &req.password, &entries) {
+                Ok((added, updated)) => ok(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "added": added,
+                    "updated": updated,
+                    "total": entries.len(),
+                })),
+                Err(e) => err("500 Internal Server Error", e),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        ("POST", "/vault/daa/import") => {
+            let req: VaultDaaReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            let path = if req.path.trim().is_empty() {
+                crate::vault_daa::default_daa_path()
+            } else {
+                std::path::PathBuf::from(req.path.trim())
+            };
+            let imported = match crate::vault_daa::import_entries(&path, &req.password) {
+                Ok(v) => v,
+                Err(e) => return err("400 Bad Request", e),
+            };
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            let mut skipped = 0usize;
+            let res = vault.with_mut(|v| {
+                for e in &imported {
+                    // 逐级建组：DAA 的 tags 还原成多级分组路径
+                    for depth in 0..e.group_path.len() {
+                        let parent = &e.group_path[..depth];
+                        let name = &e.group_path[depth];
+                        match v.add_group(parent, name) {
+                            Ok(()) | Err(crate::vault::VaultError::Exists(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    match v.add_entry(
+                        &e.group_path,
+                        &e.title,
+                        &e.username,
+                        &e.password,
+                        &e.url,
+                        &e.notes,
+                    ) {
+                        Ok(()) => added += 1,
+                        Err(crate::vault::VaultError::Exists(_)) => {
+                            // 同名条目已存在 → 用 DAA 的值覆盖（DAA 是主库时的语义）
+                            match v.update_entry(
+                                &e.group_path,
+                                &e.title,
+                                &e.username,
+                                &e.password,
+                                &e.url,
+                                &e.notes,
+                            ) {
+                                Ok(()) => updated += 1,
+                                Err(_) => skipped += 1,
+                            }
+                        }
+                        Err(_) => skipped += 1,
+                    }
+                }
+                Ok(())
+            });
+            match res {
+                Ok(Ok(())) => match vault_save_and_broadcast(vault, sync).await {
+                    Ok(()) => ok(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "added": added,
+                        "updated": updated,
+                        "skipped": skipped,
+                        "total": imported.len(),
+                    })),
+                    Err(e) => err("500 Internal Server Error", e),
+                },
+                Ok(Err(e)) => err("500 Internal Server Error", e.to_string()),
+                Err(e) => err("409 Conflict", e.to_string()),
+            }
+        }
         _ => err("404 Not Found", format!("unknown vault endpoint: {}", path)),
     }
 }

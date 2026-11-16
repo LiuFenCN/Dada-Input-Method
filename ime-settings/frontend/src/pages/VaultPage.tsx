@@ -53,6 +53,11 @@ export default function VaultPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState("");
+  // 数字身份（DAA）联动
+  const [daaPath, setDaaPath] = useState("");
+  const [daaPwd, setDaaPwd] = useState("");
+  const [daaExists, setDaaExists] = useState<boolean | null>(null);
+  const [daaMsg, setDaaMsg] = useState("");
 
   const notify = (msg: string) => {
     setFlash(msg);
@@ -83,6 +88,17 @@ export default function VaultPage() {
     refresh();
   }, [refresh]);
 
+  // DAA 库默认路径（%USERPROFILE%\.daa\daa-vault.sqlite）由后端给出
+  useEffect(() => {
+    api
+      .vaultDaaStatus()
+      .then((s) => {
+        setDaaPath((p) => p || s.default_path);
+        setDaaExists(s.exists);
+      })
+      .catch(() => {});
+  }, []);
+
   const act = async (fn: () => Promise<unknown>, okMsg: string) => {
     setBusy(true);
     setError(null);
@@ -102,6 +118,34 @@ export default function VaultPage() {
   const doUnlock = () => act(() => api.vaultUnlock(password), "已解锁");
   const doLock = () => act(() => api.vaultLock(), "已锁定");
   const doSave = () => act(() => api.vaultSave(), "已保存并同步");
+
+  // ---- 数字身份（DAA）联动 ----
+  const runDaa = async (fn: () => Promise<string>) => {
+    setBusy(true);
+    setDaaMsg("");
+    setError(null);
+    try {
+      setDaaMsg(await fn());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doDaaExport = () =>
+    runDaa(async () => {
+      const r = await api.vaultDaaExport(daaPath, daaPwd);
+      setDaaExists(true);
+      return `已写入 DAA 库：新增 ${r.added} · 更新 ${r.updated}（共 ${r.total} 条）`;
+    });
+
+  const doDaaImport = () =>
+    runDaa(async () => {
+      const r = await api.vaultDaaImport(daaPath, daaPwd);
+      await refresh();
+      return `已从 DAA 导入：新增 ${r.added} · 更新 ${r.updated} · 跳过 ${r.skipped}（共 ${r.total} 条）`;
+    });
 
   const doAddGroup = () => {
     const name = newGroup.trim();
@@ -247,6 +291,55 @@ export default function VaultPage() {
           )}
         </CardContent>
       </CollapsibleCard>
+
+      {status?.unlocked && (
+        <CollapsibleCard
+          title="数字身份（DAA）联动"
+          desc={`与「数字身份」桌面端共用一批账号：DAA 库 ${daaExists === null ? "" : daaExists ? "已存在（导出将更新同名条目）" : "不存在（导出会按主密码就地新建）"}`}
+          defaultOpen={false}
+        >
+          <CardContent className="space-y-3">
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">DAA 库路径</span>
+              <Input
+                className="font-mono text-xs"
+                placeholder="%USERPROFILE%\\.daa\\daa-vault.sqlite"
+                value={daaPath}
+                onChange={(e) => setDaaPath(e.target.value)}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="password"
+                className="w-64 font-mono"
+                placeholder="DAA 库主密码（新建需 ≥12 位）"
+                value={daaPwd}
+                onChange={(e) => setDaaPwd(e.target.value)}
+              />
+              <Button size="sm" onClick={doDaaExport} disabled={busy || !daaPwd}>
+                导出到 DAA
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={doDaaImport}
+                disabled={busy || !daaPwd}
+              >
+                从 DAA 导入
+              </Button>
+            </div>
+            {daaMsg && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-700 dark:text-emerald-400">
+                {daaMsg}
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">
+              分组写入 DAA 的 tags（DAA 没有分组概念）；有网址的记为
+              website_account，其余记 other。同名条目只更新账号密码，不产生重复。
+            </p>
+          </CardContent>
+        </CollapsibleCard>
+      )}
 
       {status?.unlocked && (
         <>

@@ -260,4 +260,26 @@ export const api = {
     }),
   vaultSave: () =>
     request<void>("/api/vault/save", { method: "POST", body: "{}" }),
+
+  // 数字身份（DAA）联动：把保险箱条目导出到 DAA 加密库，或从 DAA 导入
+  vaultDaaStatus: () =>
+    request<{ available: boolean; default_path: string; exists: boolean }>(
+      "/api/vault/daa/status",
+    ),
+  vaultDaaExport: (path: string, password: string) =>
+    request<{ path: string; added: number; updated: number; total: number }>(
+      "/api/vault/daa/export",
+      { method: "POST", body: JSON.stringify({ path, password }) },
+    ),
+  vaultDaaImport: (path: string, password: string) =>
+    request<{
+      path: string;
+      added: number;
+      updated: number;
+      skipped: number;
+      total: number;
+    }>("/api/vault/daa/import", {
+      method: "POST",
+      body: JSON.stringify({ path, password }),
+    }),
 };
