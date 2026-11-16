@@ -381,11 +381,140 @@ impl DecoderSession {
         s
     }
 
+    /// 【v328·多端一致】候选**显示序**归一：安卓 / Linux / 设置预览共用这一处。
+    ///
+    /// 背景：Windows 侧的 TSF 层（`tsf_proto.rs`）在 v326/v327 修了两条显示序规则，
+    /// 但安卓和 Linux 是直接读 `decode_pinyin` 的原始候选序（`pinyin_candidates()`
+    /// 返回的就是它），于是同一输入在不同端第一页不一样 —— 用户真机报障的现象里
+    /// 有两条在安卓端依然成立：
+    ///   · `duoge` → 多个/多/夺/躲/朵/度… 「个」得翻页才找得到（第二音节被淹没）；
+    ///   · `mssha` → 还/哈/好/行… 前面的 `mss` 像被吞（简拼首字母没参与排序）。
+    ///
+    /// 只改**显示顺序**，不动任何过滤 / 权重 / 去重语义。
+    /// 单音节或单键输入（d/l/w）不在这里干预：字序由自学习排序决定（的/了/我 必须在首位）。
+    fn display_order(&self, cands: Vec<(String, u64)>) -> Vec<(String, u64)> {
+        let Some(py) = self.last_pinyin.as_ref() else {
+            return cands;
+        };
+        let sylls: Vec<String> = py.syllables_pinyin.clone();
+        let rem: String = py.remainder.clone();
+        let mut out = cands;
+
+        // ① 简拼态（没有已解析音节、只剩残串）：候选首字声母必须对得上输入首字母。
+        //
+        // 与 `tsf_proto.rs` v327 的 `head_init` 同一判据：`还`(h) 不能解释 `mssha`
+        // 的首字母 `m`，整体后移；`没说啥`(m) 留下。用 `word_to_pinyin` 的单字读音
+        // 取首字母（O(1)），不扫 `char_by_syll`（那会每次按键做上万次插入）。
+        if sylls.is_empty() && !rem.is_empty() {
+            if let Some(lead) = rem.chars().next() {
+                let keeps_lead = |w: &str| -> bool {
+                    let Some(first) = w.chars().next() else {
+                        return false;
+                    };
+                    match self.dict.word_to_pinyin.get(&first.to_string()) {
+                        Some((sp, _)) => sp
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .starts_with(lead),
+                        // 英文串 / 生僻字查不到读音：不惩罚（design 之类要留在前）
+                        None => true,
+                    }
+                };
+                let mut keep: Vec<(String, u64)> = Vec::with_capacity(out.len());
+                let mut moved: Vec<(String, u64)> = Vec::new();
+                for item in out.drain(..) {
+                    if keeps_lead(&item.0) {
+                        keep.push(item);
+                    } else {
+                        moved.push(item);
+                    }
+                }
+                keep.extend(moved);
+                out = keep;
+            }
+            return out;
+        }
+
+        // ② 多音节：先把整词置前，单字按音节归属分组，且**每个音节先露 2 个**再轮转。
+        //
+        // 「第一音节优先」是历史要求（pianyi：片/骗/偏 要在 应/硬 前），但不能把第一
+        // 音节的高频字（多/夺/躲/朵/度…）全堆满第一页 —— 用户原话「轮到 jian 时要我
+        // 翻页找」。两轮铺开后第一页是 多、个、见、夺、各、件…。
+        if sylls.len() >= 2 {
+            let rank = |w: &str| -> Option<usize> {
+                let mut it = w.chars();
+                let ch = it.next()?;
+                if it.next().is_some() {
+                    return None; // 多字词
+                }
+                sylls.iter().position(|sy| {
+                    self.dict
+                        .char_by_syll
+                        .get(sy)
+                        .map_or(false, |cs| cs.iter().any(|(c, _)| c.chars().eq(std::iter::once(ch))))
+                })
+            };
+            let mut words: Vec<(String, u64)> = Vec::new();
+            let mut grouped: Vec<(usize, usize, (String, u64))> = Vec::new();
+            let mut orphan: Vec<(String, u64)> = Vec::new();
+            for (i, item) in out.drain(..).enumerate() {
+                match rank(&item.0) {
+                    Some(k) => grouped.push((k, i, item)),
+                    None => {
+                        if item.0.chars().count() == 1 {
+                            orphan.push(item)
+                        } else {
+                            words.push(item)
+                        }
+                    }
+                }
+            }
+            grouped.sort_by_key(|(k, i, _)| (*k, *i));
+            let mut pass1: Vec<(usize, usize, (String, u64))> = Vec::new();
+            let mut pass2: Vec<(usize, usize, (String, u64))> = Vec::new();
+            let mut rest: Vec<(usize, usize, (String, u64))> = Vec::new();
+            let mut seen_cnt: Vec<usize> = vec![0; sylls.len()];
+            for (k, i, item) in grouped.into_iter() {
+                let c = seen_cnt
+                    .get_mut(k)
+                    .map(|x| {
+                        let v = *x;
+                        *x += 1;
+                        v
+                    })
+                    .unwrap_or(2);
+                match c {
+                    0 => pass1.push((k, i, item)),
+                    1 => pass2.push((k, i, item)),
+                    _ => rest.push((k, i, item)),
+                }
+            }
+            let mut o: Vec<(String, u64)> = Vec::with_capacity(
+                words.len() + pass1.len() + pass2.len() + rest.len() + orphan.len(),
+            );
+            o.extend(words);
+            o.extend(pass1.into_iter().map(|(_, _, x)| x));
+            o.extend(pass2.into_iter().map(|(_, _, x)| x));
+            o.extend(rest.into_iter().map(|(_, _, x)| x));
+            o.extend(orphan);
+            out = o;
+        }
+        out
+    }
+
     /// 取上一次 `input_pinyin` / `input_double_pinyin` 的候选词（优先整词）。
+    ///
+    /// 【v328】出屏前统一过一遍 `display_order`（安卓 / Linux / 设置预览同序）。
     pub fn pinyin_candidates(&self) -> Vec<String> {
         self.last_pinyin
             .as_ref()
-            .map(|r| r.candidates.iter().map(|(w, _)| w.clone()).collect())
+            .map(|r| {
+                self.display_order(r.candidates.clone())
+                    .into_iter()
+                    .map(|(w, _)| w)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -400,11 +529,12 @@ impl DecoderSession {
         self.last_pinyin
             .as_ref()
             .map(|r| {
-                r.candidates
-                    .iter()
+                // 【v328】注释必须跟着同一个显示序走，否则注释与词错位
+                self.display_order(r.candidates.clone())
+                    .into_iter()
                     .map(|(w, _)| {
-                        let cm = self.comment_for_word(w);
-                        (w.clone(), cm)
+                        let cm = self.comment_for_word(&w);
+                        (w, cm)
                     })
                     .collect()
             })
@@ -1607,6 +1737,43 @@ mod tests {
         let hit: Vec<&str> = want.iter().filter(|w| words.contains(&w.to_string())).cloned().collect();
         eprintln!("5487 命中={:?}", hit);
         assert!(hit.len() >= 1, "5487 words 应含 jiu+shi 整词，实际前20={:?}", &words.iter().take(20).collect::<Vec<_>>());
+    }
+
+    /// 【v328·多端一致】安卓 / Linux 走的就是 `pinyin_candidates()`（JNI `getPinyinCandidates`），
+    /// 这里直接用它断言"第一页"是否与 Windows 同序，防止两端再次分叉。
+    #[test]
+    fn test_shared_display_order_multi_syllable_and_initials() {
+        let d = load_dict();
+        let mut ss = DecoderSession::new(d);
+
+        // 多音节：duoge 第一页必须看得到第二音节的「个」（不必翻页）
+        ss.input_pinyin("duoge");
+        let cands = ss.pinyin_candidates();
+        assert!(
+            cands.iter().take(9).any(|c| c == "个"),
+            "duoge 第一页应有「个」: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        // 第二音节第二个字也应露在靠前处（多哥/多咯/多格 之后紧跟 各/个/歌 之类不强制）
+        assert!(cands[0] == "多个", "duoge 首位应是整词「多个」: {:?}", &cands[..3]);
+
+        // 简拼串 + 尾部完整音节：mssha 前面的 mss 不能被吞
+        ss.input_pinyin("mssha");
+        let cands = ss.pinyin_candidates();
+        assert!(
+            cands[0] != "还" && cands[0] != "哈" && cands[0] != "好",
+            "mssha 首位不应只是 ha 系的字: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+
+        // 单键/单音节不得被这两条规则干预（的/了/我 必须还在首位）
+        ss.input_pinyin("d");
+        let cands = ss.pinyin_candidates();
+        assert!(
+            cands[0] == "的" || cands[0] == "大" || cands[0] == "地" || cands[0] == "到",
+            "单键 d 首位异常: {:?}",
+            &cands[..cands.len().min(5)]
+        );
     }
 
     #[test]
