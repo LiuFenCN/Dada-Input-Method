@@ -18,7 +18,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json" },
     ...init,
   });
-  const body = await res.json();
+  // 后端异常时可能返回空 body 或非 JSON（404 页面、代理超时等），
+  // 直接 res.json() 会抛出 "Unexpected end of JSON input" 这种对用户毫无意义的报错。
+  const text = await res.text();
+  let body: { ok?: boolean; data?: T; error?: string };
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`后端返回异常（HTTP ${res.status}）`);
+  }
   if (!body.ok) {
     throw new Error(body.error || `请求失败 ${res.status}`);
   }
@@ -56,6 +64,9 @@ export const api = {
     }),
   bgStyle: (bg_style: number) =>
     request<void>("/api/bgstyle", { method: "PUT", body: JSON.stringify({ bg_style }) }),
+  /** 【v293】毛玻璃浓度：与候选窗共用同一个注册表值 */
+  glassAlpha: (glass_alpha: number) =>
+    request<void>("/api/glassalpha", { method: "PUT", body: JSON.stringify({ glass_alpha }) }),
   schema: (double_pinyin_scheme: number) =>
     request<void>("/api/schema", {
       method: "PUT",
@@ -63,6 +74,8 @@ export const api = {
     }),
   extra: (x: {
     enter_selects?: boolean;
+    /** 上屏后联想（v249，默认开） */
+    association?: boolean;
     fuzzy_bits?: number;
     trad_mode?: boolean;
     quick_translate?: boolean;
@@ -211,11 +224,14 @@ export const api = {
   vaultLock: () =>
     request<void>("/api/vault/lock", { method: "POST", body: "{}" }),
   vaultEntries: () => request<VaultEntryInfo[]>("/api/vault/entries"),
+  /** 取单个条目详情。【注意】必须走 query：浏览器 fetch 禁止 GET 携带 body，
+   *  用 { method:"GET", body } 会直接抛 TypeError，详情页永远打不开。 */
   vaultGetEntry: (group_path: string[], title: string) =>
-    request<VaultEntryFull>("/api/vault/entry", {
-      method: "GET",
-      body: JSON.stringify({ group_path, title }),
-    }),
+    request<VaultEntryFull>(
+      `/api/vault/entry?group_path=${encodeURIComponent(
+        JSON.stringify(group_path),
+      )}&title=${encodeURIComponent(title)}`,
+    ),
   vaultAddEntry: (e: VaultEntryReq) =>
     request<void>("/api/vault/entry", {
       method: "POST",

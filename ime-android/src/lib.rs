@@ -819,7 +819,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultStatus(
 ) -> jstring {
     let json = match vault_service() {
         Some(svc) => {
-            let s = svc.lock().unwrap();
+            let s = svc.lock().unwrap_or_else(|e| e.into_inner());
             let st = s.status();
             serde_json::json!({
                 "exists": st.exists,
@@ -850,7 +850,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultCreate(
         return jni::sys::JNI_FALSE;
     };
     let password: String = env.get_string(&password).map(|s| s.into()).unwrap_or_default();
-    match svc.lock().unwrap().create(&password) {
+    match svc.lock().unwrap_or_else(|e| e.into_inner()).create(&password) {
         Ok(()) => {
             log::info!("[JNI] vaultCreate ok");
             jni::sys::JNI_TRUE
@@ -873,7 +873,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultUnlock(
         return jni::sys::JNI_FALSE;
     };
     let password: String = env.get_string(&password).map(|s| s.into()).unwrap_or_default();
-    match svc.lock().unwrap().unlock(&password) {
+    match svc.lock().unwrap_or_else(|e| e.into_inner()).unlock(&password) {
         Ok(()) => {
             log::info!("[JNI] vaultUnlock ok");
             jni::sys::JNI_TRUE
@@ -894,7 +894,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultLock(
     let Some(svc) = vault_service() else {
         return jni::sys::JNI_FALSE;
     };
-    svc.lock().unwrap().lock();
+    svc.lock().unwrap_or_else(|e| e.into_inner()).lock();
     jni::sys::JNI_TRUE
 }
 
@@ -906,7 +906,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultListEntries(
 ) -> jstring {
     let json = match vault_service() {
         Some(svc) => {
-            let s = svc.lock().unwrap();
+            let s = svc.lock().unwrap_or_else(|e| e.into_inner());
             match s.with_ref(|v| v.list_entries().unwrap_or_default()) {
                 Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string()),
                 Err(e) => {
@@ -942,7 +942,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_vaultGetEntry(
     let title: String = env.get_string(&title).map(|s| s.into()).unwrap_or_default();
     let json = match vault_service() {
         Some(svc) => {
-            let s = svc.lock().unwrap();
+            let s = svc.lock().unwrap_or_else(|e| e.into_inner());
             match s.with_ref(|v| v.get_entry(&group_path, &title)) {
                 Ok(Ok(entry)) => serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string()),
                 Ok(Err(e)) => {

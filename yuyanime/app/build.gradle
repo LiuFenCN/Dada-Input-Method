@@ -36,7 +36,10 @@ android {
 
     packagingOptions {
         jniLibs {
-            useLegacyPackaging true
+            // 【Android 15+ 16KB page size】必须 false：.so 不压缩、页对齐存放。
+            // legacy(true) 会把 .so 压进 zip 再运行时解压，既无法保证 16KB 对齐，
+            // 也是系统弹「库未 16KB 对齐」兼容性警告的来源之一。
+            useLegacyPackaging false
         }
     }
 

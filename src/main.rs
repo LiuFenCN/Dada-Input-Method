@@ -200,21 +200,33 @@ fn main() {
     // 创建 LAN 同步服务（mDNS 发现 + 设备同步）
     // ws_port 用于本地输入引擎 WebSocket；http_port 用于局域网剪贴板/AI 同步
     // persist_dir 与 AI 数据同目录（APPDATA/Rime），存放 dadasync.json（设备身份/配对/主设备标志）
+    // 【v215】剪贴板同步开关：ClipboardSyncEnabled=0 时不参与设备发现、不广播/不接收
+    // 剪贴板（用户可在设置→剪贴板页关闭；此前开关只写注册表无人读，关了照常同步）。
+    // HTTP 服务器本身仍启动（设置界面 API 走 127.0.0.1）。
+    #[cfg(windows)]
+    let sync_enabled = reg_read_dword("ClipboardSyncEnabled", 1) != 0;
+    #[cfg(not(windows))]
+    let sync_enabled = true;
+    if !sync_enabled {
+        log::info!("Clipboard sync disabled by user (ClipboardSyncEnabled=0); LAN sync stays dormant");
+    }
     let mut sync_service = SyncService::new("DadaIME-Windows", DeviceType::Windows, ws_port, &ai_data_dir);
     sync_service.set_http_port(http_port);
     let sync_service = Arc::new(sync_service);
     log::info!("Sync service created: device_id={}", sync_service.device_id());
 
-    // 启动 mDNS 服务注册和设备发现
-    match sync_service.start_mdns() {
-        Ok(()) => log::info!("mDNS discovery started"),
-        Err(e) => log::warn!("mDNS start failed (non-fatal): {}", e),
-    }
+    if sync_enabled {
+        // 启动 mDNS 服务注册和设备发现
+        match sync_service.start_mdns() {
+            Ok(()) => log::info!("mDNS discovery started"),
+            Err(e) => log::warn!("mDNS start failed (non-fatal): {}", e),
+        }
 
-    // 启动 UDP 信标（发现兜底，与 mDNS 互补；Android 上 mDNS 常失效，信标是主发现通道）
-    match sync_service.start_beacon() {
-        Ok(()) => log::info!("UDP beacon started"),
-        Err(e) => log::warn!("UDP beacon start failed (non-fatal): {}", e),
+        // 启动 UDP 信标（发现兜底，与 mDNS 互补；Android 上 mDNS 常失效，信标是主发现通道）
+        match sync_service.start_beacon() {
+            Ok(()) => log::info!("UDP beacon started"),
+            Err(e) => log::warn!("UDP beacon start failed (non-fatal): {}", e),
+        }
     }
 
     let sync_for_http = sync_service.clone();
@@ -241,21 +253,24 @@ fn main() {
         });
     });
 
-    // 启动剪贴板监控（每 2 秒轮询，变化时广播到已发现的设备）
-    let sync_for_clipboard = sync_service.clone();
-    let vault_for_clipboard = vault_service.clone();
-    std::thread::spawn(move || {
-        let rt = match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt,
-            Err(e) => {
-                log::error!("Failed to create Tokio runtime for clipboard: {}", e);
-                return;
-            }
-        };
-        rt.block_on(async {
-            monitor_clipboard(sync_for_clipboard, vault_for_clipboard).await;
+    // 启动剪贴板监控（每 2 秒轮询，变化时广播到已发现的设备）。
+    // 同步开关关闭时不启动：不采集本地剪贴板、不写入对端内容。
+    if sync_enabled {
+        let sync_for_clipboard = sync_service.clone();
+        let vault_for_clipboard = vault_service.clone();
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("Failed to create Tokio runtime for clipboard: {}", e);
+                    return;
+                }
+            };
+            rt.block_on(async {
+                monitor_clipboard(sync_for_clipboard, vault_for_clipboard).await;
+            });
         });
-    });
+    }
 
     // 启动词库/自学习同步监控（每 2 秒：合并对端快照落盘 + 广播本地快照）。
     // 打字发生在 WeaselServer 的 ime_core.dll（写 <APPDATA>\DadaIME\user_dict.txt），
@@ -823,7 +838,7 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>, vault_service: Arc<Va
 
         // 检查是否有来自其他设备的剪贴板更新
         {
-            let mut rx = sync_service.clipboard_rx.lock().unwrap();
+            let mut rx = sync_service.clipboard_rx.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((text, _ts)) = rx.take() {
                 // 来自其他设备的剪贴板，更新本地但不重新广播
                 last_text = Some(text.clone());

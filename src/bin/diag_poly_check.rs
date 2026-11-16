@@ -140,7 +140,12 @@ fn main() {
         for ch in input.chars() {
             sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
         }
-        let segs = ime_core::decoder::engine::best_cover_segments(input, &sess.dec.dict);
+        // dec 自 v24x 起改为 Arc<Mutex<DecoderSession>>（多 sid 共享一份词库），
+        // 这里必须取锁后再借用词库；拿锁失败（中毒）时退化为空段列表，诊断程序不 panic。
+        let segs = match sess.dec.lock() {
+            Ok(g) => ime_core::decoder::engine::best_cover_segments(input, &g.dict),
+            Err(_) => Vec::new(),
+        };
         println!(
             "   会话 pinyin={:?} DP段={:?} 拼接={} → {:?}",
             sess.pinyin,

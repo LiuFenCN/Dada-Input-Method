@@ -12,8 +12,10 @@ pub mod double_pinyin_data;
 pub mod stroke;
 pub mod wubi;
 pub mod english;
+pub mod en_words;
 pub mod session;
 pub mod user_dict;
+pub mod sentence;
 pub mod s2t;
 pub mod translate;
 pub mod tone_pinyin;
@@ -21,6 +23,7 @@ pub mod pinyin_text;
 pub mod handwriting;
 pub mod hw_nn;
 pub mod multilang;
+pub mod assoc_seed;
 
 // 便于 JNI / FFI 直接 `use ime_core::decoder::{...}` 引用
 pub use dict::Dict;
@@ -33,6 +36,8 @@ pub use wubi::{decode_wubi, is_wubi_full_code, normalize_wubi};
 pub use english::decode_english;
 // M0：跨端共享的解码会话（各 FFI 壳委托它，避免状态机漂移）
 pub use session::DecoderSession;
+// 句级组合自学习（输入框内容组合）
+pub use sentence::SentenceLearner;
 pub use s2t::{s2t, t2s};
 pub use translate::{zh_to_en, en_to_zh};
 pub use tone_pinyin::tone_of_char;

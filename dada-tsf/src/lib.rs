@@ -18,3 +18,4 @@ pub mod menu_window;
 pub mod bg_threads;
 pub mod lang_bar;
 pub mod config;
+pub mod box_translate;

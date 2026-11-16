@@ -14,13 +14,15 @@
 //! 菜单关掉后用户继续打字。代价是收不到键盘，因此 Esc 靠定时器轮询 GetAsyncKeyState，
 //! 点别处/切窗口靠 SetCapture + WM_CAPTURECHANGED 兜底关闭。
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
+    VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,19 +37,51 @@ pub enum Row {
 }
 
 const MENU_CLASS: &str = "DadaIME.ThemeMenu";
-/// 定时器 id：Esc 轮询 + 丢捕获兜底 + 硬超时
+/// 定时器 id：Esc 轮询 + 外部点击轮询 + 硬超时
 const MENU_TIMER: usize = 0x5ADC;
-const MENU_TICK_MS: u32 = 120;
+/// 轮询周期。40ms 而非 120ms 的理由见 `tick()`：菜单的「点哪儿」判定改由轮询兜底，
+/// 采样太稀会漏掉快速点击（按下→抬起 < 周期），表现为"点了菜单项没反应"。
+const MENU_TICK_MS: u32 = 40;
 /// 菜单最长驻留（防任何意外让置顶窗一直挡在屏幕上）
 const MENU_MAX_MS: u64 = 60_000;
-/// 弹菜单那一下右键的残余 up 事件在宽限期内忽略，否则刚弹出就被自己关掉
-const MENU_GRACE_MS: u64 = 300;
 
-const PAD_X: i32 = 12;
-const PAD_Y: i32 = 8;
+/// 当前活着的菜单窗口（0 = 无）。
+///
+/// 【为什么必须有单例】每次右键都 `spawn` 一个新线程建一个新窗口，旧窗口不会自己
+/// 退。用户 2026-10-20 反馈「一直点右键就一直出窗口」——`dada_tsf.log` 实测：
+/// 连续 14 次右键 → 14 个窗口**同时存活**（彼此位置只差几像素，叠在一起看起来像
+/// 一个），而且全部活满 `MENU_MAX_MS` 60 秒才退。没有单例，窗口只会越点越多。
+static ACTIVE_MENU: AtomicIsize = AtomicIsize::new(0);
+
+/// 关掉当前活动的菜单（跨线程安全：只投递 `WM_CLOSE`，不直接 DestroyWindow——
+/// 窗口属于别的线程，跨线程销毁会阻塞且可能死锁）。
+pub fn close_active() {
+    let h = ACTIVE_MENU.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+const PAD_X: i32 = 10;
+const PAD_Y: i32 = 6;
 /// 左侧选中标记（圆点）预留列宽
-const GUTTER: i32 = 20;
-const MIN_WIDTH: i32 = 188;
+const GUTTER: i32 = 16;
+const MIN_WIDTH: i32 = 156;
+/// 菜单专用字号上限（px）。
+///
+/// 【为什么要单独钉死】此前菜单直接吃候选窗的 `font_px`（设置 → 外观 →
+/// 候选字号）。用户把候选字号调大后，右键菜单每行高度 `line+12` 跟着一起膨胀，
+/// 三项就占掉小半屏（用户 2026-10-20 反馈「这个右键菜单太大了」）。
+/// 菜单是低频操作面板，不该跟候选字号联动：固定 14px、行高更紧，观感也更像
+/// 系统菜单。候选窗/提示气泡仍按设置走。
+const MENU_FONT_PX: i32 = 14;
 
 struct Geometry {
     /// 每行 [top, bottom)（客户区坐标）
@@ -78,6 +112,18 @@ struct Model {
     picked: Option<usize>,
     shown_ms: u64,
     closing: bool,
+    /// 弹出瞬间的前台窗口。变了说明用户切走了 → 菜单必须让路。
+    /// 【为什么要记这个】菜单是 `WS_EX_NOACTIVATE`，自身永远不会变成前台，
+    /// 所以"前台窗口不是自己"不能当判据，只能看它有没有被别人换掉。
+    fg_at_show: isize,
+    /// 上一 tick 的左/右键物理状态（做按下沿检测）
+    prev_lb: bool,
+    prev_rb: bool,
+    /// 见过一次「左中右全松开」。弹出那一下的右键/左键还没抬起时不算外部点击，
+    /// 否则菜单刚出现就被自己的这次点击关掉。
+    all_up_seen: bool,
+    /// 关闭原因（日志用，定位"到底是哪条路关的"）
+    why: &'static str,
 }
 
 impl Model {
@@ -125,8 +171,32 @@ fn clone_rows(rows: &[Row]) -> Vec<Row> {
 /// 在 `(x, y)`（屏幕坐标）弹出主题菜单。立即返回；选完在菜单线程回调
 /// `on_pick(Some(条目序号))`，用户直接关掉则 `on_pick(None)`。
 pub fn show(x: i32, y: i32, rows: Vec<Row>, on_pick: impl FnOnce(Option<usize>) + Send + 'static) {
+    // 【单例 + 再点即收起】
+    // 每次右键都 spawn 一个线程建一个窗口，若不管旧的，窗口只会越点越多
+    // （实测 14 次右键 = 14 个窗口同时存活，见 ACTIVE_MENU 注释）。
+    // 进一步：已有菜单时这次的右键**只负责收起**，不再新开一个 —— 否则观感是
+    // "关一个又开一个"的闪烁，用户会以为菜单一直在弹。
+    let h = ACTIVE_MENU.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        let alive = unsafe { IsWindow(Some(HWND(h as *mut core::ffi::c_void))).as_bool() };
+        if alive {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(h as *mut core::ffi::c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            crate::tsf::dlog("theme menu toggle-close (右键再点收起)");
+            on_pick(None);
+            return;
+        }
+    }
     std::thread::spawn(move || unsafe {
-        let t = Tokens::from_config(&crate::config::refresh());
+        let mut t = Tokens::from_config(&crate::config::refresh_force());
+        // 菜单字号与候选字号解耦（见 MENU_FONT_PX 的说明）
+        t.font_px = MENU_FONT_PX;
         let g = measure(&t, &rows);
         // 弹在按钮/鼠标位置，但不越出工作区（副屏、屏角、任务栏遮挡都钳回来；
         // 语言栏在屏幕底部，钳制会把菜单整体翻到锚点上方，与 TrackPopupMenu
@@ -141,9 +211,18 @@ pub fn show(x: i32, y: i32, rows: Vec<Row>, on_pick: impl FnOnce(Option<usize>) 
             picked: None,
             shown_ms: theme::now_ms(),
             closing: false,
+            fg_at_show: GetForegroundWindow().0 as isize,
+            prev_lb: false,
+            prev_rb: false,
+            all_up_seen: false,
+            why: "",
         }));
         run(nx, ny, model.clone());
-        let picked = model.lock().unwrap_or_else(|e| e.into_inner()).picked;
+        let (picked, why) = {
+            let m = model.lock().unwrap_or_else(|e| e.into_inner());
+            (m.picked, m.why)
+        };
+        crate::tsf::dlog(&format!("theme menu closed by={why}"));
         on_pick(picked);
     });
 }
@@ -169,7 +248,7 @@ unsafe fn measure(t: &Tokens, rows: &[Row]) -> Geometry {
                 text_w = text_w.max(theme::text_width(hdc, s));
             }
             Row::Item { label, .. } => {
-                let h = line + 12;
+                let h = line + 8;
                 spans.push((y, y + h));
                 item_ordinal.push(Some(next_item));
                 next_item += 1;
@@ -240,6 +319,11 @@ unsafe fn run(x: i32, y: i32, model: Arc<Mutex<Model>>) {
     };
     theme::apply_round_corners(hwnd);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // 登记为唯一活动菜单（keyboard/cursor 轮询要靠它做跨线程关闭）
+    ACTIVE_MENU.store(hwnd.0 as isize, Ordering::SeqCst);
+    // 捕获只为「吃掉落在菜单外的点击」，不作为关闭判据 —— 实测本场景下
+    // GetCapture() 是按线程返回的，14 个线程各自都以为自己持有捕获，
+    // 于是 lost_capture 永不成立，窗口全活到 60s 硬超时（详见 tick()）。
     let _ = SetCapture(hwnd);
     let _ = SetTimer(Some(hwnd), MENU_TIMER, MENU_TICK_MS, None);
     crate::tsf::dlog(&format!("theme menu shown @({x},{y}) {w}x{h}"));
@@ -272,7 +356,7 @@ fn lp_point(lparam: LPARAM) -> (i32, i32) {
 /// 关闭菜单：先解锁再 DestroyWindow。
 /// 【为何强调顺序】DestroyWindow 在同线程同步派发 WM_DESTROY → wnd_proc 里要
 /// 再抢同一把 std::sync::Mutex，持锁调用会自死锁（候选窗 v45 同款教训）。
-unsafe fn close(hwnd: HWND, shared: &Arc<Mutex<Model>>) {
+unsafe fn close(hwnd: HWND, shared: &Arc<Mutex<Model>>, why: &'static str) {
     let go = {
         let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
         if m.closing {
@@ -280,11 +364,79 @@ unsafe fn close(hwnd: HWND, shared: &Arc<Mutex<Model>>) {
         } else {
             m.closing = true;
             m.lbtn_down = false;
+            m.why = why;
             true
         }
     };
     if go {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// 全局物理按键是否按下。
+///
+/// 【为什么不用鼠标捕获判关闭】`GetCapture()` 是按**线程**返回的：每个菜单在自己的
+/// 线程里都读到自己那把捕获，于是 `GetCapture() != hwnd` 这条兜底永不成立。
+/// 2026-10-20 实测 14 个菜单窗口全部活到 60s 硬超时、点屏幕任何地方都不关，
+/// 根因就在这里。`GetAsyncKeyState` 读的是整机物理状态，与本线程捕获无关。
+unsafe fn key_down(vk: u16) -> bool {
+    (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+}
+
+/// 一次轮询：判断菜单是否该关、以及在菜单内按下时该选哪一项。
+///
+/// 四条关闭路径，全部不依赖窗口消息（NOACTIVATE 窗口一旦拿不到捕获就什么都收不到）：
+/// 1. Esc
+/// 2. 硬超时
+/// 3. 前台窗口被换掉（用户切走应用）
+/// 4. 左/右/中键「按下沿」且光标在菜单外 —— 这条才是「点别处关掉」的真正实现
+unsafe fn tick(hwnd: HWND, shared: &Arc<Mutex<Model>>) {
+    if key_down(VK_ESCAPE.0) {
+        close(hwnd, shared, "esc");
+        return;
+    }
+    let lb = key_down(VK_LBUTTON.0);
+    let rb = key_down(VK_RBUTTON.0);
+    let mb = key_down(VK_MBUTTON.0);
+
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rc);
+    let inside = p.x >= rc.left && p.x < rc.right && p.y >= rc.top && p.y < rc.bottom;
+
+    let mut verdict = "";
+    {
+        let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if m.closing {
+            return;
+        }
+        if !lb && !rb && !mb {
+            m.all_up_seen = true;
+        }
+        let pressed = (lb && !m.prev_lb) || (rb && !m.prev_rb);
+        m.prev_lb = lb;
+        m.prev_rb = rb;
+
+        if theme::now_ms().saturating_sub(m.shown_ms) > MENU_MAX_MS {
+            verdict = "timeout";
+        } else if (GetForegroundWindow().0 as isize) != m.fg_at_show {
+            verdict = "foreground-changed";
+        } else if m.all_up_seen && pressed {
+            if inside {
+                // 在菜单内按下：以「按下」定点，不等抬起 —— 若捕获失效就收不到
+                // WM_LBUTTONUP，等抬起等于永远等不到
+                if lb {
+                    m.picked = m.hit(p.x - rc.left, p.y - rc.top);
+                }
+                verdict = "picked";
+            } else {
+                verdict = "click-outside";
+            }
+        }
+    }
+    if !verdict.is_empty() {
+        close(hwnd, shared, verdict);
     }
 }
 
@@ -326,7 +478,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             } else {
                 drop(m);
-                close(hwnd, model);
+                close(hwnd, model, "lbtn-outside");
                 LRESULT(0)
             }
         }
@@ -339,36 +491,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     m.picked = m.hit(x, y);
                 }
             }
-            close(hwnd, model);
+            close(hwnd, model, "lbtn-picked");
             LRESULT(0)
         }
         WM_RBUTTONDOWN | WM_RBUTTONUP => {
-            let early = {
+            let ready = {
                 let m = model.lock().unwrap_or_else(|e| e.into_inner());
-                theme::now_ms().saturating_sub(m.shown_ms) < MENU_GRACE_MS
+                m.all_up_seen
             };
-            if !early {
-                close(hwnd, model);
+            if ready {
+                close(hwnd, model, "rbtn");
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            // 别处抢走鼠标捕获（切窗口/别的模态 UI）→ 菜单必须让路
-            close(hwnd, model);
+            // 别处抢走鼠标捕获（切窗口/别的模态 UI）→ 菜单必须让路。
+            // 注意：这条**不能**当作主关闭路径（见 tick() 的说明），只做补充。
+            close(hwnd, model, "capture-lost");
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == MENU_TIMER {
-                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                let need_close = {
-                    let m = model.lock().unwrap_or_else(|e| e.into_inner());
-                    let timed_out = theme::now_ms().saturating_sub(m.shown_ms) > MENU_MAX_MS;
-                    let lost_capture = GetCapture().0 != hwnd.0;
-                    esc || timed_out || lost_capture
-                };
-                if need_close {
-                    close(hwnd, model);
-                }
+                tick(hwnd, model);
             }
             LRESULT(0)
         }
@@ -384,8 +528,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            close(hwnd, model, "close-msg");
+            LRESULT(0)
+        }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), MENU_TIMER);
+            // 只注销自己：新的菜单可能已经把自己登记进去了
+            let _ = ACTIVE_MENU.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             drop(Box::from_raw(ptr));
             let _ = PostQuitMessage(0);
             LRESULT(0)
@@ -413,7 +568,7 @@ unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
                     bottom,
                 };
                 let mut w: Vec<u16> = s.encode_utf16().collect();
-                let _ = DrawTextW(
+                let _ = theme::draw_text(
                     hdc,
                     &mut w,
                     &mut rc,
@@ -450,7 +605,7 @@ unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
                     bottom,
                 };
                 let mut w: Vec<u16> = label.encode_utf16().collect();
-                let _ = DrawTextW(
+                let _ = theme::draw_text(
                     hdc,
                     &mut w,
                     &mut rc,
@@ -513,7 +668,8 @@ pub fn show_schema_menu(x: i32, y: i32) {
         crate::tsf::DLL_VERSION
     ));
     let rows = vec![
-        Row::Header("哒哒输入法".to_string()),
+        // 不再画「哒哒输入法」标题行：tooltip 里已有完整名字+版本，菜单里再顶一行
+        // 只是把面板撑高（用户反馈菜单太大）。方案项直接用勾选表示当前状态。
         Row::Item {
             label: "全拼".to_string(),
             checked: cur == 0,
@@ -562,7 +718,7 @@ const TOAST_TIMER: usize = 0x5ADD;
 pub fn show_toast(x: i32, y: i32, text: &str) {
     let text = text.to_string();
     std::thread::spawn(move || unsafe {
-        let t = Tokens::from_config(&crate::config::refresh());
+        let t = Tokens::from_config(&crate::config::refresh_force());
         let hdc = CreateCompatibleDC(None);
         let font = t.make_font(700);
         let old = SelectObject(hdc, HGDIOBJ(font.0));
@@ -666,7 +822,7 @@ unsafe extern "system" fn toast_wnd_proc(
                 bottom: full.bottom,
             };
             let mut w: Vec<u16> = st.text.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = theme::draw_text(
                 hdc,
                 &mut w,
                 &mut rc,

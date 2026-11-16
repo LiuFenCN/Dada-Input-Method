@@ -2952,6 +2952,9 @@ pub fn decode_double_pinyin_scheme(input: &str, scheme: DoublePinyinScheme, dict
             candidates: vec![],
             syllables_pinyin: vec![],
             remainder: String::new(),
+            edit_fix: false,
+            edit_words: Vec::new(),
+            en_literal: None,
         };
     }
     let bytes = input.len();
@@ -2991,6 +2994,9 @@ pub fn decode_double_pinyin_scheme(input: &str, scheme: DoublePinyinScheme, dict
             candidates: vec![],
             syllables_pinyin: vec![],
             remainder: String::new(),
+            edit_fix: false,
+            edit_words: Vec::new(),
+            en_literal: None,
         };
     }
     decode_pinyin(&pinyin, dict)

@@ -306,7 +306,8 @@ impl AiService for RemoteAiService {
         // 这里使用 block_on 实现（在后台线程中调用）
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
-        let request = request.clone();
+        // request 是 &AiRerankRequest，`&T` 本身是 Copy，`async move` 直接捕获引用即可。
+        // （原来是 `request.clone()`：对引用调用 clone 只复制引用、不复制数据，是 no-op。）
 
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("No runtime: {}", e))?;

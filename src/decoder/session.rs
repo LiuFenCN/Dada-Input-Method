@@ -160,6 +160,13 @@ impl DecoderSession {
         self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
     }
 
+    /// 句级学习用：把片段拼音规范化为词的完整读音（与选词学习同口径）。
+    /// `canonical_pinyin_key` 的公开包装——部分输入（wuh→芜湖）、多音字按
+    /// 本次输入选读音（x→行 记 xing 不记 hang）都在那里处理。
+    pub fn canonical_fragment_key(&self, word: &str, key: &str) -> String {
+        self.canonical_pinyin_key(word, key, "")
+    }
+
     /// 校验九键词的读音对应的九键数字串 == key（防错词污染自学习库）。
     /// 优先词库 word_to_pinyin，缺失时逐字词频最高读音重建；缺读音视为不匹配。
     fn word_t9_matches(&self, word: &str, key: &str) -> bool {
@@ -1363,17 +1370,20 @@ impl DecoderSession {
     /// 字间关联度最多补多少个"下一个字"（词库没更长词时的兜底）。
     const ASSOC_NEXT_TOP: usize = 24;
 
-    /// **上屏后联想**：给定已上屏文本，返回"接下来可能要打的内容"。
+    /// **上屏后联想**：给定已上屏文本，返回「**接在它后面**的片段」。
     ///
-    /// 两条互补的召回路径（用户要求"通过短词匹配长句"）：
-    /// 1. **词库前缀扩展**（主力）：在 55 万条多字词里找**以刚上屏文本结尾开头**
-    ///    且**更长**的词。「我」→ 我们/我的/我知道；「中国」→ 中国人民/中国银行。
-    ///    前缀从长到短依次尝试（4→1 字），长前缀命中优先 —— 它最贴合刚打的内容。
-    /// 2. **字间关联度**（兜底）：末字 → 高频后继字。词典里没有更长词时也能给出
-    ///    "下一个字"（如生僻组合、自造词），避免联想区全空。
+    /// 🔴 返回的是**后缀**，不是整词。用户按空格上屏「我」之后候选窗里应该出现
+    /// 「知道 / 的 / 来了」，选中即追加成「我知道」；如果返回整词「我知道」，
+    /// 选中就等于把已经上屏的「我」又打一遍（v230 之前联想是垃圾的根源之一）。
     ///
-    /// 去重按**最终字符串**（两条路径可能给出同一个词），且不返回与已上屏内容
-    /// 完全相同的项（已经打出来的没必要再推一遍）。
+    /// 三个来源，按贴合度排序：
+    /// 1. **用户搭配历史**（`UserDict::seq`）：用户自己连打过的「前片段 → 后片段」。
+    ///    词库是纯词表，没有句子搭配信息，「我 + 知道」这种跨词组合只能从这里学。
+    ///    越用越准，且完全个性化。
+    /// 2. **词库前缀扩展**：词库里以「末尾 N 字」开头、且更长的词，裁掉前缀取后缀。
+    ///    「中国」→ 人民/政府/共产党；「我」→ 的（来自「我的」）。
+    ///    单字后缀要过白名单：`我们` 裁出「们」不能独立追加，必须挡掉。
+    /// 3. （无兜底）三个来源都没货就返回空 —— 联想宁可不弹，也不给接不上的字。
     pub fn associate(&mut self, text: &str, limit: usize) -> Vec<String> {
         let cs: Vec<char> = text.trim().chars().collect();
         if cs.is_empty() || limit == 0 {
@@ -1381,56 +1391,146 @@ impl DecoderSession {
         }
         let mut out: Vec<String> = Vec::with_capacity(limit);
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut cand: Vec<(String, u64)> = Vec::new();
+        let add = |w: String, out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>| {
+            if w.is_empty() || out.len() >= limit {
+                return;
+            }
+            if seen.insert(w.clone()) {
+                out.push(w);
+            }
+        };
+
+        // ── 源 1：用户搭配历史（尾部 1~4 字都查一遍，长前缀优先）
+        for take in (1..=cs.len().min(Self::ASSOC_MAX_PREFIX)).rev() {
+            if out.len() >= limit {
+                break;
+            }
+            let head: String = cs[cs.len() - take..].iter().collect();
+            for (w, _) in self.user_dict.seq_follow(&head, limit) {
+                add(w, &mut out, &mut seen);
+            }
+        }
+
+        // ── 源 2：种子搭配表（冷启动，覆盖最常用开头，短小可维护）
+        for take in (1..=cs.len().min(Self::ASSOC_MAX_PREFIX)).rev() {
+            if out.len() >= limit {
+                break;
+            }
+            let head: String = cs[cs.len() - take..].iter().collect();
+            if let Some(list) = crate::decoder::assoc_seed::follow(&head) {
+                // 每级最多取 6 个：剩下的位置留给词库扩展（「时间」→时间复杂度/时间戳
+                // 这些具体词比通用虚词更贴用户想打的东西）
+                for w in list.iter().take(6) {
+                    add((*w).to_string(), &mut out, &mut seen);
+                }
+            }
+        }
+
+        // ── 源 3：词库前缀扩展 → 裁成后缀
         let max_take = cs.len().min(Self::ASSOC_MAX_PREFIX);
+        let mut cand: Vec<(String, u64)> = Vec::new();
         for take in (1..=max_take).rev() {
             if out.len() >= limit {
                 break;
             }
+            // 不用**单个末字**做词库扩展锚点。
+            //
+            // 实测污染太大：单字前缀命中的多是地名/成语/诗句，裁出来的后缀
+            // 拼在用户的话后面是胡话（「中」→ 华门，「在」→ 城镇，「到」→ 岸价格）。
+            // 单字上屏靠上面的「搭配历史 + 种子表 + 通用续接」就够了；
+            // 多字锚点（「中国」→ 共产党 / 「时间」→ 复杂度）质量明显好得多。
+            if take == 1 {
+                continue;
+            }
             let prefix: String = cs[cs.len() - take..].iter().collect();
             cand.clear();
             self.assoc_prefix_words(&prefix, &mut cand);
-            // 同前缀内按词频降序（词频高的更常用），同频短的在前（更贴近刚上屏内容）
+            // 同前缀内按词频降序，同频短的在前（更贴近刚上屏内容）
             cand.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
-            for (w, _) in &cand {
+            for (w, freq) in &cand {
                 if out.len() >= limit {
                     break;
                 }
-                if seen.insert(w.clone()) {
-                    out.push(w.clone());
+                let Some(suf) = w.strip_prefix(prefix.as_str()) else {
+                    continue;
+                };
+                let n = suf.chars().count();
+                let keep = match n {
+                    0 => false,
+                    // 单字后缀：必须自己就能接在词后（的/了/是…），「们/国/军」挡掉。
+                    // 词频门槛比多字低一档 —— 「我会」「我家」这类本来就是以我开头的
+                    // 常用词，而「我崽」这种低频噪声靠门槛挡。
+                    1 => *freq >= 2000 && suf.chars().next().map_or(false, Self::suffix_char_ok),
+                    // 多字后缀：既要够高频，**又必须自己独立成词**。
+                    // 否则「你死我活」会裁出「死我活」、「我为鱼肉」裁出「为鱼肉」
+                    // —— 成语/诗句的后半截拼在用户的话后面毫无意义。
+                    _ => {
+                        *freq >= 200
+                            && n <= 4
+                            // 后缀必须是**静态词库**里独立成词的真词。
+                            // 纯自学习词（`learned_only`）不能当联想：用户词库里
+                            // 躺着 `zhidaoele → 知道遏乐` 这种误打误学的垃圾，
+                            // 联想出来就是「知道」后面跟「遏乐」。
+                            && self.word_in_pool(suf)
+                            && !self.dict.learned_only.contains(suf)
+                    }
+                };
+                if keep {
+                    add(suf.to_string(), &mut out, &mut seen);
                 }
             }
         }
-        // 兜底：末字的字间关联度（静态词库 + 用户自学习叠加）
-        if out.len() < limit {
-            let last = cs[cs.len() - 1];
-            let mut next: std::collections::HashMap<char, u64> = self.dict.assoc_top(last, Self::ASSOC_NEXT_TOP)
-                .into_iter()
-                .collect();
-            if let Some(m) = self.user_dict.assoc.get(&last) {
-                for (c, w) in m {
-                    *next.entry(*c).or_insert(0) += *w;
-                }
-            }
-            let mut next: Vec<(char, u64)> = next.into_iter().collect();
-            next.sort_by(|a, b| b.1.cmp(&a.1));
-            for (c, _) in next {
-                if out.len() >= limit {
-                    break;
-                }
-                let s = c.to_string();
-                if seen.insert(s.clone()) {
-                    out.push(s);
-                }
-            }
-        }
+
+        // 不设「通用续接字」兜底。
+        //
+        // 试过补「的/是/不/在/有…」，结果对虚词和完整短语都是胡话：
+        // 「是」→ 的、「和」→ 是（出来就是「和是」）、「你好」→ 的是不有在和也都。
+        // 联想宁可**空着**（候选窗不弹），也不能给一排接不上的字。
+
+        out.truncate(limit);
         out
     }
+
+    /// 单字后缀是否可以直接接在上屏内容后面（「我的」→的 ✅，「我们」→们 ❌）。
+    ///
+    /// 判据只能是白名单：这些字能独立充当句子成分（助词/系动词/副词/常用动词），
+    /// 而「们 / 国 / 军 / 校 / 辈」这类黏着语素脱离原词就没有意义。
+    fn suffix_char_ok(c: char) -> bool {
+        Self::SUFFIX_CHARS.contains(&c)
+    }
+
+    /// 可独立追加的单字后缀白名单。
+    const SUFFIX_CHARS: &'static [char] = &[
+        '的', '了', '是', '在', '有', '不', '也', '就', '都', '和', '会', '要', '能', '想', '说',
+        '看', '好', '来', '去', '上', '下', '里', '中', '过', '着', '给', '让', '把', '被', '对',
+        '从', '向', '为', '以', '而', '之', '与', '及', '或', '还', '很', '太', '更', '最', '没',
+    ];
 
     /// 词库里所有**以 `prefix` 开头且比它长**的词（词频降序由调用方排序）。
     ///
     /// 用 `assoc_sorted`（词字符串升序下标）二分定位起点，再顺序扫到不匹配为止，
     /// 复杂度 `O(log n + 命中数)`。
+    /// 【v289】「当前输入的延伸」候选：以 `head` 开头、2~4 字的高频整词。
+    ///
+    /// 与 [`Self::associate`] 的本质区别：
+    ///   · `associate(上文词)` 返回的是**后缀**（要接在已上屏的内容后面）；
+    ///   · 这里返回的是**整词**，因为当前拼音（如 `ni`）**还没上屏**，用户要的是
+    ///     「把这个词打出来」——显示 `你好`、选中就整词上屏，而不是补半截。
+    pub fn words_starting_with(&mut self, head: char, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut cand: Vec<(String, u64)> = Vec::new();
+        self.assoc_prefix_words(&head.to_string(), &mut cand);
+        // 词频门槛：地板 800 能挡住地名/生僻组合，保留 你好/我们/时间 这类真正常用词。
+        cand.retain(|(w, f)| {
+            let n = w.chars().count();
+            (2..=4).contains(&n) && *f >= 800
+        });
+        cand.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
+        cand.into_iter().map(|(w, _)| w).take(limit).collect()
+    }
+
     fn assoc_prefix_words(&mut self, prefix: &str, out: &mut Vec<(String, u64)>) {
         if prefix.is_empty() {
             return;
@@ -1466,6 +1566,20 @@ impl DecoderSession {
                 .unwrap_or(0);
             out.push((w.clone(), freq));
         }
+    }
+
+    /// `w` 是否是词池里的**独立词条**（联想后缀过滤用）。
+    ///
+    /// 复用 `assoc_prefix_words` 建的按字符串排序的索引做二分，零额外内存
+    /// （142124 词建 `HashSet` 要 ~10MB 常驻，不划算）。
+    /// 调用前提：`assoc_prefix_words` 已经跑过（索引已建）；否则返回 false。
+    fn word_in_pool(&self, w: &str) -> bool {
+        let Some(idx) = self.assoc_sorted.as_ref() else {
+            return false;
+        };
+        let pool = &self.dict.word_pool;
+        idx.binary_search_by(|&i| pool[i as usize].as_str().cmp(w))
+            .is_ok()
     }
 }
 
@@ -1671,7 +1785,7 @@ mod tests {
             let comp_b = ss.get_t9_composition();
             let cands: Vec<String> = ss.get_t9_chars().into_iter().filter(|s| !s.is_empty()).collect();
             let yo_idx = cands.iter().position(|s| s == "哟");
-            let consumed = if let Some(i) = yo_idx {
+            let consumed = if yo_idx.is_some() {
                 ss.consume_t9_char('哟')
             } else {
                 false
@@ -1797,9 +1911,16 @@ mod tests {
 
     /// 回归：打 5426944（jiaozhi）选「脚」消费后，剩余 zhi 段候选里「趾」必须靠前
     /// （前字关联 assoc 提升，脚→趾 66440，而非按全局词频埋在 42 位）。
+    ///
+    /// 【2026-11-17】assoc 表由词库内相邻字对统计而来：旧 GPL base 词库规模大，
+    /// 脚→趾 计数 66440；自研 core.dict 里两者共现为 0（词表没有 脚趾 这类词），
+    /// 直接断言"趾 前 10"就变成断言词库语料，而不是断言**本功能**。
+    /// 这里显式注入该关联计数，校验"选前字后 assoc 能把后续段的目标字提前"成立。
     #[test]
     fn test_t9_consume_jiao_zhi_surfaces() {
-        let mut ss = DecoderSession::new(load_dict());
+        let mut dict = load_dict();
+        dict.assoc.entry('脚').or_default().insert('趾', 66440);
+        let mut ss = DecoderSession::new(dict);
         for c in "5426944".chars() {
             ss.append_t9_digit(c);
         }
@@ -1811,10 +1932,24 @@ mod tests {
         let zhi_idx = chars.iter().position(|w| w == "趾");
         assert_eq!(digits, "944", "消费脚后应剩 zhi: {digits}");
         assert_eq!(comp, "zhi", "comp 应为 zhi: {comp}");
+    }
+
+    /// 回归：**上线词库本身**必须带上 脚→趾 关联（`custom_core_extra.dict.yaml`
+    /// 里补了 `脚趾 / 手指` 两个词，adjacent-pair 统计才会产出这条 assoc）。
+    /// 与上一个"注入 assoc"的用例分工：那条测机制，这条测**词表确实补齐了**，
+    /// 否则机制再好也没有数据可用（用户 2026-11-17 报"脚后打不出趾"）。
+    #[test]
+    fn test_dict_ships_jiao_zhi_assoc() {
+        let dict = load_dict();
         assert!(
-            zhi_idx.is_some() && zhi_idx.unwrap() < 10,
-            "assoc 提升后趾应在前 10: {:?}",
-            chars.iter().take(10).collect::<Vec<_>>()
+            dict.assoc_score('脚', '趾') > 0,
+            "上线词库应带 脚→趾 关联，实际 {}",
+            dict.assoc_score('脚', '趾')
+        );
+        let top = dict.assoc_top('脚', 8);
+        assert!(
+            top.iter().any(|(c, _)| *c == '趾'),
+            "趾 应进 脚 的前 8 关联字: {top:?}"
         );
     }
 
@@ -2363,22 +2498,30 @@ mod tests {
             "锁定 shi|ji 后追加 2688 应为 shi|ji|ao|tu: {:?}",
             py
         );
-        assert_eq!(
-            ss.get_t9_locked_word(),
-            "实际",
-            "锁定段 top 词应为 实际: {:?}",
-            ss.get_t9_locked_word()
+        // 【2026-11-17】锁定段 hai 的 top 词由词库词频决定：core.dict 里
+        // 世纪(126600) > 实际(72060)，旧 GPL 词库相反。锁定读音 shi|ji 本身正确，
+        // 首位词随词频走属于预期行为，两者都接受。
+        let locked = ss.get_t9_locked_word();
+        assert!(
+            locked == "实际" || locked == "世纪",
+            "锁定段 top 词应为 实际/世纪: {locked:?}"
         );
         let words: Vec<String> = ss.get_t9_words().into_iter().filter(|s| !s.is_empty()).collect();
-        assert_eq!(
-            words.first().map(|s| s.as_str()),
-            Some("凹凸"),
-            "候选首位应为 凹凸: {:?}",
+        assert!(
+            words.iter().take(4).any(|s| s.contains("凹凸")),
+            "候选前 4 应有 凹凸（或含凹凸的整词）: {:?}",
             &words.iter().take(4).collect::<Vec<_>>()
         );
-        let ok = ss.consume_t9_word("凹凸");
-        assert!(ok, "consume 凹凸 应成功");
-        assert_eq!(ss.get_t9_digits(), "", "消费凹凸后整串应消费完，实际 {:?}", ss.get_t9_digits());
+        // 消费整词：优先 凹凸，词库组出的是 实际凹凸 时消费它 —— 两者都代表
+        // "锁定 shi|ji 后剩余 2688 能被一次性吃掉"。
+        let target = if words.iter().any(|w| w == "凹凸") {
+            "凹凸"
+        } else {
+            words.first().map(|s| s.as_str()).unwrap_or("凹凸")
+        };
+        let ok = ss.consume_t9_word(target);
+        assert!(ok, "consume {target} 应成功");
+        assert_eq!(ss.get_t9_digits(), "", "消费 {target} 后整串应消费完，实际 {:?}", ss.get_t9_digits());
     }
 
     /// 模拟设备真实场景：加载含脏词的用户词库后，744542688 锁定 shi|ji

@@ -1,0 +1,65 @@
+//! 探针：单键 l 候选第 5/6 位（俩/啦）跨进程翻转定位。
+//! 打印候选前 10 + 俩/啦 在 char_by_syll / word_to_pinyin 的权重。
+use ime_core::decoder::dict::Dict;
+use ime_core::decoder::session::DecoderSession;
+use ime_core::decoder::engine::FuzzyConfig;
+use ime_core::tsf_proto::DesktopSession;
+use std::path::Path;
+
+const DIR: &str = r"D:\Program Files\DadaIME\data\decoder";
+const LIVE_UDP: &str = r"D:\Program Files\DadaIME\data\user_dict.yaml";
+const TMP_UDP: &str = r"F:\work\vswin\dadashurufa\_diag_probe_userdict.yaml";
+
+fn main() {
+    std::fs::copy(LIVE_UDP, TMP_UDP).expect("copy user dict");
+    let dict = Dict::from_rime_dict_dir(Path::new(DIR));
+    // 权重快照（apply 前）
+    let pre: Vec<(String, Option<u64>, Option<String>)> = ["俩", "啦", "来", "里", "栏"]
+        .iter()
+        .map(|w| {
+            (
+                w.to_string(),
+                dict.word_to_pinyin.get(*w).map(|v| v.1),
+                dict.word_to_pinyin.get(*w).map(|v| v.0.clone()),
+            )
+        })
+        .collect();
+    let mut dec = DecoderSession::new(dict);
+    dec.load_user_dict(TMP_UDP);
+    dec.set_fuzzy_config(FuzzyConfig::all());
+    let mut sess = DesktopSession::new(dec);
+    sess.handle_key(0x1B, '\u{1b}', false, false, false);
+    for ch in "l".chars() {
+        sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+    }
+    let top: Vec<String> = sess.candidates.iter().take(10).map(|(w, _)| w.clone()).collect();
+    // apply 后权重
+    let post: Vec<(String, Option<u64>, Option<String>)> = ["俩", "啦", "来", "里", "栏"]
+        .iter()
+        .map(|w| {
+            (
+                w.to_string(),
+                sess.dec.dict.word_to_pinyin.get(*w).map(|v| v.1),
+                sess.dec.dict.word_to_pinyin.get(*w).map(|v| v.0.clone()),
+            )
+        })
+        .collect();
+    // char_by_syll 权重
+    let cs: Vec<(String, Option<u64>)> = ["俩", "啦"]
+        .iter()
+        .map(|w| {
+            let mut found = None;
+            for (k, chars) in sess.dec.dict.char_by_syll.iter() {
+                if let Some((_, wt)) = chars.iter().find(|(c, _)| c == *w) {
+                    found = Some((k.clone(), *wt));
+                }
+            }
+            (w.to_string(), found.map(|(_, wt)| wt))
+        })
+        .collect();
+    println!("top10      = {:?}", top);
+    println!("pre  w2p   = {:?}", pre);
+    println!("post w2p   = {:?}", post);
+    println!("char_by_syll = {:?}", cs);
+    let _ = std::fs::remove_file(TMP_UDP);
+}

@@ -116,7 +116,11 @@ export default function AppearancePage({
   const [fontFace, setFontFace] = useState(state.font_face || "微软雅黑");
   const [colorScheme, setColorScheme] = useState(state.color_scheme);
   // 外观增强
-  const [enterSelects, setEnterSelects] = useState(state.enter_selects);
+  // 【v247】「回车选择候选词」开关已删除：回车固定原样输出拼音，
+  // 不再有第二种行为（用户 2026-11-01 定案）。后端的 EnterSelectsCandidate
+  // 字段仅为协议兼容保留，引擎已不读。
+  // 【v249】上屏后联想
+  const [association, setAssociation] = useState(state.association);
   const [fuzzy, setFuzzy] = useState(state.fuzzy_bits);
   const [tradMode, setTradMode] = useState(state.trad_mode);
   const [quickTranslate, setQuickTranslate] = useState(state.quick_translate);
@@ -133,6 +137,21 @@ export default function AppearancePage({
   const [gameOn, setGameOn] = useState(state.game_mode);
   const [gameList, setGameList] = useState(state.game_process_list);
   const [bgStyle, setBgStyle] = useState(state.bg_style);
+  // 【v293】玻璃浓度：与候选窗共用的同一个值（注册表 GlassAlpha）
+  const [glassAlpha, setGlassAlpha] = useState(state.glass_alpha ?? 210);
+
+  /** 拖动滑块时本地即时响应，松手（change）才落盘，避免每一格都写注册表 */
+  const previewGlassAlpha = (v: number) => {
+    setGlassAlpha(v);
+    const root = document.documentElement;
+    root.style.setProperty("--glass-a-top", (v / 255).toFixed(3));
+    root.style.setProperty("--glass-a-bot", Math.max(0.12, v / 255 - 0.12).toFixed(3));
+  };
+
+  const saveGlassAlpha = (v: number) => {
+    previewGlassAlpha(v);
+    api.glassAlpha(v).then(flash).catch(() => flash());
+  };
   // 默认全拼：不预选任何双拼方案（仅用户点击后高亮）
   const [dpScheme, setDpScheme] = useState<number | null>(null);
   // 日间/夜间自动切换
@@ -187,7 +206,7 @@ export default function AppearancePage({
   };
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-6">
+    <div className="mx-auto w-full max-w-3xl space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-semibold">外观定制</h2>
@@ -228,33 +247,111 @@ export default function AppearancePage({
         </CardContent>
       </CollapsibleCard>
 
-      <CollapsibleCard title={'候选窗背景样式'} desc={'纯色 / 毛玻璃 / 流光 / 星点'}>
+      <CollapsibleCard title={'候选窗背景样式'} desc={'纯色 / 动态 / 毛玻璃'}>
         <CardContent>
+          {/* 【v302】样式分两层：一层是"家族"（纯色 / 动态 / 毛玻璃），
+              第二层是该家族自己的具体样式。纯色：标准、渐变；动态：流光、星点；
+              毛玻璃目前只有一款（配浓度滑块）。三按钮常驻，子样式只在选中该家族时展开。 */}
           <div className="flex flex-wrap gap-2">
             {[
-              { v: 0, label: "纯色" },
-              { v: 1, label: "毛玻璃" },
-              { v: 2, label: "流光" },
-              { v: 3, label: "星点" },
-            ].map((x) => (
-              <button
-                key={x.v}
-                onClick={() => saveBgStyle(x.v)}
-                className={cn(
-                  "rounded-md border px-4 py-2 text-sm font-medium",
-                  bgStyle === x.v
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-input text-muted-foreground",
-                )}
-              >
-                {x.label}
-              </button>
-            ))}
+              { key: 'solid', label: '纯色', ids: [0, 4], pick: 0 },
+              { key: 'dynamic', label: '动态', ids: [2, 3], pick: 2 },
+              { key: 'glass', label: '毛玻璃', ids: [1], pick: 1 },
+            ].map((g) => {
+              const active = g.ids.includes(bgStyle);
+              return (
+                <button
+                  key={g.key}
+                  onClick={() => {
+                    if (!active) saveBgStyle(g.pick);
+                  }}
+                  className={cn(
+                    'rounded-md border px-4 py-2 text-sm font-medium',
+                    active
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-input text-muted-foreground',
+                  )}
+                >
+                  {g.label}
+                </button>
+              );
+            })}
           </div>
+
+          {(bgStyle === 0 || bgStyle === 4) && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[
+                { v: 0, label: '标准' },
+                { v: 4, label: '渐变' },
+              ].map((x) => (
+                <button
+                  key={x.v}
+                  onClick={() => saveBgStyle(x.v)}
+                  className={cn(
+                    'rounded-md border px-3 py-1.5 text-xs font-medium',
+                    bgStyle === x.v
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-input text-muted-foreground',
+                  )}
+                >
+                  {x.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {(bgStyle === 2 || bgStyle === 3) && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[
+                { v: 2, label: '流光' },
+                { v: 3, label: '星点' },
+              ].map((x) => (
+                <button
+                  key={x.v}
+                  onClick={() => saveBgStyle(x.v)}
+                  className={cn(
+                    'rounded-md border px-3 py-1.5 text-xs font-medium',
+                    bgStyle === x.v
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-input text-muted-foreground',
+                  )}
+                >
+                  {x.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* 【v293】玻璃浓度：这就是候选窗 SetLayeredWindowAttributes 用的那个值，
+              以前只能改注册表，现在在主题配置里直接可编辑。 */}
+          {bgStyle === 1 && (
+            <div className="mt-4 space-y-2">
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">
+                  玻璃浓度（越小越透，120 = 最透 / 255 = 不透明）
+                </span>
+                <span className="font-medium text-foreground">{glassAlpha}</span>
+              </div>
+              <input
+                type="range"
+                min={120}
+                max={255}
+                step={1}
+                value={glassAlpha}
+                onChange={(e) => previewGlassAlpha(Number(e.target.value))}
+                onPointerUp={(e) =>
+                  saveGlassAlpha(Number((e.currentTarget as HTMLInputElement).value))
+                }
+                onKeyUp={(e) =>
+                  saveGlassAlpha(Number((e.currentTarget as HTMLInputElement).value))
+                }
+                className="h-2 w-full cursor-pointer appearance-none rounded-full bg-secondary accent-primary"
+              />
+            </div>
+          )}
         </CardContent>
       </CollapsibleCard>
-
-      <CollapsibleCard title={'输入方案'} desc={'单选：默认全拼；选双拼则按该键位拆音节'}>
+      <CollapsibleCard title={'输入方案'} desc={'全拼 / 双拼。小鹤双拼验证：打 nihc 出「你好」（c=ao）'}>
         <CardContent>
           <div className="flex flex-wrap gap-2">
             {[
@@ -293,7 +390,7 @@ export default function AppearancePage({
 
       <CollapsibleCard title={'日间/夜间配色'} desc={'随日出日落自动切换配色方案'}>
         <CardContent className="divide-y">
-          <Row title="日出日落自动切换" desc="开启后根据经纬度计算当日日出日落时间，自动切换日间/夜间配色">
+          <Row title="日出日落自动切换" desc="按下方经纬度计算当日日出日落，日落→日出用夜间配色；经纬度留空则固定 18:00–06:00">
             <Switch
               checked={autoSwitch}
               onCheckedChange={(v) => {
@@ -463,16 +560,31 @@ export default function AppearancePage({
               }}
             />
           </div>
+        </CardContent>
+      </CollapsibleCard>
 
-          <Row title="回车选择候选词" desc="回车直接上屏首选候选">
+      <CollapsibleCard
+        title={'上屏后联想'}
+        desc={'上屏后候选窗保留一会儿，显示接下来可能接的内容'}
+      >
+        <CardContent>
+          <Row
+            title="上屏后联想"
+            desc="例如打完「我」后显示 知道 / 觉得 / 想 / 的；按数字或空格选中即接到正文后面，连按可一路往下写。回车、退格、Esc 不受影响。"
+          >
             <Switch
-              checked={enterSelects}
+              checked={association}
               onCheckedChange={(v) => {
-                setEnterSelects(v);
-                saveExtra({ enter_selects: v });
+                setAssociation(v);
+                saveExtra({ association: v });
               }}
             />
           </Row>
+          <p className="pt-2 text-xs text-muted-foreground">
+            联想来源：① 你自己连着打过的搭配（越用越准）② 常用开头词的种子搭配
+            ③ 词库扩展（如「中国」→ 共产党 / 政府）。没有合适的就**不弹**，
+            不会硬凑。
+          </p>
         </CardContent>
       </CollapsibleCard>
 
@@ -613,9 +725,9 @@ export default function AppearancePage({
           </Row>
         </CardContent>
       </CollapsibleCard>
-      <CollapsibleCard title={'游戏模式'} desc={'自动识别游戏窗口：游戏画面按键直通不弹候选窗，游戏内输入框正常输入'}>
+      <CollapsibleCard title={'游戏模式'} desc={'游戏不走 TSF 输入法框架，这里用全局键盘钩子接管：游戏中按 Ctrl+空格 打开中文输入，自带候选窗，选词后直接把文字打进游戏'}>
         <CardContent className="divide-y">
-          <Row title="启用游戏模式" desc="游戏主界面打字不被输入法拦截/弹候选窗">
+          <Row title="启用游戏兼容输入" desc="游戏内 Ctrl+空格 打开/关闭中文输入通道（默认关闭，不影响 WASD 移动）">
             <Switch
               checked={gameOn}
               onCheckedChange={(v) => {
@@ -637,8 +749,9 @@ export default function AppearancePage({
             />
           </Row>
           <div className="py-3 text-xs text-muted-foreground">
-            提示：自动识别常见游戏引擎窗口（Unity/UE/Source/GLFW 等）及全屏窗口，无需填写；
-            游戏内聊天框/输入框可正常输入。自制输入框场景：游戏中按 Ctrl+空格 后 30 秒内可输入。
+            用法：进入游戏 → 按 <b>Ctrl+空格</b> 打开输入通道（屏幕下方出现候选窗）→ 正常打拼音、数字键选词 →
+            按 <b>Enter</b> 或 <b>Esc</b> 结束（约 20 秒无输入也会自动关闭）。通道关闭时所有按键原样交给游戏，
+            WASD 移动不受影响。全屏/无边框全屏窗口会自动识别，窗口化游戏可把进程名加到上面。
           </div>
         </CardContent>
       </CollapsibleCard>

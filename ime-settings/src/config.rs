@@ -97,11 +97,16 @@ pub struct AppState {
     pub font_face: String,
     pub font_point: i32,
     pub enter_selects: bool,
+    /// 【联想 v249】上屏后联想（注册表 Association，默认开）
+    pub association: bool,
     pub fuzzy_bits: u32,
     pub fuzzy_names: Vec<String>,
     pub candidate_follow: i32,
     /// 候选窗背景样式 0 纯色 1 毛玻璃 2 流光 3 星点
     pub bg_style: i32,
+    /// 【v293】毛玻璃浓度 120~255（与候选窗共用同一个注册表值 GlassAlpha）
+    #[serde(default = "default_glass_alpha")]
+    pub glass_alpha: i32,
     /// 双拼方案 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空
     pub double_pinyin_scheme: i32,
     // 拼音注释
@@ -540,6 +545,12 @@ pub fn enter_selects() -> bool {
     reg_read_dword("EnterSelectsCandidate", 0) != 0
 }
 
+/// 【联想 v249】上屏后联想。默认**开**（算法重做后才有资格默认开，见引擎
+/// `Engine::assoc_enabled` 注释）。游戏通道（sid=0）不受此开关影响，恒关。
+pub fn association() -> bool {
+    reg_read_dword("Association", 1) != 0
+}
+
 pub fn fuzzy_bits() -> u32 {
     reg_read_dword("FuzzyConfig", 0x53F7)
 }
@@ -765,12 +776,112 @@ pub fn candidate_follow() -> i32 {
     reg_read_dword("CandidateFollow", 0) as i32
 }
 pub fn bg_style() -> i32 {
-    let v = reg_read_dword("BgStyle", 0) as i32;
-    if (0..=3).contains(&v) {
+    // 【v293】默认值与候选窗（dada-tsf/config.rs）保持一致：两边都默认 1（毛玻璃）。
+    // 之前这里默认 0、那边默认 1，读同一个注册表值却给出两套默认，属于双源。
+    // 【v302】样式空间扩到 0..=4：0 纯色·标准、1 毛玻璃、2 动态·流光、3 动态·星点、4 纯色·渐变
+    let v = reg_read_dword("BgStyle", 1) as i32;
+    if (0..=4).contains(&v) {
         v
     } else {
-        0
+        1
     }
+}
+
+fn default_glass_alpha() -> i32 {
+    210
+}
+
+/// 【v293】毛玻璃浓度：候选窗与设置程序共用同一个注册表值 GlassAlpha。
+pub fn glass_alpha() -> i32 {
+    (reg_read_dword("GlassAlpha", 210) as i32).clamp(120, 255)
+}
+
+pub fn apply_glass_alpha(v: i32) -> bool {
+    reg_write_dword("GlassAlpha", v.clamp(120, 255) as u32)
+}
+
+/// 【v293】主题 token：设置程序的 UI 也从"主题中心"这份配置取值。
+///
+/// 之前设置程序的玻璃浓淡/底色是 `index.css` 里写死的（`--glass-tint`、`--glass-a-top`…），
+/// 候选窗那边读注册表 `ColorData`/`BgStyle`/`GlassAlpha` —— 两个界面看同一个主题却各说各话。
+/// 这里把同一份值导出去，前端把它们灌进 CSS 变量，从此改一处两边一起变。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeTokens {
+    /// 当前配色方案 id
+    pub scheme: String,
+    /// 候选窗背景样式 0 纯色 1 毛玻璃 2 流光 3 星点
+    pub bg_style: i32,
+    /// 毛玻璃浓度 0~255（与候选窗 SetLayeredWindowAttributes 用的是同一个数）
+    pub glass_alpha: i32,
+    /// 方案底色（#RRGGBB）
+    pub back: String,
+    /// 正文/候选文字色
+    pub text: String,
+    /// 高亮/强调色
+    pub accent: String,
+    /// 方案全量颜色，供需要更多字段的界面取用
+    pub colors: std::collections::BTreeMap<String, String>,
+}
+
+pub fn theme_tokens() -> ThemeTokens {
+    let scheme = color_scheme();
+    let style = bg_style();
+    let alpha = (reg_read_dword("GlassAlpha", 210) as i32).clamp(120, 255);
+    // 【v293】底色必须取候选窗**真正在用**的那份：注册表 ColorData
+    // （候选窗 dada-tsf 解析的就是它）。之前想从 weasel.yaml 的预设方案取，
+    // 本机 yaml 里没有可用方案，取到的全是空值 —— 那就还是各说各话。
+    let mut colors = parse_color_data_map(&reg_read_str("ColorData", ""));
+    if colors.is_empty() {
+        for s in color_scheme_data() {
+            if s.id == scheme {
+                colors = s.colors;
+                break;
+            }
+        }
+    }
+    let pick = |key: &str, def: &str| -> String {
+        colors
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| def.to_string())
+    };
+    ThemeTokens {
+        scheme,
+        bg_style: style,
+        glass_alpha: alpha,
+        back: pick("back_color", "#1E1E24"),
+        text: pick("candidate_text_color", "#E8E8EC"),
+        accent: pick("hilited_candidate_back_color", "#3F8CFF"),
+        colors,
+    }
+}
+
+/// 解析注册表 `ColorData`：`key=0xAARRGGBB;key=...` → `{key: "#RRGGBB"}`
+fn parse_color_data_map(s: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for part in s.split(';') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let hex = if let Some(rest) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+            rest
+        } else {
+            val
+        };
+        let hex = hex.trim_start_matches('#');
+        // 0xAARRGGBB → 取后 6 位 RGB；0xRRGGBB 直接用
+        let rgb = if hex.len() == 8 { &hex[2..] } else { hex };
+        if rgb.len() == 6 && rgb.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.insert(key.to_string(), format!("#{}", rgb.to_uppercase()));
+        }
+    }
+    out
 }
 
 pub fn double_pinyin_scheme() -> i32 {
@@ -783,7 +894,7 @@ pub fn double_pinyin_scheme() -> i32 {
 }
 
 pub fn apply_bg_style(v: i32) -> bool {
-    let x = v.clamp(0, 3) as u32;
+    let x = v.clamp(0, 4) as u32;
     reg_write_dword("BgStyle", x)
 }
 
@@ -850,9 +961,6 @@ pub fn apply_keyviz(enabled: bool) -> bool {
 /// ime-settings 保存外观时同步写 ColorData，否则 WeaselServer 读到空串会回退
 /// 内置默认配色，造成「选的微信主题实际不是微信」。
 pub fn resolve_color_data(scheme: &str) -> String {
-    let root = load_yaml(&weasel_yaml());
-    let Some(ps) = root.get("preset_color_schemes") else { return String::new() };
-    let Some(sc) = ps.get(scheme) else { return String::new() };
     const KEYS: [&str; 16] = [
         "text_color", "candidate_text_color", "candidate_back_color", "back_color",
         "border_color", "shadow_color", "hilited_text_color", "hilited_back_color",
@@ -860,32 +968,51 @@ pub fn resolve_color_data(scheme: &str) -> String {
         "hilited_label_text_color", "hilited_comment_text_color",
         "label_color", "comment_text_color", "prevpage_color", "nextpage_color",
     ];
-    let mut out = String::new();
-    for k in KEYS {
-        let Some(v) = sc.get(k) else { continue };
-        // 颜色必须字符串/整数两路都取：weasel.yaml 写的是裸 `0x262626`，YAML 1.1
-        // 会解析成**整数**，只认 as_str() 会让整串 ColorData 变空 —— 表现就是
-        // 「换了配色方案/日夜配色没反应」（预览走的是另一条已处理整数的路径，所以
-        // 界面上看着是对的，更容易误判）。
-        let raw = match (v.as_str(), v.as_u64()) {
-            (Some(s), _) => s.to_string(),
-            (None, Some(n)) => {
-                if n > 0xFFFFFF {
-                    format!("0x{n:08X}")
-                } else {
-                    format!("0x{n:06X}")
+    let root = load_yaml(&weasel_yaml());
+    if let Some(sc) = root.get("preset_color_schemes").and_then(|ps| ps.get(scheme)) {
+        let mut out = String::new();
+        for k in KEYS {
+            let Some(v) = sc.get(k) else { continue };
+            // 颜色必须字符串/整数两路都取：weasel.yaml 写的是裸 `0x262626`，YAML 1.1
+            // 会解析成**整数**，只认 as_str() 会让整串 ColorData 变空 —— 表现就是
+            // 「换了配色方案/日夜配色没反应」（预览走的是另一条已处理整数的路径，所以
+            // 界面上看着是对的，更容易误判）。
+            let raw = match (v.as_str(), v.as_u64()) {
+                (Some(s), _) => s.to_string(),
+                (None, Some(n)) => {
+                    if n > 0xFFFFFF {
+                        format!("0x{n:08X}")
+                    } else {
+                        format!("0x{n:06X}")
+                    }
                 }
+                _ => continue,
+            };
+            if let Some(argb) = normalize_argb(&raw) {
+                out.push_str(k);
+                out.push_str("=0x");
+                out.push_str(&argb);
+                out.push(';');
             }
-            _ => continue,
-        };
-        if let Some(argb) = normalize_argb(&raw) {
-            out.push_str(k);
-            out.push_str("=0x");
-            out.push_str(&argb);
-            out.push(';');
         }
+        return out;
     }
-    out
+    // 【v294】yaml 里没有这个 id：可能是内置品牌配色（dada_sougou / dada_wechat / dada_dark）。
+    // 之前这些 id 在列表里但点上去是空数据 —— 现在从代码里的定义生成同一格式的 ColorData。
+    if let Some(b) = builtin_scheme(scheme) {
+        let mut out = String::new();
+        for k in KEYS {
+            let Some(v) = b.colors.get(k) else { continue };
+            if let Some(argb) = normalize_argb(v) {
+                out.push_str(k);
+                out.push_str("=0x");
+                out.push_str(&argb);
+                out.push(';');
+            }
+        }
+        return out;
+    }
+    String::new()
 }
 
 /// 配色值转 8 位 ARGB（支持 0xRRGGBB / #RRGGBB / 0xaarrggbb / 十进制 ARGB 整数）
@@ -915,11 +1042,7 @@ fn normalize_argb(s: &str) -> Option<String> {
 }
 
 pub fn color_schemes() -> Vec<String> {
-    let mut out: Vec<String> = vec![
-        "dada_sougou".into(),
-        "dada_wechat".into(),
-        "dada_dark".into(),
-    ];
+    let mut out: Vec<String> = BUILTIN_SCHEME_IDS.iter().map(|s| s.to_string()).collect();
     let root = load_yaml(&weasel_yaml());
     if let Some(preset) = root.get("preset_color_schemes") {
         if let Some(m) = preset.as_mapping() {
@@ -958,7 +1081,13 @@ pub fn color_scheme_names() -> Vec<String> {
         }
     }
     ids.iter()
-        .map(|id| name_map.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .map(|id| {
+            // 内置配色不在 yaml 里，名字从代码定义取（否则列表里会显示成 dada_light 这种 id）
+            if let Some(b) = builtin_scheme(id) {
+                return b.name;
+            }
+            name_map.get(id).cloned().unwrap_or_else(|| id.clone())
+        })
         .collect()
 }
 
@@ -1002,17 +1131,189 @@ fn css_to_hex(v: &str) -> String {
     v.to_string()
 }
 
+/// 【v294】内置的「哒哒」品牌配色（不依赖 weasel.yaml，随程序走）。
+///
+/// `color_schemes()` 一直把这三个 id 排在列表最前面，但 `resolve_color_data()` 只读 yaml，
+/// 而 yaml 里没有这三个 id —— 于是选中它们是**空数据**、界面点了没反应；
+/// 本次 yaml 丢失后更是整个列表都没了。这里给它们补上真实配色：
+/// `dada_wechat` 用注册表 ColorData 的现有值（这就是它本来的样子），
+/// `dada_sougou` 是浅色品牌风、`dada_dark` 是更黑的深色风。
+fn builtin_scheme(id: &str) -> Option<ColorScheme> {
+    let (name, pairs): (&str, &[(&str, &str)]) = match id {
+        "dada_wechat" => (
+            "哒哒·微信风",
+            &[
+                ("text_color", "#C8CCD4"),
+                ("candidate_text_color", "#C8CCD4"),
+                ("candidate_back_color", "#23262F"),
+                ("back_color", "#1A1D24"),
+                ("border_color", "#3A3F4B"),
+                ("shadow_color", "#10151C"),
+                ("hilited_text_color", "#FFFFFF"),
+                ("hilited_back_color", "#2C313B"),
+                ("hilited_candidate_text_color", "#12151B"),
+                ("hilited_candidate_back_color", "#F28C28"),
+                ("hilited_label_text_color", "#12151B"),
+                ("hilited_comment_text_color", "#12151B"),
+                ("label_color", "#7A8290"),
+                ("comment_text_color", "#7A8290"),
+                ("prevpage_color", "#7A8290"),
+                ("nextpage_color", "#7A8290"),
+            ],
+        ),
+        "dada_sougou" => (
+            "哒哒·搜狗风",
+            &[
+                ("text_color", "#2B2F36"),
+                ("candidate_text_color", "#2B2F36"),
+                ("candidate_back_color", "#FFFFFF"),
+                ("back_color", "#F7F8FA"),
+                ("border_color", "#DCE0E6"),
+                ("shadow_color", "#33000000"),
+                ("hilited_text_color", "#2B2F36"),
+                ("hilited_back_color", "#E8EEFB"),
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#2F7CF6"),
+                ("hilited_label_text_color", "#FFFFFF"),
+                ("hilited_comment_text_color", "#E3ECFF"),
+                ("label_color", "#8A8F99"),
+                ("comment_text_color", "#8A8F99"),
+                ("prevpage_color", "#8A8F99"),
+                ("nextpage_color", "#8A8F99"),
+            ],
+        ),
+        "dada_dark" => (
+            "哒哒·极夜",
+            &[
+                ("text_color", "#E4E6EB"),
+                ("candidate_text_color", "#E4E6EB"),
+                ("candidate_back_color", "#16171B"),
+                ("back_color", "#101114"),
+                ("border_color", "#2B2E36"),
+                ("shadow_color", "#00000000"),
+                ("hilited_text_color", "#FFFFFF"),
+                ("hilited_back_color", "#1E2027"),
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#5B8CFF"),
+                ("hilited_label_text_color", "#FFFFFF"),
+                ("hilited_comment_text_color", "#C9D6FF"),
+                ("label_color", "#6E7480"),
+                ("comment_text_color", "#6E7480"),
+                ("prevpage_color", "#6E7480"),
+                ("nextpage_color", "#6E7480"),
+            ],
+        ),
+        "dada_light" => (
+            "哒哒·晴空",
+            &[
+                ("text_color", "#1F242B"),
+                ("candidate_text_color", "#1F242B"),
+                ("candidate_back_color", "#FFFFFF"),
+                ("back_color", "#F4F6F9"),
+                ("border_color", "#D6DBE3"),
+                ("shadow_color", "#33000000"),
+                ("hilited_text_color", "#0F1720"),
+                ("hilited_back_color", "#E6F1FF"),
+                ("hilited_candidate_text_color", "#0B1220"),
+                ("hilited_candidate_back_color", "#7FB2FF"),
+                ("hilited_label_text_color", "#0B1220"),
+                ("hilited_comment_text_color", "#12325C"),
+                ("label_color", "#77808C"),
+                ("comment_text_color", "#77808C"),
+                ("prevpage_color", "#77808C"),
+                ("nextpage_color", "#77808C"),
+            ],
+        ),
+        "dada_warm" => (
+            "哒哒·暖沙",
+            &[
+                ("text_color", "#3A3128"),
+                ("candidate_text_color", "#3A3128"),
+                ("candidate_back_color", "#FDF8F0"),
+                ("back_color", "#F6EEE1"),
+                ("border_color", "#E0D3BF"),
+                ("shadow_color", "#33000000"),
+                ("hilited_text_color", "#2A2118"),
+                ("hilited_back_color", "#F6E4C8"),
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#C98A3C"),
+                ("hilited_label_text_color", "#FFFFFF"),
+                ("hilited_comment_text_color", "#F3E3CC"),
+                ("label_color", "#9A8B77"),
+                ("comment_text_color", "#9A8B77"),
+                ("prevpage_color", "#9A8B77"),
+                ("nextpage_color", "#9A8B77"),
+            ],
+        ),
+        "dada_ink" => (
+            "哒哒·墨玉",
+            &[
+                ("text_color", "#DDE3E6"),
+                ("candidate_text_color", "#DDE3E6"),
+                ("candidate_back_color", "#22282C"),
+                ("back_color", "#191E21"),
+                ("border_color", "#333C42"),
+                ("shadow_color", "#00000000"),
+                ("hilited_text_color", "#FFFFFF"),
+                ("hilited_back_color", "#263037"),
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#3FB6A8"),
+                ("hilited_label_text_color", "#062521"),
+                ("hilited_comment_text_color", "#B9E9E2"),
+                ("label_color", "#71807F"),
+                ("comment_text_color", "#71807F"),
+                ("prevpage_color", "#71807F"),
+                ("nextpage_color", "#71807F"),
+            ],
+        ),
+        "dada_sakura" => (
+            "哒哒·樱粉",
+            &[
+                ("text_color", "#3B2C31"),
+                ("candidate_text_color", "#3B2C31"),
+                ("candidate_back_color", "#FFF7F9"),
+                ("back_color", "#FBF0F3"),
+                ("border_color", "#EFD9E0"),
+                ("shadow_color", "#33000000"),
+                ("hilited_text_color", "#FFFFFF"),
+                ("hilited_back_color", "#FFE1EA"),
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#E86A93"),
+                ("hilited_label_text_color", "#FFFFFF"),
+                ("hilited_comment_text_color", "#FFE6EE"),
+                ("label_color", "#A2848E"),
+                ("comment_text_color", "#A2848E"),
+                ("prevpage_color", "#A2848E"),
+                ("nextpage_color", "#A2848E"),
+            ],
+        ),
+        _ => return None,
+    };
+    let colors = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    Some(ColorScheme {
+        id: id.to_string(),
+        name: name.to_string(),
+        colors,
+    })
+}
+
 /// 读取 weasel.yaml 全部配色方案的完整颜色数据（含名称与每个颜色字段）
 pub fn color_scheme_data() -> Vec<ColorScheme> {
-    let mut out = Vec::new();
+    let mut out: Vec<ColorScheme> = Vec::new();
+    // 品牌内置配色随程序走，不依赖 data\weasel.yaml 是否还在
+    for id in BUILTIN_SCHEME_IDS {
+        if let Some(s) = builtin_scheme(id) {
+            out.push(s);
+        }
+    }
     let root = load_yaml(&weasel_yaml());
-    let Some(preset) = root.get("preset_color_schemes") else {
-        return out;
-    };
-    let Some(m) = preset.as_mapping() else {
-        return out;
-    };
-    for (k, v) in m {
+    let m = root
+        .get("preset_color_schemes")
+        .and_then(|p| p.as_mapping());
+    for (k, v) in m.into_iter().flat_map(|m| m.iter()) {
         let Value::String(id) = k else { continue };
         let Some(cmap) = v.as_mapping() else { continue };
         let mut colors = std::collections::BTreeMap::new();
@@ -1044,7 +1345,65 @@ pub fn color_scheme_data() -> Vec<ColorScheme> {
             colors,
         });
     }
+    // 【v294】自愈兜底：`data\weasel.yaml` 缺失时（本次事故就是它被部署覆盖掉了），
+    // 上面一个方案都取不到 → 设置页「配色方案」列表整块消失，用户看到的是
+    // "之前的那些主题样式怎么都不见了"。这里改成用注册表 `ColorData`（主题中心
+    // 的真实值）合成一条「当前配色」，至少保证列表不空、当前配色可回选。
+    if out.is_empty() {
+        let mut colors = parse_color_data_map(&reg_read_str("ColorData", ""));
+        if !colors.is_empty() {
+            if !colors.contains_key("name") {
+                colors.insert("name".to_string(), "当前配色（本机）".to_string());
+            }
+            out.push(ColorScheme {
+                id: "dada_local".to_string(),
+                name: "当前配色（本机）".to_string(),
+                colors,
+            });
+        }
+    }
+    // 【v294】当前配色方案 id 在列表里找不到时（本机 `ColorScheme=dada_wechat`，
+    // 但还原的 weasel.yaml 里没有这个 id —— 旧安装留下的悬空 id），
+    // 用注册表 ColorData 合成一条「当前配色（本机）」放在最前，让当前样式可见、可回选。
+    if !out.iter().any(|s| s.id == color_scheme()) {
+        let colors = parse_color_data_map(&reg_read_str("ColorData", ""));
+        if !colors.is_empty() {
+            out.insert(
+                0,
+                ColorScheme {
+                    id: LOCAL_SCHEME_ID.to_string(),
+                    name: "当前配色（本机）".to_string(),
+                    colors,
+                },
+            );
+        }
+    }
     out
+}
+
+/// 本机合成方案的固定 id（weasel.yaml 中没有当前方案时使用）
+const LOCAL_SCHEME_ID: &str = "dada_local";
+
+/// 【v295】自研内置配色（随程序分发，不依赖任何外部对照源）。
+/// 顺序即设置页里的显示顺序：品牌风 → 浅色/暖色 → 深色/极夜。
+pub const BUILTIN_SCHEME_IDS: [&str; 7] = [
+    "dada_wechat",
+    "dada_sougou",
+    "dada_light",
+    "dada_warm",
+    "dada_sakura",
+    "dada_dark",
+    "dada_ink",
+];
+
+/// 当前方案 id 是否真的存在（不存在时回退到本机合成方案）
+pub fn color_scheme_resolved() -> String {
+    let cur = color_scheme();
+    if color_scheme_data().iter().any(|s| s.id == cur) {
+        cur
+    } else {
+        LOCAL_SCHEME_ID.to_string()
+    }
 }
 
 /// 把修改后的配色写回 weasel.yaml 的 preset_color_schemes[id]，成功返回 true。
@@ -1704,6 +2063,7 @@ pub fn sync_registry(
 /// 应用外观增强：回车行为 / 模糊拼音 / 繁体输出 / 快捷翻译 / 候选窗自定义
 pub fn apply_extra(
     enter_selects: bool,
+    association: bool,
     fuzzy_bits: u32,
     trad_mode: bool,
     quick_translate: bool,
@@ -1723,6 +2083,7 @@ pub fn apply_extra(
 ) -> bool {
     let pos = if corner_pos < 0 || corner_pos > 3 { 0 } else { corner_pos };
     let ok = reg_write_dword("EnterSelectsCandidate", if enter_selects { 1 } else { 0 })
+        & reg_write_dword("Association", if association { 1 } else { 0 })
         & reg_write_dword("FuzzyConfig", fuzzy_bits)
         & reg_write_dword("TradMode", if trad_mode { 1 } else { 0 })
         & reg_write_dword("QuickTranslate", if quick_translate { 1 } else { 0 })
@@ -2110,13 +2471,14 @@ pub fn core_http(port: u16, method: &str, path: &str, body: &str) -> String {
 pub fn state() -> AppState {
     AppState {
         page_size: page_size(),
-        color_scheme: color_scheme(),
+        color_scheme: color_scheme_resolved(),
         color_schemes: color_schemes(),
         color_scheme_names: color_scheme_names(),
         horizontal: horizontal(),
         font_face: font_face(),
         font_point: font_point(),
         enter_selects: enter_selects(),
+        association: association(),
         fuzzy_bits: fuzzy_bits(),
         fuzzy_names: FUZZY_NAMES.iter().map(|s| s.to_string()).collect(),
         show_comments: show_comments(),
@@ -2156,7 +2518,7 @@ pub fn state() -> AppState {
         keyviz_indicator_size: keyviz_indicator_size(),
         candidate_follow: candidate_follow(),
         bg_style: bg_style(),
-        double_pinyin_scheme: double_pinyin_scheme(),
+        glass_alpha: glass_alpha(),        double_pinyin_scheme: double_pinyin_scheme(),
         phrases: custom_phrases(),
         shortcut_cn_en: shortcut_cn_en(),
         shortcut_full_half: shortcut_full_half(),

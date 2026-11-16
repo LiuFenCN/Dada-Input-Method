@@ -17,6 +17,10 @@ use crate::theme;
 #[derive(Clone, Default)]
 pub struct CandidateState {
     pub visible: bool,
+    /// 【v284】窗里列的是「上屏后联想」而不是拼音候选。
+    /// 空格在联想态**选高亮词**（与数字键同义，v249 语义、v280 曾放行、v284 恢复）；
+    /// 想打普通空格 / 数字时单按 Ctrl 退出联想态（v284，见 tsf.rs 的 0x11 分支）。
+    pub assoc: bool,
     pub x: i32,
     pub y: i32,
     /// 横排/竖排
@@ -63,6 +67,17 @@ pub struct CandidateState {
     pub hint: String,
     /// 展开时的「当前行」0..4（数键选当前行）
     pub row_focus: usize,
+    /// 【v251】此刻是否「组词中」——拼音还在组字串里，尚未变成汉字。
+    ///
+    /// 用户 2026-11-01 22:15 报「打杰伦，出现了输出多个拼音」。日志还原：
+    /// `jielun` 打完停在 1793541719.365 → **1793541721.365 候选窗被 idle 收走**
+    /// → 用户看不到第 1 位候选就是「杰伦」→ 只能按 `=` 叫回窗口，而 `=` 是
+    /// 「展开 5 行网格」→ 用户在网格里按数字 7 选中**单字「杰」**，残余 `lun`
+    /// → 续打时 composition 已失效 → 裸拼音 `lun` 残留进正文（「杰lun伦」）。
+    ///
+    /// 结论：**组词中绝不能被无操作计时收窗**。用户要的「2 秒消失」是
+    /// 「打完字上屏之后」，不是「拼音打到一半停手」。
+    pub composing: bool,
 }
 
 /// 方案提示气泡的自动收起定时器 id（本窗口只用这一个 timer）
@@ -70,26 +85,125 @@ const TOAST_TIMER: usize = 0x5ADA;
 /// 提示气泡停留时长（ms）
 const TOAST_MS: u32 = 1200;
 
+/// 【v246】候选窗「无操作自动收起」定时器与默认时长。
+///
+/// 用户 2026-11-01 定案原话：「现在打完字后候选消失的有点慢，这个时间希望是
+/// 默认无操作两秒；如果打开了候选，那就先不消失。」
+///
+/// 旧实现（v240~v245）是「宿主请求隐藏 → 给 500ms/1500ms 宽限 → 到点收窗」，
+/// 只对**宿主主动发的隐藏请求**生效：微信/Electron/Chromium 每敲一段就
+/// `abandon_for_new_doc` / `EndComposition` 一次，用户打慢一点（>500ms）窗口
+/// 就被收走 —— 这就是「微信打字时候选窗消失」反复报障的根因；
+/// 反过来，用户停手不打了却没有隐藏请求，窗口反而一直赖着。
+///
+/// 现在改成**由无操作计时驱动**：
+///   · 每次显示（`update` / 翻页刷新）都重设计时器 ⇒ 语义就是"最后一次操作后 2s"
+///   · 到点且没新操作 → 收窗
+///   · **展开态（Tab 打开候选网格）不收**，用户正在逐行挑字
+///   · 窗口里已经没有候选（上屏/放弃输入）→ 立即收，不留旧候选残影
+const HIDE_TIMER: usize = 0x5ADB;
+/// 【v295】动态背景动画计时器（流光/星点共用）
+const ANIM_TIMER: usize = 0x5ADC;
+/// 动画帧间隔：33ms ≈ 30fps。再快 GDI 单线程绘制就会占满 CPU，也没必要。
+const ANIM_MS: u32 = 33;
+/// 兼容旧日志字段：记录"预计几点收窗"，只用于排查与协调 hide()/update() 竞争。
+static HIDE_GRACE_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 当前生效的无操作收起延时（ms）。0 = 永不自动收起。
+fn idle_hide_ms() -> u64 {
+    let v = crate::config::current().candidate_idle_hide_ms;
+    if v == 0 {
+        0
+    } else {
+        v.clamp(200, 60_000)
+    }
+}
+
+
+/// 【v244】重绘合并标志：同一轮里 TSF 会连着投 3~7 次 WM_UPDATE（每键一次
+/// `update_candidate_window`，几十毫秒内跑好几遍）。窗口线程每次都
+/// `measure_size` + `SetWindowPos` + **同步** `UpdateWindow`，等于同一帧画 7 遍
+/// —— 用户感知就是"打字卡"。
+///
+/// 合并方式：投递前 CAS 置位，已置位就**只更新共享 state、不再投消息**
+/// （窗口线程处理时会 clone 最新 state，所以内容不会丢）。窗口线程拿到消息后
+/// **先清标志再读 state**：清完到读之间若有新更新，会重新投递 → 再画一次，安全；
+/// 清之前的更新都已在 state 里 → 合并进本次绘制。不存在丢更新窗口。
+static UPDATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 【v304】合并标志的"喂狗时间"。合并本身会让同一帧只画一次，但旧实现有个
+/// 致命死角：`swap(true)` 之后若 `PostMessageW` 失败（hwnd 刚好被销毁、消息队列
+/// 满），标志永远为 true —— 之后每一次 `update()` 都只写 state 就返回，
+/// 窗口再也不会被重画/重新显示，用户只能按 `-`/`=` 走另一条路径把 UI 叫回来。
+/// 这里记录投递时刻：标志超过 200ms 仍在 = 投递丢了，强制重投一次。
+static UPDATE_PENDING_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 合并标志的有效期：正常窗口线程 <33ms 就处理完，200ms 仍是 pending 只能是丢了。
+const UPDATE_PENDING_TTL_MS: u64 = 200;
+
 const WM_UPDATE: u32 = WM_APP + 1;
+
+/// 【v308 诊断】窗口被销毁时区分"我们自己 Drop（WM_CLOSE）"还是"外部（系统/宿主）"。
+/// `WM_DESTROY` 里读它：true=预期的收尾，false=有人绕过我们的生命周期把窗口杀了。
+static CLOSING_BY_DROP: AtomicBool = AtomicBool::new(false);
+
+/// 投递一次重绘/重显请求（带丢消息自愈，见 `UPDATE_PENDING_MS`）。
+///
+/// 三种情况：
+///   · 没有 pending → 置位 + 记录时刻 + PostMessage
+///   · pending 但未超时 → 合并（state 已更新，窗口线程那一条会读到最新内容）
+///   · pending 已超时 → 上一投递必然丢了（窗口销毁/队列满），清位重投
+fn post_update(h: HWND, moved: bool) {
+    let now = theme::now_ms();
+    if UPDATE_PENDING.swap(true, Ordering::SeqCst) {
+        if now.saturating_sub(UPDATE_PENDING_MS.load(Ordering::SeqCst)) < UPDATE_PENDING_TTL_MS {
+            return;
+        }
+        crate::tsf::dlog("cand update: pending stale -> force repost");
+    }
+    UPDATE_PENDING_MS.store(now, Ordering::SeqCst);
+    unsafe {
+        if PostMessageW(Some(h), WM_UPDATE, WPARAM(moved as usize), LPARAM(0)).is_err() {
+            // 投递失败：立刻清位，下一次按键还能重投（否则永久沉默）
+            UPDATE_PENDING.store(false, Ordering::SeqCst);
+            crate::tsf::dlog("cand update: PostMessage failed -> clear pending");
+        }
+    }
+}
 
 /// 鼠标滚轮翻页请求：+1 下一页 / -1 上一页 / 0 无。TSF 每次 UI 更新时消费。
 pub static WHEEL_PAGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// 窗口线程早期退出原因写日志（不依赖 tsf.rs 的 dlog，避免模块耦合）
+/// 带 pid：多个宿主进程（Edge/微信/TextInputHost）共用同一份日志，
+/// 不记 pid 就会把别的进程的收尾误读成自己的（v308 诊断踩过这个坑）。
 fn dlog_exit(msg: &str) {
+    let pid = std::process::id();
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(crate::tsf::data_dir().join("dada_tsf.log"))
         .and_then(|mut f| {
             use std::io::Write;
-            let _ = writeln!(f, "[cand thread] {}", msg);
+            let _ = writeln!(f, "[cand thread pid={}] {}", pid, msg);
             Ok(())
         });
 }
 
-pub struct CandidateWindow {
-    /// 窗口句柄由窗口线程异步创建后写入（原子共享）。
+/// 【v304】进程级候选窗槽：整个 DLL 进程只有一个候选窗，生命周期与进程/DLL
+/// 一致，而不是与某个 `DadaTsf` COM 实例一致。
+///
+/// 旧实现把 `CandidateWindow` 放在 TSF 实例字段里：宿主（Chromium/Edge/微信、
+/// 浏览器标签切换）频繁 Deactivate → COM 释放实例 → `Drop for CandidateWindow`
+/// → `WM_CLOSE` → 窗口线程 `WM_QUIT`。用户看到的就是"候选 UI 老是留不住，
+/// 得按一下 `-`/`=` 才叫回来"。窗口必须比实例活得久，才能稳定跟随打字。
+static CAND_SLOT: Mutex<Option<CandidateWindow>> = Mutex::new(None);
+
+/// 取进程级候选窗槽（`tsf.rs` 的实例字段直接持有这个 `'static` 引用）。
+pub fn slot() -> &'static Mutex<Option<CandidateWindow>> {
+    &CAND_SLOT
+}
+
+pub struct CandidateWindow {    /// 窗口句柄由窗口线程异步创建后写入（原子共享）。
     /// 【v45】new() 不再阻塞等 hwnd——v44 的 rx.recv_timeout(2s) 跑在 TSF 按键线程上，
     /// 窗口线程一死，每次自愈重建都让宿主卡 2 秒（"打久了卡死"的直接原因）。
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
@@ -97,12 +211,19 @@ pub struct CandidateWindow {
     /// 防"创建即死但 is_alive 恒 true 永不重建"的永久沉默死角。
     created_ms: u64,
     pub state: Arc<Mutex<CandidateState>>,
+    /// 窗口线程已退出（`WM_QUIT`/建窗失败）。必须参与存活判断：
+    /// 窗口被销毁后 Windows 会**复用 hwnd 值**，只查 `IsWindow` 会把别的窗口
+    /// 当成自己的候选窗 → 永不重建，候选 UI 彻底不出现（v306 实测踩到）。
+    done: Arc<AtomicBool>,
     _thread: std::thread::JoinHandle<()>,
     _stop: Arc<AtomicBool>,
 }
 
 impl CandidateWindow {
     pub fn new() -> Self {
+        // 新窗口从头开始：清掉上一个窗口遗留的"Drop 关闭中"标记，
+        // 否则它会让下一次外部销毁被误记成预期收尾。
+        CLOSING_BY_DROP.store(false, Ordering::SeqCst);
         let state = Arc::new(Mutex::new(CandidateState::default()));
         let state_t = state.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -124,8 +245,26 @@ impl CandidateWindow {
             hwnd,
             created_ms: theme::now_ms(),
             state,
+            done,
             _thread: thread,
             _stop: stop,
+        }
+    }
+
+    /// 诊断用：窗口被判死时的具体原因。
+    ///
+    /// 【v244】「hwnd 还没发布」（线程建窗前卡住/失败）和「hwnd 已失效」
+    /// （窗口被销毁）是两种完全不同的故障：前者要查建窗路径，后者要查谁
+    /// DestroyWindow。不打出来就只能靠猜。
+    pub fn dead_reason(&self) -> String {
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw == 0 {
+            format!(
+                "hwnd-unpublished age={}ms",
+                theme::now_ms().saturating_sub(self.created_ms)
+            )
+        } else {
+            format!("hwnd-destroyed raw=0x{raw:x}")
         }
     }
 
@@ -135,6 +274,10 @@ impl CandidateWindow {
 
     /// 更新内容并定位显示（不激活）
     pub fn update(&self, st: CandidateState) {
+        // 有真实内容要显示 → 取消任何待执行的延迟隐藏（见 HIDE_GRACE_MS）
+        if st.visible {
+            HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+        }
         let moved = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let m = s.x != st.x || s.y != st.y;
@@ -142,17 +285,28 @@ impl CandidateWindow {
             m
         };
         let h = self.hwnd_val();
-        if h.is_invalid() {
-            return; // 窗口尚未创建（线程刚 spawn），下一键再投
+        if h.is_invalid() || self.done.load(Ordering::SeqCst) {
+            return; // 窗口尚未创建或线程已退：下一键重建（见 is_alive 的 done 说明）
         }
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_UPDATE, WPARAM(moved as usize), LPARAM(0));
+        // 【v244】同一帧内的重复刷新合并成一次（见 UPDATE_PENDING 的说明）。
+        // 已有一条排队未处理时：state 刚写进去，窗口线程处理那一条就会读到最新内容。
+        post_update(h, moved);
+        // 【v310】同 refresh_paint 的兜底：按键路径上直接确认窗口真的在屏幕上。
+        // 只靠 PostMessage 时，宿主/合成器在显示前再隐藏一次就又是"没候选"。
+        if !unsafe { IsWindowVisible(h).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
         }
     }
 
     /// 窗口是否仍存活。hwnd 尚未发布（0）时给 3 秒创建宽限（线程刚 spawn 属正常），
     /// 超过仍未发布 = 线程建窗前死亡 → 判死触发重建（防永久沉默死角）。
     pub fn is_alive(&self) -> bool {
+        // 线程已退出 → 必死，忽略 hwnd 值（可能已被系统复用给别的窗口）
+        if self.done.load(Ordering::SeqCst) {
+            return false;
+        }
         let h = self.hwnd_val();
         if h.is_invalid() {
             return theme::now_ms().saturating_sub(self.created_ms) < 3000;
@@ -160,27 +314,135 @@ impl CandidateWindow {
         unsafe { IsWindow(Some(h)).as_bool() }
     }
 
-    /// 仅重绘（不改 visible）：方向键移高亮用
+    /// 仅重绘（方向键/翻页移高亮用）。
+    ///
+    /// 【v244】两点关键修正：
+    /// 1. **取消待执行的隐藏**。用户在移动高亮/翻页 = 明确在挑字，此刻任何
+    ///    待执行的 `SW_HIDE` 都必须作废。原来这里不改 `visible`，一旦前一次
+    ///    `hide()` 把 `visible` 置了 false，宽限到点窗口就自己收了 ——
+    ///    这就是用户报的「还在翻页找字时候选窗消失」。
+    /// 2. 顺带把 `visible` 复位为 true（还有候选时），让随后的 WM_UPDATE 走
+    ///    "显示" 分支而不是 "等待隐藏" 分支。
     pub fn refresh_paint(&self) {
+        HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.candidates.is_empty() {
+                s.visible = true;
+            }
+        }
         let h = self.hwnd_val();
-        if h.is_invalid() {
+        if h.is_invalid() || self.done.load(Ordering::SeqCst) {
             return;
         }
+        post_update(h, false);
+        // 【v310】兜底：每次"有新候选"的更新之后，从 TSF 线程直接确认窗口在屏幕上。
+        // 窗口线程里那条显示路径要排在消息队列后面，宿主若在几毫秒内又把它藏起来
+        // （Chromium 焦点/合成器重排），用户看到的仍是"候选没出来"。这里是同步的
+        // 最后一道保险，ShowWindow 幂等，已在屏上时几乎无成本。
+        if !unsafe { IsWindowVisible(h).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    /// 请求隐藏。**带来源行号**（v244）：触发隐藏的路径有 8 条
+    /// （宿主重绘/EndComposition/切焦点/上屏…），不记来源就只能靠猜。
+    ///
+    /// 【v246 规则】不再"立刻 SW_HIDE"，也不是固定 500ms 宽限，而是三档：
+    ///   1. 窗口里没有候选（已上屏/纯气泡）→ 立即隐藏，不留残影
+    ///   2. 展开态（用户按 Tab 打开候选网格，正在逐行挑字）→ **不隐藏**，
+    ///      只把 visible 置 false；等用户上屏（候选清空）才走第 1 档
+    ///   3. 常规态还有候选 → 交给无操作计时器，默认 2s 后收窗
+    ///      （`CandidateIdleHideMs=0` 则不收）
+    #[track_caller]
+    pub fn hide(&self) {
+        let caller = std::panic::Location::caller();
+        let src = format!(
+            "{}:{}",
+            caller.file().rsplit(['\\', '/']).next().unwrap_or("?"),
+            caller.line()
+        );
+        // 【v251】注意：这里**不再**先无条件 `visible = false`。
+        // 旧代码在判断"要不要留"之前就把 visible 置 false，于是展开态/组词态
+        // 虽然 `return` 保留画面，`visible` 却已经是 false —— 后续
+        // `cand_window_visible()`（`func_keys_active` 的判据之一）会以为窗口不在，
+        // 紧接着的 `=` / 数字 / 退格就被放行给宿主。现在只在真正隐藏时才置 false。
+        let (had_content, expanded, composing) = {
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.visible && !s.candidates.is_empty(), s.expanded, s.composing)
+        };
+        let h = self.hwnd_val();
+        if h.is_invalid() || self.done.load(Ordering::SeqCst) {
+            // 窗口线程已退：只更新状态（visible=false），下一次按键会重建窗口
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.visible = false;
+            return;
+        }
+        if !had_content {
+            {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.visible = false;
+            }
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+            return;
+        }
+        if expanded {
+            // 展开态：用户正在挑字，宿主重绘/EndComposition 一律不理。
+            crate::tsf::dlog(&format!("cand hide req (expanded -> keep) from {src}"));
+            return;
+        }
+        if composing {
+            // 【v251】组词中（拼音还没上屏）：同理不收。
+            // 微信/Electron 每敲一段就 EndComposition 一次，用户停手想选词时
+            // 窗口必须还在，否则只能靠 `=` 瞎摸。
+            crate::tsf::dlog(&format!("cand hide req (composing -> keep) from {src}"));
+            return;
+        }
+        let idle = idle_hide_ms();
+        if idle == 0 {
+            crate::tsf::dlog(&format!("cand hide req (idle disabled -> keep) from {src}"));
+            return;
+        }
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.visible = false;
+        }
+        HIDE_GRACE_UNTIL.store(theme::now_ms() + idle, Ordering::SeqCst);
+        crate::tsf::dlog(&format!("cand hide req (idle {idle}ms) from {src}"));
         unsafe {
             let _ = PostMessageW(Some(h), WM_UPDATE, WPARAM(0), LPARAM(0));
         }
     }
 
-    pub fn hide(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.visible = false;
-        drop(s);
-        let h = self.hwnd_val();
-        if !h.is_invalid() {
-            unsafe {
-                let _ = ShowWindow(h, SW_HIDE);
-            }
+    /// 立刻收窗（不保留旧候选画面）。
+    ///
+    /// 【v246】上屏（`commit_text`）专用。用户报「打完字后候选消失的有点慢」，
+    /// 根因是上屏那一刻窗口里还留着**上一批候选**，走宽限就得等 0.5~1.5 秒才消失。
+    /// 上屏后本来就没有可显示内容，直接抹掉 state + `SW_HIDE` 最干净。
+    ///
+    /// 这里跨线程直接 `ShowWindow`（安全，不像 `DestroyWindow` 只能本线程）；
+    /// 定时器不在这里 Kill —— timer 属于窗口线程，跨线程 KillTimer 无效，
+    /// 到点后它自己会发现 `visible=false` 且候选为空，再隐藏一次也无害。
+    pub fn hide_now(&self) {
+        HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.visible = false;
+            s.candidates.clear();
+            s.hint.clear();
         }
+        let h = self.hwnd_val();
+        if h.is_invalid() || self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        crate::tsf::dlog("cand hide now (commit)");
     }
 }
 
@@ -192,7 +454,16 @@ impl CandidateWindow {
 /// → WM_DESTROY 释放 Box + PostQuitMessage → 消息循环退出。
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
+        // 【v257 诊断】候选窗线程被 WM_QUIT 打断时，真相是"对象被 Drop 了"
+        // （Drop → WM_CLOSE → DestroyWindow → PostQuitMessage）。
+        // 之前只有 `[cand thread] msg loop got WM_QUIT`，看不出是谁触发的，
+        // 只能靠猜。带上 hwnd 才能和 `cand window dead` 里的 raw 对上。
+        dlog_exit(&format!(
+            "Drop CandidateWindow hwnd=0x{:x}",
+            self.hwnd.load(Ordering::SeqCst)
+        ));
         self._stop.store(true, Ordering::SeqCst);
+        CLOSING_BY_DROP.store(true, Ordering::SeqCst);
         let h = self.hwnd_val();
         if h.is_invalid() {
             return; // 窗口从未创建，线程会自行退出
@@ -249,7 +520,10 @@ unsafe fn window_thread(
     // 供 hwnd 就绪后的补渲染检查使用。
     let state_for_check: Arc<Mutex<CandidateState>> = Arc::clone(&state);
     let hwnd = match CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        // 【v289】加 WS_EX_LAYERED：候选窗要做真·玻璃 —— 半透明必须靠
+        // SetLayeredWindowAttributes(LWA_ALPHA)，普通窗口画出来永远是不透明色块，
+        // 用户的原话就是"不像玻璃，感觉和背后窗口内容无关"。
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         PCWSTR(class_name.as_ptr()),
         PCWSTR::null(),
         WS_POPUP,
@@ -273,11 +547,22 @@ unsafe fn window_thread(
     // 【v76】hwnd 就绪后主动补渲染：候选窗在 ActivateEx 时预创建，但用户
     // 可能激活后立即打字，首键的 WM_UPDATE 仍可能早于 hwnd 被丢弃。state
     // 已持有最新内容，可见就同步走一遍渲染，杜绝丢首键候选。
+    // 【v244】判据从 `visible` 放宽到"有候选也画"：`update()` 在 hwnd 未发布时
+    // 是**先写 state 再丢弃消息**，但 `CandidateState::default()` 的 visible 是
+    // false，若上一次 update 走的是"隐藏"分支，这里就会漏补 —— 表现为 rebuild
+    // 后那一键没候选窗（用户说的"候选出来慢"）。
     unsafe {
+        // 【v304】无论 state 里有没有内容都同步补一次：hwnd 刚发布时若有按键在
+        // 发布时间点之前就投递失败（`update()` 看到 hwnd 无效直接返回），
+        // 那次的内容已经写进 state，这里必须无条件渲染一遍，不能靠 visible 猜。
         let s0 = state_for_check.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if s0.visible {
+        if s0.visible || !s0.candidates.is_empty() || !s0.hint.is_empty() {
             let _ = SendMessageW(hwnd, WM_UPDATE, Some(WPARAM(1)), Some(LPARAM(0)));
         }
+        // 新窗口的第一条消息已经同步处理完，合并标志按"没有 pending"重置，
+        // 防止旧窗口死亡时留下的 true 把后续更新全部吞掉。
+        UPDATE_PENDING.store(false, Ordering::SeqCst);
+        UPDATE_PENDING_MS.store(0, Ordering::SeqCst);
     }
 
     // Win11：系统级窗口圆角（Win10 无此 API，失败静默忽略）
@@ -288,7 +573,11 @@ unsafe fn window_thread(
     while !stop.load(Ordering::SeqCst) {
         let r = GetMessageW(&mut msg, None, 0, 0);
         if r.0 == 0 {
-            dlog_exit("msg loop got WM_QUIT (r=0)");
+            dlog_exit(&format!(
+                "msg loop got WM_QUIT (r=0) hwnd=0x{:x} stop={}",
+                hwnd.0 as isize,
+                stop.load(Ordering::SeqCst)
+            ));
             break;
         }
         if r.0 == -1 {
@@ -328,6 +617,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_UPDATE => {
+            // 【v244】先清合并标志再读 state：清之前的多次更新都已在 state 里
+            // （合并进本次绘制）；清之后若有新更新会重新投递 → 再画一次，不丢更新。
+            UPDATE_PENDING.store(false, Ordering::SeqCst);
+            UPDATE_PENDING_MS.store(0, Ordering::SeqCst);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
             if !ptr.is_null() {
                 let state = &*ptr;
@@ -336,6 +629,12 @@ unsafe extern "system" fn wnd_proc(
                 // unwrap_or_else：锁中毒时 panic 会穿过 extern "system" → c000041d 闪退
                 let s = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let moved = wparam.0 != 0;
+                // 【v304 诊断】"有候选但窗口不在屏幕上"是本轮用户报的核心现象：
+                // 打出候选了却看不见，按 - 才叫回来。先记下进入时的真实可见性，
+                // 才能分清是"没画"还是"画了又被藏"。
+                if s.visible && !s.candidates.is_empty() && !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                    crate::tsf::dlog("cand update enter: expected visible but window hidden");
+                }
                 // 纯提示气泡（无候选）到点自己收；一旦有真实候选就取消定时器，
                 // 绝不让气泡的收起逻辑去藏正在组词的候选窗。
                 if s.visible && s.candidates.is_empty() && !s.hint.is_empty() {
@@ -343,14 +642,55 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     let _ = KillTimer(Some(hwnd), TOAST_TIMER);
                 }
+                // 【v251】用 show 标志取代原来"if !visible … else 显示"的二元结构：
+                // 组词态/展开态即使宿主要求隐藏，也要把窗口**画回去**，
+                // 不能只 return —— 否则 visible 与屏幕画面不一致。
+                let mut show = s.visible;
                 if !s.visible {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                } else {
+                    // 【v246】三档收窗，规则见 `hide()` 的文档：
+                    //   1. 候选已经空了（上屏/放弃输入）→ 立刻收，不留旧候选画面
+                    //   2. 展开态（用户在候选网格里挑字）→ 任何隐藏请求都作废
+                    //   3. 常规态还有候选 → 等无操作计时到点（默认 2s）
+                    if s.candidates.is_empty() {
+                        HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    } else if s.expanded || s.composing {
+                        // 【v251】组词中与展开态同等对待：拼音还没上屏就绝不收窗，
+                        // 并把 visible 补回 true —— 否则 `func_keys_active` 会误判
+                        // "窗口不在"而把数字 / 翻页 / 退格放行给宿主。
+                        HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+                        {
+                            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.visible = true;
+                        }
+                        let _ = KillTimer(Some(hwnd), HIDE_TIMER);
+                        show = true;
+                    } else {
+                        let deadline = HIDE_GRACE_UNTIL.load(Ordering::SeqCst);
+                        let now = theme::now_ms();
+                        if deadline > now {
+                            let wait = (deadline - now).min(60_000) as u32;
+                            let _ = SetTimer(Some(hwnd), HIDE_TIMER, wait, None);
+                            // 【v304】宽限只能"推迟收窗"，不能把**已经不在屏幕上**的窗口
+                            // 继续留在隐身状态。旧实现无条件 return，若窗口此前被宿主
+                            // 隐藏（Chromium 焦点切换/宿主强行 ShowWindow(SW_HIDE)），
+                            // 有候选却一直看不见，直到宽限到点再收一次 —— 表现就是
+                            // "打字时候选窗不出现，按 - 才叫回来"。
+                            if IsWindowVisible(hwnd).as_bool() {
+                                return LRESULT(0); // 保持当前画面（仍是刚才那批候选）
+                            }
+                            crate::tsf::dlog("cand update: grace window hidden -> reshow");
+                            show = true;
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                }
+                if show {
                     let (w, h) = measure_size(&s);
                     // 屏幕边界钳制：光标靠近右缘/下缘时候选窗整体收回屏内，
                     // 否则连打长句 caret 到 (2400+,380) 时窗口跑到屏外"消失"
-                    let (x, y) = theme::clamp_to_workarea(s.x, s.y, w, h, 4);
-                    let _ = SetWindowPos(
+                    let (x, y) = theme::clamp_to_workarea(s.x, s.y, w, h, 4);                    let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
                         x,
@@ -359,8 +699,61 @@ unsafe extern "system" fn wnd_proc(
                         h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                    // 【v313】圆角：候选条一直是直角矩形，高亮块贴着边缘，和设置页的圆角玻璃卡
+                    // 完全不是一个语言。用窗口区域裁圆角（无边框窗口，区域坐标=客户区坐标），
+                    // 每次显示按新的宽高重建一次，成本可忽略。
+                    {
+                        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 14, 14);
+                        if !rgn.is_invalid() {
+                            if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                                let _ = DeleteObject(HGDIOBJ(rgn.0));
+                            }
+                        }
+                    }
+                    // 【v289】每次显示按当前背景样式设定整体透明度：
+                    //   · 毛玻璃（bg_style=1）→ 约 82% 不透明，能看到背后窗口的内容透过
+                    //     玻璃层，这才是"玻璃"；纯色/流光/星点保持完全不透明。
+                    //   · 用 LWA_ALPHA 的全局透明度（不是逐像素），文字会跟着略透，
+                    //     但 82% 下观感无碍，换来的是零重构风险 —— 逐像素 alpha 需要
+                    //     把整套 GDI 绘制改成 UpdateLayeredWindow，风险远大于收益。
+                    {
+                        // 【v291】浓度从主题配置读（注册表 GlassAlpha），不再写死 210
+                        let cfg = crate::config::refresh();
+                        let alpha = if cfg.bg_style == 1 {
+                            cfg.glass_alpha.clamp(120, 255) as u8
+                        } else {
+                            255u8
+                        };
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
+                    // 【v304】显示兜底：SWP_SHOWWINDOW 之外再确认一次窗口真的在屏幕上。
+                    // Chromium/Edge 这类多进程宿主在焦点切换时会强行改窗口显示状态，
+                    // 只调 SetWindowPos 偶尔"设置成功但仍是隐藏"，候选就人间蒸发。
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        crate::tsf::dlog("cand show fallback: ShowWindow(SW_SHOWNOACTIVATE)");
+                    }
                     if moved {
                         let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    // 【v295】流光/星点：开动画节拍。其余样式不需要，直接停掉。
+                    {
+                        let style = crate::config::refresh().bg_style;
+                        if style == 2 || style == 3 {
+                            let _ = SetTimer(Some(hwnd), ANIM_TIMER, ANIM_MS, None);
+                        } else {
+                            let _ = KillTimer(Some(hwnd), ANIM_TIMER);
+                        }
+                    }
+                    // 【v246】无操作计时：**每次显示都重设**，语义就是
+                    // "最后一次操作后 N 毫秒没动静才收窗"。
+                    // 【v251】组词中不设——拼音还没上屏，收窗等于让用户瞎选；
+                    // 展开态 / 配置成 0 / 没候选（纯提示气泡有 TOAST_TIMER 管）同样不设。
+                    let idle = idle_hide_ms();
+                    if idle > 0 && !s.expanded && !s.composing && !s.candidates.is_empty() {
+                        let _ = SetTimer(Some(hwnd), HIDE_TIMER, idle.min(60_000) as u32, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), HIDE_TIMER);
                     }
                 }
                 let _ = InvalidateRect(Some(hwnd), None, true);
@@ -375,6 +768,28 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let state = &*ptr;
                 let s = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                // 【v295】双缓冲：流光/星点是 30fps 连续重绘，直接往窗口 DC 上叠画会闪。
+                // 先画到内存位图再一次性 BitBlt；paint() 的入参是"整块表面"，
+                // 所以这里用 client 矩形（原来传的是 rcPaint，动画下会撕裂）。
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                if cr.right > 0 && cr.bottom > 0 {
+                    let mem = CreateCompatibleDC(Some(hdc));
+                    if !mem.is_invalid() {
+                        let bmp = CreateCompatibleBitmap(hdc, cr.right, cr.bottom);
+                        if !bmp.is_invalid() {
+                            let ob = SelectObject(mem, HGDIOBJ(bmp.0));
+                            paint(mem, &s, &cr);
+                            let _ = BitBlt(hdc, 0, 0, cr.right, cr.bottom, Some(mem), 0, 0, SRCCOPY);
+                            let _ = SelectObject(mem, ob);
+                            let _ = DeleteObject(HGDIOBJ(bmp.0));
+                            let _ = DeleteDC(mem);
+                            let _ = EndPaint(hwnd, &ps);
+                            return LRESULT(0);
+                        }
+                        let _ = DeleteDC(mem);
+                    }
+                }
                 let rect = RECT {
                     left: ps.rcPaint.left,
                     top: ps.rcPaint.top,
@@ -388,6 +803,55 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
+            // 【v295】流光/星点动画节拍：只重绘、不碰状态。窗口不可见就自停，
+            // 避免隐藏后还在 30fps 空转烧 CPU。
+            if wparam.0 == ANIM_TIMER {
+                if IsWindowVisible(hwnd).as_bool() {
+                    static TICKS: AtomicBool = AtomicBool::new(false);
+                    if !TICKS.swap(true, Ordering::Relaxed) {
+                        crate::tsf::dlog("anim tick first");
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    let _ = KillTimer(Some(hwnd), ANIM_TIMER);
+                }
+                return LRESULT(0);
+            }
+            // 【v246】无操作到达：非展开态一律收窗（展开态是用户在挑字，到点作废）。
+            // 定时器每次显示都会重设，所以"到点"等价于"停了 N 毫秒没有任何操作"。
+            if wparam.0 == HIDE_TIMER {
+                let _ = KillTimer(Some(hwnd), HIDE_TIMER);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
+                if !ptr.is_null() {
+                    let s = (*ptr).lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    // 【v251】组词中同样到点作废：拼音还没上屏，收窗只会让用户瞎选。
+                    // 但有个兜底：若前台窗口已经不是本进程（用户切走了），
+                    // 窗口绝不能赖在屏幕上 —— 那和"不收窗"是两回事。
+                    let fg_other = {
+                        let fg = GetForegroundWindow();
+                        if fg.is_invalid() {
+                            true
+                        } else {
+                            let mut pid = 0u32;
+                            let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+                            pid != 0 && pid != std::process::id()
+                        }
+                    };
+                    if (!s.expanded && !s.composing) || (s.composing && fg_other) {
+                        HIDE_GRACE_UNTIL.store(0, Ordering::SeqCst);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        {
+                            let mut g = (*ptr).lock().unwrap_or_else(|e| e.into_inner());
+                            g.visible = false;
+                        }
+                        crate::tsf::dlog("cand hide (idle timeout)");
+                    } else {
+                        // 组词态/展开态：计时到点一律作废，等下一次操作再重新计时
+                        crate::tsf::dlog("cand hide (idle timeout) skipped: composing/expanded");
+                    }
+                }
+                return LRESULT(0);
+            }
             // 只收"无候选的纯提示气泡"。其余情况（正在组词/有候选）不动窗口。
             if wparam.0 == TOAST_TIMER {
                 let _ = KillTimer(Some(hwnd), TOAST_TIMER);
@@ -404,7 +868,17 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // 【v308】记录是谁销毁的窗口：Drop→WM_CLOSE 走的是预期路径；
+            // closing=false 说明窗口被外部（宿主/系统）直接 DestroyWindow，
+            // 这正是"候选窗突然没了、只能按 - 叫回来"的来源。
+            dlog_exit(&format!(
+                "WM_DESTROY hwnd=0x{:x} closing_by_drop={}",
+                hwnd.0 as isize,
+                CLOSING_BY_DROP.load(Ordering::SeqCst)
+            ));
+            CLOSING_BY_DROP.store(false, Ordering::SeqCst);
             let _ = KillTimer(Some(hwnd), TOAST_TIMER);
+            let _ = KillTimer(Some(hwnd), HIDE_TIMER);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Arc<Mutex<CandidateState>>;
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
@@ -438,8 +912,8 @@ fn make_layout(hdc: HDC, s: &CandidateState) -> Layout {
     unsafe {
     let line_h = theme::line_h(hdc, s.font_size.max(13));
     let cols = s.page_size.clamp(3, 9).max(1) as usize;
-    let pad_x = 10i32;
-    let pad_y = 6i32;
+    let pad_x = 12i32;
+    let pad_y = 7i32;
     let n = s.candidates.len();
     if s.expanded {
         // 列宽 = 该列最宽标签；各行列起点相同 → 序号左对齐

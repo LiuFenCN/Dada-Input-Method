@@ -93,11 +93,39 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.chinese_association_date, "chinese_association_date_enable", true
         )
 
+        // E6 翻页键自定义（实体键盘）：逗号/句号 或 方括号 翻页候选。
+        // 【v287 设置归类】它管的是"候选翻页"，跟符号输入没关系 —— 原先挂在
+        // 「符号」分类下面，用户要在符号页里找一个候选相关的开关，找不到。
+        val pageKeyMode = list(
+            R.string.setting_page_key_mode,
+            "page_key_mode",
+            PageKeyMode.NONE,
+            PageKeyMode,
+            listOf(
+                PageKeyMode.NONE,
+                PageKeyMode.COMMA_PERIOD,
+                PageKeyMode.BRACKET
+            ),
+            listOf(
+                R.string.page_key_none,
+                R.string.page_key_comma_period,
+                R.string.page_key_bracket
+            )
+        )
+
         val titleEnglish = category(R.string.EnglishInput)
 
         //输出英文单词:英文补全
         val abcSearchEnglishCell = switch(
             R.string.search_english_cell, "search_english_cell_enable", true
+        )
+
+        // 英文首字母自动大写（默认关）：开启后英文候选/组字串的首字母自动大写。
+        // 用户 2026-11-16 定案：这个行为必须能关，且默认就是关的 ——
+        // 之前由于引擎侧 charCase 粘住，表现为"关不掉的自动大写"，现已修根因，
+        // 这里把它降级成一个可选功能。
+        val abcAutoCapitalize = switch(
+            R.string.abc_auto_capitalize, "abc_auto_capitalize_enable", false
         )
 
         val abcSpaceAuto = switch(
@@ -115,27 +143,15 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val symbolPairInput = switch(
             R.string.symbol_pair_input, "symbol_pair_input_enable", true
         )
-
-        // E6 翻页键自定义（实体键盘）：逗号/句号 或 方括号 翻页候选
-        val pageKeyMode = list(
-            R.string.setting_page_key_mode,
-            "page_key_mode",
-            PageKeyMode.NONE,
-            PageKeyMode,
-            listOf(
-                PageKeyMode.NONE,
-                PageKeyMode.COMMA_PERIOD,
-                PageKeyMode.BRACKET
-            ),
-            listOf(
-                R.string.page_key_none,
-                R.string.page_key_comma_period,
-                R.string.page_key_bracket
-            )
-        )
     }
 
     inner class KeyboardSetting : ManagedPreferenceCategory(R.string.setting_ime_keyboard, sharedPreferences) {
+
+        // 【v287 设置归类】原来 14 个开关平铺在一起，外观（字号/气泡）、手感（长按/
+        // 双击/空格移动光标）、实体键盘（数字行/外接键盘）混在一屏，找一个开关要
+        // 从头扫到尾。按"外观 / 行为 / 实体键盘"三组分开，组内再按使用频率排序。
+
+        val titleKeyboardAppearance = category(R.string.keyboard_appearance_setting)
 
         val candidateTextSize = int(
             R.string.candidate_size_input_setting,
@@ -149,6 +165,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
 
         val keyboardBalloonShow = switch(R.string.keypopup_input_settings, "keyboard_balloon_show_enable", false)
 
+        val titleKeyboardBehavior = category(R.string.keyboard_behavior_setting)
+
         val longPressTimeout = int(
             R.string.long_press_timeout,
             "long_press_timeout",
@@ -159,11 +177,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             50,
             defaultLabel = R.string.number_400_ms
         )
-
-
-        val abcNumberLine = switch(R.string.engish_full_keyboard, "keyboard_abc_number_line_enable", false)
-
-        val lx17WithLeftPrefix = switch(R.string.lx17_with_left_prefix, "lx17_with_left_prefix_enable", true)
 
         val keyboardDoubleInputKey = switch(R.string.keyboard_double_input_key, "keyboard_double_input_pinyin_enable", true)
 
@@ -179,9 +192,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             50,
             "px"
         )
-
-        // 锁定英语键盘:锁定后，切换到英语键盘，下次弹出键盘使用英语模式
-        val keyboardLockEnglish = switch(R.string.keyboard_menu_lock_english, "keyboard_menu_lock_english_enable", false)
 
         val oneHandedModSwitch = switch(R.string.keyboard_one_handed_mod, "keyboard_one_handed_mod_enable", false)
 
@@ -219,9 +229,17 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             )
         )
 
+        // 锁定英语键盘:锁定后，切换到英语键盘，下次弹出键盘使用英语模式
+        val keyboardLockEnglish = switch(R.string.keyboard_menu_lock_english, "keyboard_menu_lock_english_enable", false)
+
+        val titleKeyboardPhysical = category(R.string.keyboard_physical_setting)
+
+        val abcNumberLine = switch(R.string.engish_full_keyboard, "keyboard_abc_number_line_enable", false)
+
+        val lx17WithLeftPrefix = switch(R.string.lx17_with_left_prefix, "lx17_with_left_prefix_enable", true)
+
         val showVirtualKeyboardOnPhysicalKeyboard = switch(R.string.show_virtual_keyboard_with_external, "show_virtual_keyboard_with_external", false)
     }
-
     inner class Voice : ManagedPreferenceCategory(R.string.setting_ime_input, sharedPreferences) {
 //        val titleChinese = category(R.string.chinese_input_setting)
     }

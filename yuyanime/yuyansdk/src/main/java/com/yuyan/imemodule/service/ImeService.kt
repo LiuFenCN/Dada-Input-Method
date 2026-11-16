@@ -69,7 +69,53 @@ class ImeService : InputMethodService() {
     private var isSoftKeyboard = false
     private var mInputView: InputView? = null
     private var mCandidateView: CandidateView? = null
-    private val onThemeChangeListener = OnThemeChangeListener { _: Theme? -> if (isHardwareKeyboard) mCandidateView?.updateTheme() else mInputView?.updateTheme()}
+    private val onThemeChangeListener = OnThemeChangeListener { _: Theme? ->
+        if (isHardwareKeyboard) mCandidateView?.updateTheme() else mInputView?.updateTheme()
+        applyGlassWindow()
+    }
+
+    /**
+     * 【v287 液态玻璃】把键盘窗口做成"真毛玻璃"。
+     *
+     * 半透明主题（LiquidGlass / LiquidGlassDark）本身只是"半透明色块"，
+     * 背景里没有模糊，看起来仍是一块灰 —— 必须让系统对**窗口背后**做模糊
+     * （API 31 `FLAG_BLUR_BEHIND` + `blurBehindRadius`）。
+     *
+     * 非玻璃主题一律清零：否则实色主题会被抹成一片雾，颜色全糊。
+     * 部分 ROM 关掉了跨窗模糊，系统会静默忽略 —— 这里按 best-effort 处理，不抛错。
+     */
+    /**
+     * 【v291 彻底解决】键盘窗口的玻璃处理。
+     *
+     * v289/v290 用的是 API 31 的 `FLAG_BLUR_BEHIND + blurBehindRadius`，用户两次实测
+     * 都是"输入法上方整块区域被模糊" —— 因为这是**窗口级**模糊：IME 的软键盘窗口
+     * 由系统按整屏尺寸创建（`SoftInputWindow`），模糊半径作用在整个窗口矩形，
+     * 无论怎么改 `setLayout`、怎么把上方背景设成透明，模糊都会盖满整屏。
+     * 这不是参数没调对，而是这条路本身不支持"只模糊键盘那一条"。
+     *
+     * 所以彻底方案：**不再申请窗口模糊**，玻璃观感全部由主题 token 提供
+     * —— 键盘底/键帽/候选条都是半透明色，透出身后的应用内容（无模糊但在正确范围内）。
+     * 窗口底设 transparent，保证主题色不会被系统窗口底色盖住。
+     *
+     * 是否玻璃改由 [Theme.glass]（底色 alpha 推导）决定，不再看主题名。
+     */
+    private fun applyGlassWindow() {
+        try {
+            val w = this.window?.window ?: return
+            val theme = com.yuyan.imemodule.data.theme.ThemeManager.activeTheme
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // 确保不残留旧版本的窗口模糊（从 v289/v290 升级上来的进程必须清掉）
+                val lp = w.attributes
+                lp.flags = lp.flags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
+                lp.blurBehindRadius = 0
+                w.attributes = lp
+            }
+            // 玻璃主题：窗口底透明，让键盘自身的半透明底色生效；实色主题保持系统底色
+            if (theme.glass) {
+                w.setBackgroundDrawableResource(android.R.color.transparent)
+            }
+        } catch (_: Throwable) { }
+    }
     private val clipboardUpdateContent = getInstance().internal.clipboardUpdateContent
     private val clipboardUpdateContentListener = ManagedPreference.OnChangeListener<String> { _, value ->
         if(isSoftKeyboard && getInstance().clipboard.clipboardSuggestion.getValue()){
@@ -90,11 +136,15 @@ class ImeService : InputMethodService() {
         // 【哒哒输入法】FLAG_NOT_TOUCH_MODAL 允许 IME 窗口边缘的触摸事件穿透到系统，
         // 解决输入法启用时手机侧面滑动返回手势失效的问题。
         try {
-            val w = this.window as android.view.Window
+            // 【v287】`InputMethodService.window` 是 SoftInputWindow（Dialog 子类），
+            // 真正的 Window 要再取一层 `.window`。原先写的是 `this.window as Window`
+            // —— 强转必然抛 ClassCastException，被 catch 吞掉，等于这个 FLAG 从来没生效过。
+            val w = this.window?.window ?: return
             w.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
         } catch (_: Exception) { }
         addOnChangedListener(onThemeChangeListener)
         clipboardUpdateContent.registerOnChangeListener(clipboardUpdateContentListener)
+        applyGlassWindow()
         android.util.Log.i("IME_DEBUG", "ImeService.onCreate() done")
     }
 
@@ -150,6 +200,8 @@ class ImeService : InputMethodService() {
         android.util.Log.i("IME_DEBUG", "onStartInputView() restarting=$restarting isSoftKeyboard=$isSoftKeyboard mInputView=${mInputView != null}")
         if (isSoftKeyboard)mInputView?.onStartInputView(editorInfo, restarting)
         super.onStartInputView(editorInfo, restarting)
+        // 【v290】同上：输入视图每次启动后重新收缩窗口，保证模糊只落在键盘背后。
+        applyGlassWindow()
         android.util.Log.i("IME_DEBUG", "onStartInputView() done, inputView width=${mInputView?.width} height=${mInputView?.height}")
     }
 
@@ -420,6 +472,10 @@ class ImeService : InputMethodService() {
     override fun onWindowShown() {
         android.util.Log.i("IME_DEBUG", "onWindowShown() isSoftKeyboard=$isSoftKeyboard")
         if (isSoftKeyboard) mInputView?.onWindowShown()
+        // 【v290】模糊范围修正必须在这里再打一次：InputMethodService 每次展示输入
+        // 窗口都会按系统策略重设一次 Window 的 layout（MATCH_PARENT），onCreate 里
+        // 设的 WRAP_CONTENT 会被覆盖回去 —— 于是用户看到的仍是"整屏毛玻璃"。
+        applyGlassWindow()
         super.onWindowShown()
     }
 

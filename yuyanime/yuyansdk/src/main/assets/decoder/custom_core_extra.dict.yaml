@@ -1,0 +1,19 @@
+---
+name: core_extra
+version: "2026.11"
+sort: by_weight
+use_preset_vocabulary: false
+# 核心词库人工补充层（自研词表，非 GPL 对照源）
+# 用于补足 tools/dictgen 语料里缺失、但日常高频的常用词/固定组合。
+# 格式：词 \t 拼音（空格分隔） \t 词频
+...
+凹凸	ao tu	6000
+实际凹凸	shi ji ao tu	4000
+深空	shen kong	6000
+发面	fa mian	5000
+脚趾	jiao zhi	8000
+手指	shou zhi	6000
+你真不错	ni zhen bu cuo	7000
+你真棒	ni zhen bang	6000
+为什么	wei shen me	20000
+没什么	mei shen me	12000

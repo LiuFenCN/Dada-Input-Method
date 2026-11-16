@@ -17,7 +17,8 @@ use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CLASSES_ROOT, HKEY, KEY_WRITE,
+    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, HKEY, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::TextServices::*;
@@ -99,6 +100,18 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
     if *rclsid != CLSID_TEXT_SERVICE {
         return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    // 【v231】兜底 + 取证：DllMain 里的 pin 万一因为 loader lock 重入被拒（极少数宿主），
+    // 这里（普通调用上下文，无 loader lock）再钉一次。顺手留一行日志，
+    // 事后能确认那个进程跑的是"不可卸载"版本 —— 之前排查 Steam 崩溃时就是因为
+    // 无法从日志看出模块到底被卸没被卸，才拖了那么久。
+    {
+        static PIN_ONCE: std::sync::Once = std::sync::Once::new();
+        PIN_ONCE.call_once(|| {
+            let base = crate::tsf::DLL_MODULE.load(Ordering::SeqCst) as *mut core::ffi::c_void;
+            pin_self_module(base);
+            crate::tsf::dlog("[v231] module pinned: CoFreeLibrary can no longer unload this DLL");
+        });
     }
     // 每次创建类工厂（调用频率极低，无需静态缓存）
     let com: windows::core::ComObject<DadaClassFactory> = DadaClassFactory.into();
@@ -296,6 +309,53 @@ unsafe extern "system" fn failfast_veh(ep: *mut XcpPointers) -> i32 {
     }
 }
 
+/// 【v231】把本模块**钉死**在宿主进程里，让任何 `FreeLibrary` / `CoFreeLibrary` 都无法卸载。
+///
+/// 为什么 `DllCanUnloadNow` 恒 S_FALSE 不够：TSF 框架（msctf）是用
+/// `CoLoadLibrary` / `CoFreeLibrary` **显式**管理 TIP DLL 加载/卸载的，
+/// 而 `CoFreeLibrary` 根本不看 `DllCanUnloadNow`。
+///
+/// 实测后果（2026-10-25 Steam 连崩 4 次，WER 全是
+/// `dada_tsf_v226.dll_unloaded` / 0xc0000005 / 偏移恒 0x3d0c0）：
+/// 本 DLL 里有一批**生命周期比 COM 对象长**的东西 —— 候选窗线程、游戏检测线程、
+/// 注册过的窗口类（`lpfnWndProc` 在 DLL 里）、40ms 菜单轮询、直到进程退出才清理的
+/// COM sink。模块被卸走之后它们照旧在跑，一跳回原地址就是访问违例，
+/// 于是宿主（Steam）整个闪退。
+///
+/// `GET_MODULE_HANDLE_EX_FLAG_PIN` 是微软**专门为此场景**提供的标志：
+/// loader 永久加一次引用并标记 pinned，之后引用计数再也减不到 0。
+/// 用 `FROM_ADDRESS` 让 loader 按本函数地址反查所属模块 —— 部署文件名带版本号
+/// （`dada_tsf_v231.dll`），写死路径必然出错。
+///
+/// 幂等，重复调用无害（引用计数只按 pin 语义处理一次）。
+unsafe fn pin_self_module(module: *mut core::ffi::c_void) {
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    let mut h: *mut core::ffi::c_void = std::ptr::null_mut();
+    // 【v312】用 DllMain 给的**模块基址**做 FROM_ADDRESS 锚点。
+    // 原来传的是 `pin_self_module` 函数地址：开了 LTO 后它可能落在跳转桩上，
+    // 结果拿不到模块句柄（PIN 静默失败），宿主每次 Deactivate 都能真的
+    // FreeLibrary → 我们的候选窗线程被成批杀掉（日志里每 ~10 秒一次 DETACH）。
+    let ok = GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        module as *const u16,
+        &mut h,
+    );
+    if ok == 0 {
+        crate::tsf::dlog(&format!(
+            "pin_self_module FAILED module=0x{:x} err={}",
+            module as usize,
+            GetLastError()
+        ));
+    } else {
+        crate::tsf::dlog(&format!("pin_self_module ok h=0x{:x}", h as usize));
+    }
+}
+
 /// DLL 入口：PROCESS_DETACH（进程退出/卸载本 DLL）时停止所有自建后台线程，
 /// 避免 DLL 已卸载后线程仍执行已释放代码 → 0xC0000005 宿主进程闪退。
 #[no_mangle]
@@ -305,18 +365,32 @@ pub unsafe extern "system" fn DllMain(
     _reserved: *mut core::ffi::c_void,
 ) -> i32 {
     if reason == 1 {
-        // DLL_PROCESS_ATTACH：本 TSF DLL 常驻宿主进程生命周期（见 DllCanUnloadNow 恒 S_FALSE）。
-        // 候选窗线程 / 游戏检测线程是常驻线程，若 DLL 被 msctf 在输入法切换时 FreeLibrary，
-        // 线程会执行已解除映射的代码 → 0xC0000005 宿主闪退。禁止卸载是 TSF 输入法标准做法。
-        // 崩溃取证 VEH：抓 c0000005 现场 RIP/寄存器/栈顶，定位 GetIids 桩真实调用方。
+        // DLL_PROCESS_ATTACH
         // 【v180】保存 DLL 自身模块句柄：低级键盘钩子 SetWindowsHookExW 需要 hMod 指向
         // 回调所在模块（DllMain 的 module 参数 100% 正确，避免运行时反查失败回退 EXE 句柄
         // 导致 1426 ERROR_INVALID_HOOK_FILTER）。
         crate::tsf::DLL_MODULE.store(module as usize, Ordering::SeqCst);
+        // 【v231】先钉住模块，再做任何会创建线程/窗口/回调的初始化。
+        // 在 loader lock 内调 GetModuleHandleExW(PIN) 是安全的（同线程重入 loader lock），
+        // 这也是各家输入法 DLL 的常规做法。
+        pin_self_module(module);
+        // 崩溃取证 VEH：抓 c0000005 现场 RIP/寄存器/栈顶，定位 GetIids 桩真实调用方。
         install_failfast_diag();
     }
-    if reason == 3 {
-        // DLL_PROCESS_DETACH
+    // 【v317】这里是"候选窗总是消失"的真凶：
+    //   DLL_PROCESS_DETACH = 0，DLL_THREAD_DETACH = 3。
+    //   v311 起把 reason==3 当成"进程卸载"，于是**宿主里任意一个线程退出**
+    //   （Chromium 每次按键后回收 pooled 编辑线程、我们自己的临时线程…）
+    //   都会触发 shutdown_all()：给候选窗线程和自己的消息循环发 WM_QUIT，
+    //   窗口被 DestroyWindow，日志里表现为每几秒一次 "DllMain DETACH" +
+    //   "cand window dead -> rebuild"。用户观感就是"打字时候选窗老是没了，
+    //   按一下 - 才回来"。线程退出不需要、也绝不能去关停常驻线程。
+    if reason == 0 {
+        crate::tsf::dlog(&format!(
+            "DllMain PROCESS_DETACH ver={} module=0x{:x}",
+            crate::tsf::DLL_VERSION,
+            module as usize
+        ));
         crate::bg_threads::shutdown_all();
     }
     1
@@ -495,9 +569,9 @@ unsafe fn register_categories() -> bool {
     true
 }
 
-unsafe fn delete_reg_key(subkey: &str) {
+unsafe fn delete_reg_key(hive: HKEY, subkey: &str) {
     let wide = wide(subkey);
-    let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(wide.as_ptr()));
+    let _ = RegDeleteTreeW(hive, PCWSTR(wide.as_ptr()));
 }
 
 unsafe fn unregister_profiles() {
@@ -533,7 +607,19 @@ pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     unregister_profiles();
     unregister_categories();
     let cs = clsid_string();
-    delete_reg_key(&format!("CLSID\\{}", cs));
-    delete_reg_key(&format!("Software\\Microsft\\CTF\\TIP\\{}", cs));
+    delete_reg_key(HKEY_CLASSES_ROOT, &format!("CLSID\\{}", cs));
+    // 【2026-11-09】这里原来拼成 "Microsft"，而且挂在 HKCR 下（HKCR 没有
+    // Software\\... 路径），等于从来没删掉过任何 TIP 键。HKLM/HKCU 里的
+    // 旧多语言 LanguageProfile 因此长期残留，Win+Space 列表里凭空多出
+    // 「繁体中文(台湾/香港/澳门)」几个带哒图标的键盘。
+    let tip = format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{}", cs);
+    delete_reg_key(HKEY_LOCAL_MACHINE, &tip);
+    delete_reg_key(HKEY_CURRENT_USER, &tip);
+    // 顺带清掉 v79 之前注册的 4 个非简体 langid（HKLM / HKCU 两处）。
+    for lang in ["0x00000404", "0x00000c04", "0x00001004", "0x00001404"] {
+        let k = format!("{}\\LanguageProfile\\{}", tip, lang);
+        delete_reg_key(HKEY_LOCAL_MACHINE, &k);
+        delete_reg_key(HKEY_CURRENT_USER, &k);
+    }
     S_OK
 }

@@ -26,6 +26,16 @@ const USER_BUMP: u64 = 1_000;
 /// 用户权重上限（远低于 T9 整串短语哨兵 u64::MAX/2，避免喧宾夺主）。
 const USER_CAP: u64 = u64::MAX / 4;
 
+/// 【联想 v249】单个前片段最多保留多少个后继搭配。
+const SEQ_PER_HEAD: usize = 12;
+/// 【联想 v249】搭配表最多保留多少个前片段（超限按累计次数裁剪到 3/4）。
+const SEQ_CAP_HEADS: usize = 4000;
+
+/// CJK 统一表意文字（联想搭配只收中文片段）。
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
 /// 权重落在自学习档（`USER_TIER` 之上）时反查它的选中次数；静态词返回 `None`。
 /// 静态词频上限远低于 `USER_TIER`（`core.dict` 最大 2000 万），两者不会混淆。
 pub fn user_learn_count(wt: u64) -> Option<u64> {
@@ -65,6 +75,16 @@ pub struct UserDict {
     /// 多字词/组词提交时累计相邻字对——词是字的组合，记关联比堆整词更省，
     /// 且任何新组合都能按关联度即时拼出（与 `Dict::assoc` 叠加生效）。
     pub assoc: HashMap<char, HashMap<char, u64>>,
+    /// 【联想 v249】上屏搭配历史：前一个上屏片段 -> 后一个上屏片段 -> 次数。
+    ///
+    /// 与 `assoc`（字间关联度）的区别：`assoc` 记的是**词内**相邻字（我+们），
+    /// 只能给"下一个字"；这里记的是**跨片段**的真实搭配（我 → 知道、今天 → 先）。
+    /// 词库是纯词表，天然没有句子搭配信息，所以「我」后面该接什么只能从
+    /// **用户自己怎么打的**里学——这也是唯一能给出「知道 / 来了」这类开放搭配的
+    /// 来源（词库前缀扩展只能给「我们 / 我国」这类词内扩展）。
+    ///
+    /// 上限见 `SEQ_CAP_*`：超限按计数淘汰，避免长期使用后无限膨胀。
+    pub seq: HashMap<String, HashMap<String, u64>>,
     /// 本地词库是否有变更（自学习/合并对端后置 true，广播快照后清零）。
     /// 跨端同步轮询据此避免每次轮询都全量序列化词库造成打字锁竞争。
     pub dirty: bool,
@@ -75,6 +95,71 @@ impl UserDict {
         Self::default()
     }
 
+
+    /// 【联想 v249】记录一对**跨片段**上屏搭配（前一个上屏片段 → 后一个）。
+    ///
+    /// 只收 CJK 片段、长度 ≤ 6 字，避免把标点/英文/长串灌进来。
+    /// 容量控制：单前词最多 `SEQ_PER_HEAD` 个后继，前词总数最多 `SEQ_CAP_HEADS`；
+    /// 超限时丢"只出现过 1 次"的，仍超限按次数保留头部。
+    pub fn record_seq(&mut self, prev: &str, next: &str) {
+        let ok = |s: &str| {
+            let n = s.chars().count();
+            n >= 1 && n <= 6 && s.chars().all(|c| is_cjk_char(c))
+        };
+        if !ok(prev) || !ok(next) || prev == next {
+            return;
+        }
+        let m = self.seq.entry(prev.to_string()).or_default();
+        let c = m.entry(next.to_string()).or_insert(0);
+        *c = c.saturating_add(1);
+        if m.len() > SEQ_PER_HEAD {
+            // 保留计数最高的 SEQ_PER_HEAD-2 个，给新搭配留位置
+            let mut v: Vec<(String, u64)> = m.iter().map(|(k, n)| (k.clone(), *n)).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            m.clear();
+            for (k, n) in v.into_iter().take(SEQ_PER_HEAD - 2) {
+                m.insert(k, n);
+            }
+        }
+        if self.seq.len() > SEQ_CAP_HEADS {
+            let mut heads: Vec<(String, u64)> = self
+                .seq
+                .iter()
+                .map(|(k, m)| (k.clone(), m.values().copied().sum::<u64>()))
+                .collect();
+            heads.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: std::collections::HashSet<String> = heads
+                .into_iter()
+                .take(SEQ_CAP_HEADS * 3 / 4)
+                .map(|x| x.0)
+                .collect();
+            self.seq.retain(|k, _| keep.contains(k));
+        }
+        self.dirty = true;
+    }
+
+    /// 【联想 v249】查「`prev` 之后用户打过什么」，按次数降序返回后继片段。
+    ///
+    /// 【v303】重复出现过的搭配优先，只出现过一次的排后面：
+    /// 实测用户词库 5,410 条搭配里有 5,024 条是 1 次（93%），它们多是
+    /// "句子恰好这么连了一次"的偶然相邻，不代表搭配习惯。若直接按次数排，
+    /// 高频前缀（我/你/的）会被大量一次项挤满，联想就成了复读用户最近一句话。
+    /// 重复 ≥2 次的先出，剩下的空位才用一次项补。
+    pub fn seq_follow(&self, prev: &str, limit: usize) -> Vec<(String, u64)> {
+        let Some(m) = self.seq.get(prev) else {
+            return Vec::new();
+        };
+        let mut v: Vec<(String, u64)> = m.iter().map(|(k, n)| (k.clone(), *n)).collect();
+        // HashMap 迭代序每进程不同种子 ⇒ 必须有 tiebreaker（次数相同按词排序）
+        v.sort_by(|a, b| {
+            (b.1 >= 2)
+                .cmp(&(a.1 >= 2))
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        v.truncate(limit);
+        v
+    }
 
     /// 记录一次用户选择。
     /// `mode`: 0=全拼, 1=九键, 3=英文；`key` 为对应模式的 lookup key（英文=小写）；
@@ -529,13 +614,35 @@ impl UserDict {
         }
     }
 
-    /// 把用户关联度以高权重叠加进 `Dict::assoc`（压过静态种子，同 USER_TIER 语义）。
+    /// 把用户关联度以高权重叠加进 `Dict::assoc`。
     /// 取 max 而非累加 —— 保证「整份 user_dict 重复 apply（热重载/多次广播）」幂等不膨胀，
     /// 自学习靠累计次数（count 随选择递增）驱动权重上升。
+    ///
+    /// 【v303】**权重必须反映"用过几次"**。旧实现是 `USER_TIER + count×BUMP`：
+    /// tier(1e9) 远大于任何静态字对（常见字对是词频求和，量级 1e7），于是
+    /// "只拼过一次的偶然组合"和"用过几百次的固定搭配"拿到几乎相同的分数
+    /// （1.000000e9 与 1.0003e9，`ln` 之后只差 0.0003）。
+    /// 结果就是自学习对"哪个组合更恰当"几乎没有分辨力——正好是用户要的
+    /// "按使用频率最高的组合"的反面。
+    ///
+    /// 现在改成按次数平方增长（单位 1e6）：
+    /// - 1 次 = 1e6（弱证据，低于常见静态字对，不会凭一次误拼改写组句）
+    /// - 2 次 = 4e6，5 次 = 25e6（与常见字对同量级），10 次 = 1e8（稳定压过静态）
+    /// - 上限 1e12，避免老大难数据无限膨胀
+    ///
+    /// 用平方而不是线性，是因为打分走 `ln`：平方让"次数"在 `ln` 空间里仍保持
+    /// 可分辨的差距（ln(1)=13.8 / ln(25)=17.0 / ln(100)=18.4）。
+    fn assoc_weight(count: u64) -> u64 {
+        const UNIT: u64 = 1_000_000;
+        const CAP: u64 = 1_000_000_000_000;
+        let c = count.min(4096);
+        UNIT.saturating_mul(c.saturating_mul(c)).min(CAP)
+    }
+
     fn apply_assoc_to(dict: &mut Dict, assoc: &HashMap<char, HashMap<char, u64>>) {
         for (a, m) in assoc {
             for (b, cnt) in m {
-                let w = USER_TIER.saturating_add(cnt.saturating_mul(USER_BUMP)).min(USER_CAP);
+                let w = Self::assoc_weight(*cnt);
                 let e = dict.assoc.entry(*a).or_default().entry(*b).or_insert(0);
                 *e = (*e).max(w);
             }
@@ -606,8 +713,13 @@ impl UserDict {
             dict.learned_only.insert(word.to_string());
         }
         for ek in &eff_keys {
+            // 【v283】覆盖前留底静态词频（见 `Dict::static_weight`）。
+            let mut static_seen: Option<u64> = None;
             if let Some(list) = dict.word_by_pinyin.get_mut(ek) {
                 if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
+                    if e.1 < USER_TIER {
+                        static_seen = Some(e.1);
+                    }
                     e.1 = e.1.max(w);
                 } else {
                     list.push((wi, w));
@@ -618,6 +730,9 @@ impl UserDict {
                 list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             } else {
                 dict.word_by_pinyin.insert(ek.clone(), vec![(wi, w)]);
+            }
+            if let Some(old) = static_seen {
+                dict.static_weight.entry(wi).or_insert(old);
             }
         }
         // 单字：同步 char_by_syll（key 即音节，仅用第一个规范化键）
@@ -706,7 +821,7 @@ impl UserDict {
         key: &str,
         word: &str,
         count: u64,
-        idx: Option<&mut HashMap<String, u32>>,
+        _idx: Option<&mut HashMap<String, u32>>,
     ) {
         if key.is_empty() || word.is_empty() {
             return;
@@ -770,12 +885,26 @@ impl UserDict {
             }
         }
         // 【启动性能修复】同 apply_pinyin：批量路径传 idx 走 O(1)
+        let pool_len_before = dict.word_pool.len() as u32;
         let wi = match idx {
             Some(ix) => crate::decoder::dict::pool_word_fast(&mut dict.word_pool, ix, word),
             None => crate::decoder::dict::pool_word(&mut dict.word_pool, word),
         };
+        // 【v283】与 `apply_pinyin` 对齐：词池里本来没有、现在拿到尾部序号的多字词，
+        // 就是词库查无此词的自学习串，必须登记进 `learned_only`。
+        // 此前只有全拼路径登记，T9 学习来的新词（实测 `T 969426424432653 我想吃 5`）
+        // 被当成静态真词 ⇒ 拿到 `W_WHOLE` 档，把整句解读挤成「我想吃」，
+        // 打 woxiangchifanle 再也出不来「我想吃饭了」，`thin_learned_junk` 也失效。
+        if wi >= pool_len_before && word.chars().count() >= 2 {
+            dict.learned_only.insert(word.to_string());
+        }
+        // 【v283】覆盖前留底静态词频（见 `Dict::static_weight`）。
+        let mut static_seen: Option<u64> = None;
         if let Some(list) = dict.word_by_t9.get_mut(key) {
             if let Some(e) = list.iter_mut().find(|(x, _)| *x == wi) {
+                if e.1 < USER_TIER {
+                    static_seen = Some(e.1);
+                }
                 e.1 = e.1.max(w);
             } else {
                 list.push((wi, w));
@@ -786,6 +915,9 @@ impl UserDict {
             }
         } else {
             dict.word_by_t9.insert(key.to_string(), vec![(wi, w)]);
+        }
+        if let Some(old) = static_seen {
+            dict.static_weight.entry(wi).or_insert(old);
         }
         if word.chars().count() == 1 {
             if let Some(list) = dict.char_by_t9.get_mut(key) {
@@ -884,7 +1016,7 @@ impl UserDict {
     /// 供 JNI 后台线程锁内序列化、锁外写盘，避免主线程每次选词被全量写盘卡住。
     pub fn serialize(&self) -> String {
         let mut out = String::new();
-        out.push_str("# dadashurufa user dictionary v2 (TSV: mode\\tkey\\tword\\tcount\\t[pinyin] | A\\t前字\\t后字\\t次数)\n");
+        out.push_str("# dadashurufa user dictionary v2 (TSV: mode\\tkey\\tword\\tcount\\t[pinyin] | A\\t前字\\t后字\\t次数 | S	前片段	后片段	次数)\n");
         let mut pkeys: Vec<&String> = self.pinyin.keys().collect();
         pkeys.sort();
         for k in pkeys {
@@ -930,6 +1062,20 @@ impl UserDict {
                 for b in bkeys {
                     if let Some(cnt) = m.get(&b) {
                         out.push_str(&format!("A\t{}\t{}\t{}\n", a, b, cnt));
+                    }
+                }
+            }
+        }
+        // 【联想 v249】上屏搭配：前片段 -> 后片段 -> 次数
+        let mut skeys: Vec<&String> = self.seq.keys().collect();
+        skeys.sort();
+        for a in skeys {
+            if let Some(m) = self.seq.get(a) {
+                let mut bkeys: Vec<&String> = m.keys().collect();
+                bkeys.sort();
+                for b in bkeys {
+                    if let Some(cnt) = m.get(b) {
+                        out.push_str(&format!("S\t{}\t{}\t{}\n", a, b, cnt));
                     }
                 }
             }
@@ -1175,10 +1321,33 @@ pub(crate) fn word_t9_digits(dict: &Dict, word: &str) -> Option<String> {    if 
 }
 
 /// 把 (词, 带空格拼音, 词频) 写入 word_to_pinyin，保留词频最高者。
+///
+/// 🔴【v280】**读音权威归静态词库：自学习只抬权重，绝不改写已有词的读音。**
+///
+/// 反例（用户 2026-11-04 报「打 shide 首位一直是 似的，违背精准匹配」）：
+/// 用户少按一个 h 打成 `side`，从候选里选了「似的」⇒ 学习记录 `P side 似的`。
+/// 旧实现把 `word_to_pinyin["似的"]` 从静态的 `"shi de"` **改写成** `"si de"`
+/// （自学习权重 1e9 远高于静态 27822）。改完之后 `tsf_proto` 的 tier 判定拿到的
+/// 读音就是 `si de` ⇒ `side` 被算成「读音恰好等于输入」（tier 0），「似的」
+/// 顶着 1e9 权重坐在首位，永远下不来 —— 而它其实是**模糊音**命中的项。
+///
+/// 读音只该由词库决定；一次手滑不该永久改写一个词怎么读。
+/// 权重照样抬（`weight_of` 排序仍能让用户选过的词靠前），只是不再冒充精确匹配。
 fn insert_word_pinyin(map: &mut HashMap<String, (String, u64)>, word: &str, pinyin: String, weight: u64) {
-    match map.get(word) {
-        Some((_, w)) if *w >= weight => {}
-        _ => {
+    match map.get_mut(word) {
+        Some((old_py, w)) => {
+            if *old_py != pinyin {
+                // 读音不同 ⇒ 静态读音更可信，只更新权重，不动读音。
+                if weight > *w {
+                    *w = weight;
+                }
+                return;
+            }
+            if weight > *w {
+                *w = weight;
+            }
+        }
+        None => {
             map.insert(word.to_string(), (pinyin, weight));
         }
     }
@@ -1205,6 +1374,21 @@ impl UserDict {
                     "P" => {
                         let key = f[1].to_string();
                         let word = f[2].to_string();
+                        // 【v233】**全部丢弃**「单音节 → 单字」的自学习条目。
+                        //
+                        // 这类条目几乎全是**引擎自己的默认首选**被误当成用户选择
+                        // 反复强化学会来的（空格上屏第一候选就算"学了一次"），
+                        // 一旦某次首选是错字就永久霸占该音节的第 1 位：
+                        // 实测 user_dict.yaml 里 `P tian 填 14` 把「天」（主词库权重
+                        // 297 万）挤到第 2 位、`P jian 键 38` 把「见/件」挤下去，
+                        // 用户体感就是"打字尽出莫名其妙的字，而且越用越错"。
+                        // 全库 1125 条，其中 69 条 count≥30 —— 这不是"偏好"，是噪声。
+                        // 单字首选应当只由主词库词频决定；真要换字，用户按数字选一次
+                        // 就够了，输入法不需要记住"这个音节我偏爱我猜的那个字"。
+                        let single_syllable = !key.contains(' ') && word.chars().count() == 1;
+                        if single_syllable {
+                            continue;
+                        }
                         ud.pinyin.entry(key).or_default().insert(word.clone(), count);
                         if f.len() >= 5 && !f[4].is_empty() {
                             ud.pinyin_spaced.insert(word, f[4].to_string());
@@ -1224,6 +1408,15 @@ impl UserDict {
                         let b = f[2].chars().next();
                         if let (Some(a), Some(b)) = (a, b) {
                             ud.assoc.entry(a).or_default().insert(b, count);
+                        }
+                    }
+                    // 【联想 v249】上屏搭配：前片段 -> 后片段
+                    "S" => {
+                        if !f[1].is_empty() && !f[2].is_empty() {
+                            ud.seq
+                                .entry(f[1].to_string())
+                                .or_default()
+                                .insert(f[2].to_string(), count);
                         }
                     }
                     _ => {}
@@ -1345,12 +1538,45 @@ mod tests {
         ud.apply_to(&mut dict);
         let w2 = dict.assoc[&'呜'][&'呼'];
         assert_eq!(w1, w2, "重复 apply 后 assoc 权重应保持不变（幂等）");
-        assert_eq!(w1, USER_TIER + 3 * USER_BUMP);
+        // 【v303】权重按次数平方增长（单位 1e6），不再是一个恒定的 tier
+        assert_eq!(w1, UserDict::assoc_weight(3));
         // 选择次数增加 → 权重上升（自学习仍有效）
         ud.record(0, "wuhuqifei", "呜呼起飞", "wu hu qi fei");
         ud.apply_entry(&mut dict, 0, "wuhuqifei", "呜呼起飞", "wu hu qi fei");
         let w3 = dict.assoc[&'呜'][&'呼'];
-        assert_eq!(w3, USER_TIER + 4 * USER_BUMP, "累计次数驱动权重上升");
+        assert_eq!(w3, UserDict::assoc_weight(4), "累计次数驱动权重上升");
         assert!(w3 > w1);
+    }
+
+    /// 【v303】关联度权重必须能分辨"只拼过一次"和"用过几十次"的组合。
+    /// 旧实现两者都落在 USER_TIER 附近，`ln` 之后差 0.000x，等于没有频率信息。
+    #[test]
+    fn test_assoc_weight_reflects_usage_count() {
+        let one = UserDict::assoc_weight(1);
+        let two = UserDict::assoc_weight(2);
+        let ten = UserDict::assoc_weight(10);
+        let hundred = UserDict::assoc_weight(100);
+        assert!(one < two && two < ten && ten < hundred, "次数越多权重越高");
+        // 一次项必须显著低于常见静态字对的量级（静态字对是词频求和，常见约 2e7）
+        assert!(one < 20_000_000, "一次项不该压过常见静态字对: {one}");
+        // 十次项应进入"压过静态"的量级
+        assert!(ten >= 100_000_000, "十次项应能压过常见静态字对: {ten}");
+        // `ln` 空间的差距要可分辨（否则排序等于没有依据）
+        assert!((ten as f64).ln() - (one as f64).ln() > 1.5);
+    }
+
+    /// 【v303】联想搭配：重复出现过的先出，一次性的排后面。
+    #[test]
+    fn test_seq_follow_prefers_repeated_pairs() {
+        let mut ud = UserDict::new();
+        ud.seq.entry("我".into()).or_default().insert("一次".into(), 1);
+        ud.seq.entry("我".into()).or_default().insert("两次".into(), 2);
+        ud.seq.entry("我".into()).or_default().insert("三次".into(), 3);
+        ud.seq.entry("我".into()).or_default().insert("另一次".into(), 1);
+        let follow = ud.seq_follow("我", 4);
+        let words: Vec<&str> = follow.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(&words[..2], &["三次", "两次"], "重复项按次数降序排在最前");
+        assert!(words[2..].contains(&"一次"), "一次项仍保留（补位）");
+        assert!(words[2..].contains(&"另一次"));
     }
 }

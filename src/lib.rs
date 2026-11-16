@@ -14,6 +14,24 @@ pub mod decoder;
 pub mod vault;
 /// TSF ↔ DadaEngine 本地协议（二进制帧 + 桌面会话状态机）
 pub mod tsf_proto;
+/// 游戏兼容输入通道（全局低级键盘钩子 + 自带候选窗 + SendInput 上屏）
+///
+/// 🔴 纯 Windows 实现（WH_KEYBOARD_LL / SendInput / GDI 候选窗），**必须 gate**
+/// ——否则交叉编译到 aarch64-linux-android 时会把 win32 调用带进来，整包失败
+/// （踩过：安卓 .so 构建 130 个 E0425「cannot find GetForegroundWindow」）。
+#[cfg(windows)]
+pub mod game_ime;
+/// 任务栏明暗状态的跨进程事实来源（引擎写、各宿进程的 DLL 读）。
+///
+/// 🔴 同样**必须 gate**：内部用了 `RegGetValueW` / `GetPixel` / `FindWindowW`，
+/// 不 gate 会让 aarch64-linux-android 构建整包失败（老坑，见 `game_ime`）。
+#[cfg(windows)]
+pub mod theme_state;
+/// 局域网同步 / 密码保险箱守护进程（配对、剪贴板、词库快照）。
+/// 老 ime-core 那套依赖 rime.dll，新架构没有它；设置页的配对/剪贴板/保险箱
+/// 全部代理到本模块起的 HTTP 服务。纯 Windows 桌面用途，Android 不需要。
+#[cfg(windows)]
+pub mod syncd;
 
 use crate::ffi::*;
 

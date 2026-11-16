@@ -62,8 +62,12 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",
+    # 游戏兼容输入通道（src/game_ime.rs）：低级键盘钩子 + SendInput 上屏
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # 剪贴板图片：CF_DIB → PNG 转换（仅 Windows）

@@ -176,7 +176,7 @@ export default function VaultPage() {
     path.length ? path.join(" / ") : "（根组）";
 
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-6">
+    <div className="mx-auto w-full max-w-4xl space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-semibold">密码保险箱</h2>

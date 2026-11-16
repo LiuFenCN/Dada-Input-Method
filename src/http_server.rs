@@ -130,6 +130,40 @@ fn parse_content_length(header: &str) -> usize {
     0
 }
 
+/// Origin 头是否来自本机（无 Origin 视为合法：curl / 原生客户端 / 设置程序代理都不带）。
+fn origin_is_local(header: &str) -> bool {
+    let origin = header.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("origin") {
+            Some(v.trim())
+        } else {
+            None
+        }
+    });
+    let Some(o) = origin else {
+        return true;
+    };
+    // "null" 来自 file:// 页面或沙箱 iframe，一律不认。
+    if o.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    // 形如 http://127.0.0.1:13210、https://localhost、http://[::1]:8080
+    let host = o
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("");
+    let host_only = if host.starts_with('[') {
+        // IPv6 字面量带端口：[::1]:8080 → [::1]
+        host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 async fn handle_request(
     header: &str,
     body: &[u8],
@@ -150,6 +184,21 @@ async fn handle_request(
 
     // 解析路径（去掉 query string）
     let path = path.split('?').next().unwrap_or(path);
+
+    // 跨站防护（必须先于下面所有端点判断）：
+    // 本服务绑 0.0.0.0 且响应带 `Access-Control-Allow-Origin: *`，于是**任意网页**都能
+    // 从用户浏览器读本地接口（含 /vault/entries 明文密码、/config 配置）。
+    // 关键点：浏览器访问 127.0.0.1 时 src_ip 也是 127.0.0.1，光靠 is_local 挡不住，
+    // 只能看 Origin 头 —— 浏览器发起跨源请求一定带它，原生调用方（curl / 设置程序代理 /
+    // Linux 面板 / 安卓 JNI）都不带，因此不会误伤。
+    if !origin_is_local(header) {
+        log::warn!("[HTTP] 拒绝跨源请求: path={}", path);
+        return (
+            "403 Forbidden",
+            "text/plain",
+            b"forbidden: cross-origin".to_vec(),
+        );
+    }
 
     // 局域网访问保护：非本机来源仅允许 /sync/* 同步端点（配对/剪贴板/负载/AI数据），
     // 其余设置/AI 端点只对本机(127.0.0.1)开放，避免局域网内被随意调用。
@@ -1244,5 +1293,34 @@ async fn handle_sync_request(
             br#"{"status":"ok","platform":"android"}"#.to_vec(),
         ),
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod origin_guard_tests {
+    use super::origin_is_local;
+
+    /// 原生调用方（curl / 设置程序代理 / Linux 面板 / 安卓 JNI）不带 Origin
+    #[test]
+    fn missing_origin_is_allowed() {
+        assert!(origin_is_local("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+    }
+
+    /// 本机来源的浏览器（设置界面、本地调试页）照常放行
+    #[test]
+    fn local_origins_are_allowed() {
+        assert!(origin_is_local("GET / HTTP/1.1\r\nOrigin: http://127.0.0.1:13210\r\n"));
+        assert!(origin_is_local("Origin: https://localhost\r\n"));
+        assert!(origin_is_local("origin: http://[::1]:8080\r\n"));
+    }
+
+    /// 恶意网页的跨源请求必须挡住（file:// 的 null 也算）
+    #[test]
+    fn foreign_origins_are_rejected() {
+        assert!(!origin_is_local("Origin: https://evil.example.com\r\n"));
+        assert!(!origin_is_local("Origin: null\r\n"));
+        // 前缀伪装不能通过：host 必须整体等于本机名
+        assert!(!origin_is_local("Origin: http://127.0.0.1.evil.com\r\n"));
+        assert!(!origin_is_local("Origin: http://localhost.evil.com:80\r\n"));
     }
 }

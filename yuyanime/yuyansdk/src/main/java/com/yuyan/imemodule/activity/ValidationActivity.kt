@@ -65,6 +65,17 @@ class ValidationActivity : Activity() {
             }
         }
         testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, listOf('n', 'i', 'h', 'a', 'o'), "全拼")
+        // 【2026-11-11 PC 修复同步回归】pc 侧近期修复的 5 个典型输入，安卓必须同结果：
+        //   nengbun  单个辅音不成音节（4d3a763）——首位不该是「嗯」
+        //   shide    精准匹配 + 自学习不改读音（v280）——首位应为「是的」
+        //   zhenbucuo 组合词只用常用词（253124f）——不该出现「振怖挫」
+        //   yekaishi 整句首位让给词库组合（71a5782）——不该是「叶凯士」
+        //   dyifa    整句通道不跳字（b674eab）——不该丢 d
+        testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, "nengbun".toList(), "全拼-nengbun")
+        testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, "shide".toList(), "全拼-shide")
+        testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, "zhenbucuo".toList(), "全拼-zhenbucuo")
+        testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, "yekaishi".toList(), "全拼-yekaishi")
+        testDecoder(CustomConstant.SCHEMA_ZH_QWERTY, "dyifa".toList(), "全拼-dyifa")
         testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('6', '4', '4', '2', '6'), "T9")
         testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('9', '4', '2', '6', '4'), "T9-zhang")
         // 真实键盘派发：九键发送"组字母"键码(m=6,g=4,a=2 ...)，验证 digitOf 组字母->数字映射
@@ -77,6 +88,21 @@ class ValidationActivity : Activity() {
         // 【946463 xing ne】尾段 63 是完整音节，禁止前缀展开成 neng(6364) 拼出没按的键
         // （修复前候选首位是 性能 xing neng）；候选应只含键数一致的词（行么 等）。
         testDecoder(CustomConstant.SCHEMA_ZH_T9, listOf('9', '4', '6', '4', '6', '3'), "T9-xingne")
+        // 【分词一致性·2026-11-11】9694432653 = wo zhi dao le。comp 显示的切分与候选首位
+        // 必须自洽（首位「我知道了」）。修复前首位是跨切分的「我一个博客」(wo yi ge bo ke)，
+        // 音节栏显示一种读音、候选却是另一种拼法的怪句。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, "9694432653".toList(), "T9-wozhidaole")
+        // 同一批：946463 = xing me/ne，首位应为与切分一致的「行么」而非「移民鄂」。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, "946463".toList(), "T9-xingme2")
+        // 【整句组词·2026-11-11 v282】wo xiang chi fan le 必须解成「我想吃饭了」。
+        // 修复前首位是「我相持蛋壳」：旧 Viterbi 给「每个多字词 +1e9」的常数奖励，
+        // 等价于"切出最多词"，而 相持(2142)+蛋壳(3522) 是 2 个词，稳稳压过
+        // 我想+吃饭+了 的 1 个词。改成统一 token 惩罚后比较的才是真实概率。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, "969426424432653".toList(), "T9-woxiangchifanle")
+        // 424242 = ha ha ha：整串精确命中词库「哈哈哈」，切分必须按该词读音拆成
+        // 42|42|42。按"最少段数"切成 424|242(hai|cha) 时，候选「哈哈哈」会因读音
+        // 与分词不符被 rank_words_by_active 整条滤掉，只剩一个「还」。
+        testDecoder(CustomConstant.SCHEMA_ZH_T9, "424242".toList(), "T9-hahaha")
         // 【9694 yo+xi 选哟】复现"选了一个哟后，候选拼音变成 xi h"：模拟点候选「哟」
         // （consume 路径）与选拼音 yo（select 路径）后，再按 4 观察 comp 是否 xi h。
         try {

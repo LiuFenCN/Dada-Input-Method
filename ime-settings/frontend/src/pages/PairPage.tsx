@@ -7,6 +7,8 @@ import { api } from "@/lib/api";
 import type { AppState, PairStatus } from "@/types";
 import { cn } from "@/lib/utils";
 
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export default function PairPage({ state: _state }: { state: AppState }) {
   const [status, setStatus] = useState<PairStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -26,12 +28,14 @@ export default function PairPage({ state: _state }: { state: AppState }) {
       if (s.paired.length <= selPaired) setSelPaired(-1);
       if (s.devices.length <= selFound) setSelFound(-1);
     } catch (e) {
-      if (!silent) setError(String(e));
+      if (!silent) setError(msgOf(e));
     }
   };
 
   useEffect(() => {
-    refresh(true);
+    // 首屏不能静默：同步服务没起来时要直接把原因显示出来，
+    // 否则永远停在"连接中…"，看起来像界面卡住。
+    refresh(false);
     timer.current = window.setInterval(() => refresh(true), 3000);
     return () => {
       if (timer.current) window.clearInterval(timer.current);
@@ -44,7 +48,7 @@ export default function PairPage({ state: _state }: { state: AppState }) {
       await api.pairAction(a);
       window.setTimeout(() => refresh(true), 400);
     } catch (e) {
-      setError(String(e));
+      setError(msgOf(e));
     }
   };
 
@@ -134,7 +138,10 @@ export default function PairPage({ state: _state }: { state: AppState }) {
       </CollapsibleCard>
 
       {/* 已配对设备 */}
-      <CollapsibleCard title={'已配对设备'} desc={'{status ? `共 ${status.paired.length} 台` : "加载中…"}'}>
+      <CollapsibleCard
+        title={'已配对设备'}
+        desc={status ? `共 ${status.paired.length} 台` : "加载中…"}
+      >
         <CardContent className="space-y-2">
           {status && status.paired.length === 0 && (
             <div className="py-6 text-center text-sm text-muted-foreground">

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { applyThemeTokens } from "@/lib/themeTokens";
 import type { AppState, NavKey } from "@/types";
 import AppearancePage from "@/pages/AppearancePage";
 import PhrasesPage from "@/pages/PhrasesPage";
@@ -45,11 +46,20 @@ export default function App() {
       .catch((e) => setError(String(e)));
   }, []);
 
+  // 【v293】主题 token（玻璃浓度/底色/强调色）跟着主题配置走；改了主题或背景样式后重新套
+  useEffect(() => {
+    applyThemeTokens();
+  }, [state?.color_scheme, state?.bg_style]);
+
   // 跟随系统时响应系统主题切换
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = () => {
-      if (state?.theme_mode === 2) applyTheme(2);
+      if (state?.theme_mode === 2) {
+        applyTheme(2);
+        // 明暗变了 → 主题 token 的"要不要共享色相"判断也要重算
+        applyThemeTokens();
+      }
     };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
@@ -123,7 +133,12 @@ export default function App() {
           {page === "appearance" && (
             <AppearancePage
               state={state}
-              onThemeChange={(m) => applyTheme(m)}
+              // 同时更新 state.theme_mode：否则「跟随系统」的监听仍按旧模式判断，
+              // 用户切到跟随系统后系统主题变化不会即时生效（要重开设置页才生效）。
+              onThemeChange={(m) => {
+                applyTheme(m);
+                setState((s) => (s ? { ...s, theme_mode: m } : s));
+              }}
             />
           )}
           {page === "phrases" && <PhrasesPage state={state} />}

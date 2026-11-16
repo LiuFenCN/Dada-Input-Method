@@ -34,9 +34,12 @@ object ThemeManager {
         ThemePreset.Dongsen,
         ThemePreset.Endfield,
         ThemePreset.LiquidGlass,
+        ThemePreset.LiquidGlassDark,
     )
 
-    val DefaultTheme = ThemePreset.MaterialLight
+    /// 【v287】默认主题改成液态玻璃：用户 2026-11-16 定案"PC/安卓都统一液态玻璃"。
+    /// 旧默认是 MaterialLight（一块实色板），和设置程序、PC 候选窗的玻璃语言对不上。
+    val DefaultTheme = ThemePreset.LiquidGlass
 
     private val customThemes: MutableList<Theme.Custom> = ThemeFilesManager.listThemes()
 

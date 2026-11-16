@@ -378,7 +378,7 @@ impl SyncService {
         if name.is_empty() {
             return;
         }
-        *self.device_name.lock().unwrap() = name.to_string();
+        *self.device_name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
         self.save_persist();
     }
 
@@ -417,23 +417,23 @@ impl SyncService {
     /// 口令过短（<4）返回 false。
     pub fn set_pairing_code(&self, code: &str) -> bool {
         if code.is_empty() {
-            *self.pairing_code.lock().unwrap() = None;
+            *self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
             // 退出配对模式时清空发现列表，避免界面残留上一次的发现结果
-            self.devices.lock().unwrap().clear();
+            self.devices.lock().unwrap_or_else(|e| e.into_inner()).clear();
             info!("[SYNC] 退出配对模式，清空发现列表");
             return true;
         }
         if code.trim().len() < 4 {
             return false;
         }
-        *self.pairing_code.lock().unwrap() = Some(code.trim().to_string());
+        *self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code.trim().to_string());
         info!("[SYNC] 进入配对模式");
         true
     }
 
     /// 当前是否处于配对模式（已设置口令）
     pub fn in_pairing_mode(&self) -> bool {
-        self.pairing_code.lock().unwrap().is_some()
+        self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// 本机自动生成的配对码（持久化，供界面展示）
@@ -445,9 +445,9 @@ impl SyncService {
     /// 若正处于配对模式则同时更新当前配对口令。
     pub fn reset_my_pairing_code(&self) -> String {
         let code = gen_pairing_code();
-        *self.my_code.lock().unwrap() = code.clone();
+        *self.my_code.lock().unwrap_or_else(|e| e.into_inner()) = code.clone();
         // 若正在配对，同步更新当前口令，保证界面显示与配对一致
-        let mut pc = self.pairing_code.lock().unwrap();
+        let mut pc = self.pairing_code.lock().unwrap_or_else(|e| e.into_inner());
         if pc.is_some() {
             *pc = Some(code.clone());
         }
@@ -467,7 +467,7 @@ impl SyncService {
     /// - 口令一致 → 挂起为「待确认请求」（蓝牙式：需本机用户接受才完成配对），返回 Some。
     /// - 口令不一致 / 未在配对模式 → 返回 None（发起方收到 403）。
     pub fn handle_pair_request(&self, code: &str, peer: PairedDevice) -> Option<()> {
-        let expected = self.pairing_code.lock().unwrap().clone();
+        let expected = self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if expected.as_deref() != Some(code) {
             info!("[SYNC] 配对请求拒绝：口令不一致 from {}", peer.device_name);
             return None;
@@ -483,7 +483,7 @@ impl SyncService {
             received_at: now_secs(),
         };
         {
-            let mut pending = self.pending_requests.lock().unwrap();
+            let mut pending = self.pending_requests.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = pending.iter_mut().find(|p| p.device_id == req.device_id) {
                 *existing = req;
             } else {
@@ -500,7 +500,7 @@ impl SyncService {
     /// 待确认配对请求列表（UI 轮询 status 获取；超时 120s 自动清理）。
     pub fn get_pending_requests(&self) -> Vec<PairRequest> {
         let now = now_secs();
-        let mut pending = self.pending_requests.lock().unwrap();
+        let mut pending = self.pending_requests.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|p| now.saturating_sub(p.received_at) < 120);
         pending.clone()
     }
@@ -509,7 +509,7 @@ impl SyncService {
     /// 网络回传（向发起方发送 accepted=true）由调用方另行 send_pair_response。
     pub fn accept_pair_local(&self, req: &PairRequest) -> bool {
         {
-            let mut pending = self.pending_requests.lock().unwrap();
+            let mut pending = self.pending_requests.lock().unwrap_or_else(|e| e.into_inner());
             pending.retain(|p| p.device_id != req.device_id);
         }
         let peer = PairedDevice {
@@ -532,7 +532,7 @@ impl SyncService {
 
     /// 本地拒绝配对请求（同步）：仅移除待确认请求，不加入已配对。
     pub fn reject_pair_local(&self, req: &PairRequest) -> bool {
-        let mut pending = self.pending_requests.lock().unwrap();
+        let mut pending = self.pending_requests.lock().unwrap_or_else(|e| e.into_inner());
         let before = pending.len();
         pending.retain(|p| p.device_id != req.device_id);
         info!("[SYNC] 已拒绝配对请求: {} (removed {})", req.device_name, before - pending.len());
@@ -607,7 +607,7 @@ impl SyncService {
                         return PairOutcome::Pending;
                     }
                     // 兼容旧版目标端：直接完成配对
-                    let mut peer = PairedDevice {
+                    let peer = PairedDevice {
                         device_id: remote.get("device_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         device_name: remote.get("device_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         device_type: match remote.get("device_type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -673,7 +673,7 @@ impl SyncService {
         } else {
             info!("[SYNC] 对方已拒绝配对: {}", device_name);
         }
-        *self.last_pair_result.lock().unwrap() = Some(PairResult {
+        *self.last_pair_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(PairResult {
             device_name: device_name.to_string(),
             accepted,
             at: now_secs(),
@@ -696,7 +696,7 @@ impl SyncService {
     pub fn add_paired(&self, peer: PairedDevice) {
         let name = peer.device_name.clone();
         let is_new = {
-            let mut paired = self.paired.lock().unwrap();
+            let mut paired = self.paired.lock().unwrap_or_else(|e| e.into_inner());
             let existed = paired.contains_key(&peer.device_id);
             // 清理同名同类型的旧 id 条目（安卓重装后 id 变化时替换而非追加）
             if !existed {
@@ -716,7 +716,7 @@ impl SyncService {
 
     /// 移除已配对设备（取消配对）
     pub fn remove_paired(&self, device_id: &str) -> bool {
-        let removed = self.paired.lock().unwrap().remove(device_id).is_some();
+        let removed = self.paired.lock().unwrap_or_else(|e| e.into_inner()).remove(device_id).is_some();
         if removed {
             info!("[SYNC] 移除已配对设备: {}", device_id);
             self.save_persist();
@@ -726,7 +726,7 @@ impl SyncService {
 
     /// 移除已配对设备，并返回被移除设备信息（供调用方通知对端同步取消配对）。
     pub fn remove_paired_with_info(&self, device_id: &str) -> Option<PairedDevice> {
-        let peer = self.paired.lock().unwrap().remove(device_id);
+        let peer = self.paired.lock().unwrap_or_else(|e| e.into_inner()).remove(device_id);
         if peer.is_some() {
             info!("[SYNC] 移除已配对设备: {}", device_id);
             self.save_persist();
@@ -841,7 +841,7 @@ impl SyncService {
                 match event {
                     mdns_sd::ServiceEvent::ServiceResolved(info) => {
                         // 仅进入配对模式才记录发现（未点「开始配对」前设备列表保持为空）
-                        if pairing_code.lock().unwrap().is_none() {
+                        if pairing_code.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                             continue;
                         }
                         // 与 UDP 信标一致：取服务实例名作为 device_id（去除服务类型后缀），
@@ -965,7 +965,7 @@ impl SyncService {
             }
             loop {
                 // 仅进入配对模式才广播信标，避免对端未点「开始配对」就发现本机
-                if pairing_code.lock().unwrap().is_none() {
+                if pairing_code.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 }
@@ -1011,7 +1011,7 @@ impl SyncService {
                         }
                         // 仅本机处于配对模式，且对端信标携带 pairing=1 时才记录发现
                         // （未点「开始配对」前设备列表保持为空）
-                        if listen_pairing.lock().unwrap().is_none() {
+                        if listen_pairing.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                             continue;
                         }
                         if parts[5] != "1" {
@@ -1067,7 +1067,7 @@ impl SyncService {
     /// 一轮配对尝试结束后自动退出配对模式，避免界面一直停留在「配对中」。
     #[allow(dead_code)]
     pub async fn pair_with_all_discovered(&self) -> usize {
-        let code = match self.pairing_code.lock().unwrap().clone() {
+        let code = match self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(c) if !c.is_empty() => c,
             _ => return 0,
         };
@@ -1190,7 +1190,7 @@ impl SyncService {
     pub async fn broadcast_clipboard(&self, text: &str) {
         let hash = format!("{:x}", default_hash(text));
         {
-            let mut last = self.last_clipboard_hash.lock().unwrap();
+            let mut last = self.last_clipboard_hash.lock().unwrap_or_else(|e| e.into_inner());
             if *last == hash {
                 log::debug!("[SYNC] 剪贴板内容与上次一致，跳过广播 (hash={})", hash);
                 return;
@@ -1337,7 +1337,7 @@ impl SyncService {
         }
         let hash = crate::decoder::user_dict::UserDict::user_dict_hash(entries);
         {
-            let mut last = self.last_user_dict_hash.lock().unwrap();
+            let mut last = self.last_user_dict_hash.lock().unwrap_or_else(|e| e.into_inner());
             if *last == hash {
                 log::debug!("[SYNC] 词库快照与上次一致，跳过广播 (hash={})", hash);
                 return;

@@ -368,10 +368,17 @@ object InputModeSwitcher {
 
     /**
      * 大写模式下输入任何按键后，Shift按键状态重置一下
+     *
+     * 【修复「英文每个词首字母都自动大写」】只重置 mToggleStates 是不够的：
+     * 引擎里另有一份 charCase（DecoderEngine.charCase，由 Kernel.setCharCase 写入），
+     * 它只增不减 —— 用户哪怕只点过一次 Shift，这一份也会永久停在 META_SHIFT_ON，
+     * 之后每次英文候选/组字串都被 applyCase 的 titlecase 分支处理，
+     * 表现就是「自动首字母大写」，且关不掉。这里必须同步回引擎。
      */
     fun resetCharCase() {
         if(mToggleStates.modifiers == KeyEvent.META_SHIFT_ON){
             mToggleStates.modifiers = MASK_CASE_LOWER
+            Kernel.setCharCase(MASK_CASE_LOWER)
             (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
         }
     }

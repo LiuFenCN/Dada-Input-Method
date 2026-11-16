@@ -11,6 +11,7 @@
 //!   - `mapull_word.txt`    `词\t读1 读2 ...`       （mapull 词表 + pypinyin 重注音，MIT）
 //!                          **只用来补注音，不整表收词**（词表本身混入大量拼音拼合伪词）
 //!   - `data/blocklist.txt` `词`（一行一词）         手工垃圾黑名单（随代码入库，不从网络采集）
+//!   - `data/collocations.txt` `词<TAB>词频`        高频跨词性搭配（scripts/gen_collocations.py 生成）
 //!   - `data/reading_overrides.txt` `字\t读音1,读音2` 手工读音修正（整行替换单字表读音）
 //!
 //! 管线：合并去重 → 注音（词组最长匹配 + 单字读音先验）→ 多音字展开 → 词频归一
@@ -114,7 +115,7 @@ fn main() {
     let mapull = load_phrase_table(&raw_dir.join("mapull_word.txt"));
     println!("[dictgen] mapull 词语表：{} 词", mapull.len());
 
-    let words = load_jieba(&raw_dir.join("jieba_dict.txt"));
+    let mut words = load_jieba(&raw_dir.join("jieba_dict.txt"));
     println!("[dictgen] jieba 词表：{} 词（去重后）", words.len());
 
     // 注音查表用合并表：pypinyin 自带词组表优先，mapull 仅补齐其缺失的条目。
@@ -126,6 +127,54 @@ fn main() {
     // 单字权重：由「词频 / 词长」聚合的字频代理，再归一化到 MAX_WEIGHT。
     // 先算：mapull 补充词（无词频）借它按「最生僻字」打分。
     let char_weight = build_char_weight(&words, &chars);
+
+    // ---- 高频搭配表（`data/collocations.txt`，由 scripts/gen_collocations.py 生成）----
+    // 词库是纯词表，只有「我+们=我们」这类**词内**组合，没有"我后面常接什么"的句法
+    // 信息。于是 `woxiangchifanle` 的九键 Viterbi 里，「我+向+吃饭+了」与
+    // 「我+想+吃饭+了」的差别只剩「向」(2189761) 和「想」(2176429)——差 0.01 个
+    // log 单位，纯 unigram 分不开，首位就成了「我向吃饭了」。
+    // 把搭配物化成词条后，「我想」从 2 个 token 变 1 个，省下的 token 惩罚
+    // (22.5) 就是 P(想|我)/P(想) 的近似对数值，Viterbi 才有依据选对。
+    //
+    // 🔴 必须放在 `build_char_weight` **之后**：字频代理是「词频/词长」按字聚合，
+    // 若把搭配表也算进去，1476 条新词会让「我」（出现在 400+ 条搭配里）的字频代理
+    // 从 8.6M 暴涨到 15.5M、「想」涨 3.7 倍，进而改变 `normalize_single_chars` 的
+    // 缩放因子 —— 实测连带 12091 条**无关**单字权重被重算（如 渐 276593→258355）。
+    // 搭配表只该贡献词条，不该动单字的地基。
+    let collocations = load_freq_table(&manifest_dir.join("data/collocations.txt"));
+    // 只有【jieba 未收录】的词才是真正需要标记的"搭配词"（第 4 列 `c`）：
+    // jieba 已有的（的时候 / 我要 / 其实）是语料里的真实词，标了会禁止它们
+    // 作为九键候选，那是倒退。
+    let mut colloc_new: HashSet<String> = HashSet::new();
+    for (w, f) in &collocations {
+        match words.get_mut(w) {
+            // jieba 已有该词：词频取较大者，绝不压低真实词频
+            Some(cur) => {
+                if *f > *cur {
+                    *cur = *f;
+                }
+            }
+            None => {
+                words.insert(w.clone(), *f);
+                colloc_new.insert(w.clone());
+            }
+        }
+    }
+    println!(
+        "[dictgen] 搭配表：{} 条，其中 {} 条 jieba 未收录（标记为搭配词，只作 Viterbi 粘合剂）",
+        collocations.len(),
+        colloc_new.len()
+    );
+
+    // ---- 人工裁决词条（`data/manual_words.txt`，无条件覆盖词频）----
+    // 优先级 manual > collocations > jieba。只用于自动方法做不对的判断，
+    // 例如 jieba 根本没收录「是的」（只有「似的」4637）⇒ 全拼 shide 首位是「似的」。
+    // 必须写在源文件里：手工改 `out/core.dict` 下次重跑就没了（11-04 就这么丢过）。
+    let manual = load_freq_table(&manifest_dir.join("data/manual_words.txt"));
+    for (w, f) in &manual {
+        words.insert(w.clone(), *f);
+    }
+    println!("[dictgen] 人工裁决词条：{} 条（无条件覆盖词频）", manual.len());
 
     // 补充词条：jieba 未收录、但词组注音表确认过的成语/固定短语。
     // mapull 只进上面的 lookup_phrases 补注音，**不整表收词**：该表 31.8 万词里
@@ -188,6 +237,7 @@ fn main() {
         &extras,
         &prior,
         &blocklist,
+        &colloc_new,
     );
     println!("[dictgen] 核心词库：{} 条", core.len());
 
@@ -221,6 +271,10 @@ struct Entry {
     /// 带空格拼音（单字为单个音节）
     pinyin: String,
     weight: u64,
+    /// 【v282】搭配词标记：写出时在第 4 列追加 `c`。
+    /// 引擎据此把该词只用作九键整句 Viterbi 的组句粘合剂，不放进候选区
+    /// （否则 64426 首位会从「你好」变成搭配词「你敢」，见 data/collocations.txt）。
+    colloc: bool,
 }
 
 /// jieba 词频 → 自有权重（线性放大 + 钳制）。
@@ -361,6 +415,42 @@ fn load_jieba(path: &Path) -> HashMap<String, u64> {
         }
     }
     m
+}
+
+/// 高频搭配表（`data/collocations.txt`）：`词<TAB>词频`，`#` 开头为注释；文件可缺省。
+/// 词频是 jieba 量级，由 `scripts/gen_collocations.py` 按组成字词信的**几何平均**估出
+/// （几何平均体现"搭配频率受两端共同约束"：我 再高频，我鼾 也不会常用）。
+fn load_freq_table(path: &Path) -> HashMap<String, u64> {
+    let mut out: HashMap<String, u64> = HashMap::new();
+    if !path.exists() {
+        return out;
+    }
+    for line in read_lines(path) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(2, '\t');
+        let w = match it.next() {
+            Some(w) if !w.is_empty() => w,
+            _ => continue,
+        };
+        let f = match it.next().and_then(|s| s.trim().parse::<u64>().ok()) {
+            Some(f) => f,
+            None => continue,
+        };
+        // 只收 2..=MAX_WORD_LEN 字的纯汉字词条：单字搭配无意义，含非汉字的
+        // （AT&T / B超 之类）交给英文表处理，混进来会让 phonize_word 失败。
+        let n = w.chars().count();
+        if n < 2 || n > MAX_WORD_LEN || !w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        {
+            continue;
+        }
+        let e = out.entry(w.to_string()).or_insert(0);
+        if f > *e {
+            *e = f;
+        }
+    }
+    out
 }
 
 /// 手工垃圾黑名单（`blocklist.txt`，一行一词，`#` 开头为注释；文件可缺省）。
@@ -504,6 +594,7 @@ fn build_core(
     extras: &HashMap<String, (Vec<String>, u64)>,
     prior: &HashMap<char, HashMap<String, u32>>,
     blocklist: &HashSet<String>,
+    colloc: &HashSet<String>,
 ) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     let mut skipped_no_reading = 0usize;
@@ -522,6 +613,7 @@ fn build_core(
         let w = char_weight.get(c).copied().unwrap_or(1);
         for r in readings {
             out.push(Entry {
+                colloc: false,
                 word: c.to_string(),
                 pinyin: r.clone(),
                 weight: reading_weight(w, *c, r, readings, prior),
@@ -546,6 +638,7 @@ fn build_core(
             Some(s) => {
                 added_jieba += 1;
                 out.push(Entry {
+                    colloc: colloc.contains(w),
                     word: w.clone(),
                     pinyin: s.join(" "),
                     weight: norm_weight(words[w]),
@@ -571,6 +664,7 @@ fn build_core(
         }
         let (sylls, weight) = &extras[w];
         out.push(Entry {
+            colloc: false,
             word: w.clone(),
             pinyin: sylls.join(" "),
             weight: *weight,
@@ -625,6 +719,7 @@ fn build_category(
         }
         if let Some(s) = phonize_word(w, phrases, chars, prior) {
             out.push(Entry {
+                colloc: false,
                 word: w.clone(),
                 pinyin: s.join(" "),
                 weight: merged[w],
@@ -770,14 +865,17 @@ fn write_core_split(dir: &Path, entries: &[Entry], rare_threshold: u64) {
         writeln!(wr, "{}\t{}", FORMAT_MAGIC, FORMAT_VERSION)?;
         for e in entries {
             let single = e.pinyin.split_whitespace().count() <= 1;
+            // 第 4 列 `c` = 搭配词（见 Entry::colloc）。引擎只把它当九键 Viterbi
+            // 的组句粘合剂，不放进候选区。
+            let tag = if e.colloc { "\tc" } else { "" };
             if single || e.weight >= rare_threshold {
                 if single {
                     n_single += 1;
                 }
-                writeln!(wc, "{}\t{}\t{}", e.word, e.pinyin, e.weight)?;
+                writeln!(wc, "{}\t{}\t{}{}", e.word, e.pinyin, e.weight, tag)?;
                 n_common += 1;
             } else {
-                writeln!(wr, "{}\t{}\t{}", e.word, e.pinyin, e.weight)?;
+                writeln!(wr, "{}\t{}\t{}{}", e.word, e.pinyin, e.weight, tag)?;
                 n_rare += 1;
             }
         }

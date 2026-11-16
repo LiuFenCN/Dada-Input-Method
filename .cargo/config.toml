@@ -6,6 +6,21 @@
 # 报 "系统找不到指定的路径"（Os code 3）—— 报错信息完全看不出真实查找位置，
 # 极易误判成图标文件或权限问题。RC_PATH 直接指定绝对路径绕过整条推断链。
 # SDK 版本：F:\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe
+# 【Android 16KB 页】Android 15+ 的 16KB page size 设备要求 .so 的 LOAD 段
+# 按 16KB 对齐，否则系统弹「应用兼容性」警告（库未 16KB 对齐）。
+# 默认 NDK 链接器给 4KB（readelf -l 看 Align=0x1000），必须显式抬到 0x4000。
+[target.aarch64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
 [env]
 RC_PATH = "F:\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\rc.exe"
 WindowsSdkDir = "F:\\Windows Kits\\10\\"

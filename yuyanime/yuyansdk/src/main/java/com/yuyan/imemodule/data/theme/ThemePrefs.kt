@@ -63,10 +63,13 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
         summary = R.string.follow_system_day_night_theme_summary
     )
 
+    // 【v287】跟随系统日夜的默认主题改成液态玻璃一对（浅色玻璃 / 深色玻璃）。
+    // 旧默认是 MaterialLight / MaterialDark —— 实色板，和设置程序、PC 候选窗的
+    // 玻璃语言完全不是一套。这里只改**默认值**：用户已经手动选过的主题不受影响。
     val lightModeTheme = themePreference(
         R.string.light_mode_theme,
         "light_mode_theme",
-        ThemePreset.MaterialLight,
+        ThemePreset.LiquidGlass,
         enableUiOn = {
             followSystemDayNightTheme.getValue()
         })
@@ -74,7 +77,7 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
     val darkModeTheme = themePreference(
         R.string.dark_mode_theme,
         "dark_mode_theme",
-        ThemePreset.MaterialDark,
+        ThemePreset.LiquidGlassDark,
         enableUiOn = {
             followSystemDayNightTheme.getValue()
         })

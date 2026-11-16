@@ -40,6 +40,10 @@
     <string name="changeKeyboard">切换键盘</string>
     <string name="chinese_input_setting">中文输入</string>
     <string name="search_english_cell">英文单词补全</string>
+    <string name="abc_auto_capitalize">英文首字母自动大写</string>
+    <string name="keyboard_appearance_setting">键盘外观</string>
+    <string name="keyboard_behavior_setting">按键行为</string>
+    <string name="keyboard_physical_setting">实体键盘</string>
     <string name="setting_jian_fan">繁体输入</string>
     <string name="chinese_association">中文联想</string>
     <string name="chinese_association_date">中文联想显示时间</string>

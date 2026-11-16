@@ -39,6 +39,19 @@ sealed class Theme : Parcelable {
 
     abstract val popupBackgroundColor: Int    // 长按弹窗背景色
 
+    /**
+     * 【v291 主题框架】「是否玻璃主题」不再靠主题名猜（v289/v290 的
+     * `name.startsWith("LiquidGlass")` 是约定不是 token，用户换了自定义玻璃主题就失效）。
+     *
+     * 判据改为**从主题自己的 token 推导**：键盘底色带透明度（alpha < 0xE0）即视为玻璃。
+     * 这样任何自定义主题/用户主题只要把底色设成半透明，就自动获得玻璃窗口行为。
+     */
+    val glass: Boolean get() = (keyboardColor ushr 24) < 0xE0
+
+    /** 玻璃浓度（0~255）：键盘底色的 alpha 即浓度，供设置页/候选条等派生使用。 */
+    val glassAlpha: Int get() = (keyboardColor ushr 24) and 0xFF
+
+
     open fun backgroundDrawable(keyBorder: Boolean = false): Drawable {
         return if(keyboardResources != 0){
             ContextCompat.getDrawable(Launcher.instance.context, keyboardResources)!!

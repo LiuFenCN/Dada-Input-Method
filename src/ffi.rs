@@ -326,8 +326,7 @@ pub struct RimeApi {
     pub change_page: unsafe extern "C" fn(RimeSessionId, Bool) -> Bool,
 }
 
-impl Default for RimeApi {
-    fn default() -> Self {
-        unsafe { std::mem::zeroed() }
-    }
-}
+// 不提供 `Default`：RimeApi 全是 `extern "C" fn` 函数指针，函数指针类型不允许零值，
+// `mem::zeroed()` 属于未定义行为（rustc 会报 `does not permit zero-initialization`）。
+// 正确做法只有一个方向——由 rime 的 `RimeGetApi` 返回真实表（见 `RimeCore`），
+// 想表达「空表」请用 `Option<RimeApi>`，不要伪造零值结构体。

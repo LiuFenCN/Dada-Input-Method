@@ -37,6 +37,30 @@ pub struct Dict {
     pub word_pool: Vec<String>,
     pub word_by_pinyin: HashMap<String, Vec<(u32, u64)>>,
     pub word_by_t9: HashMap<String, Vec<(u32, u64)>>,
+    /// 【v282】搭配词索引：词库第 4 列标 `c` 的条目（见 dictgen 的
+    /// `data/collocations.txt`，由 `scripts/gen_collocations.py` 生成）。
+    ///
+    /// 搭配词（我想 / 你敢 / 可以去）**只作九键整句 Viterbi 的组句粘合剂**，
+    /// 不参与整词候选 / 前缀候选的竞争。因为它们是「代词 × 助动词」交叉生成的
+    /// 口语搭配，权重由几何平均**估算**而来，不是语料统计；拿去跟 jieba 比较
+    /// 必然顶掉同音真词 —— 实测 `64426` 首位从「你好」变成「你敢」（「你好」
+    /// 在 jieba 里只有 725，而搭配权重必须 > 3200 才够修正 Viterbi，两者无解）。
+    /// 全拼路径不受影响：`woxiang` 依然能直接打出「我想」。
+    pub colloc_words: HashSet<u32>,
+    /// 【v283】词池索引 -> **叠加用户词库之前**的静态词频。只记录被自学习条目
+    /// 覆盖过的词（≤ 用户词条数量级，几十 KB），不是全量 65 万词的平行数组。
+    ///
+    /// 为什么必须留底：自学习权重是 `USER_TIER(1e9) + 次数×USER_BUMP`，那个 1e9
+    /// 只是「候选排序时稳压静态词频」的**分层标记**，不代表真出现过十亿次。
+    /// `apply_*` 用 `e.1 = e.1.max(w)` 覆盖后，该词的真实词频就**永久丢失**了，
+    /// 于是九键 Viterbi 打分只能读到这个假频次：
+    ///   真机 `T 32653 到了 15` / `T 244326 吃饭 10` 把「到了」「吃饭」抬到 1e9 档，
+    ///   `ln(1e9)=20.72` 与静态量纲（ln(18492)=9.8）完全不可比；
+    ///   而单字节点没有还原（`T 53 了 405`、`T 244 吃 18`）反而各自吃到 20.72，
+    ///   于是「我想吃饭了」被解成「我想吃到了」（两路径仅差 0.4 分）。
+    /// 有了本表，打分才能还原成「静态词频 + 学习次数带来的温和加成」，
+    /// PC（无用户词库）与真机（12950 条用户词条）结果一致。
+    pub static_weight: HashMap<u32, u64>,
     /// 词 -> (带空格拼音, 词频)：解码时反推九键顶部拼音串（按词频取最高频拼音）。
     pub word_to_pinyin: HashMap<String, (String, u64)>,
     /// 自定义短语：编码(小写字母/数字) -> 短语列表（来自 custom_phrases.dict.yaml）。
@@ -62,6 +86,28 @@ pub struct Dict {
     /// （`known_common` 是二值标记，而 8105 字表连生僻的扩展 A 区字都收录，
     /// 仅靠它排序等于不排序，故必须用真实词频）。
     pub char_weight: HashMap<char, u64>,
+    /// 【v240】「一位之差音节」索引：把音节某一位换成占位符 `#` 得到的模式 → 该音节。
+    ///
+    /// 用途：打错的拼音按**最接近**的合法音节解释（用户 2026-10-30 报
+    /// 「xuiianjukumulu 这种打错的拼音，应该按能匹配到的来匹配，自动适应离错误最小的结果」）。
+    /// 例：`iian` → 模式 `#ian`/`i#an`/`ii#n`/`iia#`，其中 `#ian` 命中 `xian`？不 —— 是
+    /// `iian` 的 `#ian` 命中 `xian`（长度相同、只差首位）；`xuiian` 删掉一个 i 才成 `xuian`。
+    /// 见 `engine::fuzzy_edit_correct`。
+    ///
+    /// 为什么需要索引：纠错 DP 每个子串都要问"有没有只差一位的真实音节"，直接遍历
+    /// 400+ 音节 × 每键 6 个候选子串 = 每次上千次字符串比较，连打会累积成迟滞。
+    pub syll_wild: HashMap<String, String>,
+    /// 【v241】「交换相邻两位音节」索引：把音节里某对相邻字符对调得到的串 → 原音节。
+    ///
+    /// 用途：打错键的另一种高频形态是**两指滚键顺序反了**，用户肉眼一看就知道是哪个音。
+    /// 用户 2026-10-30 报障原话：「打动画，打成了 donghau。很明显第二个分词话 hua 成了
+    /// hau。这时可以先尝试调换字母顺序来匹配正确分词。」
+    /// 例：`hua` → 交换末两位 → `hau` ⇒ `syll_swap["hau"] = "hua"`。
+    ///
+    /// 与 `syll_wild`（一位替换）并列，但**优先级更高**：交换不改变串长、只调内部顺序，
+    /// 比"改掉某一个键"更贴合「手速太快两指换位」这种真实成因。见
+    /// `engine::fuzzy_edit_correct`。
+    pub syll_swap: HashMap<String, String>,
     /// 模糊拼音：精确音节 -> 等价音节列表（含自身），供全拼与九键候选扩展。
     pub fuzzy_syll_map: HashMap<String, Vec<String>>,
     /// 模糊拼音：T9 数字串 -> 等价目标数字串列表（不含自身），供九键整词查询扩展。
@@ -71,6 +117,16 @@ pub struct Dict {
     /// 由基础词库（多字词相邻字对）静态种子 + 个人词库自学习动态叠加，
     /// 任意不在词典里的新组合也能据此即时拼出（见 `engine::assoc_compose`）。
     pub assoc: HashMap<char, HashMap<char, u64>>,
+    /// 首字母索引：多音节词的「每音节首字母串」→ 词池 id 列表（按词频降序，每键 ≤8）。
+    ///
+    /// 【v320】为什么需要：`initials_candidates` 原来的做法是把每个字母枚举成
+    /// 「以该字母开头的音节」，再把组合拼起来查 `word_by_pinyin`。4 个字母时
+    /// 组合数 ≈ 20⁴ 直接撞上 4096 的组合上限 → 整条简拼路径被放弃，`nzbc`
+    /// 只能退回「逐字母取首位单字」的拼接（`能走保持` 这类伪整词），「你真不错」
+    /// 永远出不来。改成建索引：加载时按行内**空格分隔的拼音**取每段首字母，
+    /// 查询 O(1)，与字母数无关，5~6 字母简拼也能命中。
+    /// 只收词频 ≥1000 的词（简拼要的是常用整词，不收冷僻词省内存）。
+    pub initials_index: HashMap<String, Vec<(u32, u64)>>,
     /// 用户自学习词的字串索引：连续拼音子串(去空格) -> (汉字子串, 权重)。
     /// 学习「星露谷物语」(xing lu gu wu yu) 后，打 xinglugu 直接命中「星露谷」、
     /// wuyu 命中「物语」——解决"短拼音与已学长词不匹配"（自学习词不必等整串重拼，
@@ -217,6 +273,26 @@ pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, conte
     let mut t_single = std::time::Duration::ZERO;
     let mut t_multi = std::time::Duration::ZERO;
     let (mut n_lines, mut n_single, mut n_multi) = (0usize, 0usize, 0usize);
+    // 【v239】繁体条目清洗。
+    //
+    // `core.dict` 里混着 416 条**纯繁体**条目且词频不低（`簡` 70464、`鏈` 64755、
+    // `後` 26449、`氣` 20608、`淨` 3325…），用户打 jian/qi/jing 时候选里就会冒繁体字
+    // （用户报障原话：「有时候我打字的候选中混入了繁体字」）。词库本该只存简体，
+    // 繁体输出由 `s2t` 在提交时单独转换 —— 所以进引擎前洗一遍：
+    //   · 转成简体后**与已有条目重名** → 这条繁体孪生就是纯垃圾，直接丢掉；
+    //   · 转成简体后不重名（如 `黃凱芹`→`黄凯芹`）→ 以简体形式收录。
+    // 只处理"纯繁体专用字"，`乾隆/狼藉/魏徵/於梨华` 这类正确简体的不动（见 s2t::t2s_dict）。
+    let word_set: std::collections::HashSet<&str> = if content.chars().any(crate::decoder::s2t::is_trad_only) {
+        content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| l.split('\t').next())
+            .filter(|w| !w.is_empty())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("---") {
@@ -233,6 +309,17 @@ pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, conte
         // 语义等价：原代码只读 parts[0..3]，且用 `len()<2` 判短路。
         let mut parts = line.split('\t');
         let word = parts.next().unwrap_or("");
+        // 【v239】繁体 → 简体（无变化时零开销借用原串）
+        let word_norm: std::borrow::Cow<str> = match crate::decoder::s2t::t2s_dict(word) {
+            Some(conv) => {
+                if word_set.contains(conv.as_str()) {
+                    continue; // 简体同形条目已存在，繁体那条是重复垃圾
+                }
+                std::borrow::Cow::Owned(conv)
+            }
+            None => std::borrow::Cow::Borrowed(word),
+        };
+        let word = word_norm.as_ref();
         let Some(pinyin) = parts.next() else {
             continue;
         };
@@ -246,6 +333,9 @@ pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, conte
             .next()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(1);
+        // 【v282】第 4 列来源标记：`c` = 搭配词，只作九键 Viterbi 粘合剂、不进候选。
+        // 老词库没有第 4 列，map_or 得 false，行为与之前完全一致。
+        let is_colloc = parts.next().map_or(false, |s| s.trim() == "c");
         // 字间关联度种子：多字词的相邻字对按词频累计（词是字的组合）
         let t_pairs_one = std::time::Instant::now();
         d.add_word_pairs(word, weight);
@@ -305,6 +395,9 @@ pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, conte
             // 多音节：`sylls.concat()` 等价于去掉所有空白，直接用流式 collect，省一次 Vec
             let pnospace: String = pinyin.split_whitespace().collect();
             let wi = pool_word_fast(&mut d.word_pool, pool_idx, word);
+            if is_colloc {
+                d.colloc_words.insert(wi);
+            }
             // [启动优化] 先算 t9 再把 pnospace move 进 map，省掉原来的 pnospace.clone()。
             // 两张表互相独立，插入先后不影响最终内容。
             let t9 = pinyin_to_t9(&pnospace);
@@ -317,6 +410,21 @@ pub fn parse_dict_lines(d: &mut Dict, pool_idx: &mut HashMap<String, u32>, conte
                 .or_default()
                 .push((wi, weight));
             insert_word_pinyin(&mut d.word_to_pinyin, word, pinyin, weight);
+            // 【v320】首字母索引：词频够高的 2~4 音节词按「首字母串」入索引，
+            // 让 nzbc 这类纯简拼直接查到整词（见 `initials_index` 的说明）。
+            // 这里复用上面同一次 `split_whitespace`，不额外分配 Vec。
+            if weight >= 1000 {
+                let n_syll = pinyin.split_whitespace().count();
+                if (2..=4).contains(&n_syll) {
+                    let mut init = String::with_capacity(n_syll);
+                    for s in pinyin.split_whitespace() {
+                        if let Some(c) = s.chars().next() {
+                            init.push(c);
+                        }
+                    }
+                    d.initials_index.entry(init).or_default().push((wi, weight));
+                }
+            }
             t_multi += t_branch.elapsed();
         }
     }
@@ -375,6 +483,10 @@ impl Dict {
         for v in self.word_by_t9.values_mut() {
             v.sort_by(|a, b| b.1.cmp(&a.1));
             v.truncate(WORD_PER_KEY);
+        }
+        for v in self.initials_index.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v.truncate(8);
         }
         self.trim_word_to_pinyin(300);
         for m in self.assoc.values_mut() {
@@ -549,6 +661,11 @@ impl Dict {
         for v in d.word_by_t9.values_mut() {
             v.sort_by(|a, b| b.1.cmp(&a.1));
             v.truncate(WORD_PER_KEY);
+        }
+        // 【v320】首字母索引收敛：同一简拼键下按词频降序，只留前 8 个整词。
+        for v in d.initials_index.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v.truncate(8);
         }
         // 词典长词子串：已整体移除（内存优化），user_substr/assoc 兜底。
         for v in d.syll_by_t9.values_mut() {
@@ -885,6 +1002,106 @@ impl Dict {
             out.insert(ch, v.into_iter().map(|(s, _)| s).collect());
         }
         self.char_readings = out;
+        // char_by_syll 变了，「一位之差音节」索引也必须跟着重建（同一时机）。
+        self.rebuild_syll_wild();
+    }
+
+    /// 重建「一位之差音节」索引（见字段 `syll_wild` 的说明）。
+    ///
+    /// 单字符音节（a/o/e 与 n/d/w 这类"成音节辅音"）不参与：长度 1 的串"替换一位"
+    /// 等于任意字符，只会把纠错拉向无意义单字。
+    /// **遍历顺序必须确定**（先按音节字典序排序）：HashMap 迭代序每个进程不同，
+    /// 同一模式可能对应多个音节（`#ian` → xian/bian/pian…），不排序的话纠错结果
+    /// 每次启动都不一样 —— 与 v233/v234 的"排序必须有 tiebreaker"是同一条铁律。
+    pub fn rebuild_syll_wild(&mut self) {
+        let mut keys: Vec<&String> = self
+            .char_by_syll
+            .keys()
+            .filter(|k| k.chars().count() >= 2 && k.chars().count() <= 6)
+            .collect();
+        keys.sort();
+        let mut m: HashMap<String, String> = HashMap::with_capacity(keys.len() * 4);
+        for k in keys {
+            let cs: Vec<char> = k.chars().collect();
+            for i in 0..cs.len() {
+                let mut p = cs.clone();
+                p[i] = '#';
+                let pat: String = p.into_iter().collect();
+                // 先到先得（字典序最小者），保证跨进程一致
+                m.entry(pat).or_insert_with(|| k.clone());
+            }
+        }
+        self.syll_wild = m;
+        self.rebuild_syll_swap();
+    }
+
+    /// 重建「交换相邻两位音节」索引（见字段 `syll_swap` 的说明）。
+    ///
+    /// 与 `rebuild_syll_wild` 同一批键（长度 2~6 的真实音节），遍历顺序同样**先排序**：
+    /// 同一模式可能对应多个音节（`anha` 交换末两位 = `ahna`? 不 —— 是 `naha` 这种），
+    /// HashMap 迭代序每进程不同，不排序会让纠错结果每次启动都不一样。
+    pub fn rebuild_syll_swap(&mut self) {
+        let mut keys: Vec<&String> = self
+            .char_by_syll
+            .keys()
+            .filter(|k| k.chars().count() >= 2 && k.chars().count() <= 6)
+            .collect();
+        keys.sort();
+        let mut m: HashMap<String, String> = HashMap::with_capacity(keys.len() * 3);
+        for k in keys {
+            let cs: Vec<char> = k.chars().collect();
+            for i in 0..cs.len() - 1 {
+                // 两位相同（`aa`/`ii`）交换后还是原串，无意义
+                if cs[i] == cs[i + 1] {
+                    continue;
+                }
+                let mut p = cs.clone();
+                p.swap(i, i + 1);
+                let pat: String = p.into_iter().collect();
+                // 先到先得（字典序最小者），保证跨进程一致
+                m.entry(pat).or_insert_with(|| k.clone());
+            }
+        }
+        self.syll_swap = m;
+    }
+
+    /// 找与 `sub` **长度相同、只差一对相邻字符互换**的真实音节（两指滚键的典型形态）。
+    ///
+    /// `donghau` 的 `hau` → `hua`（交换 `a`/`u`），就是用户 2026-10-30 举的例子。
+    /// 返回 `None` 表示没有这种"换位"音节。
+    pub fn swap_syllable(&self, sub: &str) -> Option<&str> {
+        let len = sub.chars().count();
+        if len < 2 || len > 6 {
+            return None;
+        }
+        // 精确音节已先行，命中自身说明 sub 本来就是音节 —— 与 near_syllable 同口径跳过
+        match self.syll_swap.get(sub) {
+            Some(alt) if alt != sub => Some(alt.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 找与 `sub` **长度相同、只差一位**的真实音节（打错一个键的典型形态）。
+    ///
+    /// 返回 `None` 表示没有这种"一位之差"的音节（那就只能靠删除/换位纠错）。
+    pub fn near_syllable(&self, sub: &str) -> Option<&str> {
+        let cs: Vec<char> = sub.chars().collect();
+        if cs.len() < 2 || cs.len() > 6 {
+            return None;
+        }
+        for i in 0..cs.len() {
+            let mut p = cs.clone();
+            p[i] = '#';
+            let pat: String = p.into_iter().collect();
+            if let Some(alt) = self.syll_wild.get(&pat) {
+                // 模式里只有第 i 位是通配，其余位必然与 sub 相同 ⇒ alt 与 sub 只差一位。
+                // `alt == sub` 说明 sub 自己就是音节（精确匹配已先行，这里跳过）。
+                if alt != sub && self.char_by_syll.contains_key(alt.as_str()) {
+                    return Some(alt.as_str());
+                }
+            }
+        }
+        None
     }
 }
 

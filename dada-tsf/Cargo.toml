@@ -6,7 +6,9 @@ description = "Dadashurufa TSF text service (full Rust) — replaces WeaselTSF +
 
 [lib]
 name = "dada_tsf"
-crate-type = ["cdylib"]
+# rlib：让 `cargo test -p dada-tsf --lib` 能跑纯逻辑单测（三空格计数等）；
+# cdylib：部署用的 DLL 不受影响。
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ime-core = { path = "../" }

@@ -176,7 +176,10 @@
   /* ---------- 玻璃卡片 ---------- */
   .glass-card {
     position: relative;
-    border-radius: var(--radius-xl);
+    /* 【v303】圆角与安卓设置页的分组卡统一成 16px。
+       之前是 radius-xl（24px），一屏四五张卡时圆角过圆，
+       和设置页/候选窗不是同一套语言。 */
+    border-radius: var(--radius-lg);
     background: linear-gradient(
       180deg,
       rgb(var(--glass-tint) / var(--glass-a-top)) 0%,

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设置界面统一玻璃底色（深色）：同一组令牌，把"透白"换成"透黑"。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#F2181A1F"
+        android:centerColor="#EA15171C"
+        android:endColor="#E61C1F26" />
+</shape>

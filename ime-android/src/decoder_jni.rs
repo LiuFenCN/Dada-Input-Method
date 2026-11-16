@@ -19,6 +19,34 @@ use ime_core::decoder::{
 use ime_core::decoder::handwriting::{HwTemplates, TEMPLATE_AUG};
 use ime_core::decoder::hw_nn::HwNet;
 
+/// 【P0】跨 FFI 边界的 panic 防护。
+///
+/// 为什么必须有：`extern "system"` 函数一旦让 unwind 越过边界，Rust 会直接 abort
+/// 整个进程 —— 宿主应用（输入法框架 / Android 进程）会跟着整体崩溃，
+/// 而不是"输入法报个错"。解码核里有大量切片索引与 `unwrap`，越界并不遥远。
+///
+/// 用法：把函数体裹进来，panic 时记录日志并返回该返回类型的安全默认值
+/// （指针类 `null_mut()`、整数 `0`、`()`），让宿主继续活着。
+/// `AssertUnwindSafe` 是必要的：函数体捕获裸指针与会话 `Mutex`，它们不是
+/// `UnwindSafe`；我们只丢弃本次结果、不复用中间态，因此是安全的。
+macro_rules! ffi_guard {
+    ($default:expr, $body:block) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                log::error!("[DecoderJNI] FFI panic caught at boundary: {}", msg);
+                $default
+            }
+        }
+    };
+}
+
+
 /// 【部署取证】自研解码核版本串 —— 每次改动核心必须递增。
 ///
 /// 与 Windows 侧 `dada-tsf/src/tsf.rs::DLL_VERSION` 同一做法：**每次部署必须能
@@ -30,7 +58,7 @@ use ime_core::decoder::hw_nn::HwNet;
 ///   1. 构建产物 `target/aarch64-linux-android/release/libime_android.so`
 ///   2. APK 内 `lib/arm64-v8a/libime_android.so`
 ///   3. 运行时 `adb logcat -s DadashurufaIME`（init 日志会打印）
-pub const CORE_VERSION: &str = "core-2026-10-09-nn-udcounts";
+pub const CORE_VERSION: &str = "core-2026-11-12-t9-compose-py2";
 
 /// 【哒哒输入法】安卓单键热路径候选上限。
 /// 解码核心（Windows 共用）会为多音节整串/分词层生成几百条候选（实测可达 600+），
@@ -149,39 +177,43 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_init(
     _class: JClass,
     dict_dir: JString,
 ) -> jboolean {
-    // DecoderNative 独立入口（不走 ImeCore.init 时 logger 未初始化，Rust log 全丢）：
-    // 这里确保 android logger 就绪，让 record/apply/t9sync 的诊断日志能进 logcat。
-    #[cfg(target_os = "android")]
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("DadashurufaIME"),
-    );
-    let dir: String = jstr(&mut env, &dict_dir);
-    log::info!("[DecoderJNI] init dict_dir={}", dir);
-    // Android 端无五笔键盘：跳过 wubi86.dict.yaml 加载，省 ~25MB native 内存
-    // （输入法内存过大是系统 LMK 杀进程/卡死的根因之一）。
-    ime_core::decoder::dict::set_skip_wubi(true);
-    let dict = Dict::from_rime_dict_dir(Path::new(&dir));
-    if dict.char_by_syll.is_empty() {
-        log::error!("[DecoderJNI] dict empty (check path): {}", dir);
-        return JNI_FALSE;
-    }
-    let mut session = DecoderSession::new(dict);
-    session.set_dict_dir(&dir);
-    // 默认开启全部模糊拼音（与微信输入法默认体验对齐；后续可通过 setFuzzyConfig 动态关闭）。
-    session.set_fuzzy_config(FuzzyConfig::all());
-    match SESSION.set(Mutex::new(session)) {
-        Ok(()) => {
-            log::info!("[DecoderJNI] init ok (core {})", CORE_VERSION);
-            // 【PC → 安卓 移植】会话就绪后，后台补加载生僻字词库（core_rare.dict）。
-            // 放在 SESSION.set 之后：解析时要对该会话加锁，必须先存在。
-            spawn_rare_loader(dir.clone());
-            JNI_TRUE
+    ffi_guard!(0, {
+
+        // DecoderNative 独立入口（不走 ImeCore.init 时 logger 未初始化，Rust log 全丢）：
+        // 这里确保 android logger 就绪，让 record/apply/t9sync 的诊断日志能进 logcat。
+        #[cfg(target_os = "android")]
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("DadashurufaIME"),
+        );
+        let dir: String = jstr(&mut env, &dict_dir);
+        log::info!("[DecoderJNI] init dict_dir={}", dir);
+        // Android 端无五笔键盘：跳过 wubi86.dict.yaml 加载，省 ~25MB native 内存
+        // （输入法内存过大是系统 LMK 杀进程/卡死的根因之一）。
+        ime_core::decoder::dict::set_skip_wubi(true);
+        let dict = Dict::from_rime_dict_dir(Path::new(&dir));
+        if dict.char_by_syll.is_empty() {
+            log::error!("[DecoderJNI] dict empty (check path): {}", dir);
+            return JNI_FALSE;
         }
-        Err(_) => JNI_TRUE, // 已初始化，视为成功（幂等）
-    }
+        let mut session = DecoderSession::new(dict);
+        session.set_dict_dir(&dir);
+        // 默认开启全部模糊拼音（与微信输入法默认体验对齐；后续可通过 setFuzzyConfig 动态关闭）。
+        session.set_fuzzy_config(FuzzyConfig::all());
+        match SESSION.set(Mutex::new(session)) {
+            Ok(()) => {
+                log::info!("[DecoderJNI] init ok (core {})", CORE_VERSION);
+                // 【PC → 安卓 移植】会话就绪后，后台补加载生僻字词库（core_rare.dict）。
+                // 放在 SESSION.set 之后：解析时要对该会话加锁，必须先存在。
+                spawn_rare_loader(dir.clone());
+                JNI_TRUE
+            }
+            Err(_) => JNI_TRUE, // 已初始化，视为成功（幂等）
+        }
+    })
 }
+
 
 /// Java: DecoderNative.inputPinyin(input: String): String
 #[no_mangle]
@@ -190,15 +222,19 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputPinyin(
     _class: JClass,
     input: JString,
 ) -> jstring {
-    let s = jstr(&mut env, &input);
-    let composition = match get_session() {
-        Some(g) => g.lock().unwrap().input_pinyin(&s),
-        None => return std::ptr::null_mut(),
-    };
-    env.new_string(&composition)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &input);
+        let composition = match get_session() {
+            Some(g) => g.lock().unwrap_or_else(|e| e.into_inner()).input_pinyin(&s),
+            None => return std::ptr::null_mut(),
+        };
+        env.new_string(&composition)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.getPinyinCandidates(): String[]
 #[no_mangle]
@@ -206,13 +242,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getPinyinCandidate
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items = get_session()
-        .map(|g| g.lock().unwrap().pinyin_candidates())
-        .unwrap_or_default();
-    // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
-    let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).pinyin_candidates())
+            .unwrap_or_default();
+        // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
+        let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.getPinyinComments(): String[]
 ///
@@ -224,19 +264,23 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getPinyinComments(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items: Vec<String> = get_session()
-        .map(|g| {
-            g.lock()
-                .unwrap()
-                .pinyin_candidates_with_comments()
-                .into_iter()
-                .take(MAX_CAND)
-                .map(|(_, cm)| cm)
-                .collect()
-        })
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items: Vec<String> = get_session()
+            .map(|g| {
+                g.lock()
+                    .unwrap()
+                    .pinyin_candidates_with_comments()
+                    .into_iter()
+                    .take(MAX_CAND)
+                    .map(|(_, cm)| cm)
+                    .collect()
+            })
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.setDoublePinyinScheme(scheme: Int): void
 #[no_mangle]
@@ -245,10 +289,14 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setDoublePinyinSch
     _class: JClass,
     scheme: i32,
 ) {
-    if let Some(g) = get_session() {
-        g.lock().unwrap().set_scheme(DoublePinyinScheme::from_i32(scheme));
-    }
+    ffi_guard!((), {
+
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).set_scheme(DoublePinyinScheme::from_i32(scheme));
+        }
+    })
 }
+
 
 /// Java: DecoderNative.inputDoublePinyin(input: String): String
 #[no_mangle]
@@ -257,15 +305,19 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputDoublePinyin(
     _class: JClass,
     input: JString,
 ) -> jstring {
-    let s = jstr(&mut env, &input);
-    let composition = match get_session() {
-        Some(g) => g.lock().unwrap().input_double_pinyin(&s),
-        None => return std::ptr::null_mut(),
-    };
-    env.new_string(&composition)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &input);
+        let composition = match get_session() {
+            Some(g) => g.lock().unwrap_or_else(|e| e.into_inner()).input_double_pinyin(&s),
+            None => return std::ptr::null_mut(),
+        };
+        env.new_string(&composition)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.doublePinyinExpand(input: String): String
 #[no_mangle]
@@ -274,15 +326,19 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_doublePinyinExpand
     _class: JClass,
     input: JString,
 ) -> jstring {
-    let s = jstr(&mut env, &input);
-    let out = match get_session() {
-        Some(g) => g.lock().unwrap().double_pinyin_expand(&s),
-        None => expand_double_pinyin(&s, DoublePinyinScheme::Flypy),
-    };
-    env.new_string(&out)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &input);
+        let out = match get_session() {
+            Some(g) => g.lock().unwrap_or_else(|e| e.into_inner()).double_pinyin_expand(&s),
+            None => expand_double_pinyin(&s, DoublePinyinScheme::Flypy),
+        };
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.inputStroke(input: String): String[]
 #[no_mangle]
@@ -291,14 +347,18 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputStroke(
     _class: JClass,
     input: JString,
 ) -> jarray {
-    let s = jstr(&mut env, &input);
-    let items = get_session()
-        .map(|g| g.lock().unwrap().input_stroke(&s))
-        .unwrap_or_default();
-    // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
-    let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &input);
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).input_stroke(&s))
+            .unwrap_or_default();
+        // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
+        let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.inputEnglish(input: String): String[]
 #[no_mangle]
@@ -307,12 +367,16 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputEnglish(
     _class: JClass,
     input: JString,
 ) -> jarray {
-    let s = jstr(&mut env, &input);
-    let items = get_session()
-        .map(|g| g.lock().unwrap().input_english(&s))
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &input);
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).input_english(&s))
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.inputT9Digit(digit: String): String[]
 ///
@@ -323,20 +387,24 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputT9Digit(
     _class: JClass,
     digit: JString,
 ) -> jarray {
-    let d = jstr(&mut env, &digit);
-    let ch = d.chars().next().unwrap_or('\0');
-    let sylls: Vec<String> = match get_session() {
-        Some(g) => g
-            .lock()
-            .unwrap()
-            .input_t9_digit(ch)
-            .into_iter()
-            .flatten()
-            .collect(),
-        None => return std::ptr::null_mut(),
-    };
-    to_jstring_array(&mut env, &sylls)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let d = jstr(&mut env, &digit);
+        let ch = d.chars().next().unwrap_or('\0');
+        let sylls: Vec<String> = match get_session() {
+            Some(g) => g
+                .lock()
+                .unwrap()
+                .input_t9_digit(ch)
+                .into_iter()
+                .flatten()
+                .collect(),
+            None => return std::ptr::null_mut(),
+        };
+        to_jstring_array(&mut env, &sylls)
+    })
 }
+
 
 /// Java: DecoderNative.appendT9Digit(digit: String): String[]
 ///
@@ -347,30 +415,34 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_appendT9Digit(
     _class: JClass,
     digit: JString,
 ) -> jarray {
-    let t0 = std::time::Instant::now();
-    let d = jstr(&mut env, &digit);
-    let ch = d.chars().next().unwrap_or('\0');
-    let sylls: Vec<String> = match get_session() {
-        Some(g) => g
-            .lock()
-            .unwrap()
-            .append_t9_digit(ch)
-            .iter()
-            .map(|s| s.join("|"))
-            .collect(),
-        None => return std::ptr::null_mut(),
-    };
-    if t0.elapsed().as_millis() > 100 {
-        log::error!("[DecoderJNI] SLOW_APPEND d={} cost={:?}", ch, t0.elapsed());
-    }
-    log::info!(
-        "[DecoderJNI] appendT9Digit d={} sylls={} cost={:?}",
-        ch,
-        sylls.join("/"),
-        t0.elapsed()
-    );
-    to_jstring_array(&mut env, &sylls)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let t0 = std::time::Instant::now();
+        let d = jstr(&mut env, &digit);
+        let ch = d.chars().next().unwrap_or('\0');
+        let sylls: Vec<String> = match get_session() {
+            Some(g) => g
+                .lock()
+                .unwrap()
+                .append_t9_digit(ch)
+                .iter()
+                .map(|s| s.join("|"))
+                .collect(),
+            None => return std::ptr::null_mut(),
+        };
+        if t0.elapsed().as_millis() > 100 {
+            log::error!("[DecoderJNI] SLOW_APPEND d={} cost={:?}", ch, t0.elapsed());
+        }
+        log::info!(
+            "[DecoderJNI] appendT9Digit d={} sylls={} cost={:?}",
+            ch,
+            sylls.join("/"),
+            t0.elapsed()
+        );
+        to_jstring_array(&mut env, &sylls)
+    })
 }
+
 
 /// Java: DecoderNative.setT9Pending(pending: String): String[]
 #[no_mangle]
@@ -379,19 +451,23 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setT9Pending(
     _class: JClass,
     pending: JString,
 ) -> jarray {
-    let p = jstr(&mut env, &pending);
-    let sylls: Vec<String> = match get_session() {
-        Some(g) => g
-            .lock()
-            .unwrap()
-            .set_t9_pending(&p)
-            .into_iter()
-            .flatten()
-            .collect(),
-        None => return std::ptr::null_mut(),
-    };
-    to_jstring_array(&mut env, &sylls)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let p = jstr(&mut env, &pending);
+        let sylls: Vec<String> = match get_session() {
+            Some(g) => g
+                .lock()
+                .unwrap()
+                .set_t9_pending(&p)
+                .into_iter()
+                .flatten()
+                .collect(),
+            None => return std::ptr::null_mut(),
+        };
+        to_jstring_array(&mut env, &sylls)
+    })
 }
+
 
 /// Java: DecoderNative.getT9Chars(): String[]
 #[no_mangle]
@@ -399,14 +475,18 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Chars(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items = get_session()
-        .map(|g| g.lock().unwrap().get_t9_chars())
-        .unwrap_or_default();
-    // 【哒哒输入法】单字候选【全部返回】：候选必须完整显示（用户要求），
-    // 任何截断都会让后面的字永远看不到。卡顿由 RecyclerView 虚拟化承担。
-    log::info!("[DecoderJNI] getT9Chars n={}", items.len());
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_chars())
+            .unwrap_or_default();
+        // 【哒哒输入法】单字候选【全部返回】：候选必须完整显示（用户要求），
+        // 任何截断都会让后面的字永远看不到。卡顿由 RecyclerView 虚拟化承担。
+        log::info!("[DecoderJNI] getT9Chars n={}", items.len());
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.getT9Composition(): String
 ///
@@ -416,13 +496,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Composition(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let comp = get_session()
-        .map(|g| g.lock().unwrap().get_t9_composition().replace(' ', "'"))
-        .unwrap_or_default();
-    env.new_string(&comp)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let comp = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_composition().replace(' ', "'"))
+            .unwrap_or_default();
+        env.new_string(&comp)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.getT9Syllables(): String[]
 #[no_mangle]
@@ -430,18 +514,22 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Syllables(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items: Vec<String> = get_session()
-        .map(|g| {
-            g.lock()
-                .unwrap()
-                .get_t9_syllables()
-                .iter()
-                .map(|s| s.join("|"))
-                .collect()
-        })
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items: Vec<String> = get_session()
+            .map(|g| {
+                g.lock()
+                    .unwrap()
+                    .get_t9_syllables()
+                    .iter()
+                    .map(|s| s.join("|"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.getT9PendingAlts(): String[]
 #[no_mangle]
@@ -449,11 +537,15 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9PendingAlts(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items = get_session()
-        .map(|g| g.lock().unwrap().get_t9_pending_alts())
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_pending_alts())
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.setT9Forced(forced: String): void
 ///
@@ -464,16 +556,20 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setT9Forced(
     _class: JClass,
     forced: JString,
 ) {
-    let f = jstr(&mut env, &forced);
-    let forced_vec: Vec<String> = if f.is_empty() {
-        Vec::new()
-    } else {
-        f.split('|').map(|s| s.to_string()).collect()
-    };
-    if let Some(g) = get_session() {
-        g.lock().unwrap().set_t9_forced(&forced_vec);
-    }
+    ffi_guard!((), {
+
+        let f = jstr(&mut env, &forced);
+        let forced_vec: Vec<String> = if f.is_empty() {
+            Vec::new()
+        } else {
+            f.split('|').map(|s| s.to_string()).collect()
+        };
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).set_t9_forced(&forced_vec);
+        }
+    })
 }
+
 
 /// Java: DecoderNative.getT9SegExtra(): String[]
 #[no_mangle]
@@ -481,23 +577,27 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9SegExtra(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let items: Vec<String> = get_session()
-        .map(|g| {
-            g.lock()
-                .unwrap()
-                .get_t9_seg_extra()
-                .iter()
-                .map(|ex| {
-                    ex.iter()
-                        .map(|(syl, len)| format!("{}:{}", syl, len))
-                        .collect::<Vec<_>>()
-                        .join("|")
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let items: Vec<String> = get_session()
+            .map(|g| {
+                g.lock()
+                    .unwrap()
+                    .get_t9_seg_extra()
+                    .iter()
+                    .map(|ex| {
+                        ex.iter()
+                            .map(|(syl, len)| format!("{}:{}", syl, len))
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.t9SyncState(): String
 ///
@@ -514,75 +614,79 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_t9SyncState(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let s: String = get_session()
-        .map(|g| {
-            let t0 = std::time::Instant::now();
-            let mut g = g.lock().unwrap();
-            let segs: Vec<String> = g
-                .get_t9_syllables()
-                .iter()
-                .map(|s| s.join("|"))
-                .collect();
-            let forced = g.get_t9_forced().join("|");
-            let pending = g.get_t9_pending_alts().join("\u{1}");
-            let comp = g.get_t9_composition();
-            let chars = g.get_t9_chars();
-            let words = g.get_t9_words();
-            if words.len() > 2000 || chars.len() > 2000 {
-                log::error!("[DecoderJNI] HUGE_CAND n_words={} n_chars={} digits={}", words.len(), chars.len(), g.t9_digits);
-            }
-            log::info!(
-                "[DecoderJNI] t9sync pend={} words[0..4]={:?} chars[0..4]={:?} n_words={} n_chars={} cost={:?}",
-                g.t9_digits,
-                words.iter().take(4).collect::<Vec<_>>(),
-                chars.iter().take(4).collect::<Vec<_>>(),
-                words.len(),
-                chars.len(),
-                t0.elapsed()
-            );
-            // 候选 = 整词(words) + 单字(chars)：跨切分枚举出的「实际凹凸/凹凸」整词
-            // 直接可见可点。【全部返回，不截断】——任何数量限制都会让后面的候选
-            // 永远看不到（用户明确要求候选完整）。
-            // 【哒哒输入法-九键修复】已锁定拼音（forced 非空）时，候选首位必须
-            // 是锁定读音的词/字：words 首位匹配锁定读音（如"皮痒了"）则 words
-            // 优先；否则（词库无匹配整词，首位是"养了/气压你可"等无关词）把
-            // 单字候选置顶（chars 已把锁定段单字"皮/疲/脾"放最前），避免用户
-            // 选 pi 后候选被 qi 开头的无关词占据。
-            let has_forced = g.get_t9_forced().iter().any(|f| !f.is_empty());
-            let w_first_ok = words
-                .first()
-                .map(|w| g.t9_word_matches_locked(w))
-                .unwrap_or(false);
-            let cands: Vec<String> = if has_forced && !w_first_ok {
-                chars.iter().chain(words.iter()).cloned().collect()
-            } else {
-                words.iter().chain(chars.iter()).cloned().collect()
-            };
-            let extra: Vec<String> = g
-                .get_t9_seg_extra()
-                .iter()
-                .map(|ex| {
-                    ex.iter()
-                        .map(|(syl, len)| format!("{}:{}", syl, len))
-                        .collect::<Vec<_>>()
-                        .join("|")
-                })
-                .collect();
-            format!(
-                "{}\n{}\n{}\n{}\n{}\n{}",
-                segs.join("\u{1}"),
-                forced,
-                pending,
-                comp,
-                cands.join("\u{1}"),
-                extra.join("\u{1}")
-            )
-        })
-        .unwrap_or_default();
-    env.new_string(&s)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s: String = get_session()
+            .map(|g| {
+                let t0 = std::time::Instant::now();
+                let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
+                let segs: Vec<String> = g
+                    .get_t9_syllables()
+                    .iter()
+                    .map(|s| s.join("|"))
+                    .collect();
+                let forced = g.get_t9_forced().join("|");
+                let pending = g.get_t9_pending_alts().join("\u{1}");
+                let comp = g.get_t9_composition();
+                let chars = g.get_t9_chars();
+                let words = g.get_t9_words();
+                if words.len() > 2000 || chars.len() > 2000 {
+                    log::error!("[DecoderJNI] HUGE_CAND n_words={} n_chars={} digits={}", words.len(), chars.len(), g.t9_digits);
+                }
+                log::info!(
+                    "[DecoderJNI] t9sync pend={} words[0..4]={:?} chars[0..4]={:?} n_words={} n_chars={} cost={:?}",
+                    g.t9_digits,
+                    words.iter().take(4).collect::<Vec<_>>(),
+                    chars.iter().take(4).collect::<Vec<_>>(),
+                    words.len(),
+                    chars.len(),
+                    t0.elapsed()
+                );
+                // 候选 = 整词(words) + 单字(chars)：跨切分枚举出的「实际凹凸/凹凸」整词
+                // 直接可见可点。【全部返回，不截断】——任何数量限制都会让后面的候选
+                // 永远看不到（用户明确要求候选完整）。
+                // 【哒哒输入法-九键修复】已锁定拼音（forced 非空）时，候选首位必须
+                // 是锁定读音的词/字：words 首位匹配锁定读音（如"皮痒了"）则 words
+                // 优先；否则（词库无匹配整词，首位是"养了/气压你可"等无关词）把
+                // 单字候选置顶（chars 已把锁定段单字"皮/疲/脾"放最前），避免用户
+                // 选 pi 后候选被 qi 开头的无关词占据。
+                let has_forced = g.get_t9_forced().iter().any(|f| !f.is_empty());
+                let w_first_ok = words
+                    .first()
+                    .map(|w| g.t9_word_matches_locked(w))
+                    .unwrap_or(false);
+                let cands: Vec<String> = if has_forced && !w_first_ok {
+                    chars.iter().chain(words.iter()).cloned().collect()
+                } else {
+                    words.iter().chain(chars.iter()).cloned().collect()
+                };
+                let extra: Vec<String> = g
+                    .get_t9_seg_extra()
+                    .iter()
+                    .map(|ex| {
+                        ex.iter()
+                            .map(|(syl, len)| format!("{}:{}", syl, len))
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .collect();
+                format!(
+                    "{}\n{}\n{}\n{}\n{}\n{}",
+                    segs.join("\u{1}"),
+                    forced,
+                    pending,
+                    comp,
+                    cands.join("\u{1}"),
+                    extra.join("\u{1}")
+                )
+            })
+            .unwrap_or_default();
+        env.new_string(&s)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.t9SelectSegOption(segment: Int, pinyin: String): void
 #[no_mangle]
@@ -592,11 +696,15 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_t9SelectSegOption(
     segment: i32,
     pinyin: JString,
 ) {
-    let p = jstr(&mut env, &pinyin);
-    if let Some(g) = get_session() {
-        g.lock().unwrap().t9_select_seg_option(segment as usize, &p);
-    }
+    ffi_guard!((), {
+
+        let p = jstr(&mut env, &pinyin);
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).t9_select_seg_option(segment as usize, &p);
+        }
+    })
 }
+
 
 /// Java: DecoderNative.selectT9Syllable(syll: String): void
 ///
@@ -608,9 +716,13 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_selectT9Syllable(
     _class: JClass,
     syll: JString,
 ) {
-    let _s = jstr(&mut env, &syll);
-    // 预留：歧义修正。当前实现由整词候选覆盖，此处为空。
+    ffi_guard!((), {
+
+        let _s = jstr(&mut env, &syll);
+        // 预留：歧义修正。当前实现由整词候选覆盖，此处为空。
+    })
 }
+
 
 /// Java: DecoderNative.consumeT9FirstSyllable(): Boolean
 #[no_mangle]
@@ -618,17 +730,21 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_consumeT9FirstSyll
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    match get_session() {
-        Some(g) => {
-            if g.lock().unwrap().consume_t9_first_syllable() {
-                JNI_TRUE
-            } else {
-                JNI_FALSE
+    ffi_guard!(0, {
+
+        match get_session() {
+            Some(g) => {
+                if g.lock().unwrap_or_else(|e| e.into_inner()).consume_t9_first_syllable() {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }
             }
+            None => JNI_FALSE,
         }
-        None => JNI_FALSE,
-    }
+    })
 }
+
 
 /// Java: DecoderNative.consumeT9Char(word: String): Boolean
 ///
@@ -640,18 +756,22 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_consumeT9Char(
     _class: JClass,
     word: JString,
 ) -> jboolean {
-    let w = jstr(&mut env, &word);
-    let ok = w
-        .chars()
-        .next()
-        .map(|ch| {
-            get_session()
-                .map(|g| g.lock().unwrap().consume_t9_char(ch))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if ok { JNI_TRUE } else { JNI_FALSE }
+    ffi_guard!(0, {
+
+        let w = jstr(&mut env, &word);
+        let ok = w
+            .chars()
+            .next()
+            .map(|ch| {
+                get_session()
+                    .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).consume_t9_char(ch))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if ok { JNI_TRUE } else { JNI_FALSE }
+    })
 }
+
 
 /// Java: DecoderNative.getT9Forced(): String
 #[no_mangle]
@@ -659,13 +779,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Forced(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let f = get_session()
-        .map(|g| g.lock().unwrap().get_t9_forced().join("|"))
-        .unwrap_or_default();
-    env.new_string(&f)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let f = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_forced().join("|"))
+            .unwrap_or_default();
+        env.new_string(&f)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.getT9Digits(): String
 ///
@@ -676,13 +800,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Digits(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let d = get_session()
-        .map(|g| g.lock().unwrap().get_t9_digits())
-        .unwrap_or_default();
-    env.new_string(&d)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let d = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_digits())
+            .unwrap_or_default();
+        env.new_string(&d)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.pinyinInputRemaining(word: String): String
 ///
@@ -696,14 +824,18 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinInputRemaini
     _class: JClass,
     word: JString,
 ) -> jstring {
-    let w = jstr(&mut env, &word);
-    let remaining = get_session()
-        .map(|g| g.lock().unwrap().pinyin_input_remaining(&w))
-        .unwrap_or_default();
-    env.new_string(&remaining)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let w = jstr(&mut env, &word);
+        let remaining = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).pinyin_input_remaining(&w))
+            .unwrap_or_default();
+        env.new_string(&remaining)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.getT9LockedWord(): String
 ///
@@ -714,13 +846,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9LockedWord(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let w = get_session()
-        .map(|g| g.lock().unwrap().get_t9_locked_word())
-        .unwrap_or_default();
-    env.new_string(&w)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let w = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_locked_word())
+            .unwrap_or_default();
+        env.new_string(&w)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.consumeT9Word(word: String): Boolean
 #[no_mangle]
@@ -729,18 +865,22 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_consumeT9Word(
     _class: JClass,
     word: JString,
 ) -> jboolean {
-    let w = jstr(&mut env, &word);
-    match get_session() {
-        Some(g) => {
-            if g.lock().unwrap().consume_t9_word(&w) {
-                JNI_TRUE
-            } else {
-                JNI_FALSE
+    ffi_guard!(0, {
+
+        let w = jstr(&mut env, &word);
+        match get_session() {
+            Some(g) => {
+                if g.lock().unwrap_or_else(|e| e.into_inner()).consume_t9_word(&w) {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }
             }
+            None => JNI_FALSE,
         }
-        None => JNI_FALSE,
-    }
+    })
 }
+
 
 /// Java: DecoderNative.getT9Words(): String[]
 #[no_mangle]
@@ -748,13 +888,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_getT9Words(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let words = get_session()
-        .map(|g| g.lock().unwrap().get_t9_words())
-        .unwrap_or_default();
-    // 【哒哒输入法】整词候选【全部返回】：同单字，候选必须完整，不做数量截断。
-    log::info!("[DecoderJNI] getT9Words n={}", words.len());
-    to_jstring_array(&mut env, &words)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let words = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).get_t9_words())
+            .unwrap_or_default();
+        // 【哒哒输入法】整词候选【全部返回】：同单字，候选必须完整，不做数量截断。
+        log::info!("[DecoderJNI] getT9Words n={}", words.len());
+        to_jstring_array(&mut env, &words)
+    })
 }
+
 
 /// Java: DecoderNative.reset(): void
 #[no_mangle]
@@ -762,10 +906,14 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_reset(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    if let Some(g) = get_session() {
-        g.lock().unwrap().reset();
-    }
+    ffi_guard!((), {
+
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
+    })
 }
+
 
 /// Java: DecoderNative.associate(text: String, limit: Int): String[]
 ///
@@ -779,13 +927,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_associate(
     text: JString,
     limit: jint,
 ) -> jarray {
-    let t = jstr(&mut env, &text);
-    let limit = (limit as usize).clamp(1, 200);
-    let items = get_session()
-        .map(|g| g.lock().unwrap().associate(&t, limit))
-        .unwrap_or_default();
-    to_jstring_array(&mut env, &items)
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let t = jstr(&mut env, &text);
+        let limit = (limit as usize).clamp(1, 200);
+        let items = get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).associate(&t, limit))
+            .unwrap_or_default();
+        to_jstring_array(&mut env, &items)
+    })
 }
+
 
 /// Java: DecoderNative.initUserDict(path: String): void
 ///
@@ -796,37 +948,41 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_initUserDict(
     _class: JClass,
     path: JString,
 ) {
-    let p = jstr(&mut env, &path);
-    if let Some(g) = get_session() {
-        let mut g = g.lock().unwrap();
-        g.load_user_dict(&p);
-        let t9n = g.user_dict.t9.len();
-        let pn = g.user_dict.pinyin.len();
-        log::info!("[DecoderJNI] initUserDict path={} t9keys={} pinyin={}", p, t9n, pn);
-        // 【无人深空】诊断：打印该键在 user_dict.t9 的全部词条与计数
-        if let Some(entries) = g.user_dict.t9.get("9873674365664") {
-            let mut es: Vec<(&String, &u64)> = entries.iter().collect();
-            es.sort_by(|a, b| b.1.cmp(a.1));
-            log::info!("[DecoderJNI] t9[9873674365664] {:?}", es);
+    ffi_guard!((), {
+
+        let p = jstr(&mut env, &path);
+        if let Some(g) = get_session() {
+            let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
+            g.load_user_dict(&p);
+            let t9n = g.user_dict.t9.len();
+            let pn = g.user_dict.pinyin.len();
+            log::info!("[DecoderJNI] initUserDict path={} t9keys={} pinyin={}", p, t9n, pn);
+            // 【无人深空】诊断：打印该键在 user_dict.t9 的全部词条与计数
+            if let Some(entries) = g.user_dict.t9.get("9873674365664") {
+                let mut es: Vec<(&String, &u64)> = entries.iter().collect();
+                es.sort_by(|a, b| b.1.cmp(a.1));
+                log::info!("[DecoderJNI] t9[9873674365664] {:?}", es);
+            } else {
+                log::info!("[DecoderJNI] t9[9873674365664] MISSING");
+            }
         } else {
-            log::info!("[DecoderJNI] t9[9873674365664] MISSING");
+            log::error!("[DecoderJNI] initUserDict NO SESSION (get_session None)");
         }
-    } else {
-        log::error!("[DecoderJNI] initUserDict NO SESSION (get_session None)");
-    }
+    })
 }
+
 
 /// 访问解码会话（共享：供 lib.rs 的词库同步轮询读取/合并，跨模块不持有所有权）。
 pub(crate) fn access_session<R>(f: impl FnOnce(&DecoderSession) -> R) -> Option<R> {
     let g = SESSION.get()?;
-    let s = g.lock().unwrap();
+    let s = g.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&s))
 }
 
 /// 可变访问解码会话（词库合并/重载需要 &mut）。
 pub(crate) fn access_session_mut<R>(f: impl FnOnce(&mut DecoderSession) -> R) -> Option<R> {
     let g = SESSION.get()?;
-    let mut s = g.lock().unwrap();
+    let mut s = g.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut s))
 }
 
@@ -838,15 +994,19 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_userDictSnapshot(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let json = access_session(|s| {
-        let entries = s.user_dict_snapshot();
-        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let json = access_session(|s| {
+            let entries = s.user_dict_snapshot();
+            serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+        })
+        .unwrap_or_else(|| "[]".to_string());
+        env.new_string(&json)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
     })
-    .unwrap_or_else(|| "[]".to_string());
-    env.new_string(&json)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
 }
+
 
 /// Java: DecoderNative.mergeUserDictEntries(json: String): int
 ///
@@ -857,13 +1017,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_mergeUserDictEntri
     _class: JClass,
     json: JString,
 ) -> jint {
-    let text = jstr(&mut env, &json);
-    let entries: Vec<UserDictEntry> = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-    access_session_mut(|s| s.merge_user_dict_entries(&entries) as jint).unwrap_or(0)
+    ffi_guard!(0, {
+
+        let text = jstr(&mut env, &json);
+        let entries: Vec<UserDictEntry> = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        access_session_mut(|s| s.merge_user_dict_entries(&entries) as jint).unwrap_or(0)
+    })
 }
+
 
 /// Java: DecoderNative.recordUserChoice(mode: Int, key: String, word: String, pinyin: String): void
 ///
@@ -878,16 +1042,20 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_recordUserChoice(
     word: JString,
     pinyin: JString,
 ) {
-    let k = jstr(&mut env, &key);
-    let w = jstr(&mut env, &word);
-    let py = jstr(&mut env, &pinyin);
-    if let Some(g) = get_session() {
-        g.lock().unwrap().record_user_choice(mode as u8, &k, &w, &py);
-        log::info!("[DecoderJNI] record mode={} key={} word={}", mode, k, w);
-    } else {
-        log::error!("[DecoderJNI] record NO SESSION mode={} key={} word={}", mode, k, w);
-    }
+    ffi_guard!((), {
+
+        let k = jstr(&mut env, &key);
+        let w = jstr(&mut env, &word);
+        let py = jstr(&mut env, &pinyin);
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).record_user_choice(mode as u8, &k, &w, &py);
+            log::info!("[DecoderJNI] record mode={} key={} word={}", mode, k, w);
+        } else {
+            log::error!("[DecoderJNI] record NO SESSION mode={} key={} word={}", mode, k, w);
+        }
+    })
 }
+
 
 /// Java: DecoderNative.saveUserDict(): void
 #[no_mangle]
@@ -895,16 +1063,20 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_saveUserDict(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    // 【哒哒输入法-卡顿修复】锁内仅序列化（构造 300KB 文本），锁外 fs::write：
-    // 主线程打字 record 只会被短暂锁竞争，不会被整文件写盘长时间阻塞。
-    if let Some(g) = get_session() {
-        let data = g.lock().unwrap().serialize_user_dict();
-        if let Some((path, out)) = data {
-            let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new("")));
-            let _ = std::fs::write(path, out);
+    ffi_guard!((), {
+
+        // 【哒哒输入法-卡顿修复】锁内仅序列化（构造 300KB 文本），锁外 fs::write：
+        // 主线程打字 record 只会被短暂锁竞争，不会被整文件写盘长时间阻塞。
+        if let Some(g) = get_session() {
+            let data = g.lock().unwrap_or_else(|e| e.into_inner()).serialize_user_dict();
+            if let Some((path, out)) = data {
+                let _ = std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new("")));
+                let _ = std::fs::write(path, out);
+            }
         }
-    }
+    })
 }
+
 
 /// Java: DecoderNative.resetUserDict(): void
 #[no_mangle]
@@ -912,10 +1084,14 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_resetUserDict(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    if let Some(g) = get_session() {
-        g.lock().unwrap().reset_user_dict();
-    }
+    ffi_guard!((), {
+
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).reset_user_dict();
+        }
+    })
 }
+
 
 /// Java: `DecoderNative.dictFileCounts(dir: String): String`
 ///
@@ -933,12 +1109,16 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_dictFileCounts(
     _class: JClass,
     dir: JString,
 ) -> jstring {
-    let d = jstr(&mut env, &dir);
-    let out = dict_file_counts_json(&d);
-    env.new_string(&out)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let d = jstr(&mut env, &dir);
+        let out = dict_file_counts_json(&d);
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// 词库清单：`(文件主干名, 展示名, 是否生僻层)`。顺序即展示顺序。
 const DICT_FILES: &[(&str, &str, bool)] = &[
@@ -996,20 +1176,24 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_removeUserDictEntr
     key: JString,
     word: JString,
 ) -> jboolean {
-    let k = jstr(&mut env, &key);
-    let w = jstr(&mut env, &word);
-    let m = mode.clamp(0, 3) as u8;
-    match get_session() {
-        Some(g) => {
-            if g.lock().unwrap().remove_user_dict_entry(m, &k, &w) {
-                JNI_TRUE
-            } else {
-                JNI_FALSE
+    ffi_guard!(0, {
+
+        let k = jstr(&mut env, &key);
+        let w = jstr(&mut env, &word);
+        let m = mode.clamp(0, 3) as u8;
+        match get_session() {
+            Some(g) => {
+                if g.lock().unwrap_or_else(|e| e.into_inner()).remove_user_dict_entry(m, &k, &w) {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }
             }
+            None => JNI_FALSE,
         }
-        None => JNI_FALSE,
-    }
+    })
 }
+
 
 /// Java: DecoderNative.importRimeDict(path: String): Int
 ///
@@ -1020,11 +1204,15 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_importRimeDict(
     _class: JClass,
     path: JString,
 ) -> i32 {
-    let p = jstr(&mut env, &path);
-    get_session()
-        .map(|g| g.lock().unwrap().import_rime_dict(&p) as i32)
-        .unwrap_or(-1)
+    ffi_guard!(0, {
+
+        let p = jstr(&mut env, &path);
+        get_session()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).import_rime_dict(&p) as i32)
+            .unwrap_or(-1)
+    })
 }
+
 
 /// Java: DecoderNative.setFuzzyConfig(mask: Int): void
 ///
@@ -1040,32 +1228,36 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setFuzzyConfig(
     _class: JClass,
     mask: i32,
 ) {
-    let m = mask as u32;
-    let cfg = FuzzyConfig {
-        z_zh: (m & (1 << 0)) != 0,
-        c_ch: (m & (1 << 1)) != 0,
-        s_sh: (m & (1 << 2)) != 0,
-        g_k: (m & (1 << 3)) != 0,
-        h_f: (m & (1 << 4)) != 0,
-        n_l: (m & (1 << 5)) != 0,
-        r_l: (m & (1 << 6)) != 0,
-        an_ang: (m & (1 << 7)) != 0,
-        en_eng: (m & (1 << 8)) != 0,
-        in_ing: (m & (1 << 9)) != 0,
-        an_ai: (m & (1 << 10)) != 0,
-        eng_ong: (m & (1 << 11)) != 0,
-        ian_iang: (m & (1 << 12)) != 0,
-        on_ong: (m & (1 << 13)) != 0,
-        uan_uang: (m & (1 << 14)) != 0,
-        un_ong: (m & (1 << 15)) != 0,
-        un_iong: (m & (1 << 16)) != 0,
-        hui_fei: (m & (1 << 17)) != 0,
-        huang_wang: (m & (1 << 18)) != 0,
-    };
-    if let Some(g) = get_session() {
-        g.lock().unwrap().set_fuzzy_config(cfg);
-    }
+    ffi_guard!((), {
+
+        let m = mask as u32;
+        let cfg = FuzzyConfig {
+            z_zh: (m & (1 << 0)) != 0,
+            c_ch: (m & (1 << 1)) != 0,
+            s_sh: (m & (1 << 2)) != 0,
+            g_k: (m & (1 << 3)) != 0,
+            h_f: (m & (1 << 4)) != 0,
+            n_l: (m & (1 << 5)) != 0,
+            r_l: (m & (1 << 6)) != 0,
+            an_ang: (m & (1 << 7)) != 0,
+            en_eng: (m & (1 << 8)) != 0,
+            in_ing: (m & (1 << 9)) != 0,
+            an_ai: (m & (1 << 10)) != 0,
+            eng_ong: (m & (1 << 11)) != 0,
+            ian_iang: (m & (1 << 12)) != 0,
+            on_ong: (m & (1 << 13)) != 0,
+            uan_uang: (m & (1 << 14)) != 0,
+            un_ong: (m & (1 << 15)) != 0,
+            un_iong: (m & (1 << 16)) != 0,
+            hui_fei: (m & (1 << 17)) != 0,
+            huang_wang: (m & (1 << 18)) != 0,
+        };
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner()).set_fuzzy_config(cfg);
+        }
+    })
 }
+
 
 // ============ 【许可替换】pinyin4j（GPL-2.0）的自研等效替代 ============
 //
@@ -1093,12 +1285,16 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinHead(
     text: JString,
     max: jint,
 ) -> jstring {
-    let s = jstr(&mut env, &text);
-    let out = ime_core::decoder::pinyin_text::head_chars(&s, max.max(0) as usize);
-    env.new_string(&out)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &text);
+        let out = ime_core::decoder::pinyin_text::head_chars(&s, max.max(0) as usize);
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 /// Java: DecoderNative.pinyinToned(text: String): String
 ///
@@ -1110,12 +1306,16 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinToned(
     _class: JClass,
     text: JString,
 ) -> jstring {
-    let s = jstr(&mut env, &text);
-    let out = ime_core::decoder::pinyin_text::toned(&s, "'");
-    env.new_string(&out)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let s = jstr(&mut env, &text);
+        let out = ime_core::decoder::pinyin_text::toned(&s, "'");
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+
 
 // ============ 【许可替换】自研手写识别（替代搜狗手写 SDK） ============
 //
@@ -1158,23 +1358,27 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadModel(
     bin: JByteArray,
     charset_json: JString,
 ) -> jboolean {
-    let mj = jstr(&mut env, &model_json);
-    let bytes = env.convert_byte_array(&bin).unwrap_or_default();
-    let cj = jstr(&mut env, &charset_json);
-    match HwNet::new(&mj, bytes, &cj) {
-        Some(net) => {
-            log::info!("[HwNN] 模型载入成功: {} 类", net.num_classes());
-            if let Ok(mut slot) = hw_nn_slot().lock() {
-                *slot = Some(net);
+    ffi_guard!(0, {
+
+        let mj = jstr(&mut env, &model_json);
+        let bytes = env.convert_byte_array(&bin).unwrap_or_default();
+        let cj = jstr(&mut env, &charset_json);
+        match HwNet::new(&mj, bytes, &cj) {
+            Some(net) => {
+                log::info!("[HwNN] 模型载入成功: {} 类", net.num_classes());
+                if let Ok(mut slot) = hw_nn_slot().lock() {
+                    *slot = Some(net);
+                }
+                JNI_TRUE
             }
-            JNI_TRUE
+            None => {
+                log::warn!("[HwNN] 模型载入失败（JSON/bin 不匹配或越界），回退字形模板");
+                JNI_FALSE
+            }
         }
-        None => {
-            log::warn!("[HwNN] 模型载入失败（JSON/bin 不匹配或越界），回退字形模板");
-            JNI_FALSE
-        }
-    }
+    })
 }
+
 
 /// 读 Java `IntArray` → `Vec<i32>`（失败返回空表，调用方按"无输入"处理）。
 fn jint_vec(env: &mut JNIEnv, arr: &JIntArray) -> Vec<i32> {
@@ -1202,37 +1406,41 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadTemplates(
     grid: jint,
     freq_rank: JIntArray,
 ) -> jboolean {
-    let cs = jstr(&mut env, &chars);
-    let bm = env.convert_byte_array(&bitmaps).unwrap_or_default();
-    let fq = jint_vec(&mut env, &freq_rank);
-    let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
-    // 模板侧增强：每个字取 TEMPLATE_AUG 多张仿射变体取均值 ⇒ 容忍手写整体歪/方圆不一。
-    // 特征提取变 7×，但增强后的特征只算一次就被 Kotlin 端缓存（见 hwExportFeatures / hwLoadFeatures）。
-    let augs: Vec<&[f32; 6]> = TEMPLATE_AUG.iter().collect();
-    match HwTemplates::new_augmented(&cs, &bm, g, &fq, &augs) {
-        Some(t) => {
-            log::info!(
-                "[HwJNI] augmented templates loaded: chars={} grid={} bytes={}",
-                t.len(),
-                g,
-                bm.len()
-            );
-            if let Ok(mut slot) = hw_slot().lock() {
-                *slot = Some(t);
+    ffi_guard!(0, {
+
+        let cs = jstr(&mut env, &chars);
+        let bm = env.convert_byte_array(&bitmaps).unwrap_or_default();
+        let fq = jint_vec(&mut env, &freq_rank);
+        let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
+        // 模板侧增强：每个字取 TEMPLATE_AUG 多张仿射变体取均值 ⇒ 容忍手写整体歪/方圆不一。
+        // 特征提取变 7×，但增强后的特征只算一次就被 Kotlin 端缓存（见 hwExportFeatures / hwLoadFeatures）。
+        let augs: Vec<&[f32; 6]> = TEMPLATE_AUG.iter().collect();
+        match HwTemplates::new_augmented(&cs, &bm, g, &fq, &augs) {
+            Some(t) => {
+                log::info!(
+                    "[HwJNI] augmented templates loaded: chars={} grid={} bytes={}",
+                    t.len(),
+                    g,
+                    bm.len()
+                );
+                if let Ok(mut slot) = hw_slot().lock() {
+                    *slot = Some(t);
+                }
+                JNI_TRUE
             }
-            JNI_TRUE
+            None => {
+                log::warn!(
+                    "[HwJNI] hwLoadTemplates 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*grid*grid)",
+                    cs.chars().count(),
+                    bm.len(),
+                    g
+                );
+                JNI_FALSE
+            }
         }
-        None => {
-            log::warn!(
-                "[HwJNI] hwLoadTemplates 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*grid*grid)",
-                cs.chars().count(),
-                bm.len(),
-                g
-            );
-            JNI_FALSE
-        }
-    }
+    })
 }
+
 
 /// Java: DecoderNative.hwLoadFeatures(chars: String, feats: ByteArray, grid: Int, freqRank: IntArray): Boolean
 ///
@@ -1247,29 +1455,33 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwLoadFeatures(
     grid: jint,
     freq_rank: JIntArray,
 ) -> jboolean {
-    let cs = jstr(&mut env, &chars);
-    let fb = env.convert_byte_array(&feats).unwrap_or_default();
-    let fq = jint_vec(&mut env, &freq_rank);
-    let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
-    match HwTemplates::from_features(&cs, &fb, g, &fq) {
-        Some(t) => {
-            log::info!("[HwJNI] features hot-loaded: chars={} grid={}", t.len(), g);
-            if let Ok(mut slot) = hw_slot().lock() {
-                *slot = Some(t);
+    ffi_guard!(0, {
+
+        let cs = jstr(&mut env, &chars);
+        let fb = env.convert_byte_array(&feats).unwrap_or_default();
+        let fq = jint_vec(&mut env, &freq_rank);
+        let g = if grid > 0 { grid as usize } else { ime_core::decoder::handwriting::GRID };
+        match HwTemplates::from_features(&cs, &fb, g, &fq) {
+            Some(t) => {
+                log::info!("[HwJNI] features hot-loaded: chars={} grid={}", t.len(), g);
+                if let Ok(mut slot) = hw_slot().lock() {
+                    *slot = Some(t);
+                }
+                JNI_TRUE
             }
-            JNI_TRUE
+            None => {
+                log::warn!(
+                    "[HwJNI] hwLoadFeatures 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*FEAT_DIM)",
+                    cs.chars().count(),
+                    fb.len(),
+                    g
+                );
+                JNI_FALSE
+            }
         }
-        None => {
-            log::warn!(
-                "[HwJNI] hwLoadFeatures 载荷非法: chars={} bytes={} grid={} (期望 bytes = chars*FEAT_DIM)",
-                cs.chars().count(),
-                fb.len(),
-                g
-            );
-            JNI_FALSE
-        }
-    }
+    })
 }
+
 
 /// Java: DecoderNative.hwExportFeatures(): byte[]
 ///
@@ -1280,19 +1492,23 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwExportFeatures(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jarray {
-    let bytes = match hw_slot().lock() {
-        Ok(slot) => slot.as_ref().map(|t| t.export_features()).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    // jni 0.21：`byte_array_from_slice` 返回 `JByteArray`；极端失败时退化为空数组（Java 侧按长度 0 判空）
-    env.byte_array_from_slice(&bytes)
-        .map(|a| a.into_raw())
-        .unwrap_or_else(|_| {
-            env.new_byte_array(0)
-                .map(|a| a.into_raw())
-                .unwrap_or(std::ptr::null_mut())
-        })
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let bytes = match hw_slot().lock() {
+            Ok(slot) => slot.as_ref().map(|t| t.export_features()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        // jni 0.21：`byte_array_from_slice` 返回 `JByteArray`；极端失败时退化为空数组（Java 侧按长度 0 判空）
+        env.byte_array_from_slice(&bytes)
+            .map(|a| a.into_raw())
+            .unwrap_or_else(|_| {
+                env.new_byte_array(0)
+                    .map(|a| a.into_raw())
+                    .unwrap_or(std::ptr::null_mut())
+            })
+    })
 }
+
 
 /// Java: DecoderNative.hwRecognize(points: IntArray, topK: Int): String[]
 ///
@@ -1304,27 +1520,31 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwRecognize(
     points: JIntArray,
     top_k: jint,
 ) -> jarray {
-    let pts = jint_vec(&mut env, &points);
-    let k = if top_k > 0 { top_k as usize } else { 20 };
-    let strokes = ime_core::decoder::handwriting::split_strokes(&pts);
-    // 优先神经网络（准确率远高于模板匹配）；未载入/推理异常时回退模板。
-    let nn: Option<Vec<char>> = match hw_nn_slot().lock() {
-        Ok(g) => g.as_ref().map(|net| net.recognize(&strokes, k)),
-        Err(_) => None,
-    };
-    let out: Vec<String> = match nn.filter(|v| !v.is_empty()) {
-        Some(v) => v.into_iter().map(|c| c.to_string()).collect(),
-        None => match hw_slot().lock() {
-            Ok(slot) => match slot.as_ref() {
-                Some(t) => t.recognize(&strokes, k).into_iter().map(|c| c.to_string()).collect(),
-                None => Vec::new(),
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let pts = jint_vec(&mut env, &points);
+        let k = if top_k > 0 { top_k as usize } else { 20 };
+        let strokes = ime_core::decoder::handwriting::split_strokes(&pts);
+        // 优先神经网络（准确率远高于模板匹配）；未载入/推理异常时回退模板。
+        let nn: Option<Vec<char>> = match hw_nn_slot().lock() {
+            Ok(g) => g.as_ref().map(|net| net.recognize(&strokes, k)),
+            Err(_) => None,
+        };
+        let out: Vec<String> = match nn.filter(|v| !v.is_empty()) {
+            Some(v) => v.into_iter().map(|c| c.to_string()).collect(),
+            None => match hw_slot().lock() {
+                Ok(slot) => match slot.as_ref() {
+                    Some(t) => t.recognize(&strokes, k).into_iter().map(|c| c.to_string()).collect(),
+                    None => Vec::new(),
+                },
+                Err(_) => Vec::new(),
             },
-            Err(_) => Vec::new(),
-        },
-    };
-    log::debug!("[HwJNI] hwRecognize strokes={} -> {}", strokes.len(), out.len());
-    to_jstring_array(&mut env, &out)
+        };
+        log::debug!("[HwJNI] hwRecognize strokes={} -> {}", strokes.len(), out.len());
+        to_jstring_array(&mut env, &out)
+    })
 }
+
 
 /// Java: DecoderNative.hwReady(): Boolean
 #[no_mangle]
@@ -1332,18 +1552,22 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwReady(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    // 神经网络（主路径）或字形模板（兜底）任一就绪即视为手写可用 ——
-    // 只载入 NN 时不会再建模板，若这里只看 `hw_slot` 会误判为"未就绪"。
-    if let Ok(g) = hw_nn_slot().lock() {
-        if g.is_some() {
-            return JNI_TRUE;
+    ffi_guard!(0, {
+
+        // 神经网络（主路径）或字形模板（兜底）任一就绪即视为手写可用 ——
+        // 只载入 NN 时不会再建模板，若这里只看 `hw_slot` 会误判为"未就绪"。
+        if let Ok(g) = hw_nn_slot().lock() {
+            if g.is_some() {
+                return JNI_TRUE;
+            }
         }
-    }
-    match hw_slot().lock() {
-        Ok(slot) if slot.is_some() => JNI_TRUE,
-        _ => JNI_FALSE,
-    }
+        match hw_slot().lock() {
+            Ok(slot) if slot.is_some() => JNI_TRUE,
+            _ => JNI_FALSE,
+        }
+    })
 }
+
 
 /// Java: DecoderNative.hwCharSet(topN: Int): String
 ///
@@ -1355,13 +1579,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwCharSet(
     _class: JClass,
     top_n: jint,
 ) -> jstring {
-    let n = if top_n > 0 { top_n as usize } else { 3500 };
-    let out = match get_session() {
-        Some(g) => g.lock().unwrap().hw_char_set(n),
-        None => String::new(),
-    };
-    log::info!("[HwJNI] hwCharSet top_n={} -> {} chars", n, out.chars().count());
-    env.new_string(&out)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    ffi_guard!(std::ptr::null_mut(), {
+
+        let n = if top_n > 0 { top_n as usize } else { 3500 };
+        let out = match get_session() {
+            Some(g) => g.lock().unwrap_or_else(|e| e.into_inner()).hw_char_set(n),
+            None => String::new(),
+        };
+        log::info!("[HwJNI] hwCharSet top_n={} -> {} chars", n, out.chars().count());
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
+

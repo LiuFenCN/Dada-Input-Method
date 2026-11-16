@@ -330,4 +330,25 @@ object ThemePreset {
         functionKeyBackgroundColor = 0x59ffffff,
         functionKeyPressHighlightColor = 0x1f0a84ff,
     )
+
+    // ---- 液态玻璃·夜色（同一套玻璃语言，深色版）----
+    //
+    // 【为什么必须成对】只有浅色玻璃的话，系统切到深色模式时用户要么被迫用浅色
+    // 键盘（费眼），要么退回旧的实色主题（风格断掉）。深色版沿用同一组令牌，
+    // 只把"透白"换成"透黑"，高亮色仍是冰蓝，保证两种模式下是同一套设计语言。
+    val LiquidGlassDark = Theme.Builtin(
+        name = "LiquidGlassDark",
+        isDark = true,
+        keyboardResources = 0x0,
+        barColor = 0xcc181a1f,
+        keyboardColor = 0xcc181a1f,
+        keyBackgroundColor = 0x33ffffff,
+        keyTextColor = 0xfff2f3f5,
+        accentKeyBackgroundColor = 0xff0a84ff,
+        accentKeyTextColor = 0xffffffff,
+        keyPressHighlightColor = 0x330a84ff,
+        popupBackgroundColor = 0xff1d1f24,
+        functionKeyBackgroundColor = 0x26ffffff,
+        functionKeyPressHighlightColor = 0x330a84ff,
+    )
 }

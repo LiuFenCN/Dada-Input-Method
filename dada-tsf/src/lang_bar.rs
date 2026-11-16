@@ -72,6 +72,8 @@ const CONNECT_E_NOCONNECTION: HRESULT = HRESULT(-2147221163); // 0x80040155
 pub static SHARED_ASCII: AtomicBool = AtomicBool::new(false);
 /// OPENCLOSE 强制写失败后的待重试标志（见 ensure_keyboard_open 的说明）
 pub static OPENCLOSE_PENDING: AtomicBool = AtomicBool::new(false);
+/// OPENCLOSE 补写最近一次尝试时刻（ms）：键路径补写限频，避免每键都付 TSF 调用
+static OPENCLOSE_LAST_TRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// OPENCLOSE 写失败累计次数（仅用于日志去重）
 pub static OPENCLOSE_FAIL_LOG: AtomicU32 = AtomicU32::new(0);
 /// 所有活跃实例的系统刷新回调（AdviseSink 存入 / UnadviseSink 移除）。
@@ -233,51 +235,62 @@ pub fn set_conversion_compartment(tm: &ITfThreadMgr, cid: u32, ascii: bool) {
 /// compartment 把它写成 0 —— 首次激活（默认 1）能看到按钮，切走再
 /// 切回后永不恢复。weasel 在 Activate 期强制写 1（WeaselTSF.cpp L156）
 /// 并用 compartment sink 长期监视；此处先补 Activate 期强制打开。
+///
+/// 【v210 根因修复】本函数**绝不能在 OPENCLOSE 自己的 OnChange 回调里写**：
+/// 实测该写约 4% 失败（E_UNEXPECTED，与系统并发写竞争），而失败后 msctf 对
+/// 该线程的按键路由会 wedge——OnTestKeyDown 照常到、OnKeyDown 再也不来，
+/// 用户表现为"突然打不出字（符号/字母全灭）"，只能重切输入法才恢复
+/// （2026-10-19 Marvis 实测：toggle → write FAIL → 其后全量 testkdown-only）。
+/// 因此 OnChange 里只标记待重试（见 handle_change），真正补写移到键路径的
+/// `sync_keyboard_open`（非 compartment 回调，可安全写）。
 pub fn ensure_keyboard_open(tm: &ITfThreadMgr, cid: u32) {
+    if keyboard_open_value(tm) == Some(1) {
+        // 已是打开状态：无需写，顺带清掉待重试标志
+        OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
+        return;
+    }
+    force_keyboard_open(tm, cid);
+}
+
+/// 读线程 OPENCLOSE compartment 当前值（读失败/类型异常返回 None）。
+fn keyboard_open_value(tm: &ITfThreadMgr) -> Option<i32> {
+    unsafe {
+        let cmgr = tm.cast::<ITfCompartmentMgr>().ok()?;
+        let comp = cmgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE).ok()?;
+        let v = comp.GetValue().ok()?;
+        if v.Anonymous.Anonymous.vt == VT_I4 {
+            Some(v.Anonymous.Anonymous.Anonymous.lVal)
+        } else {
+            None
+        }
+    }
+}
+
+/// 强制写 OPENCLOSE=1。成功/失败都会更新 PENDING 与日志；返回是否写成功。
+/// 限频由调用方负责（本函数不做限频）。
+fn force_keyboard_open(tm: &ITfThreadMgr, cid: u32) -> bool {
     unsafe {
         let Ok(cmgr) = tm.cast::<ITfCompartmentMgr>() else {
-            return;
+            return false;
         };
         let Ok(comp) = cmgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) else {
-            return;
+            return false;
         };
-        let mut cur: i32 = -1;
-        if let Ok(v) = comp.GetValue() {
-            unsafe {
-                if v.Anonymous.Anonymous.vt == VT_I4 {
-                    cur = v.Anonymous.Anonymous.Anonymous.lVal;
-                }
-            }
-        }
-        if cur == 1 {
-            // 已是打开状态：无需写，顺带清掉待重试标志
-            OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
-            return;
-        }
         let mut v = VARIANT::default();
-        unsafe {
-            (*v.Anonymous.Anonymous).vt = VT_I4;
-            (*v.Anonymous.Anonymous).Anonymous.lVal = 1;
-        }
+        (*v.Anonymous.Anonymous).vt = VT_I4;
+        (*v.Anonymous.Anonymous).Anonymous.lVal = 1;
         match comp.SetValue(cid, &v) {
             Ok(()) => {
                 OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
-                dlog(&format!("openclose compartment forced open (was {cur})"));
+                dlog("openclose compartment forced open");
+                true
             }
             Err(e) => {
                 // 【v192 附】此处 SetValue 会偶发 E_UNEXPECTED(0x8000FFFF)。
                 // 实测成功 1867 次 / 失败 81 次（约 4%），且集中于**焦点切换附近**
                 // —— 系统自己正在改写 OPENCLOSE，我们的写与之竞争被拒。
-                //
-                // 影响面很小：只是任务栏输入指示器可能隐藏 INPUTMODE 项（外观）。
-                // 旧版本里这个失败还会带来额外的 OnChange 事件、放大「切窗口就变英文」；
-                // 该 bug 已在 v192 通过「必须 Ctrl 物理按下才翻转中英」根除，
-                // 故失败不再有放大效应（见 handle_change 里 ctrl_down 的说明）。
-                //
-                // 不在此处重试：本函数可能正跑在 OPENCLOSE 的 OnChange 回调里，
-                // 且 TSF 回调线程禁止阻塞（不能 sleep 后再写）。
-                // 改为置待重试标志 —— 下一次 ensure_keyboard_open
-                // （初始化 / reshow_for_focus / 回调之外的场合）会自然补写一次。
+                // v210 起失败不再有放大效应（OnChange 不再重入写、键路径限频补写），
+                // 只置待重试标志。
                 OPENCLOSE_PENDING.store(true, Ordering::SeqCst);
                 let n = OPENCLOSE_FAIL_LOG.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 || n % 50 == 0 {
@@ -285,9 +298,39 @@ pub fn ensure_keyboard_open(tm: &ITfThreadMgr, cid: u32) {
                         "openclose compartment write FAIL (第 {n} 次，已置待重试) {e:?}"
                     ));
                 }
+                false
             }
         }
     }
+}
+
+/// 【v210】键路径（OnTestKeyDown）调用：核对键盘开合状态，关闭则限频补写。
+///
+/// 为什么认领前必须核对：OPENCLOSE=0（系统认为键盘关闭）时，msctf 会把
+/// OnTestKeyDown 已认领的键**直接吞掉且不再调 OnKeyDown** —— 此时我方
+/// 「中文态认领字母/符号」等于把键送进黑洞（Marvis 实测全键灭）。
+/// 返回 true=键盘打开（可正常认领）；false=仍关闭（调用方应放行）。
+///
+/// 读值每键都做（廉价 GetValue）；写只在关闭态且距上次尝试 ≥300ms 时做。
+pub fn sync_keyboard_open(tm: &ITfThreadMgr, cid: u32) -> bool {
+    if keyboard_open_value(tm) == Some(1) {
+        OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
+        return true;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = OPENCLOSE_LAST_TRY_MS.load(Ordering::SeqCst);
+    if last != 0 && now.saturating_sub(last) < 300 {
+        return false; // 距上次补写太近：本轮不写，直接按关闭处理
+    }
+    OPENCLOSE_LAST_TRY_MS.store(now, Ordering::SeqCst);
+    if force_keyboard_open(tm, cid) {
+        return true;
+    }
+    // 补写失败：再读一次，系统可能已自行恢复
+    keyboard_open_value(tm) == Some(1)
 }
 
 /// 焦点回到本 TIP 窗口时：强制 Show+刷新（修复中英图标点走再点回消失）。
@@ -396,7 +439,16 @@ impl CompartmentSink_Impl {
                 crate::tsf::toggle_ascii_via_openclose();
                 dlog("OPENCLOSE(Ctrl held) -> toggle_ascii_via_openclose");
             }
-            ensure_keyboard_open(&tm, cid);
+            // 【v210】这里只做**只读**核对，绝不在自己的 OnChange 回调里写
+            // compartment——重入写约 4% 失败（E_UNEXPECTED），且失败会 wedge
+            // msctf 对该线程的按键路由（OnKeyDown 不再被调 → 全键灭，
+            // 2026-10-19 Marvis 实测）。关闭态仅置待重试标志，真正补写由
+            // 键路径 sync_keyboard_open（OnTestKeyDown）限频执行。
+            if keyboard_open_value(&tm) == Some(1) {
+                OPENCLOSE_PENDING.store(false, Ordering::SeqCst);
+            } else {
+                OPENCLOSE_PENDING.store(true, Ordering::SeqCst);
+            }
             // 顺手把 conversion 也钉回当前中英状态（weasel _UpdateLanguageBar）
             set_conversion_compartment(&tm, cid, SHARED_ASCII.load(Ordering::SeqCst));
             refresh_text();
@@ -491,7 +543,17 @@ fn icon_for(ascii: bool) -> Option<HICON> {
     > = std::sync::OnceLock::new();
     let cache = ICON_CACHE.get_or_init(Default::default);
     // 索引：bit0=ascii, bit1=dark
-    let dark = crate::config::is_dark_theme();
+    //
+    // 【v221 主题依据改成任务栏，不再是候选窗】图标画在任务栏上，就得跟任务栏配色。
+    // 原来用 `is_dark_theme()`（候选窗背景）—— 用户候选窗深色、任务栏也深色时方向
+    // 恰好对，但一旦两者不一致就会挑错（深色任务栏配深色字 → 整块看不见）。
+    //
+    // 【文件名语义】（v221 已把内容改对，见 `_regen_zh_icons.py`）
+    //   `_dark.ico`  = 给**深色任务栏**用 = **白字**
+    //   `_light.ico` = 给**浅色任务栏**用 = **深字**
+    // 之前正好装反了（`_dark` 里是深色字），所以深色任务栏上「中」等于隐形。
+    let (light, src) = crate::config::taskbar_theme();
+    let dark = !light;
     let idx = (ascii as usize) | ((dark as usize) << 1);
     let cached = cache[idx].load(Ordering::SeqCst);
     if cached != 0 {
@@ -501,12 +563,15 @@ fn icon_for(ascii: bool) -> Option<HICON> {
     let themed = if dark { format!("{base}_dark.ico") } else { format!("{base}_light.ico") };
     let plain = format!("{base}.ico");
     // 先试主题版，再退回无后缀版
+    let mut used = themed.as_str();
     let mut raw = unsafe { load_icon(&themed) };
     if raw == 0 {
+        used = plain.as_str();
         raw = unsafe { load_icon(&plain) };
     }
     if raw == 0 {
         // 回退：GDI 自绘纯文字图标
+        used = "gdi";
         let mut text: Vec<u16> = if ascii { "英" } else { "中" }.encode_utf16().collect();
         raw = match unsafe { build_text_icon(&mut text) } {
             Some(h) => h.0 as usize,
@@ -514,6 +579,19 @@ fn icon_for(ascii: bool) -> Option<HICON> {
         };
     }
     cache[idx].store(raw, Ordering::SeqCst);
+    // 【v241 取证】语言栏图标由**前台进程内加载的 TIP 实例**提供，每个进程各算一遍。
+    // 用户报「点任务栏/别的应用是黑图标，点火狐突然变白」= 某进程算出了 dark=true。
+    // 这行日志把 (pid, 结论, 判定来源, 实际用到的文件) 钉在一起，下次一眼定位。
+    // 只在该 (中/英 × 深/浅) 组合**首次加载**时打，正常打字不会刷屏。
+    dlog(&format!(
+        "[Icon] pid={} ascii={} dark={} src={} file={} raw={:#x}",
+        std::process::id(),
+        ascii as u8,
+        dark as u8,
+        src,
+        used,
+        raw
+    ));
     if raw == 0 {
         None
     } else {
@@ -660,7 +738,7 @@ unsafe fn build_text_icon(text: &mut [u16]) -> Option<HICON> {
                 right: cx + dx,
                 bottom: cy + dy,
             };
-            DrawTextW(mem, text, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            crate::theme::draw_text(mem, text, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         // 色键转 alpha：洋红→全透明，其余→不透明（二值 alpha，无半透明边缘问题）
         if !bits.is_null() {

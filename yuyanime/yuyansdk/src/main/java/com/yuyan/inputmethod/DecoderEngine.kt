@@ -1242,8 +1242,14 @@ object DecoderEngine {
         // 末尾都会被调用，而 showCandidates 动辄数百项，逐项 lowercase 是主线程纯 CPU 开销
         // （中文输入卡顿源之一）。JNI 返回的候选/组字串本为小写，无需转换；仅当用户切换
         // shift/caps 时才真正改写候选与组字串。
-        if (charCase == 0) return
-        when (charCase) {
+        //
+        // 【功能开关】英文首字母自动大写（AppPrefs.input.abcAutoCapitalize，默认关）：
+        // 开启时英文模式走"首字母大写"分支；关闭时保持输入原样（全小写），
+        // 这样"自动大写"是一个可选项，而不是关不掉的行为。
+        val autoCap = mode == Mode.ENGLISH && enBuffer.isNotEmpty() && isAutoCapEnabled()
+        val effective = if (charCase == 0 && autoCap) KeyEvent.META_SHIFT_ON else charCase
+        if (effective == 0) return
+        when (effective) {
             KeyEvent.META_SHIFT_ON -> {
                 for (it in showCandidates) it.text = it.text.lowercase()
                     .replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.getDefault()) else c.toString() }
@@ -1264,4 +1270,9 @@ object DecoderEngine {
             }
         }
     }
+
+    /** 读"英文首字母自动大写"开关；读不到（未初始化/异常）一律按关闭处理。 */
+    private fun isAutoCapEnabled(): Boolean = runCatching {
+        com.yuyan.imemodule.prefs.AppPrefs.getInstance().input.abcAutoCapitalize.getValue()
+    }.getOrDefault(false)
 }

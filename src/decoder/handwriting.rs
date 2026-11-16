@@ -418,7 +418,8 @@ fn thin(bin: &[u8], grid: usize) -> Vec<u8> {
 /// 3500 个模板 × 48×48 也能在一两秒内跑完。
 fn chamfer_dt(fg: &[u8], grid: usize) -> Vec<f32> {
     const D1: f32 = 1.0;
-    const D2: f32 = 1.414_213_5;
+    // 斜向距离 = √2×D1：直接取标准库常量，别写近似字面量（clippy 会把近似值当错误）。
+    const D2: f32 = std::f32::consts::SQRT_2;
     let big = f32::MAX / 4.0;
     let mut d = vec![big; grid * grid];
     for i in 0..grid * grid {
@@ -563,6 +564,9 @@ fn blur(img: &[u8], grid: usize) -> Vec<u8> {
     }
     let mut cur = img.to_vec();
     let mut next = vec![0u8; grid * grid];
+    // `GRAD_BLUR` 是离线调参开关（当前为 0，已被上面的早退短路），
+    // 上面那段 `for _ in 0..GRAD_BLUR` 在取 0 时是空 range —— 这是刻意的，不是笔误。
+    #[allow(clippy::reversed_empty_ranges)]
     for _ in 0..GRAD_BLUR {
         for y in 0..grid {
             for x in 0..grid {

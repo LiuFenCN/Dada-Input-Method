@@ -64,6 +64,11 @@ struct BgStyleReq {
 }
 
 #[derive(Deserialize)]
+struct GlassAlphaReq {
+    glass_alpha: Option<i32>,
+}
+
+#[derive(Deserialize)]
 struct SchemaReq {
     double_pinyin_scheme: Option<i32>,
 }
@@ -76,6 +81,7 @@ struct PhrasesReq {
 #[derive(Deserialize)]
 struct ExtraReq {
     enter_selects: Option<bool>,
+    association: Option<bool>,
     fuzzy_bits: Option<u32>,
     trad_mode: Option<bool>,
     quick_translate: Option<bool>,
@@ -360,6 +366,22 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                 None => fail_resp(400, "JSON 解析失败"),
             }
         }
+        // 【v293】主题 token：设置程序 UI 与候选窗共用同一份主题配置
+        (Method::Get, "/api/theme") => ok_resp(config::theme_tokens()),
+        // 【v293】玻璃浓度可编辑：候选窗和设置程序读的是同一个注册表值
+        (Method::Put, "/api/glassalpha") => {
+            let body = read_body(req, 1 << 12);
+            match body.and_then(|b| serde_json::from_str::<GlassAlphaReq>(&b).ok()) {
+                Some(x) => {
+                    if config::apply_glass_alpha(x.glass_alpha.unwrap_or(210)) {
+                        ok_resp(WriteOut { deployed: false, restarted: false })
+                    } else {
+                        fail_resp(200, "写入失败")
+                    }
+                }
+                None => fail_resp(400, "JSON 解析失败"),
+            }
+        }
         (Method::Put, "/api/bgstyle") => {
             let body = read_body(req, 1 << 12);
             match body.and_then(|b| serde_json::from_str::<BgStyleReq>(&b).ok()) {
@@ -377,12 +399,11 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             let body = read_body(req, 1 << 12);
             match body.and_then(|b| serde_json::from_str::<SchemaReq>(&b).ok()) {
                 Some(x) => {
-                    if config::apply_double_pinyin_scheme(x.double_pinyin_scheme.unwrap_or(0))
-                    {
-                        ok_resp(WriteOut { deployed: false, restarted: false })
-                    } else {
-                        fail_resp(200, "写入失败")
-                    }
+                    // 写注册表后必须重启引擎：Schema/DoublePinyinScheme 是引擎
+                    // 启动时读入的（apply_registry_config），不重启不生效
+                    write_and_apply(config::apply_double_pinyin_scheme(
+                        x.double_pinyin_scheme.unwrap_or(0),
+                    ))
                 }
                 None => fail_resp(400, "JSON 解析失败"),
             }
@@ -401,6 +422,7 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                     let st = config::state();
                     write_and_apply(config::apply_extra(
                         x.enter_selects.unwrap_or(st.enter_selects),
+                        x.association.unwrap_or(st.association),
                         x.fuzzy_bits.unwrap_or(st.fuzzy_bits),
                         x.trad_mode.unwrap_or(st.trad_mode),
                         x.quick_translate.unwrap_or(st.quick_translate),
@@ -730,7 +752,22 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
         (Method::Post, "/api/vault/unlock") => proxy_vault(req, "POST", "/vault/unlock"),
         (Method::Post, "/api/vault/lock") => proxy_vault(req, "POST", "/vault/lock"),
         (Method::Get, "/api/vault/entries") => proxy_vault(req, "GET", "/vault/entries"),
-        (Method::Get, "/api/vault/entry") => proxy_vault(req, "GET", "/vault/entry"),
+        (Method::Get, "/api/vault/entry") => {
+            // 浏览器 fetch 禁止 GET 带 body（会直接抛 TypeError），所以参数走 query：
+            // group_path 是 JSON 数组字符串，title 是条目名。这里重新序列化一次，
+            // 保证转给 ime-core 的 body 一定是合法 JSON。
+            let gp = query_param(&query, "group_path")
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            let gp = serde_json::to_string(&gp).unwrap_or_else(|_| "[]".to_string());
+            let title = query_param(&query, "title").unwrap_or_default();
+            let body = format!(
+                "{{\"group_path\":{},\"title\":\"{}\"}}",
+                gp,
+                esc_json(&title)
+            );
+            proxy_vault_raw("GET", "/vault/entry", &body)
+        }
         (Method::Post, "/api/vault/entry") => proxy_vault(req, "POST", "/vault/entry"),
         (Method::Put, "/api/vault/entry") => proxy_vault(req, "PUT", "/vault/entry"),
         (Method::Delete, "/api/vault/entry") => proxy_vault(req, "DELETE", "/vault/entry"),
@@ -753,8 +790,13 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
 /// 代理密码保险箱请求到 ime-core（透传 body，转换响应为前端 {ok,data|error} 格式）
 fn proxy_vault(req: &mut Request, method: &str, path: &str) -> Response<Cursor<Vec<u8>>> {
     let body = read_body(req, 1 << 20).unwrap_or_default();
+    proxy_vault_raw(method, path, &body)
+}
+
+/// 同上，但 body 由调用方给出（GET 请求没有 body，参数要从 query 转出来）
+fn proxy_vault_raw(method: &str, path: &str, body: &str) -> Response<Cursor<Vec<u8>>> {
     let port = config::clipboard_port() as u16;
-    let resp = config::core_http(port, method, path, &body);
+    let resp = config::core_http(port, method, path, body);
     if resp.is_empty() {
         return fail_resp(200, "无法连接 ime-core，请确认输入法已启动");
     }
@@ -769,6 +811,51 @@ fn proxy_vault(req: &mut Request, method: &str, path: &str) -> Response<Cursor<V
         }
         Err(_) => fail_resp(200, "ime-core 返回异常"),
     }
+}
+
+/// 百分比解码（按 UTF-8 解码，`+` 视作空格）。query 里的分组名/标题是中文，
+/// 浏览器会先 encodeURIComponent，转发给 ime-core 之前必须还原成原文。
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 从 query string 取单个参数（已解码）
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(url_decode(v))
+        } else {
+            None
+        }
+    })
 }
 
 /// JSON 字符串转义（设备名/配对码等只含常见字符，简单转义即可）

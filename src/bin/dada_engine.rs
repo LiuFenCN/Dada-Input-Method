@@ -10,6 +10,7 @@
 #![windows_subsystem = "windows"]
 
 use ime_core::decoder::dict::Dict;
+use ime_core::decoder::double_pinyin_data::DoublePinyinScheme;
 use ime_core::decoder::session::DecoderSession;
 use ime_core::tsf_proto::*;
 use std::collections::HashMap;
@@ -19,6 +20,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 const LISTEN_ADDR: &str = "127.0.0.1:5557";
+
+/// 引擎版本标识（启动时进日志，便于实机排查"跑的是哪份构建"；
+/// 与 dada-tsf 的 DLL_VERSION 同一用途）。
+/// 【v211】修复候选内直翻（快捷翻译）"失效"——注入端落地：
+/// 首选候选的译文插到候选第 2 位（译注释），选中直接上屏。
+pub const ENGINE_VERSION: &str = "v250 2026-11-01 association";
 
 /// 安装目录 = 本 exe 所在目录（打包安装到任意路径都能找到词库/日志）。
 fn install_dir() -> std::path::PathBuf {
@@ -120,30 +127,72 @@ fn reg_str(name: &str) -> Option<String> {
     }
 }
 
-fn apply_registry_config(s: &mut DesktopSession) {
+/// 应用注册表配置到会话；返回本次生效的模糊音位图。
+///
+/// 【v237】`last_bits` = 引擎当前已生效的位图，传 `Some(x)` 时**位图相同就跳过
+/// `set_fuzzy_config`**（那是唯一昂贵的一步：重建整个词库的模糊音/拼音/t9/联想索引，
+/// 实测 110~260ms，偶发 1.2s）。
+///
+/// 【为什么必须做这一步】`dada-tsf` 每次 `ActivateEx` 都会发一条 `ReloadConfig`
+/// （设计如此：让设置页改的配置热生效），而这条请求在引擎里是**同步持全局锁**处理的。
+/// 实测日志 `set_fuzzy_config` 出现 **3546 次**、每次 110~260ms ⇒ 用户切一次窗口
+/// 就卡一次。更糟的是 DLL 侧 `request` 超时只有 200ms：一旦重建超过 200ms，那条
+/// KeyDown 会被 DLL 判定超时并放行给应用（字母直接进正文），而引擎**照样**把它写进
+/// 自己的拼音缓冲 —— 两边状态分叉，用户看到的就是「打一串字，中间冒出重复拼音」。
+fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 {
     // 【启动耗时诊断】这段实测占 6.9~8.0s，极不正常 —— 读注册表本身是毫秒级。
     // 头号嫌疑是 `set_fuzzy_config`（要按模糊音配置**重建整个词库的模糊索引**），
     // 这里把它与其余注册表读取分开计时以确认。
     let t_read = std::time::Instant::now();
     let bits = reg_dword("FuzzyConfig", 0x53F7);
     let ps = reg_dword("PageSize", 5) as usize;
+    // 【v247 废弃】EnterSelectsCandidate 只保留读取与下发（协议字段），
+    // `0x0D` 分支已不再看它：回车固定原样输出拼音（用户 2026-11-01 定案）。
     let enter = reg_dword("EnterSelectsCandidate", 0) != 0;
     let trad = reg_dword("TradMode", 0) != 0;
     let quick = reg_dword("QuickTranslate", 1) != 0;
+    let sent = reg_dword("SentenceLearn", 1) != 0;
     let lang = reg_str("TranslateTargetLang");
+    // 输入方案：Schema 0=全拼 1=双拼；DoublePinyinScheme 0-6 选哪套双拼键位
+    let schema = reg_dword("Schema", 0);
+    let dp = reg_dword("DoublePinyinScheme", 0);
+    // 输入语言：zh=拼音；ja/ko/ru/ug/bo=多语言转写；其余直输
+    let input_lang = reg_str("InputLang");
     log::info!("[Startup]   注册表读取 = {:?}", t_read.elapsed());
 
-    let t_fuzzy = std::time::Instant::now();
-    s.dec.set_fuzzy_config(fuzzy_from_bits(bits));
-    log::info!("[Startup]   set_fuzzy_config = {:?} (bits={:#x})", t_fuzzy.elapsed(), bits);
+    if Some(bits) != last_bits {
+        let t_fuzzy = std::time::Instant::now();
+        s.d().set_fuzzy_config(fuzzy_from_bits(bits));
+        log::info!(
+            "[Startup]   set_fuzzy_config = {:?} (bits={:#x})",
+            t_fuzzy.elapsed(),
+            bits
+        );
+    }
 
     s.page_size = ps.clamp(3, 9);
     s.enter_selects = enter;
     s.trad_mode = trad;
     s.quick_translate = quick;
+    s.sentence_enabled = sent;
     if let Some(l) = lang {
         s.translate_lang = l;
     }
+    // 输入方案 + 多语言（ime-core 侧早已实现，此处补上注册表→会话的接线）
+    s.schema = if schema == 1 { 1 } else { 0 };
+    s.dp_scheme = (dp as i32).clamp(0, 6);
+    s.d().set_scheme(DoublePinyinScheme::from_i32(s.dp_scheme));
+    if let Some(l) = input_lang {
+        // 白名单校验：非法值回落 zh（与设置程序 INPUT_LANG_CODES 一致）
+        if matches!(l.as_str(), "zh" | "en" | "ja" | "ko" | "ru" | "ug" | "bo" | "fr" | "de" | "es") {
+            s.input_lang = l;
+        }
+    }
+    log::info!(
+        "[Config] schema={} dp_scheme={} input_lang={}",
+        s.schema, s.dp_scheme, s.input_lang
+    );
+    bits
 }
 
 /// 词库启用列表（须在 Dict::load 之前调用）
@@ -177,6 +226,40 @@ struct Engine {
     next_sid: u64,
     /// 最近一次按键/请求时间，新连接是否复位会话用
     last_req_ms: u64,
+    /// 是否产出联想候选（注册表 `Association`，**v249 起默认开**）。
+    ///
+    /// v230 曾经默认关掉，理由是当时联想算法给的是「上屏词 + X」机械拼接的垃圾
+    /// （`农场` → `农场口 / 农场地 / 农场东站`）。v249 重做了召回：
+    /// · 返回的是**续接后缀**而不是整词（「我」→ 知道 / 知道 / 觉得）；
+    /// · 三个来源：用户搭配历史（`UserDict::seq`）> 种子表 > 词库后缀扩展，
+    ///   后缀还必须**独立成词**、单字后缀要过白名单，垃圾基本出不来；
+    /// · 回车 / Esc / 退格在联想态一律**放行**，不再吞键；
+    /// · 只有数字键和空格会选联想词（与主流输入法一致）。
+    ///
+    /// 想关就设 `Association=0`（设置页「上屏后联想」）。游戏通道（sid=0）恒关。
+    assoc_enabled: bool,
+    /// 【v237】当前已生效的模糊音位图（`FuzzyConfig`）。
+    /// 用它判断 `ReloadConfig` 是否**真的**需要重建索引 —— 见
+    /// `apply_registry_config` 的注释（每次 `ActivateEx` 都重建 = 切窗口卡顿 +
+    /// 超时放行造成重复拼音）。
+    fuzzy_bits: u32,
+    /// 【v277】上一次真正落盘的个人词库指纹（字节数 + 内容哈希）。
+    ///
+    /// 为什么需要：**32 个会话共享同一份 `UserDict`（和同一个文件），脏标记却是
+    /// 每会话一份**。于是同一份 448KB 词库被轮流序列化写盘 —— 实测 p50 **3 秒
+    /// 一次、522MB/小时**，而其中 69% 的写入内容和上一次**完全一样**（用户根本
+    /// 没打字）。这既是纯浪费，也让按键查询词频时不断和写盘抢锁。
+    ///
+    /// 有了指纹：内容未变直接跳过写文件（序列化本身在锁外，成本可忽略）。
+    user_dict_stamp: (usize, u64),
+}
+
+/// 内容指纹：448KB 约 0.5ms，比一次磁盘写便宜两个数量级。
+fn fast_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 impl Engine {
@@ -205,13 +288,20 @@ impl Engine {
             sessions: HashMap::new(),
             next_sid: 1,
             last_req_ms: 0,
+            assoc_enabled: reg_dword("Association", 1) != 0,
+            fuzzy_bits: 0,
+            user_dict_stamp: (0, 0),
         };
         let t_sess = std::time::Instant::now();
         let mut sess = DesktopSession::new(dec);
         log::info!("[Startup] DesktopSession::new = {:?}", t_sess.elapsed());
         let t_reg = std::time::Instant::now();
-        apply_registry_config(&mut sess);
+        e.fuzzy_bits = apply_registry_config(&mut sess, None);
         log::info!("[Startup] apply_registry_config = {:?}", t_reg.elapsed());
+        // 【v229】sid=0 **只属于游戏通道**（桌面 TSF 一律用 (pid<<32|tid)）。
+        // 【v230】联想开关统一由注册表 `Association` 决定（默认关，理由见
+        // `Engine::assoc_enabled` 的注释）；游戏通道无论如何都不要联想。
+        sess.association_enabled = false;
         e.sessions.insert(0, sess);
         log::info!("[Startup] Engine::new 合计 = {:?}", t_new.elapsed());
         e
@@ -220,15 +310,71 @@ impl Engine {
     fn create_session(&mut self) -> u64 {
         let sid = self.next_sid;
         self.next_sid += 1;
-        // 新会话复用同一词库（DecoderSession 持有 Dict，clone 成本高——用共享?）
-        // 当前实现：clone Dict（内存翻倍不可取）→ 改为所有会话共享同一 DecoderSession?
-        // 简化：词库共享不可行（DecoderSession 含可变用户词典）。
-        // 方案：单会话模型——所有窗口共享 sid=0（桌面输入天然串行）。
-        let _ = sid;
-        0
+        self.ensure_session(sid);
+        sid
+    }
+
+    /// 按需创建 sid 对应的会话。
+    ///
+    /// 会话**只独占输入缓冲**（拼音串/候选/翻页/模式标志），解码器（词库、
+    /// 自学习）通过 `Arc` 共享 —— 后者 `Dict` 有 55 万词条，每会话克隆一份会
+    /// 直接吃掉几百 MB。
+    ///
+    /// 必须做隔离的原因：原先所有窗口/进程共用 `sid=0`，两个来源同时打字时
+    /// 字符会插进彼此的组字串（实测 `nikeyi`+`zzzzzz` → `nzizkzezyziz`）。
+    fn ensure_session(&mut self, sid: u64) {
+        const MAX_SESSIONS: usize = 32;
+        if self.sessions.contains_key(&sid) {
+            return;
+        }
+        let Some((shared, ui)) = self.sessions.get(&0).map(|s| (s.dec.clone(), s.ui_snapshot())) else {
+            return;
+        };
+        if self.sessions.len() >= MAX_SESSIONS {
+            // 淘汰一个非 0 的旧会话，防长时间使用堆积
+            if let Some(victim) = self
+                .sessions
+                .keys()
+                .copied()
+                .filter(|k| *k != 0 && *k != sid)
+                .min()
+            {
+                self.sessions.remove(&victim);
+                log::info!("[Session] evicted sid={victim} (limit {MAX_SESSIONS})");
+            }
+        }
+        let mut sess = DesktopSession::new_shared(shared);
+        // 只继承纯字段配置（每页候选数/标点/方案/中英…）。
+        // 不能调 apply_registry_config：它会重建**共享**词库的模糊音索引
+        // （~180ms）和用户词库索引（~140ms），多会话下每个新会话都重建一次
+        // ⇒ 每次切窗口首键卡 300ms+。
+        sess.apply_ui_snapshot(&ui);
+        // 【v230】联想开关（注册表 Association，默认关）对所有新会话一致生效
+        sess.association_enabled = self.assoc_enabled;
+        log::info!("[Session] created sid={sid} total={}", self.sessions.len() + 1);
+        self.sessions.insert(sid, sess);
+    }
+
+    /// 把「全局模式」变更应用到**所有**会话。
+    ///
+    /// 单会话时代这些开关天然全局（就一个会话）。改成按线程分会话以后，
+    /// 若只改当前 sid，用户切到别的窗口会发现中/英、标点、方案又退回旧状态
+    /// —— 表现为"时好时坏"。所以这些语义必须广播。
+    fn broadcast<F: Fn(&mut DesktopSession)>(&mut self, f: F) -> TsfResponse {
+        let mut last = TsfResponse::default();
+        for s in self.sessions.values_mut() {
+            f(s);
+            last = s.build_response();
+        }
+        last
     }
 
     fn handle(&mut self, req: TsfRequest) -> TsfResponse {
+        // 【多会话】任何带 sid 的请求到达前，先确保该会话存在。
+        // sid=0 是引擎自建的主会话（游戏通道/默认），也在 sessions 里。
+        if let Some(sid) = req.sid() {
+            self.ensure_session(sid);
+        }
         self.last_req_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -303,8 +449,11 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
+                        // 【句级学习】Reset = 句子边界：先结算输入框片段链
+                        // （学到了会置脏，下面紧接着落盘，不丢）
+                        s.sentence_flush_own();
                         s.pinyin.clear();
-                        s.dec.reset();
+                        s.d().reset();
                         s.candidates.clear();
                         s.page_offset = 0;
                         s.pending_commit = None;
@@ -322,7 +471,10 @@ impl Engine {
                 match s {
                     Some(s) => {
                         let text = std::mem::take(&mut s.pinyin);
-                        s.dec.reset();
+                        s.d().reset();
+                        // 【句级学习】上屏的是拼音原文（字母串）→ 纯断句符
+                        // （内部学到东西会自己置脏）
+                        let _ = s.sentence_push_own(&text, "", false);
                         s.pending_commit = Some(text);
                         s.last_handled = true;
                         s.build_response()
@@ -330,87 +482,90 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
-            TsfRequest::SetAsciiMode { sid, ascii } => {
-                let s = self.sessions.get_mut(&sid);
-                match s {
-                    Some(s) => {
-                        s.ascii_mode = ascii;
-                        s.last_handled = true;
-                        s.build_response()
-                    }
-                    None => TsfResponse::default(),
-                }
-            }
+            TsfRequest::SetAsciiMode { ascii, .. } => self.broadcast(|s| {
+                s.ascii_mode = ascii;
+                s.last_handled = true;
+            }),
             TsfRequest::ToggleFullShape { sid } => {
-                let s = self.sessions.get_mut(&sid);
-                match s {
-                    Some(s) => {
-                        s.full_shape = !s.full_shape;
-                        s.last_handled = true;
-                        s.build_response()
-                    }
-                    None => TsfResponse::default(),
-                }
+                let v = !self.sessions.get(&sid).map(|s| s.full_shape).unwrap_or(false);
+                self.broadcast(|s| {
+                    s.full_shape = v;
+                    s.last_handled = true;
+                })
             }
             TsfRequest::TogglePunctMode { sid } => {
-                let s = self.sessions.get_mut(&sid);
-                match s {
-                    Some(s) => {
-                        s.punct_mode = !s.punct_mode;
-                        s.last_handled = true;
-                        s.build_response()
-                    }
-                    None => TsfResponse::default(),
-                }
+                let v = !self.sessions.get(&sid).map(|s| s.punct_mode).unwrap_or(true);
+                self.broadcast(|s| {
+                    s.punct_mode = v;
+                    s.last_handled = true;
+                })
             }
             TsfRequest::ToggleTradMode { sid } => {
-                let s = self.sessions.get_mut(&sid);
-                match s {
-                    Some(s) => {
-                        s.trad_mode = !s.trad_mode;
-                        s.last_handled = true;
-                        s.build_response()
-                    }
-                    None => TsfResponse::default(),
-                }
+                let v = !self.sessions.get(&sid).map(|s| s.trad_mode).unwrap_or(false);
+                self.broadcast(|s| {
+                    s.trad_mode = v;
+                    s.last_handled = true;
+                })
             }
             TsfRequest::CycleSchema => {
-                let s = self.sessions.get_mut(&0);
-                if let Some(s) = s {
-                    // 方案环：全拼 ⇄ 双拼（五笔/笔画档位已退役，2026-10-12）
-                    s.schema = if s.schema == 1 { 0 } else { 1 };
+                // 方案环：全拼 ⇄ 双拼（五笔/笔画档位已退役，2026-10-12）
+                let base = self
+                    .sessions
+                    .get(&0)
+                    .map(|s| if s.schema == 1 { 0 } else { 1 })
+                    .unwrap_or(1);
+                self.broadcast(|s| {
+                    s.schema = base;
+                    // 解码器必须同步：set_scheme 决定键码→拼音的展开方式，
+                    // 只翻 s.schema 不改 dec 会导致界面显示双拼、实际仍按全拼解码
+                    s.d().set_scheme(DoublePinyinScheme::from_i32(s.dp_scheme));
                     s.pinyin.clear();
-                    s.dec.reset();
+                    s.d().reset();
                     s.candidates.clear();
                     s.page_offset = 0;
                     s.last_handled = true;
-                }
-                let s = self.sessions.get_mut(&0);
-                match s {
-                    Some(s) => s.build_response(),
-                    None => TsfResponse::default(),
-                }
+                })
             }
-            TsfRequest::SetSchema { sid, schema } => {
-                let s = self.sessions.get_mut(&sid);
-                match s {
-                    Some(s) => {
-                        // 只认 1（双拼），其余一律全拼——2/3 已退役，序号不复用
-                        s.schema = if schema == 1 { 1 } else { 0 };
-                        s.pinyin.clear();
-                        s.dec.reset();
-                        s.candidates.clear();
-                        s.page_offset = 0;
-                        s.last_handled = true;
-                        s.build_response()
-                    }
-                    None => TsfResponse::default(),
-                }
+            TsfRequest::SetSchema { schema, .. } => {
+                // 只认 1（双拼），其余一律全拼——2/3 已退役，序号不复用
+                let target = if schema == 1 { 1 } else { 0 };
+                self.broadcast(|s| {
+                    s.schema = target;
+                    // 同步解码器方案（dp_scheme 由注册表/设置页决定，不随此请求变）
+                    s.d().set_scheme(DoublePinyinScheme::from_i32(s.dp_scheme));
+                    s.pinyin.clear();
+                    s.d().reset();
+                    s.candidates.clear();
+                    s.page_offset = 0;
+                    s.last_handled = true;
+                })
             }
             TsfRequest::ReloadConfig => {
-                let s = self.sessions.get_mut(&0);
-                if let Some(s) = s {
-                    apply_registry_config(s);
+                // 完整重载（含重建模糊音/用户词索引）只在主会话做一次 ——
+                // 那些索引在共享解码器上，重建一次就够，重复做纯属白烧 300ms。
+                //
+                // 【v237】但"每次 ActivateEx 都重建"是不行的：DLL 每次激活都会发
+                // 这条请求，实测 1744 次 / 累计 260s 持锁。`apply_registry_config`
+                // 现在按 `fuzzy_bits` 幂等，位图没变就只做毫秒级的字段同步。
+                let last_bits = self.fuzzy_bits;
+                let mut new_bits = last_bits;
+                if let Some(base) = self.sessions.get_mut(&0) {
+                    new_bits = apply_registry_config(base, Some(last_bits));
+                }
+                self.fuzzy_bits = new_bits;
+                // 【v230】设置页改完 Association 后热生效（不用重启引擎）
+                self.assoc_enabled = reg_dword("Association", 1) != 0;
+                for (sid, s) in self.sessions.iter_mut() {
+                    // sid=0 是游戏通道，永远不要联想
+                    s.association_enabled = *sid != 0 && self.assoc_enabled;
+                }
+                let ui = self.sessions.get(&0).map(|s| s.ui_snapshot());
+                if let Some(ui) = ui {
+                    for (sid, s) in self.sessions.iter_mut() {
+                        if *sid != 0 {
+                            s.apply_ui_snapshot(&ui);
+                        }
+                    }
                 }
                 let mut r = TsfResponse::default();
                 r.handled = true;
@@ -419,7 +574,7 @@ impl Engine {
             TsfRequest::DeleteUserEntry { mode, key, word } => {
                 let mut r = TsfResponse::default();
                 if let Some(s) = self.sessions.get_mut(&0) {
-                    r.ok = s.dec.remove_user_dict_entry(mode, &key, &word);
+                    r.ok = s.d().remove_user_dict_entry(mode, &key, &word);
                     // 该方法内部已同步 save_user_dict：清掉脏标，别让后台线程再写一遍
                     s.user_dict_dirty = false;
                     if r.ok {
@@ -434,7 +589,7 @@ impl Engine {
             }
             TsfRequest::ClearUserDict => {
                 if let Some(s) = self.sessions.get_mut(&0) {
-                    s.dec.reset_user_dict();
+                    s.d().reset_user_dict();
                     s.user_dict_dirty = false;
                     drop_composition(s);
                 }
@@ -460,7 +615,7 @@ impl Engine {
 /// 用户眼前那几个字挂在一段已经不存在的输入上。
 fn drop_composition(s: &mut DesktopSession) {
     s.pinyin.clear();
-    s.dec.reset();
+    s.d().reset();
     s.candidates.clear();
     s.page_offset = 0;
     s.pending_commit = None;
@@ -478,10 +633,77 @@ fn engine_lock(engine: &Arc<Mutex<Engine>>) -> std::sync::MutexGuard<'_, Engine>
     engine.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn dlog_engine(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("dada_engine.log")) {
-        let _ = writeln!(f, "[{}] {}", chrono_lite(), msg);
+/// 【v239】日志写入器：**保持文件句柄**，超 8MB 自动轮转。
+///
+/// 旧实现每条日志 `OpenOptions::open()` + `write` + 隐式 close：
+///   · 每次都是一次完整的 create/open 系统调用 + 元数据操作，Windows Defender 还会
+///     对**每次打开**做一遍扫描 ⇒ 单条日志 0.1~5ms，偶发 100ms+；
+///   · `dada_req.log` 在每个请求的**响应之后、下一次读之前**写一条（同一连接线程），
+///     于是"上一个键的日志"直接串进"下一个键的延迟"——这就是用户看到的
+///     「打字偶尔卡 200ms、按键被吞」。
+/// 现在句柄常开，写入退化为一次 write()；超过 8MB 轮转成 `*.old.log`。
+mod logfile {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+    struct Entry {
+        key: String,
+        file: Option<File>,
+        written: u64,
     }
+
+    static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+    pub fn append(dir: &std::path::Path, name: &str, text: &str) {
+        let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = match table.iter().position(|e| e.key == name) {
+            Some(i) => i,
+            None => {
+                table.push(Entry {
+                    key: name.to_string(),
+                    file: None,
+                    written: 0,
+                });
+                table.len() - 1
+            }
+        };
+        let entry = &mut table[idx];
+        if entry.file.is_none() {
+            let path = dir.join(name);
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > MAX_BYTES {
+                // 轮转：保留上一代，避免无限增长拖慢一切（旧日志曾涨到 78MB）
+                let old = dir.join(format!("{name}.old"));
+                let _ = std::fs::remove_file(&old);
+                let _ = std::fs::rename(&path, &old);
+                entry.written = 0;
+            } else {
+                entry.written = size;
+            }
+            entry.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        }
+        if let Some(f) = entry.file.as_mut() {
+            if f.write_all(text.as_bytes()).is_ok() {
+                entry.written = entry.written.saturating_add(text.len() as u64);
+            } else {
+                entry.file = None; // 句柄坏了（被删/盘满）：下次重开
+            }
+        }
+        if entry.written > MAX_BYTES {
+            entry.file = None; // 触顶：下次写入时轮转
+        }
+    }
+}
+
+fn dlog_engine(msg: &str) {
+    logfile::append(
+        &data_dir(),
+        "dada_engine.log",
+        &format!("[{}] {}\n", chrono_lite(), msg),
+    );
 }
 
 fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
@@ -500,9 +722,20 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
         let idle = now.saturating_sub(eng.last_req_ms);
         if eng.last_req_ms == 0 || idle > 5000 {
             if let Some(s) = eng.sessions.get_mut(&0u64) {
-                s.flush_user_dict();
+                // 【句级学习】新连接空闲复位也是句子边界：先结算再清
+                s.sentence_flush_own();
+                // 【v237】这里**不能**调 `flush_user_dict()`：
+                // 它会在引擎全局锁内序列化整个个人词库（实测 439KB YAML，50~150ms）。
+                // 而这条路径的触发频率极高（每次空闲 >5s 后的第一条新连接 = 用户
+                // 切一次程序就来一次），持锁期间所有 KeyDown 排队，而 DLL 侧超时
+                // 只有 200ms ⇒ 直接被判超时放行，用户看到"切到别的软件后打不出中文，
+                // 等一会儿才恢复"。改成只把落盘时间戳清零，交给后台 saver 线程
+                // 在锁外序列化 —— 语义不变（照旧会落盘），时长不落在按键路径上。
+                if s.user_dict_dirty {
+                    s.last_save_ms = 0;
+                }
                 s.pinyin.clear();
-                s.dec.reset();
+                s.d().reset();
                 s.candidates.clear();
                 s.page_offset = 0;
                 s.pending_commit = None;
@@ -533,10 +766,27 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                             // 【v47 性能】请求日志移到响应写回之后——原先它在 write_all 前
                             // 做文件 open/append/close，直接串进"收到键→发出回复"的延迟里。
                             // 回复先走，日志后补，按键路径少一次同步文件 I/O。
-                            use std::io::Write as _IoWrite;
-                            if let Ok(mut lf) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("dada_req.log")) {
+                            // 【v239】句柄常开（见 logfile 模块）：旧实现每请求 open/close 一次，
+                            // 13MB 日志 + Defender 扫描 ⇒ 偶发 100~200ms，正好卡在
+                            // "上一条日志 → 读下一个请求"之间，表现为按键被吞。
+                            {
                                 let commit_show: String = resp.commit_text.chars().take(24).collect();
-                                let _ = writeln!(lf, "{} req={} handled={} composing={} preedit={:?} candidates={} commit={:?}", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len(), commit_show);
+                                // 【v238】事件日志里必须带上**是哪个键**。旧格式只有
+                                // `req=KeyDown`，回车（0x0D）/ 空格（0x20）/ 退格（0x08）
+                                // 全长得一样 —— 用户三次报「回车/AI/空格」类问题时
+                                // 都只能靠时间戳猜是哪个键，白白多绕几轮。
+                                let key_desc = match &req {
+                                    ime_core::tsf_proto::TsfRequest::KeyDown { vkey, ch, .. } => {
+                                        if *vkey == 0x0D { " vk=CR".to_string() }
+                                        else if *vkey == 0x20 { " vk=SPACE".to_string() }
+                                        else if *vkey == 0x08 { " vk=BKSP".to_string() }
+                                        else { format!(" vk=0x{vkey:02X} ch={ch:?}") }
+                                    }
+                                    ime_core::tsf_proto::TsfRequest::SelectCandidate { index, .. } => format!(" idx={index}"),
+                                    _ => String::new(),
+                                };
+                                let line = format!("{} req={} handled={} composing={} preedit={:?} candidates={} commit={:?}{}\n", chrono_lite(), req_name(&req), resp.handled, resp.composing, resp.preedit, resp.candidates.len(), commit_show, key_desc);
+                                logfile::append(&data_dir(), "dada_req.log", &line);
                             }
                         }
                         None => break,
@@ -630,7 +880,7 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
                 Err(_) => return,
             };
             match eng.sessions.get(&0) {
-                Some(s) => s.dec.dict.word_pool_index(),
+                Some(s) => s.d().dict.word_pool_index(),
                 None => return,
             }
         };
@@ -649,7 +899,7 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
                     Err(_) => return,
                 };
                 if let Some(s) = eng.sessions.get_mut(&0) {
-                    ime_core::decoder::dict::parse_dict_lines(&mut s.dec.dict, &mut idx, &block);
+                    ime_core::decoder::dict::parse_dict_lines(&mut s.d().dict, &mut idx, &block);
                 }
             } // 立即释放锁，按键请求可穿插
             done += chunk.len();
@@ -661,15 +911,26 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
                 Err(_) => return,
             };
             if let Some(s) = eng.sessions.get_mut(&0) {
-                s.dec.dict.reap_after_append();
+                s.d().dict.reap_after_append();
             }
         }
         log::info!("[Startup] 偏僻库后台加载完成: {} 行, 耗时 {:?}", done, t0.elapsed());
     });
 }
 
-/// 个人词库落盘的合并窗口（ms），与安卓 3s、Linux 3.2s 同口径。
-const USER_DICT_SAVE_MERGE_MS: u64 = 3000;
+/// 个人词库落盘的合并窗口（ms）。
+///
+/// 【v234】3s → 15s。实测用户词库已长到 **433KB**，而旧代码每 3 秒就序列化一次，
+/// 且序列化在**引擎全局锁内**执行 ⇒ 按键请求被挡在锁外；DLL 侧 200ms 超时后断连，
+/// 重连的新请求与旧连接上尚未处理完的请求抢同一会话，落库顺序由抢锁决定
+/// （日志实测 `z,h,e,z,h,o,n,g` 变成 `z h e h z o n g`，两键间隔仅 15ms）。
+/// 合并窗口只是减频，真正的护栏是下面的 IDLE 门槛。
+const USER_DICT_SAVE_MERGE_MS: u64 = 15_000;
+
+/// 距最后一次按键/请求不足这个时长就**不落盘**：序列化大词库会占用引擎锁，
+/// 绝不能发生在用户正在打字的时候。用户停手 1.5s 后才会真正写盘，
+/// 而失焦/换文档/退出走的仍是 `flush_user_dict()` 的立即落盘路径，不会丢词。
+const USER_DICT_SAVE_IDLE_MS: u64 = 1_500;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -681,18 +942,56 @@ fn now_ms() -> u64 {
 /// 取一份到期该落盘的个人词库：判脏 + 序列化 + 清脏都在引擎锁内（构造文本约几毫秒），
 /// **写文件由调用方在锁外做**。返回 (会话 id, 路径, 内容)；没有到期项返回 None。
 fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, String)> {
-    let mut eng = engine.lock().ok()?;
-    let now = now_ms();
-    for (sid, s) in eng.sessions.iter_mut() {
-        if !s.user_dict_dirty || now.saturating_sub(s.last_save_ms) < USER_DICT_SAVE_MERGE_MS {
-            continue;
+    // ① 快路径：全局锁内只做判断 + 克隆一份 dec 的 Arc 指针（微秒级）。
+    //    【v234】旧实现在这一步就把 433KB 词库序列化完（持全局锁），
+    //    直接阻塞所有会话的按键请求；现在把序列化挪到锁外。
+    //
+    //    【v277】**所有**到期脏会话一次性对齐清掉，不是只处理第一个。
+    //    它们共享同一个 `UserDict` 和同一个文件，让每个会话各自排队写一遍，
+    //    就是把同一份内容重复写 32 次（实测 p50 3 秒一次）。这里统一把
+    //    `last_save_ms` 推到 now，之后它们要再脏 + 再过 15 秒才会重新到期。
+    let (sid, dec) = {
+        let mut eng = engine.lock().ok()?;
+        let now = now_ms();
+        // 正在打字：一句都不写，等用户停手。这是 v234 的核心护栏。
+        if now.saturating_sub(eng.last_req_ms) < USER_DICT_SAVE_IDLE_MS {
+            return None;
         }
-        let (path, out) = s.dec.serialize_user_dict()?;
-        s.user_dict_dirty = false;
-        s.last_save_ms = now;
-        return Some((*sid, path, out));
+        let mut first = None;
+        for (sid, s) in eng.sessions.iter_mut() {
+            if !s.user_dict_dirty || now.saturating_sub(s.last_save_ms) < USER_DICT_SAVE_MERGE_MS {
+                continue;
+            }
+            s.user_dict_dirty = false;
+            s.last_save_ms = now;
+            if first.is_none() {
+                first = Some((*sid, s.dec.clone()));
+            }
+        }
+        first?
+    };
+    // ② 序列化在全局锁外进行，只持该会话自己的解码器锁。
+    //    ⚠️ 作用域必须收在块里：`flush_all_user_dict` 是「先持引擎锁再锁 dec」，
+    //    这里若持 dec 去拿引擎锁就是反向顺序 ⇒ 死锁。序列化完立刻放 dec。
+    let (path, out) = {
+        let mut d = dec.lock().unwrap_or_else(|e| e.into_inner());
+        d.serialize_user_dict()?
+    };
+    // ③ 【v277】内容与上次落盘完全一致 ⇒ 不写。
+    //    实测 69% 的写入都属于这一类（用户没打字，只是脏标记被反复置起）。
+    let stamp = (out.len(), fast_hash(&out));
+    {
+        let mut eng = engine.lock().ok()?;
+        if eng.user_dict_stamp == stamp {
+            dlog_engine(&format!(
+                "user_dict unchanged ({}B) -> skip write",
+                out.len()
+            ));
+            return None;
+        }
+        eng.user_dict_stamp = stamp;
     }
-    None
+    Some((sid, path, out))
 }
 
 /// 同步冲刷所有会话的未落盘自学习（进程退出前的最后机会，量小、不在按键路径上）。
@@ -700,6 +999,8 @@ fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
     let mut dirty = 0usize;
     if let Ok(mut eng) = engine.lock() {
         for s in eng.sessions.values_mut() {
+            // 【句级学习】退出前最后结算一次（换件/注销时句子可能还没断）
+            s.sentence_flush_own();
             if s.user_dict_dirty {
                 dirty += 1;
             }
@@ -720,6 +1021,9 @@ fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
 fn spawn_user_dict_saver(engine: Arc<Mutex<Engine>>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
+        // 句级学习空闲结算：用户打完点鼠标发送/切窗，没有 Enter/Reset 也能
+        // 在空闲 10s 后学到（1s tick，最坏 11s 延迟）
+        tick_sentence_learners(&engine);
         let Some((sid, path, out)) = take_pending_user_dict(&engine) else {
             continue;
         };
@@ -736,6 +1040,17 @@ fn spawn_user_dict_saver(engine: Arc<Mutex<Engine>>) {
             }
         }
     });
+}
+
+/// 句级学习空闲 tick（saver 线程每秒调一次）。
+fn tick_sentence_learners(engine: &Arc<Mutex<Engine>>) {
+    let Ok(mut eng) = engine.lock() else {
+        return;
+    };
+    let now = now_ms();
+    for s in eng.sessions.values_mut() {
+        s.sentence_tick_own(now);
+    }
 }
 
 fn main() {
@@ -761,6 +1076,7 @@ fn main() {
         let _ = f;
     }
     env_logger_maybe_init();
+    log::info!("[Startup] === dada_engine {} ===", ENGINE_VERSION);
     // panic 默认只写 stderr，而守护拉起的进程 stderr 等于丢掉 ⇒ 实机那次"输入法整体
     // 失能但日志一片干净"根本无从下手。把 panic 落到同一个日志文件里。
     std::panic::set_hook(Box::new(|info| {
@@ -780,6 +1096,11 @@ fn main() {
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
+    // 【v243】任务栏明暗看守：把「任务栏是深色还是浅色」算出来写进 data/theme.state，
+    // 供各宿进程里的 DLL 挑中/英图标用（它们自己读注册表可能被沙箱挡掉）。
+    // 注意**不依赖托盘模块**：托盘已停用（见下方 `// tray::spawn` 注释），
+    // 但语言栏图标还在用这个结论，所以看守线程必须独立起。
+    spawn_theme_watch(data_dir());
     // 自更新 watchdog：检测同目录 dada_engine.new.exe（更新器放置的新版本）→
     // 重命名旧 exe → 新 exe 就位 → 启动新进程 → 退出。TSF 断线后自动拉起，免重启。
     // 放在 engine 创建之后：换件退出前要把未落盘的自学习冲刷掉（旧位置做不到）。
@@ -802,6 +1123,19 @@ fn main() {
     spawn_rare_loader(engine.clone());
     // 自学习词库的写盘全部交给这条线程（按键路径只标脏），见其文档注释
     spawn_user_dict_saver(engine.clone());
+
+    // 【v218】游戏兼容输入通道：游戏不走 TSF（注入不进去），只能由引擎自己装
+    // WH_KEYBOARD_LL 钩子 + 自带候选窗 + SendInput 上屏。GameMode=0 时不装钩子，
+    // 每 1.5s 复查一次注册表，设置页开关即时生效。
+    // 🔴 只在 Windows 下存在（模块本身 `#[cfg(windows)]`），非 Windows 编译剔除。
+    #[cfg(windows)]
+    {
+        let eng = engine.clone();
+        ime_core::game_ime::spawn(move |req: TsfRequest| {
+            let mut e = engine_lock(&eng);
+            e.handle(req)
+        });
+    }
 
     for stream in listener.incoming() {
         match stream {
@@ -827,14 +1161,8 @@ impl log::Log for SimpleLogger {
     }
     fn log(&self, record: &log::Record) {
         let msg = format!("[{}] {}\n", record.level(), record.args());
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(data_dir().join("dada_engine.log"))
-        {
-            use std::io::Write;
-            let _ = f.write_all(msg.as_bytes());
-        }
+        // 【v239】句柄常开（旧实现每条记录 open/close 一次，见 logfile 模块注释）
+        logfile::append(&data_dir(), "dada_engine.log", &msg);
     }
     fn flush(&self) {}
 }
@@ -877,6 +1205,62 @@ fn self_update_watchdog(exe: std::path::PathBuf, engine: Arc<Mutex<Engine>>) {
     });
 }
 
+// ============ 任务栏明暗状态（跨进程事实来源）============
+//
+// 【为什么在引擎里做（v243）】「中/英」语言栏图标有 `_light`（深字）/`_dark`（白字）
+// 两套，必须按任务栏实际底色挑；而语言栏按钮是 **msctf 编组到「焦点进程」里的 TIP
+// 实例**画的 —— **每个宿进程各算一遍判据**。宿进程可能是 AppContainer 沙箱、低权限
+// 进程，既读不到 `HKCU\...\Personalize\SystemUsesLightTheme`（被重定向），也可能
+// `GetPixel` 不到桌面 ⇒ 只能猜，猜错就是用户看到的「点这个应用黑、点那个变白」。
+//
+// 引擎跑在用户自己的 session（计划任务 AtLogOn + RunLevel=Highest），它读到的就是
+// 真实值。所以让它当**唯一写入者**：每 3 秒检测 → 写 `data/theme.state`；所有宿进程
+// 里的 DLL 只读这个文件（`dada-tsf/src/config.rs::taskbar_theme` 的 `engine` 一级）。
+//
+// 🔴 单写者铁律：DLL **绝不写**此文件，否则又是「双翻转抵消」那种时好时坏。
+/// 任务栏是否浅色（引擎视角的权威结论，托盘图标与 `theme.state` 共用）。
+static TASK_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 任务栏明暗看守线程：**全系统唯一的写入者**（写 `data/theme.state`）。
+fn spawn_theme_watch(dir: std::path::PathBuf) {
+    use std::sync::atomic::Ordering as O;
+    std::thread::spawn(move || {
+        let mut last: Option<bool> = None;
+        let mut last_pub = std::time::Instant::now();
+        // 启动立刻算一次并落盘：别让先启动的那批宿进程等 3 秒。
+        if let Some((light, src)) = ime_core::theme_state::detect() {
+            TASK_LIGHT.store(light, O::SeqCst);
+            ime_core::theme_state::publish(&dir, light, src);
+            log::info!("[Theme] init light={light} src={src}");
+            last = Some(light);
+        }
+        loop {
+            // 3 秒一轮：主题切换最多 3 秒生效（用户察觉不到），成本可忽略
+            // （一次 RegGetValueW；读不到才退化到 9 次 GetPixel）。
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let Some((light, src)) = ime_core::theme_state::detect() else {
+                continue; // 两条判据都拿不到：保持上次结论，不动文件
+            };
+            let changed = last != Some(light);
+            if changed {
+                TASK_LIGHT.store(light, O::SeqCst);
+                log::info!("[Theme] change light={light} src={src}");
+            }
+            // 值没变也每 60 秒刷一次 mtime：DLL 靠 mtime 判新鲜度
+            // （`theme_state::MAX_AGE_SECS`=300s），不心跳的话 5 分钟后它就不信这个文件。
+            if changed || last_pub.elapsed().as_secs() >= 60 {
+                ime_core::theme_state::publish(&dir, light, src);
+                last = Some(light);
+                last_pub = std::time::Instant::now();
+                if changed {
+                    // 托盘图标同样画在任务栏上，深色任务栏配深字＝看不见。
+                    tray::refresh_icon();
+                }
+            }
+        }
+    });
+}
+
 // ============ 系统托盘「中/英」切换按钮（纯 Win32 Shell_NotifyIcon）============
 // 【v97】不依赖 ctfmon/TSF 语言栏（Win11 新指示器对第三方 TIP 切回不渲染，
 // weasel 官方同病 issue #1682 未修）。搜狗/百度在 Win11 都走系统托盘图标。
@@ -912,12 +1296,26 @@ mod tray {
 
     static ENGINE: Mutex<Option<Arc<Mutex<Engine>>>> = Mutex::new(None);
     static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
-    static ICON_ZH: AtomicUsize = AtomicUsize::new(0);
-    static ICON_EN: AtomicUsize = AtomicUsize::new(0);
+    /// 托盘图标 4 槽：`idx = ascii | (dark << 1)`。
+    ///
+    /// 【v243 为什么从 2 槽变 4 槽】原来不管任务栏明暗只加载 `dada_zh.ico` /
+    /// `dada_en.ico`（内容＝深字），夜间任务栏变深后这两枚直接看不见 —— 与语言栏
+    /// 那边同一个病根。安装目录里 `_light`（深字）/`_dark`（白字）两套一直是齐的。
+    static ICON: [AtomicUsize; 4] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
     static LAST_ASCII: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 按当前明暗重新贴托盘图标（主题看守线程在明暗变化时调）。
+    pub(crate) fn refresh_icon() {
+        unsafe { apply_icon(cur_ascii()) }
     }
 
     fn tlog(msg: &str) {
@@ -951,22 +1349,40 @@ mod tray {
         LAST_ASCII.store(ascii, Ordering::SeqCst);
     }
 
-    /// 从安装目录加载两枚 .ico（zh/en），句柄常驻不销毁。
+    /// 从安装目录加载「中/英 × 浅/深」四枚 .ico，句柄常驻不销毁。
+    ///
+    /// 【v243】补齐 `_light` / `_dark` 两套并按任务栏明暗挑（与语言栏图标同一套
+    /// 文件语义：`_light`=深字给浅色任务栏，`_dark`=白字给深色任务栏）。主题版
+    /// 缺失时退回无后缀版（老安装包没带这两套也能显示，只是对比度差一点）。
     unsafe fn load_icons() {
         let exe = std::env::current_exe().unwrap_or_default();
         let dir = exe.parent().unwrap_or(std::path::Path::new("."));
-        for (name, cell) in [("dada_zh.ico", &ICON_ZH), ("dada_en.ico", &ICON_EN)] {
-            let path = dir.join(name);
-            let w = wide(&path.to_string_lossy());
-            match LoadImageW(None, PCWSTR(w.as_ptr()), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) {
-                Ok(h) => cell.store(h.0 as usize, Ordering::SeqCst),
-                Err(e) => tlog(&format!("tray load_icon FAIL {path:?} {e:?}")),
+        for ascii in [false, true] {
+            let base = if ascii { "dada_en" } else { "dada_zh" };
+            for (dark, suffix) in [(false, "_light.ico"), (true, "_dark.ico")] {
+                let mut got = 0usize;
+                for name in [format!("{base}{suffix}"), format!("{base}.ico")] {
+                    let path = dir.join(name);
+                    let w = wide(&path.to_string_lossy());
+                    match LoadImageW(None, PCWSTR(w.as_ptr()), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) {
+                        Ok(h) => {
+                            got = h.0 as usize;
+                            break;
+                        }
+                        Err(e) => tlog(&format!("tray load_icon FAIL {path:?} {e:?}")),
+                    }
+                }
+                let idx = (ascii as usize) | ((dark as usize) << 1);
+                ICON[idx].store(got, Ordering::SeqCst);
             }
         }
     }
 
+    /// 按「当前中/英 × 当前任务栏明暗」取图标并刷新托盘（线程安全，可跨线程调用）。
     unsafe fn apply_icon(ascii: bool) {
-        let raw = if ascii { ICON_EN.load(Ordering::SeqCst) } else { ICON_ZH.load(Ordering::SeqCst) };
+        let dark = !super::TASK_LIGHT.load(Ordering::SeqCst);
+        let idx = (ascii as usize) | ((dark as usize) << 1);
+        let raw = ICON[idx].load(Ordering::SeqCst);
         if raw == 0 {
             return;
         }
@@ -1025,6 +1441,7 @@ mod tray {
             _ => {}
         }
     }
+
 
     fn launch_settings() {
         use std::os::windows::process::CommandExt;
@@ -1113,6 +1530,13 @@ mod tray {
             };
             TRAY_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
             load_icons();
+            // 【v243】先**同步**算一次明暗再建托盘图标：线程调度不确定，异步的话
+            // 夜间启动会先贴一枚深字图标闪一下（NIM_ADD 之后就再没人纠正它）。
+            if let Some((light, src)) = ime_core::theme_state::detect() {
+                super::TASK_LIGHT.store(light, Ordering::SeqCst);
+                ime_core::theme_state::publish(&crate::data_dir(), light, src);
+                tlog(&format!("theme init(ui) light={light} src={src}"));
+            }
 
             let mut nid = NOTIFYICONDATAW::default();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -1120,7 +1544,8 @@ mod tray {
             nid.uID = TRAY_ID;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAYICON;
-            let zh = ICON_ZH.load(Ordering::SeqCst);
+            let dark = !super::TASK_LIGHT.load(Ordering::SeqCst);
+            let zh = ICON[(dark as usize) << 1].load(Ordering::SeqCst);
             nid.hIcon = HICON(zh as *mut _);
             let tw = wide("哒哒输入法");
             for (i, c) in tw.iter().enumerate().take(127) {
@@ -1217,17 +1642,17 @@ mod user_dict_save_tests {
     fn tail_choice_lands_without_reset() {
         let ud = temp_ud_path();
         let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
-        engine
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut(&0)
-            .unwrap()
-            .dec
-            .load_user_dict(&ud.to_string_lossy());
+        // 会话的 dec 是 Arc<Mutex<DecoderSession>>（词库由多会话共享），
+        // 先 clone Arc 拿锁，再在锁内加载用户词库。
+        {
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
+            let dec = e.sessions.get_mut(&0).unwrap().dec.clone();
+            let mut d = dec.lock().unwrap_or_else(|e| e.into_inner());
+            d.load_user_dict(&ud.to_string_lossy());
+        }
 
         let picked = {
-            let mut e = engine.lock().unwrap();
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
             let mut last = TsfResponse::default();
             for ch in "nihao".chars() {
                 last = e.handle(TsfRequest::KeyDown {
@@ -1258,21 +1683,21 @@ mod user_dict_save_tests {
         assert_eq!(sid, 0);
         assert!(out.contains(&picked), "序列化内容应含 {picked}，实际={out}");
         std::fs::write(&path, out.as_bytes()).unwrap();
-        assert!(ud.exists() && !engine.lock().unwrap().sessions[&0].user_dict_dirty);
+        assert!(ud.exists() && !engine.lock().unwrap_or_else(|e| e.into_inner()).sessions[&0].user_dict_dirty);
         assert!(
             take_pending_user_dict(&engine).is_none(),
             "取过一次就该干净，不该反复写"
         );
 
         // Reset 的立即 flush 语义保持不变（失焦/换文档仍当场落盘）
-        engine.lock().unwrap().sessions.get_mut(&0).unwrap().user_dict_dirty = true;
-        engine.lock().unwrap().handle(TsfRequest::Reset { sid: 0 });
-        assert!(!engine.lock().unwrap().sessions[&0].user_dict_dirty);
+        engine.lock().unwrap_or_else(|e| e.into_inner()).sessions.get_mut(&0).unwrap().user_dict_dirty = true;
+        engine.lock().unwrap_or_else(|e| e.into_inner()).handle(TsfRequest::Reset { sid: 0 });
+        assert!(!engine.lock().unwrap_or_else(|e| e.into_inner()).sessions[&0].user_dict_dirty);
 
         // 换件/退出前的同步冲刷（self_update_watchdog 走的就是这条）
-        engine.lock().unwrap().sessions.get_mut(&0).unwrap().user_dict_dirty = true;
+        engine.lock().unwrap_or_else(|e| e.into_inner()).sessions.get_mut(&0).unwrap().user_dict_dirty = true;
         flush_all_user_dict(&engine);
-        assert!(!engine.lock().unwrap().sessions[&0].user_dict_dirty);
+        assert!(!engine.lock().unwrap_or_else(|e| e.into_inner()).sessions[&0].user_dict_dirty);
         assert!(std::fs::read_to_string(&ud).unwrap().contains(&picked));
 
         let _ = std::fs::remove_file(&ud);
@@ -1284,17 +1709,17 @@ mod user_dict_save_tests {
     fn saver_thread_actually_writes() {
         let ud = temp_ud_path();
         let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
-        engine
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut(&0)
-            .unwrap()
-            .dec
-            .load_user_dict(&ud.to_string_lossy());
+        // 会话的 dec 是 Arc<Mutex<DecoderSession>>（词库由多会话共享），
+        // 先 clone Arc 拿锁，再在锁内加载用户词库。
+        {
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
+            let dec = e.sessions.get_mut(&0).unwrap().dec.clone();
+            let mut d = dec.lock().unwrap_or_else(|e| e.into_inner());
+            d.load_user_dict(&ud.to_string_lossy());
+        }
 
         let picked = {
-            let mut e = engine.lock().unwrap();
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
             for ch in "nihao".chars() {
                 e.handle(TsfRequest::KeyDown {
                     sid: 0,
@@ -1343,16 +1768,16 @@ mod user_dict_save_tests {
         let ud = temp_ud_path();
         let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
         {
-            let mut e = engine.lock().unwrap();
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
             let s = e.sessions.get_mut(&0).unwrap();
             // 指向临时空目录：重建工作词典时读到空词库，用例才不会去加载真实 64 万词
-            s.dec.set_dict_dir(ud.parent().unwrap().to_str().unwrap());
-            s.dec.load_user_dict(&ud.to_string_lossy());
+            s.d().set_dict_dir(ud.parent().unwrap().to_str().unwrap());
+            s.d().load_user_dict(&ud.to_string_lossy());
         }
 
         // 先学一个词，并按后台线程的口径写盘
         let picked = {
-            let mut e = engine.lock().unwrap();
+            let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
             for ch in "nihao".chars() {
                 e.handle(TsfRequest::KeyDown {
                     sid: 0,
@@ -1383,7 +1808,7 @@ mod user_dict_save_tests {
             .ok;
         assert!(ok, "删除已存在的词条应回 ok=true");
         assert!(
-            !engine.lock().unwrap().sessions[&0].user_dict_dirty,
+            !engine.lock().unwrap_or_else(|e| e.into_inner()).sessions[&0].user_dict_dirty,
             "RPC 内部已同步落盘，不该留脏标让后台再写一遍"
         );
         assert!(
@@ -1396,10 +1821,10 @@ mod user_dict_save_tests {
         // 实机就是这一步之后 panic 毒化了引擎全局锁 ⇒ 每条新连接都在 `lock().unwrap()`
         // 上炸掉线程 ⇒ 端口还在 Listen、进程还活着，但输入法彻底失能。
         assert!(
-            engine.lock().unwrap().sessions[&0].candidates.is_empty(),
+            engine.lock().unwrap_or_else(|e| e.into_inner()).sessions[&0].candidates.is_empty(),
             "词典已整体换掉，旧的组词状态必须作废"
         );
-        let mut e = engine.lock().unwrap();
+        let mut e = engine.lock().unwrap_or_else(|e| e.into_inner());
         for ch in "nihao".chars() {
             e.handle(TsfRequest::KeyDown {
                 sid: 0,
@@ -1425,7 +1850,7 @@ mod user_dict_save_tests {
         assert!(!again, "删不存在的词条必须回 ok=false");
 
         // 清空：整个个人词库归零
-        let cleared = engine.lock().unwrap().handle(TsfRequest::ClearUserDict).ok;
+        let cleared = engine.lock().unwrap_or_else(|e| e.into_inner()).handle(TsfRequest::ClearUserDict).ok;
         assert!(cleared, "ClearUserDict 应回 ok=true");
         let body = std::fs::read_to_string(&ud).unwrap_or_default();
         assert!(
@@ -1448,7 +1873,7 @@ mod user_dict_save_tests {
         let engine = Arc::new(Mutex::new(Engine::new(mini_dict())));
         let poison = engine.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _g = poison.lock().unwrap();
+            let _g = poison.lock().unwrap_or_else(|e| e.into_inner());
             panic!("模拟持锁期间 panic");
         });
         assert!(

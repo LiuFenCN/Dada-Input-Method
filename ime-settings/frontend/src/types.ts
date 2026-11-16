@@ -72,10 +72,14 @@ export interface AppState {
   font_face: string;
   font_point: number;
   enter_selects: boolean;
+  /** 上屏后联想（v249） */
+  association: boolean;
   fuzzy_bits: number;
   fuzzy_names: string[];
   candidate_follow: number; // 候选窗位置：0=跟随输入光标 1=跟随鼠标光标
   bg_style: number; // 0 纯色 1 毛玻璃 2 流光 3 星点
+  /** 【v293】毛玻璃浓度 120~255（候选窗与设置程序共用的同一个值） */
+  glass_alpha: number;
   double_pinyin_scheme: number; // 0-6 双拼方案
   // 拼音注释
   show_comments: boolean;

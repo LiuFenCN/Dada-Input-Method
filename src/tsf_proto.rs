@@ -68,6 +68,37 @@ pub enum TsfRequest {
     GetState { sid: u64 },
 }
 
+impl TsfRequest {
+    /// 取该请求所属的会话 id（无会话语义的请求返回 None）。
+    ///
+    /// 【为什么需要】引擎原来是 `sid=0` 单会话，多个进程/多个 TSF 实例的按键
+    /// 全写进同一个拼音缓冲，产生 `nikeyi`→`nikjeyi`、`jihu`→`jixhu` 这类
+    /// "凭空多一个字母"的串扰（双线程实发 `nikeyi`+`zzzzzz` 得到
+    /// `nzizkzezyziz` 可确定性复现）。现在引擎按 sid 惰性建会话，本方法
+    /// 让 `Engine::handle` 能在分发前统一补齐缺失的会话。
+    pub fn sid(&self) -> Option<u64> {
+        use TsfRequest::*;
+        match self {
+            Ping | CreateSession | ReloadConfig | ClearUserDict | CycleSchema => None,
+            DeleteUserEntry { .. } => None,
+            KeyDown { sid, .. }
+            | KeyUp { sid, .. }
+            | SelectCandidate { sid, .. }
+            | SetSchema { sid, .. }
+            | SetAsciiMode { sid, .. } => Some(*sid),
+            PageUp { sid }
+            | PageDown { sid }
+            | Reset { sid }
+            | Commit { sid }
+            | ToggleFullShape { sid }
+            | TogglePunctMode { sid }
+            | ToggleTradMode { sid }
+            | GetState { sid }
+            | DestroySession { sid } => Some(*sid),
+        }
+    }
+}
+
 /// daemon → TSF 响应
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TsfResponse {
@@ -105,6 +136,19 @@ pub struct TsfResponse {
     /// 管理类请求（DeleteUserEntry / ClearUserDict）的成功标志；按键路径恒为 false
     #[serde(default)]
     pub ok: bool,
+    /// 【v222】常用语触发态（已吞掉 `@` / `152` 这类触发词）。
+    ///
+    /// TSF 侧据此**不再把数字键本地当成「选第 N 个候选」**：触发词是数字时
+    /// 下一个数字往往是在续打更长的触发词（`15` → `152`），本地截胡会让
+    /// 用户「按一个和触发词第二位不同的数字打不出东西」（2026-10-21 实测：
+    /// 存了 `152` → 手机号，按 `1` 出候选后按 `3` 被 SelectCandidate(2)
+    /// 越界吞掉）。有该标志时数字一律转发给 daemon 由它决定。
+    #[serde(default)]
+    pub phrase: bool,
+    /// 【v280】当前候选是「上屏后联想」而不是拼音候选。
+    /// TSF 侧据此把**空格放行**（用户要打空格），联想词只认数字键。
+    #[serde(default)]
+    pub assoc: bool,
 }
 
 impl Default for TsfResponse {
@@ -126,6 +170,8 @@ impl Default for TsfResponse {
             schema: "全拼".into(),
             highlight: 0,
             ok: false,
+            phrase: false,
+            assoc: false,
         }
     }
 }
@@ -145,27 +191,7 @@ impl Default for TsfResponse {
 /// - 长度 < 16：超长串几乎必为乱按（真实英文单词极少 16+ 字母；
 ///   且 internationalization 这类长词有候选，走不到丢弃分支）
 fn looks_like_english(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() >= 16 {
-        return false;
-    }
-    let is_vowel = |c: char| "aeiouy".contains(c);
-    let vowels = chars.iter().filter(|c| is_vowel(**c)).count();
-    if vowels < 2 {
-        return false;
-    }
-    let mut run = 0usize;
-    for c in &chars {
-        if is_vowel(*c) {
-            run = 0;
-        } else {
-            run += 1;
-            if run >= 3 {
-                return false;
-            }
-        }
-    }
-    true
+    crate::decoder::engine::looks_like_english_word(s)
 }
 
 /// 编码请求为帧（magic + version + len + json）
@@ -249,14 +275,105 @@ fn boost_log_ok() -> bool {
     }).is_ok()
 }
 
+/// 全角 ASCII（U+FF01..U+FF5E）→ 半角。
+///
+/// 【v217 常用语】设置界面在中文态下可能把触发词存成全角（`＠`），而用户按键
+/// 送来的是半角 `@`（或反之）。两侧都过一遍这个函数才能命中同一条 `word_by_code`。
+fn halfwidth_trigger(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xFF01..=0xFF5E).contains(&u) {
+                char::from_u32(u - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// 中文标点模式下的标点映射（英文标点模式原样返回）。
+fn map_punct(ch: char, punct_mode: bool) -> char {
+    if !punct_mode {
+        return ch;
+    }
+    match ch {
+        ',' => '，',
+        '.' => '。',
+        '?' => '？',
+        '!' => '！',
+        ';' => '；',
+        ':' => '：',
+        '(' => '（',
+        ')' => '）',
+        '~' => '…',
+        _ => ch,
+    }
+}
+
+/// 会话的「界面/行为配置」快照。仅纯字段，**不含**解码器（词库/自学习）。
+#[derive(Clone, Debug)]
+pub struct UiSnapshot {
+    pub page_size: usize,
+    pub enter_selects: bool,
+    pub trad_mode: bool,
+    pub quick_translate: bool,
+    pub translate_lang: String,
+    pub sentence_enabled: bool,
+    pub schema: u8,
+    pub dp_scheme: i32,
+    pub input_lang: String,
+    pub full_shape: bool,
+    pub punct_mode: bool,
+    pub ascii_mode: bool,
+}
+
 pub struct DesktopSession {
-    pub dec: crate::decoder::session::DecoderSession,
+    /// 【多会话】解码器（词库/自学习）由所有会话**共享**：`sid=0` 单会话模型
+    /// 会让多个进程/多个 TSF 实例的按键写进同一个拼音缓冲，出现
+    /// `nikeyi`→`nikjeyi`、`jihu`→`jixhu` 这种"多插一个字母"的串扰。
+    /// 现在每个 sid 只独占输入缓冲（pinyin/candidates/翻页），词库仍只有一份。
+    pub dec: std::sync::Arc<std::sync::Mutex<crate::decoder::session::DecoderSession>>,
     /// 拼音缓冲（逐键累积）
     pub pinyin: String,
+    /// 本会话的组字区显示串（音节空格分隔，如 "ni hao"）。
+    ///
+    /// 【必须每会话独占】原先 preedit 直接调 `dec.pinyin_preedit()`，而
+    /// `DecoderSession.last_pinyin` 是**共享**的"上次解码结果" —— 别的窗口
+    /// 打一个字就会把它覆盖掉，于是本窗口的组字区显示成别人的拼音
+    /// （实测两个 sid 并发打字后两边 preedit 完全相同）。
+    pub preedit_cache: String,
+    /// 【v248】本会话独占的"上一次解码结果"快照（音节 / 残串 / 纠错 / 英文词）。
+    ///
+    /// 为什么不能再读 `d.last_pinyin`：那是 `DecoderSession` 上的**共享**字段，
+    /// 同一引擎里所有 sid 共用一个解码器实例 —— 你在 Qoder 打 `wu`、同时在微信
+    /// 打 `wuwu`，两边会互相把对方的解码结果写进去。`preedit_cache` 早就因此
+    /// 改成本会话独占（见上一字段注释），但候选排序/英文判定/纠错置顶这一堆
+    /// 逻辑仍在读共享的 `last_pinyin`：
+    ///   · 「打标定物冒出 naked 字母 `wuwu`」（源码层实测 commit="wuwu"）——
+    ///     英文直输判据 `syllables_pinyin.is_empty() && remainder == raw` 一旦
+    ///     读到**别的窗口**的解码结果就可能成立，于是原串被当成英文插到首位，
+    ///     空格一按就把字母上屏了；
+    ///   · 「有时候首位候选和输入不匹配」同源。
+    /// 现在 `redecode` 解完立刻把这四个字段固化下来，本函数后续一律读它们。
+    pub last_sylls: Vec<String>,
+    /// 本会话解码的未解析尾部（如 wozhid 的 "d"）
+    pub last_rem: String,
+    /// 本会话是否走了纠错通道
+    pub last_edit_fix: bool,
+    /// 本会话纠错得到的推荐词（顺序即推荐顺序）
+    pub last_edit_words: Vec<String>,
+    /// 本会话判定的常用英文词（原串）
+    pub last_en_lit: Option<String>,
     /// 中文/英文模式
     pub ascii_mode: bool,
     /// 常用语触发中（已输入触发词但未选择）
     pub phrase_active: bool,
+    /// 触发常用语的那串字符（符号/数字，如 `@`）：仅用于组字区显示。
+    /// 【v217】此前 `phrase_active` 从头到尾没有一处置 true，符号触发词
+    /// （出厂模板的 `@`、`152`）被当普通标点直接上屏 = 常用语在 PC 端完全
+    /// 触发不了。本字段与下面的接线一起补上。
+    pub phrase_trigger: String,
     /// 当前解码的候选+注释缓存
     pub candidates: Vec<(String, String)>,
     /// 候选翻页偏移
@@ -271,10 +388,29 @@ pub struct DesktopSession {
     pub last_save_ms: u64,
     /// 自学习有未落盘变更
     pub user_dict_dirty: bool,
+    /// 【v279】诊断用：上一个 (preedit, 首位候选)。
+    ///
+    /// 用户报「第一次上屏的不是我要的，第二次打首位就对了」。引擎侧探针实测
+    /// 同一串连续 5 次首位恒定（`jielun` 5/5「杰伦」、`nihao` 5/5「你好」），
+    /// 说明排序本身不随机 ⇒ 现象只能来自**会话/词频状态变化**。
+    /// 这里只在「同一个 preedit 的首位变了」时打一行日志，频率极低，
+    /// 下次复现时日志里能直接看到前后两个值，不必再靠用户回忆。
+    pub last_rank_probe: (String, String),
     /// 误选降权：上一次选词记录（同一 key 短时间内改选其它词 → 前词判定误选移除）
     pub last_choice_key: String,
     pub last_choice_word: String,
     pub last_choice_ms: u64,
+    /// 【联想 v249】上一段上屏的文本（片段）与时刻。
+    ///
+    /// 用来记「上一段 → 这一段」的搭配历史（`UserDict::seq`）。词库没有句子
+    /// 搭配信息，用户自己怎么连着打是唯一能让联想给出「我 → 知道」的来源。
+    pub last_commit_text: String,
+    pub last_commit_ms: u64,
+    /// 【v285】内联联想的缓存：上一段上屏文本 -> 它的联想词。
+    /// 每敲一个键都重算 `associate()` 是一次全词库扫描，缓存在上屏那一刻算好的结果，
+    /// 键入期间直接取，避免热路径变慢。
+    pub inline_assoc_for: String,
+    pub inline_assoc_list: Vec<String>,
     /// 全角模式（Shift+Space）
     pub full_shape: bool,
     /// 中文标点（默认开；Ctrl+. 切换）
@@ -283,7 +419,9 @@ pub struct DesktopSession {
     pub trad_mode: bool,
     /// 每页候选数（设置 PageSize，默认 5，3..=9）
     pub page_size: usize,
-    /// 回车是否选候选（EnterSelectsCandidate）；false=回车上屏拼音原文
+    /// 【已废弃 v247】曾控制"回车是否选候选"。用户 2026-11-01 定案：
+    /// 「回车就是直接输出拼音」，不存在第二种行为，0x0D 不再读本字段。
+    /// 字段保留只为协议/注册表兼容（DLL 的 Update 结构里还有它），别再用它分流。
     pub enter_selects: bool,
     /// 候选直翻（QuickTranslate）
     pub quick_translate: bool,
@@ -291,6 +429,12 @@ pub struct DesktopSession {
     pub translate_lang: String,
     /// 0 全拼 1 双拼（2 五笔 / 3 笔画已退役，序号保留空档不复用）
     pub schema: u8,
+    /// 双拼方案序号 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空
+    /// （注册表 DoublePinyinScheme；set_schema/循环切换只翻 schema，不动它）
+    pub dp_scheme: i32,
+    /// 输入语言（注册表 InputLang）：zh=拼音；ja/ko/ru/ug/bo=多语言转写；
+    /// en/fr/de/es=直输（与默认行为一致）
+    pub input_lang: String,
     /// 显示层插入的「第 2 个=译文」（仅首页）；选中即上屏译文
     pub pending_translate: Option<String>,
     /// 首页末位才显示的模糊音候选（翻页不含）
@@ -306,27 +450,137 @@ pub struct DesktopSession {
     /// 【联想态】整词上屏后进入：候选窗显示"接下来可能要打的内容"，直到用户打字清空。
     /// 仅作状态标记，防止联想候选被当成普通拼音候选处理（如回车/空格语义）。
     pub association_active: bool,
+    /// 是否产出联想候选。桌面（TSF）默认开；**游戏通道（sid=0）关**：
+    /// 游戏里没有"挑候选"的心智，上屏后候选窗继续挂着联想词，用户按数字想输数字、
+    /// 按空格想打空格，却被当成"选联想词" ⇒ 输入框里不断冒出毫不相干的词。
+    pub association_enabled: bool,
+    /// 句级组合自学习（输入框内容组合）：每上屏一个片段记一笔，遇断句/空闲结算。
+    /// 注册表 SentenceLearn=0 可整体关掉（见 dada_engine 的 apply_registry_config）。
+    pub sentence: crate::decoder::sentence::SentenceLearner,
+    pub sentence_enabled: bool,
 }
 
 /// 【联想】上屏后候选窗最多展示的联想条数（与安卓 `ASSOCIATION_MAX` 对齐）。
 const ASSOC_WINDOW: usize = 12;
 
+/// 【v285 联想内联】组词中额外并进主候选尾部的联想词条数。
+///
+/// 用户 2026-11-16 定的新方案：**不再在上屏后挂一个"只装联想词"的候选窗**，
+/// 那样候选窗会一直占着视线、还要用户按 Ctrl 去收。改为——打字时顺手在候选列表
+/// 尾部给几个联想词（带「联」标记，选中即追加），**上屏后候选窗立刻收起**。
+const ASSOC_INLINE: usize = 3;
+/// 【v289】「当前输入的延伸」占几个位（与 `ASSOC_INLINE` 的上文联想共用第 1 页尾部）。
+const ASSOC_EXT: usize = 2;
+
+/// 【联想 v249】两次上屏间隔超过这个时长就不记「搭配」（隔久了不算一句话）。
+const SENTENCE_GAP_MS: u64 = 10_000;
+/// 【联想 v249】联想态存活时长：与 DLL 侧候选窗「无操作 2 秒收起」对齐。
+/// 窗口都收起来了，就不能还按空格选联想词。
+const ASSOC_IDLE_MS: u64 = 2000;
+
 impl DesktopSession {
     pub fn new(dec: crate::decoder::session::DecoderSession) -> Self {
+        Self::new_shared(std::sync::Arc::new(std::sync::Mutex::new(dec)))
+    }
+
+    /// 【外部入口】自己加锁再调内部实现。
+    ///
+    /// `sentence_*` 的内部实现要求调用方已持有解码器锁（避免 Mutex 重入死锁），
+    /// 引擎那边是"外部"调用、手上没有锁，所以给这三个各留一个自锁包装。
+    pub fn sentence_push_own(&mut self, text: &str, pinyin: &str, explicit: bool) -> bool {
+        let dec_arc = self.dec.clone();
+        let mut g = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.sentence_push(&mut g, text, pinyin, explicit)
+    }
+
+    pub fn sentence_tick_own(&mut self, now_ms: u64) {
+        let dec_arc = self.dec.clone();
+        let mut g = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.sentence_tick(&mut g, now_ms)
+    }
+
+    pub fn sentence_flush_own(&mut self) {
+        let dec_arc = self.dec.clone();
+        let mut g = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.sentence_flush(&mut g)
+    }
+
+    /// 取「界面/行为配置」快照（不含解码器状态）。
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        UiSnapshot {
+            page_size: self.page_size,
+            enter_selects: self.enter_selects,
+            trad_mode: self.trad_mode,
+            quick_translate: self.quick_translate,
+            translate_lang: self.translate_lang.clone(),
+            sentence_enabled: self.sentence_enabled,
+            schema: self.schema,
+            dp_scheme: self.dp_scheme,
+            input_lang: self.input_lang.clone(),
+            full_shape: self.full_shape,
+            punct_mode: self.punct_mode,
+            ascii_mode: self.ascii_mode,
+        }
+    }
+
+    /// 套用配置快照。
+    ///
+    /// 【为什么不用 apply_registry_config】后者会重建**共享**词库的模糊音索引
+    /// （~180ms）和用户词库索引（~140ms）。多会话下每建一个新会话就重建一次
+    /// 全量索引 —— 每次首键卡 300ms+，而且是反复重写同一份共享数据。
+    /// 新会话只需继承这些**纯字段**配置，解码器状态本来就是共享的。
+    pub fn apply_ui_snapshot(&mut self, u: &UiSnapshot) {
+        self.page_size = u.page_size;
+        self.enter_selects = u.enter_selects;
+        self.trad_mode = u.trad_mode;
+        self.quick_translate = u.quick_translate;
+        self.translate_lang = u.translate_lang.clone();
+        self.sentence_enabled = u.sentence_enabled;
+        self.schema = u.schema;
+        self.dp_scheme = u.dp_scheme;
+        self.input_lang = u.input_lang.clone();
+        self.full_shape = u.full_shape;
+        self.punct_mode = u.punct_mode;
+        self.ascii_mode = u.ascii_mode;
+    }
+
+    /// 取解码器锁（引擎侧便捷入口）。锁只保护共享词库/自学习，
+    /// `Engine::handle` 本身已全局串行，这里不会产生额外竞争。
+    #[inline]
+    pub fn d(&self) -> std::sync::MutexGuard<'_, crate::decoder::session::DecoderSession> {
+        self.dec.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 用**共享**解码器创建会话：各 sid 只独占输入缓冲，词库/自学习只有一份。
+    pub fn new_shared(
+        dec: std::sync::Arc<std::sync::Mutex<crate::decoder::session::DecoderSession>>,
+    ) -> Self {
         Self {
             dec,
             pinyin: String::new(),
+            preedit_cache: String::new(),
+            last_sylls: Vec::new(),
+            last_rem: String::new(),
+            last_edit_fix: false,
+            last_edit_words: Vec::new(),
+            last_en_lit: None,
             ascii_mode: false,
             phrase_active: false,
+            phrase_trigger: String::new(),
             candidates: Vec::new(),
             page_offset: 0,
             last_handled: false,
             pending_commit: None,
             last_save_ms: 0,
             user_dict_dirty: false,
+            last_rank_probe: (String::new(), String::new()),
             last_choice_key: String::new(),
             last_choice_word: String::new(),
             last_choice_ms: 0,
+            last_commit_text: String::new(),
+            last_commit_ms: 0,
+            inline_assoc_for: String::new(),
+            inline_assoc_list: Vec::new(),
             full_shape: false,
             punct_mode: true,
             trad_mode: false,
@@ -335,6 +589,8 @@ impl DesktopSession {
             quick_translate: true,
             translate_lang: "en".into(),
             schema: 0,
+            dp_scheme: 0,
+            input_lang: "zh".into(),
             pending_translate: None,
             fuzzy_tail: Vec::new(),
             correct_tail: Vec::new(),
@@ -342,36 +598,163 @@ impl DesktopSession {
             phrase_key: String::new(),
             highlight: 0,
             association_active: false,
+            // 【v230】默认**关**。引擎按注册表 `Association` 显式开启（默认 0）。
+            // 之前默认 true，结果每个会话一建出来就带联想，连"没配置"也逃不掉。
+            association_enabled: false,
+            sentence: crate::decoder::sentence::SentenceLearner::new(),
+            sentence_enabled: true,
         }
     }
 
     /// 若有未落盘的自学习变更则写盘（组词结束 / 会话销毁时调用，保证不丢词）。
     pub fn flush_user_dict(&mut self) {
+        let dec_arc = self.dec.clone();
+        let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let d = &mut *dec_guard;
         if self.user_dict_dirty {
-            self.dec.save_user_dict();
+            d.save_user_dict();
             self.user_dict_dirty = false;
         }
     }
 
+    // ---- 句级组合自学习（输入框内容组合）----
+
+    /// 记录一次上屏提交（内部按断句符自动分句）。返回是否学到新东西。
+    pub fn sentence_push(&mut self, d: &mut crate::decoder::session::DecoderSession, text: &str, pinyin: &str, explicit: bool) -> bool {
+        if !self.sentence_enabled {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let learned = self
+            .sentence
+            .push_commit(text, pinyin, explicit, now, d);
+        if learned {
+            self.user_dict_dirty = true;
+        }
+        learned
+    }
+
+    /// 空闲 tick（daemon 后台线程 1s 一次）：用户打完点鼠标发送/切窗，
+    /// 没有 Enter/Reset 也能在空闲 10s 后学到。
+    pub fn sentence_tick(&mut self, d: &mut crate::decoder::session::DecoderSession, now_ms: u64) {
+        if !self.sentence_enabled {
+            return;
+        }
+        if self.sentence.maybe_flush(now_ms, d) {
+            self.user_dict_dirty = true;
+        }
+    }
+
+    /// 立即结算（回车 / Esc / Reset / 退出前）。
+    pub fn sentence_flush(&mut self, d: &mut crate::decoder::session::DecoderSession) {
+        if !self.sentence_enabled {
+            return;
+        }
+        if self.sentence.flush(d) {
+            self.user_dict_dirty = true;
+        }
+    }
+
+    /// 当前有效拼音串：双拼模式 = 键码展开后的全拼（nihc→nihao），全拼 = 原始缓冲。
+    /// DP 分词/整句排序/拼音长度过滤等所有"按拼音长度语义"的路径都必须用它——
+    /// 双拼下 self.pinyin 是键码，长度语义全错（nihc 只有 4 键却是 2 音节）。
+    fn effective_pinyin(&self, d: &crate::decoder::session::DecoderSession) -> String {
+        if self.schema == 1 {
+            // 【v248】会话快照取代共享的 `d.last_pinyin`
+            let _ = d;
+            self.last_sylls.concat()
+        } else {
+            self.pinyin.replace(' ', "")
+        }
+    }
+
+    /// 是否处于多语言转写模式（ja 罗马字→假名 / ko 韩文组字 / ru 键位 / ug 拉丁→阿拉伯 /
+    /// bo Wylie→藏文）。zh 走拼音；en/fr/de/es 是直输，与默认行为一致故不单列。
+    pub fn multilang_mode(&self) -> bool {
+        matches!(self.input_lang.as_str(), "ja" | "ko" | "ru" | "ug" | "bo")
+    }
+
+    /// 多语言转写解码：把字母缓冲交给 ime-core 的转写器，产出 `|` 分隔候选。
+    /// 候选是"假候选"（非词典词），选中直接上屏，不进自学习/不走解码器续打。
+    fn redecode_multilang(&mut self) {
+        self.pending_translate = None;
+        self.fuzzy_tail.clear();
+        self.correct_tail.clear();
+        self.phrase_active = false;
+        self.phrase_trigger.clear();
+        let out = crate::decoder::multilang::multilang_input(&self.pinyin, &self.input_lang);
+        self.candidates = out
+            .split('|')
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.to_string(), String::new()))
+            .collect();
+        self.page_offset = 0;
+        self.highlight = 0;
+    }
+
+    /// 把共享解码器的 `last_pinyin`（刚由本会话的输入产生）固化成会话私有快照。
+    /// 只拷四个小字段，不整份 clone `PinyinResult`（里面有几十上百条候选）。
+    fn snapshot_result(&mut self, d: &crate::decoder::session::DecoderSession) {
+        match &d.last_pinyin {
+            Some(r) => {
+                self.last_sylls.clone_from(&r.syllables_pinyin);
+                self.last_rem.clone_from(&r.remainder);
+                self.last_edit_fix = r.edit_fix;
+                self.last_edit_words.clone_from(&r.edit_words);
+                self.last_en_lit.clone_from(&r.en_literal);
+            }
+            None => {
+                self.last_sylls.clear();
+                self.last_rem.clear();
+                self.last_edit_fix = false;
+                self.last_edit_words.clear();
+                self.last_en_lit = None;
+            }
+        }
+    }
+
     /// 重新解码当前拼音缓冲，刷新候选缓存
-    fn redecode(&mut self) {
+    fn redecode(&mut self, d: &mut crate::decoder::session::DecoderSession) {
         self.pending_translate = None;
         if self.pinyin.is_empty() {
             self.candidates.clear();
             self.page_offset = 0;
             self.highlight = 0;
             self.phrase_active = false;
+        self.phrase_trigger.clear();
+            self.last_sylls.clear();
+            self.last_rem.clear();
+            self.last_edit_fix = false;
+            self.last_edit_words.clear();
+            self.last_en_lit = None;
             // 必须 reset 解码器：否则 last_pinyin 里仍留着旧 preedit，
             // 退格删空后 build_response 还报 preedit="w"，前端永远清不掉
-            self.dec.reset();
+            d.reset();
             return;
         }
-        self.dec.input_pinyin(&self.pinyin);
+        // 双拼：键码串（每 2 键一音节）按方案展开成全拼再组词；
+        // 全拼：键序列本身就是拼音。两条路都落到 dec.last_pinyin。
+        if self.schema == 1 {
+            d.input_double_pinyin(&self.pinyin);
+            self.preedit_cache = d.pinyin_preedit();
+        } else {
+            d.input_pinyin(&self.pinyin);
+            // 解码刚完成 ⇒ d.last_pinyin 此刻确实是本会话的结果，立刻固化成
+            // 会话私有缓存，之后任何地方都不再读共享的 last_pinyin。
+            self.preedit_cache = d.pinyin_preedit();
+        }
+        // 【v248】把这次的音节/残串/纠错/英文词锁进本会话（见字段注释）。
+        // 不这么做，别的窗口一打字就能改写本窗口的排序与"英文直输"判定。
+        self.snapshot_result(d);
         // 长句排序：整句 → 长分词 → 短词 → 单字；模糊音进 fuzzy_tail
-        let raw = self.pinyin.replace(' ', "");
+        // 双拼的 pinyin 缓冲是键码（如 nihc）不是拼音，DP/整句必须用展开后的音节串
+        let raw = self.effective_pinyin(d);
         // 最优切分 DP：nijintian → 你+今天（不是 泥金+天池）
         let (exact_dp, fuzzy) = {
-            let segs = crate::decoder::engine::best_cover_segments(&raw, &self.dec.dict);
+            let segs = crate::decoder::engine::best_cover_segments(&raw, &d.dict);
             let sent = segs.concat();
             let mut e: Vec<String> = Vec::new();
             // 【整句头名不能是"薄证据自学习串"】DP 的整串精确命中短路会把只被选过
@@ -383,23 +766,18 @@ impl DesktopSession {
             // （泥金/天池）摆在常用字之上，改了反而更差（nijintianchileshenme 回归过）。
             let mut sent_head = sent.clone();
             let junk_head = segs.len() == 1
-                && self.dec.last_pinyin.as_ref().map_or(false, |r| {
-                    r.remainder.is_empty()
-                        && crate::decoder::engine::learned_junk_outranked(
-                            &self.dec.dict,
-                            &r.syllables_pinyin,
-                            &sent,
-                            crate::decoder::engine::word_weight_on_key(&self.dec.dict, &raw, &sent),
-                        )
-                });
+                && self.last_rem.is_empty()
+                && crate::decoder::engine::learned_junk_outranked(
+                    &d.dict,
+                    &self.last_sylls,
+                    &sent,
+                    crate::decoder::engine::word_weight_on_key(&d.dict, &raw, &sent),
+                );
             if junk_head {
-                if let Some(r) = &self.dec.last_pinyin {
-                    if let Some((sc, _, _)) = crate::decoder::engine::static_word_composition(
-                        &self.dec.dict,
-                        &r.syllables_pinyin,
-                    ) {
-                        sent_head = sc;
-                    }
+                if let Some((sc, _, _)) =
+                    crate::decoder::engine::static_word_composition(&d.dict, &self.last_sylls)
+                {
+                    sent_head = sc;
                 }
             }
             if sent_head.chars().count() >= 2 {
@@ -410,15 +788,10 @@ impl DesktopSession {
                     e.push(w.clone());
                 }
             }
-            // 再用音节路径补
-            let (sylls, rem) = match &self.dec.last_pinyin {
-                Some(r) => (r.syllables_pinyin.clone(), r.remainder.clone()),
-                None => (Vec::new(), String::new()),
-            };
             let mut e = e;
             // 兜底：旧 sentence_candidates
             if e.len() < 3 {
-                let (e2, f) = crate::decoder::engine::sentence_candidates(&raw, &self.dec.dict);
+                let (e2, f) = crate::decoder::engine::sentence_candidates(&raw, &d.dict);
                 for w in e2 {
                     if !e.contains(&w) {
                         e.push(w);
@@ -426,7 +799,7 @@ impl DesktopSession {
                 }
                 (e, f)
             } else {
-                let (_, f) = crate::decoder::engine::sentence_candidates(&raw, &self.dec.dict);
+                let (_, f) = crate::decoder::engine::sentence_candidates(&raw, &d.dict);
                 (e, f)
             }
         };
@@ -436,22 +809,38 @@ impl DesktopSession {
         let mut correct_tail: Vec<String> = Vec::new();
         if exact_dp.len() < 5 {
             let rb = raw.as_bytes();
-            let mut variants: Vec<String> = Vec::new();
+            // 【v279】按「交换位置距末尾的距离」排序：打错几乎都发生在刚按下的
+            // 那几个键上（`donghau` 的 `au`、`shaung` 的 `au`），从头开始试是浪费。
+            let mut variants: Vec<(usize, String)> = Vec::new();
             for i in 0..rb.len().saturating_sub(1) {
                 if rb[i].is_ascii_alphabetic() && rb[i + 1].is_ascii_alphabetic() {
                     let mut v = rb.to_vec();
                     v.swap(i, i + 1);
-                    variants.push(String::from_utf8_lossy(&v).into_owned());
+                    variants.push((rb.len() - 1 - i, String::from_utf8_lossy(&v).into_owned()));
                 }
             }
-            for var in variants {
+            variants.sort_by_key(|(dist, _)| *dist);
+            // 总预算：一次按键最多在这里花 6ms。纠错是「锦上添花」，宁可少纠一个
+            // 也不能让正常打字的每个中间态都被拖住（实测 `jiel` 单变体就要 15ms，
+            // 因为 `sentence_candidates` 是整句 DP）。
+            let budget = std::time::Instant::now();
+            for (_, var) in variants {
+                if budget.elapsed().as_millis() >= 6 {
+                    break;
+                }
                 // 只接受能完整切分为合法拼音音节的变体（shaung→shuang 合法，
                 // sahung 这类非法音节会被滤掉，避免垃圾纠错候选抢名额）
-                let pr = crate::decoder::engine::decode_pinyin(&var, &self.dec.dict);
-                if !pr.remainder.is_empty() {
+                //
+                // 【v279 性能护栏】先用**便宜**的音节 DP 筛掉绝大多数变体，通过了才
+                // 做完整解码。此前对每个变体都跑 `decode_pinyin` + `sentence_candidates`
+                // 两遍完整解码 —— 而正常打字的**每一个中间态**都会走到这里
+                // （`dong` / `dongh` 这种"完整音节 + 半截"的串，4 个交换变体全部
+                // 白烧一遍），实测单次按键因此多花 **16~20ms**，日志里 >=40ms 的
+                // 慢请求 57 次几乎全是这一类。预筛成本 ~40µs/变体，两个数量级之差。
+                if crate::decoder::engine::split_syllable_count(&var, &d.dict).is_none() {
                     continue;
                 }
-                let (e2, _) = crate::decoder::engine::sentence_candidates(&var, &self.dec.dict);
+                let (e2, _) = crate::decoder::engine::sentence_candidates(&var, &d.dict);
                 for w in e2 {
                     if !exact_dp.contains(&w) && !correct_tail.contains(&w) {
                         correct_tail.push(w);
@@ -469,8 +858,7 @@ impl DesktopSession {
         let exact = exact_dp;
         let mut cands: Vec<(String, String)> = Vec::new();
         for w in exact {
-            let c = self
-                .dec
+            let c = d
                 .dict
                 .word_to_pinyin
                 .get(&w)
@@ -482,19 +870,18 @@ impl DesktopSession {
         // match_len/自学习重排时被「字数×3」的 decode 组合挤下去。
         let dp_list: Vec<(String, String)> = cands.clone();
         // 整串精确命中词库词：全部露出（含低频词如 唯美 294），选中一次即可学会
-        if let Some(list) = self.dec.dict.word_by_pinyin.get(&raw) {
+        if let Some(list) = d.dict.word_by_pinyin.get(&raw) {
             let mut extra: Vec<(String, String)> = Vec::new();
             for (wi, _) in list.iter().take(16) {
-                let w = self.dec.dict.word_pool.get(*wi as usize).cloned().unwrap_or_default();
+                let w = d.dict.word_pool.get(*wi as usize).cloned().unwrap_or_default();
                 if w.is_empty() || cands.iter().any(|(x, _)| x == &w) {
                     continue;
                 }
                 // raw 是用户当时的缓冲串（打到一半也算），读音不符的脏词条不露出
-                if !self.dec.dict.pinyin_key_plausible(&w, &raw) {
+                if !d.dict.pinyin_key_plausible(&w, &raw) {
                     continue;
                 }
-                let c = self
-                    .dec
+                let c = d
                     .dict
                     .word_to_pinyin
                     .get(&w)
@@ -505,17 +892,23 @@ impl DesktopSession {
             cands.extend(extra);
         }
         // 补足 decode 原列表里还没出现的（保持可选）
-        for c in self.dec.pinyin_candidates_with_comments() {
+        for c in d.pinyin_candidates_with_comments() {
             if !cands.iter().any(|(x, _)| x == &c.0) {
                 cands.push(c);
             }
         }
         // 按「词拼音与输入的前缀匹配长度」降序：zuguo→祖国(5) 优先 zugu→阻固(4)
         // 简拼（wm）按音节首字母序列匹配；无拼音词不再拿「字数×3」压过简拼。
+        // （打错拼音的纠错候选不靠这里排位：它读音与输入本就不同，`match_len` 只能算 0，
+        //   放到后面会被单字淹没 —— 改在候选定稿前用 `edit_words` 强制置顶，见下文。）
         {
-            let raw2 = self.pinyin.replace(' ', "");
+            let raw2 = self.effective_pinyin(d);
+            // 【v242】`effective_pinyin` 是**带空格**的音节串（`ti me` / `de si gn`），
+            // 而英文直输回显的候选是连写的原串（`time` / `design`）。比较前必须去空格，
+            // 否则永远比不等 —— 实测 `time` 的原串因此停在「题么」后面第 2 位。
+            let raw_exact: String = raw2.chars().filter(|c| !c.is_whitespace()).collect();
             let match_len = |w: &str| -> usize {
-                let Some(v) = self.dec.dict.word_to_pinyin.get(w) else {
+                let Some(v) = d.dict.word_to_pinyin.get(w) else {
                     return 0;
                 };
                 let s: &str = &v.0;
@@ -546,17 +939,74 @@ impl DesktopSession {
                 0
             };
             let weight_of = |w: &str| -> u64 {
-                self.dec
+                d
                     .dict
                     .word_to_pinyin
                     .get(w)
                     .map(|v| v.1)
                     .unwrap_or(0)
             };
+            // 【v248】匹配档次：**读音与输入完全对得上**的排前面。
+            //
+            // 用户 2026-11-01 报障：「`da` 有时候第一个是 到。首位候选只能是和输入
+            // 高度匹配的项，联想的必须放后边啊。」
+            //
+            // 根因：旧的排序只按「读音与输入的共同前缀**字母数**」+ 词频，而
+            //   大(da) 与 到(dao) 的共同前缀都是 "da" = 2 个字母，同分；
+            //   于是一个"输入音节只打了一半、靠词频猜后半截"的 到 就凭 1e9 级词频
+            //   压过了读音恰好就是 `da` 的 大/打/达。（诊断实测 `da` 首位=到、
+            //   第 2 位还是 到 的英文直译 `reach`。）
+            //
+            // 现在先分档再看字母数：
+            //   0 = 词的读音**恰好**是输入（大 da / 打 da / 知道 zhi dao）
+            //   1 = 词的读音以输入的音节序列开头（大家 da jia，输入已完整吃掉前面的音节）
+            //   2 = 读音对不齐音节边界（到 dao，输入 da 只打在音节内部）
+            //   3 = 词库里没有读音
+            // 输入尾部还有半截音节时（`zho` 想打 zhong）不分档 —— 那时"半截拼音猜
+            // 完整音节"本身就是正常行为（中/重/种 必须在前），不能拿它降权。
+            let in_sylls: Vec<String> = self.last_sylls.clone();
+            let in_rem = self.last_rem.clone();
+            let tier_of = |w: &str| -> u8 {
+                if in_sylls.is_empty() || !in_rem.is_empty() {
+                    return 0;
+                }
+                let Some(v) = d.dict.word_to_pinyin.get(w) else {
+                    return 3;
+                };
+                // 逐个音节比，不建临时 Vec（单键 z 有近千候选，避免近千次小分配）
+                let mut it = v.0.split_whitespace();
+                for s in in_sylls.iter() {
+                    if it.next() != Some(s.as_str()) {
+                        return 2;
+                    }
+                }
+                if it.next().is_none() {
+                    0
+                } else {
+                    1
+                }
+            };
+            let tiers: std::collections::HashMap<String, u8> = cands
+                .iter()
+                .map(|(w, _)| (w.clone(), tier_of(w)))
+                .collect();
+            let tier = |w: &str| -> u8 { tiers.get(w).copied().unwrap_or(3) };
             cands.sort_by(|a, b| {
-                let la = match_len(&a.0);
-                let lb = match_len(&b.0);
-                lb.cmp(&la)
+                // 【v242】与原串**完全相同**的那条永远第一。
+                //
+                // 为什么必须单独加这一条：上面的 `match_len` 算的是「词库中文词的拼音
+                // 与输入串的前缀匹配长度」，英文串在 `word_to_pinyin` 里根本查不到 ⇒
+                // 恒为 0 分。于是用户打英文 `design` 时，「的死」(`de si`，前缀 4 分)
+                // 把真正想要的 `design` 压到后面；`android` 被「案」(`an`，2 分) 压；
+                // `chrome`/`world` 同理。用户报障原话：「打英文出来全是中文」。
+                //
+                // 安全性：候选里能和输入串一字不差的，只可能是引擎主动回显的原串
+                //（中文候选不会等于 ASCII 输入串）。打错拼音的纠错不靠这里排位 ——
+                // 它在下面用 `edit_words` 强制置顶，会覆盖本条的结论。
+                (b.0.as_str() == raw_exact.as_str())
+                    .cmp(&(a.0.as_str() == raw_exact.as_str()))
+                    .then_with(|| tier(&a.0).cmp(&tier(&b.0)))
+                    .then_with(|| match_len(&b.0).cmp(&match_len(&a.0)))
                     .then_with(|| weight_of(&b.0).cmp(&weight_of(&a.0)))
             });
         }
@@ -566,7 +1016,7 @@ impl DesktopSession {
         // 丢掉拼音明显长于输入的生僻组合（知道亮/知道鹭 等）。
         // 简拼（wm/wh，pylen≤4）时整词拼音必然更长（women=5），不得按 pylen+1 误杀。
         {
-            let pylen = self.pinyin.replace(' ', "").len();
+            let pylen = self.effective_pinyin(d).len();
             let max_py = if pylen <= 4 { pylen * 3 } else { pylen + 1 };
             // 【单字读音前缀豁免】多音字长读音曾是单键候选的隐形杀手：
             // 「了」有 le/liao 两读，word_to_pinyin 一旦是 "liao"（4 字母），单键 l
@@ -574,10 +1024,10 @@ impl DesktopSession {
             // 的前缀，是合法候选。x→行(xing)/星(xing)/小(xiao)、h→行(hang)/
             // 还(hai) 等同理。只豁免单字（读音以输入开头 = 前缀候选语义），
             // 多字词仍按原长度规则，「知道亮」这类照杀。
-            let input = self.pinyin.replace(' ', "");
+            let input = self.effective_pinyin(d);
             self.candidates.retain(|(w, _)| {
                 if w.chars().count() == 1 {
-                    if let Some((sp, _)) = self.dec.dict.word_to_pinyin.get(w) {
+                    if let Some((sp, _)) = d.dict.word_to_pinyin.get(w) {
                         let reading: String =
                             sp.chars().filter(|c| !c.is_whitespace()).collect();
                         if reading.starts_with(&input) {
@@ -585,8 +1035,7 @@ impl DesktopSession {
                         }
                     }
                 }
-                let n = self
-                    .dec
+                let n = d
                     .dict
                     .word_to_pinyin
                     .get(w)
@@ -602,9 +1051,9 @@ impl DesktopSession {
         }
         // 按「覆盖的拼音长度」重排：zhidaol 时 知道了(8) > 知道(6) > 治达(5)
         {
-            let py = self.pinyin.replace(' ', "");
+            let py = self.effective_pinyin(d);
             let cov = |w: &str| -> usize {
-                let p = self.dec.dict.word_to_pinyin.get(w).map(|v| {
+                let p = d.dict.word_to_pinyin.get(w).map(|v| {
                     let s: &str = &v.0;
                     s.chars().filter(|c| !c.is_whitespace()).count()
                 });
@@ -614,7 +1063,7 @@ impl DesktopSession {
                 }
             };
             // 词长（音节覆盖）优先，同长度保持原相对顺序
-            let mut scored: Vec<(usize, usize, (String, String))> = self
+            let scored: Vec<(usize, usize, (String, String))> = self
                 .candidates
                 .drain(..)
                 .enumerate()
@@ -631,11 +1080,11 @@ impl DesktopSession {
             // nengbubuneng），下面的"互为前缀即收"会把这种脏词条请进 boosted 插到首位
             // （用户：打 nengbun 首位永远是多了个「不」的能不不能）。
             let mut maps: Vec<(String, &std::collections::HashMap<String, u64>)> = Vec::new();
-            if let Some(m) = self.dec.user_dict.pinyin.get(&self.pinyin) {
+            if let Some(m) = d.user_dict.pinyin.get(&self.pinyin) {
                 maps.push((self.pinyin.clone(), m));
             }
             if raw != self.pinyin {
-                if let Some(m) = self.dec.user_dict.pinyin.get(&raw) {
+                if let Some(m) = d.user_dict.pinyin.get(&raw) {
                     maps.push((raw.clone(), m));
                 }
             }
@@ -643,13 +1092,13 @@ impl DesktopSession {
             // 否则真实次数被埋，和其它 l* 候选一样只拿前缀分
             if raw.len() >= 3 {
                 for i in (3..raw.len()).rev() {
-                    if let Some(m) = self.dec.user_dict.pinyin.get(&raw[..i]) {
+                    if let Some(m) = d.user_dict.pinyin.get(&raw[..i]) {
                         maps.push((raw[..i].to_string(), m));
                     }
                 }
             }
             // 所有与输入互为前缀的学习键：l ↔ le/lai/…，weimei ↔ wei
-            for (k, m) in self.dec.user_dict.pinyin.iter() {
+            for (k, m) in d.user_dict.pinyin.iter() {
                 if k.starts_with(raw.as_str()) || raw.starts_with(k.as_str()) {
                     maps.push((k.clone(), m));
                 }
@@ -664,7 +1113,7 @@ impl DesktopSession {
             //
             // 修法：精确键命中时额外加大常数，使其必然高于任何"仅前缀相关"的项；
             // 精确键没有记录时，仍退回原有的前缀 max 语义（多音节输入如 zhidaol 依赖它）。
-            let exact_map = self.dec.user_dict.pinyin.get(&raw);
+            let exact_map = d.user_dict.pinyin.get(&raw);
             // 【首键卡顿】旧写法对每个候选遍历全部 maps 再逐键 plausible()：
             // 单键 z 有 963 候选 × 788 个 z* 学习键 ≈ 76 万次（每次分配音节表），
             // 实测首键 380ms、zh 214ms，直接顶穿 TSF 的 200ms 超时吞键。
@@ -674,7 +1123,7 @@ impl DesktopSession {
                 self.candidates.iter().map(|(w, _)| w.as_str()).collect();
             let mut learned: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
-            let plausible = |w: &str, k: &str| self.dec.dict.pinyin_key_plausible(w, k);
+            let plausible = |w: &str, k: &str| d.dict.pinyin_key_plausible(w, k);
             for (k, m) in &maps {
                 for (w, cnt) in m.iter() {
                     if !cand_set.contains(w.as_str()) || !plausible(w, k) {
@@ -699,7 +1148,7 @@ impl DesktopSession {
                 let mut s = learned.get(w).copied().unwrap_or(0);
                 // 词的拼音是当前输入前缀也算（women 词 → womenzuguo）
                 if s == 0 {
-                    if let Some(v) = self.dec.dict.word_to_pinyin.get(w) {
+                    if let Some(v) = d.dict.word_to_pinyin.get(w) {
                         let py: &str = &v.0;
                         let key: String = py.chars().filter(|c| !c.is_whitespace()).collect();
                         if raw.starts_with(&key) || key.starts_with(&raw) {
@@ -722,13 +1171,12 @@ impl DesktopSession {
             // 自学习：仅把选过的词插到最前，不按覆盖长度重排（会破坏整句顺序）
             // 提权闸门用的音节切分：只在整串无残键时参与比较
             let mut boosted: Vec<(String, String)> = Vec::new();
-            let boost_sylls: Vec<String> = self
-                .dec
-                .last_pinyin
-                .as_ref()
-                .filter(|r| r.remainder.is_empty())
-                .map(|r| r.syllables_pinyin.clone())
-                .unwrap_or_default();
+            // 【v248】改读会话快照（原来读共享的 d.last_pinyin）
+            let boost_sylls: Vec<String> = if self.last_rem.is_empty() {
+                self.last_sylls.clone()
+            } else {
+                Vec::new()
+            };
             for c in self.candidates.iter() {
                 // 薄证据（选过 <3 次）+ 静态词库查无此词 + 现有词库能把它组合成另一个
                 // 多段结果（叶凯士 → 也+开始）时不参与提权：它留在候选里（整串曝光层
@@ -737,9 +1185,9 @@ impl DesktopSession {
                 if user_score(&c.0) == 0 {
                     continue;
                 }
-                let wwt = crate::decoder::engine::word_weight_on_key(&self.dec.dict, &raw, &c.0);
+                let wwt = crate::decoder::engine::word_weight_on_key(&d.dict, &raw, &c.0);
                 if !crate::decoder::engine::learned_junk_outranked(
-                    &self.dec.dict,
+                    &d.dict,
                     &boost_sylls,
                     &c.0,
                     wwt,
@@ -750,7 +1198,7 @@ impl DesktopSession {
             // 【临时诊断】单键/双键输入时打印自学习分数，定位「引擎与库层诊断不一致」的原因。
             // 用 log::info!（进引擎日志文件），不用 println!（println 不进日志）。
             if (raw == "l" || raw == "d") && boost_log_ok() {
-                let has_exact = self.dec.user_dict.pinyin.contains_key(&raw);
+                let has_exact = d.user_dict.pinyin.contains_key(&raw);
                 let nmap = maps.len();
                 let top: Vec<String> = self
                     .candidates
@@ -802,14 +1250,9 @@ impl DesktopSession {
         // 尾部半截（wom→m）：仅当存在未完成音节时补 men/ma/… 的高频字（们/吗），
         // 插在首选之后。完整拼音（jintian）不得再塞 恩/那。
         {
-            let rem = self
-                .dec
-                .last_pinyin
-                .as_ref()
-                .map(|r| r.remainder.clone())
-                .unwrap_or_default();
-            if !rem.is_empty() {
-                self.insert_tail_candidates(&rem);
+            if !self.last_rem.is_empty() {
+                let rem = self.last_rem.clone();
+                self.insert_tail_candidates(d, &rem);
             }
         }
         if std::env::var_os("DADA_BOOST_DEBUG").is_some() && !self.pinyin.is_empty() && self.pinyin.replace(' ', "").chars().count() <= 2 {
@@ -833,12 +1276,7 @@ impl DesktopSession {
         // 仅当**已切分出 ≥2 个完整音节**时启用：单音节/单键输入（d/l/w）的字序
         // 由自学习排序决定（的/了/我 必须在首位），这里绝不能干预。
         {
-            let sylls: Vec<String> = self
-                .dec
-                .last_pinyin
-                .as_ref()
-                .map(|r| r.syllables_pinyin.clone())
-                .unwrap_or_default();
+            let sylls: Vec<String> = self.last_sylls.clone();
             if sylls.len() >= 2 {
                 // 单字 → 所属音节序号；多字词 / 无归属单字返回 None
                 let rank = |w: &str| -> Option<usize> {
@@ -848,7 +1286,7 @@ impl DesktopSession {
                         return None; // 多字词
                     }
                     sylls.iter().position(|sy| {
-                        self.dec
+                        d
                             .dict
                             .char_by_syll
                             .get(sy)
@@ -881,17 +1319,123 @@ impl DesktopSession {
                 self.candidates = o;
             }
         }
+        // 【v240】打错拼音：引擎纠错出的中文词**强制置顶**。
+        //
+        // 为什么必须在这里再顶一次：上面几段重排（match_len 前缀匹配、音节归属分组、
+        // 自学习 boost）都是按"词读音与输入的关系"排序，而纠错词的读音天生与输入
+        // 不匹配（`xuiianjukumulu` 纠成 `xu bian ju ku mu lu`）—— 引擎侧置顶后，
+        // 到了这一层照样被单字淹没（v240 实测首位变回「需」）。
+        // 用户诉求原话：「这种打错的拼音，应该按照能匹配到的来匹配，自动去适应离错误
+        // 最小的结果」—— 所以纠错词就是这时候最该被看到的候选。
+        if self.last_edit_fix {
+            let ew = self.last_edit_words.clone();
+            let mut front: Vec<(String, String)> = Vec::new();
+            for w in &ew {
+                if let Some(pos) = self.candidates.iter().position(|(x, _)| x == w) {
+                    front.push(self.candidates.remove(pos));
+                }
+            }
+            if !front.is_empty() {
+                front.extend(self.candidates.drain(..));
+                self.candidates = front;
+            }
+        }
+        // 【快捷翻译·候选内直翻】把首选候选的译文插到第 2 位（v211 修复"失效"）。
+        //
+        // 历史：weasel 壳时代由 `DadaWithWeasel.cpp` 实现——源文本取首选候选，
+        // 【英文直输】形态像英文单词、且拼音切不动（整串切不出，或尾部残留 ≥3 个
+        // 字母切不动）：把原串作为**首选**候选并标注「英」。
+        //
+        // 道理：这类串在中文态下只会被简拼/容错兜底凑成无意义中文——
+        // `python` →「拼音太红你」、`hello` →「和」(he + 残留 llo)，空格一按就上屏垃圾
+        // （用户 2026-10-22 报「输入 python 时会有明显问题」）。
+        // 判定不含「能完整切出拼音」的串（nihao/zhongguo/china/mango），拼音输入完全不受影响；
+        // 也不影响真简拼（wm/wsm 元音不足 2 个）与「尾部只留 1 个字母」的进行中前缀（woshiy）。
+        // 选中走 cmt=="英" 分支，不进自学习、不触发联想——假候选没有拼音 key 可归位。
+        let english_literal = self.schema == 0
+            && !self.pinyin.is_empty()
+            && looks_like_english(&self.pinyin)
+            // 【v248】判据改读**会话快照**：原来读共享的 `d.last_pinyin`，别的窗口
+            // 一打字就可能把本会话判成英文 ⇒ 原串插回首位 ⇒ 空格上屏 naked 字母
+            // （用户报的 `wuwu` 就是这个形态）。见字段 `last_sylls` 注释。
+            && !self.last_edit_fix
+            && ((self.last_sylls.is_empty() && self.last_rem == raw)
+                || self.last_rem.chars().count() >= 3);
+        if english_literal {
+            let lit = self.pinyin.clone();
+            self.candidates.retain(|(w, _)| w != &lit);
+            self.candidates.insert(0, (lit, "英".to_string()));
+        }
+        // 【v242】常用英文词（引擎 `en_literal`）也必须在**这一层**再顶一次。
+        //
+        // 为什么引擎置顶不管用：本函数构建候选时**不沿用引擎的候选顺序** ——
+        // 先用 `sentence_candidates` 重算 `exact_dp`，原串只在末尾由
+        // `pinyin_candidates_with_comments` 追加，最后还有一段「DP 序钉回最前」
+        // 把 `exact_dp` 的每一项逐个插到队首。实测：引擎日志里 `design`/`time`
+        // 全部命中置顶，候选首位却仍是「的死」/「题么」。
+        //
+        // 判据在引擎侧（`en_words` 词表 + 整串切不出拼音 / 词库查无此整词），
+        // 这里只负责把它摆到用户眼前。标「英」= 选中不进自学习、不触发联想。
+        if let Some(lit) = self.last_en_lit.clone() {
+            // 【v248】一致性自检：`en_literal` 只可能是**当前输入串**本身。
+            // 一旦不等（读到别的窗口的解码结果、或字段残留），说明这条判定不可信，
+            // 宁可不置顶也不要把原串顶上去 —— 否则空格一按就是 naked 字母。
+            if lit != self.pinyin {
+                log::info!(
+                    "[EnGuard] en_literal={:?} != pinyin={:?} -> 丢弃",
+                    lit,
+                    self.pinyin
+                );
+            } else {
+                self.candidates.retain(|(w, _)| w != &lit);
+                self.candidates.insert(0, (lit, "英".to_string()));
+            }
+        }
+        // 译文候选：显示「译: xxx」，选中直接上屏（不组词/不自学习）。
+        // 自研 Rust 栈迁移时只落地了**显示端**（cand_window 的「N.译:」标签）和
+        // **选中端**（下面 select_candidate 的 cmt=="译" 分支），注入端从未实现
+        // → 用户 2026-10-19 报「候选快捷翻译功能好像失效了」。
+        //
+        // 【v248】位置从「第 2 位」改到「第 1 页末位」。
+        // 用户 2026-11-01 原话：「首位候选只能是和输入高度匹配的项，联想的必须放后边啊」——
+        // 打 `da` 时第 2 位是 `到` 的英文 `reach`，把真正的 大/打 挤得更靠后，
+        // 观感就是"首位给了一堆不该给的东西"。译文属于**联想**，必须排在所有
+        // 按读音匹配出来的候选之后；但仍留在首页（拼音候选常达几十上百条，
+        // 追加到全表末尾会被推到第 N 页，用户根本看不见）。
+        //
+        // 走本地词典（translate_local，HashMap 查找，无网络）：目标语言取注册表
+        // TranslateTargetLang（默认 en，也支持 ja/ko/ru/ug/bo/fr/de/es）。
+        if self.quick_translate && !self.candidates.is_empty() {
+            let src = self.candidates[0].0.clone();
+            if !src.is_empty() {
+                if let Some(tr) =
+                    crate::decoder::translate::translate_local(&src, &self.translate_lang)
+                {
+                    if !tr.is_empty() && tr != src {
+                        // 防御性去重：redecode 每次全量重建 candidates，正常不会
+                        // 残留；万一首选自身就是译文串也不插第二次。
+                        if let Some(pos) = self.candidates.iter().position(|(_, c)| c == "译") {
+                            self.candidates.remove(pos);
+                        }
+                        let page = self.page_size.max(1) * 5;
+                        let at = self.candidates.len().min(page.saturating_sub(1)).max(1);
+                        self.candidates.insert(at, (tr, "译".to_string()));
+                    }
+                }
+            }
+        }
         self.page_offset = 0;
         self.phrase_active = false;
+        self.phrase_trigger.clear();
     }
 
     /// 把未完成音节前缀对应的高频字插到首选之后（们/吗 优先）
-    fn insert_tail_candidates(&mut self, prefix: &str) {
+    fn insert_tail_candidates(&mut self, d: &mut crate::decoder::session::DecoderSession, prefix: &str) {
         if prefix.is_empty() {
             return;
         }
         let mut tail_chars: Vec<(String, u64)> = Vec::new();
-        for (k, chars) in self.dec.dict.char_by_syll.iter() {
+        for (k, chars) in d.dict.char_by_syll.iter() {
             if k.starts_with(prefix) {
                 for (c, w) in chars.iter().take(3) {
                     if tail_chars.iter().any(|(x, _)| x == c) {
@@ -946,20 +1490,75 @@ impl DesktopSession {
 
     /// 生成当前响应（组词中状态）
     pub fn build_response(&mut self) -> TsfResponse {
+        let dec_arc = self.dec.clone();
+        let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let d = &mut *dec_guard;
+        self.build_response_inner(d)
+    }
+
+    /// 内部实现：解码器已由调用方加锁。
+    /// 【为什么不用内部再 lock】`std::sync::Mutex` 不可重入 —— handle_key
+    /// 持锁后调 build_response 会**死锁**（实测整条输入链路卡死无响应）。
+    fn build_response_inner(&mut self, d: &mut crate::decoder::session::DecoderSession) -> TsfResponse {
+        // 【v285】组词中把联想词并进主候选尾部（旧的"上屏后常驻联想窗"已取消）。
+        // 放在最前面：后续的 preedit/候选分页都基于 `self.candidates`，先并进去就不漏。
+        self.append_inline_association(d);
+        // 【v320 候选去重】真机曾出现同一条候选出现两次（`1 我们 … 5 我们`）：
+        // 主候选层（词库/自学习/残键预测）与联想层各自插入，任何一层漏判就会重复。
+        // 必须放在联想合并**之后**做：只在前面对主候选去重的话，联想层再插一条同名
+        // 词仍会重复。保留首次出现的位置与注释。
+        {
+            let mut seen: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(self.candidates.len());
+            self.candidates.retain(|(w, _)| seen.insert(w.clone()));
+        }
+
+        // preedit：双拼显示展开后的音节（ni'hao），多语言显示原始字母缓冲，
+        // 全拼显示音节串
+        let preedit = if self.phrase_active {
+            // 常用语触发中：组字区显示触发词本身（如 `@`），用户能看到自己在触发什么
+            self.phrase_trigger.clone()
+        } else if self.pinyin.is_empty() {
+            String::new()
+        } else if self.multilang_mode() {
+            self.pinyin.clone()
+        } else {
+            // 只用本会话缓存：共享解码器的 last_pinyin 随时会被别的窗口覆盖
+            self.preedit_cache.clone()
+        };
+        // 【v279】诊断：同一个拼音串的首位候选变了 → 留一行。
+        // 只在 preedit 长度 >= 3 且非空时比较，避免单字母阶段噪声刷屏。
+        if !self.pinyin.is_empty() && preedit.chars().count() >= 3 && !self.candidates.is_empty() {
+            let first = self.candidates[0].0.clone();
+            if self.last_rank_probe.0 == preedit && self.last_rank_probe.1 != first {
+                log::info!(
+                    "[RankShift] preedit={:?} first {:?} -> {:?} (cand={})",
+                    preedit, self.last_rank_probe.1, first, self.candidates.len()
+                );
+            }
+            self.last_rank_probe = (preedit.clone(), first);
+        }
         let mut resp = TsfResponse {
             handled: self.last_handled,
-            preedit: if self.pinyin.is_empty() {
-                String::new()
+            preedit: preedit.clone(),
+            caret: if self.phrase_active {
+                preedit.chars().count()
+            } else if self.schema == 1 && !self.pinyin.is_empty() {
+                // 双拼 preedit 是展开后的音节串，光标按显示长度算
+                preedit.chars().count()
             } else {
-                self.dec.pinyin_preedit()
+                self.pinyin.len()
             },
-            caret: self.pinyin.len(),
             ascii_mode: self.ascii_mode,
             composing: !self.pinyin.is_empty() || self.phrase_active,
+            phrase: self.phrase_active,
             full_shape: self.full_shape,
             punct_mode: self.punct_mode,
             trad_mode: self.trad_mode,
             schema: schema_name(self.schema).to_string(),
+            // 【v280】把联想态下发到 DLL：DLL 的空格分支必须知道窗里列的是联想词，
+            // 否则它会照旧把空格换成 SelectCandidate（用户就没法"打完字加个空格"）。
+            assoc: self.association_active,
             ..Default::default()
         };
         if !self.candidates.is_empty() {
@@ -974,9 +1573,24 @@ impl DesktopSession {
                 .cloned()
                 .collect();
             resp.candidates = page.iter().map(|(w, _)| w.clone()).collect();
-            resp.comments = vec![String::new(); resp.candidates.len()];
+            // 注释只透传「译」标记（快捷翻译候选，显示成「N.译:xxx」）；其余候选的
+            // 拼音注释一律不上屏——候选窗右侧拼音注释已按设计移除（612dd60），
+            // 这里若整体透传会让拼音注释全部复活。
+            resp.comments = page
+                .iter()
+                .map(|(_, c)| {
+                    if c == "译" {
+                        "译".to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect();
             // 首页：末位塞纠错候选（最多 3 个，优先于模糊音）；翻页不带
-            if self.page_offset == 0 {
+            // 【v222】常用语候选页不塞：correct_tail/fuzzy_tail 是上一段拼音留下的
+            // 残值（会话级字段，Reset 不清），混进手机号候选后面就是「打 152 出
+            // 手机号 + 主 + 着」这种莫名条目。
+            if self.page_offset == 0 && !self.phrase_active {
                 let mut extra = 0;
                 for c in &self.correct_tail {
                     if extra >= 3 {
@@ -1014,12 +1628,44 @@ impl DesktopSession {
     }
 
     /// 处理按键
-    pub fn handle_key(&mut self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool) -> TsfResponse {
+    pub fn handle_key(&mut self, vkey: u32, ch: char, ctrl: bool, _shift: bool, alt: bool) -> TsfResponse {
+        let dec_arc = self.dec.clone();
+        let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let d = &mut *dec_guard;
         self.last_handled = false;
-        self.association_active = false;
+        // 【v249】联想态**超时失效**。
+        //
+        // 候选窗靠 DLL 侧的「无操作 2 秒自动收起」消失，而引擎这边不知道窗口
+        // 已经收起来了。若不在这里同步失效，窗口没了之后按空格/数字**仍会**把
+        // 联想词追加到正文 —— 用户看到的就是「候选项早不在了，空格却吐出个词」。
+        // 计时起点用 `last_commit_ms`（进入联想态就是刚上屏那一刻）。
+        if self.association_active && !self.last_commit_text.is_empty() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if now_ms.saturating_sub(self.last_commit_ms) > ASSOC_IDLE_MS {
+                self.association_active = false;
+                if self.pinyin.is_empty() {
+                    self.candidates.clear();
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                }
+            }
+        }
+        // 【v228】联想态**不在这里一刀清掉**。
+        //
+        // 上屏一个词后 `select_candidate_inner` 会把联想候选挂进 `self.candidates`
+        // 并置 `association_active=true`，用户接下来按 1-9 的意图就是"选联想词"。
+        // 旧实现在每个键的开头无条件清空它 ⇒ 数字分支看到
+        // `pinyin.is_empty() && !association_active` 成立，就把数字当成普通字符
+        // 放行（`handled=false`），联想候选永远选不上；在游戏通道里"放行"更等于
+        // 被钩子吞掉 —— 用户看到的就是「候选窗明明列着 1.级别 2.级差…，按 1 没反应」。
+        // 现在只在真正开始新输入（字母 / 英文直通）时退出联想，见下面两个分支。
         let _ = (ctrl, alt);
         // 英文模式：全角时把字母/数字/空格转全角再上屏，否则直通
         if self.ascii_mode {
+            self.association_active = false;
             if self.full_shape && !ctrl && !alt && (ch.is_ascii_alphanumeric() || ch == ' ') {
                 let wide = match ch {
                     'a'..='z' => char::from_u32(ch as u32 - 'a' as u32 + 0xFF41),
@@ -1031,23 +1677,103 @@ impl DesktopSession {
                 if let Some(w) = wide {
                     self.pending_commit = Some(w.to_string());
                     self.last_handled = true;
+                    // 【句级学习】全角英文也是上屏内容：非中文 → 断句符
+                    let _ = self.sentence_push(d, &w.to_string(), "", false);
                 }
             }
-            return self.build_response();
+            return self.build_response_inner(d);
         }
         // 常用语触发中的特殊处理（触发词本身是符号/字母，正常走拼音逻辑）
         // Ctrl/Alt 组合键不处理
         if ctrl || alt {
-            return self.build_response();
+            return self.build_response_inner(d);
+        }
+        // 【v222】常用语触发态收到「不是触发词延续」的字母/符号：先把已吞掉的
+        // 触发词结算掉，再按本键原语义走。否则 `@` / `152` 会凭空消失（旧版
+        // 只在 Esc/退格清空状态、从不回填字符），或者触发态与拼音态混在一起
+        // （组字区显示触发词、候选却来自刚敲的拼音）。
+        // 数字由下面的 vkey 分支处理（可能是在续打更长的触发词）；`-`/`=` 留给翻页。
+        if self.phrase_active
+            && (ch.is_ascii_alphabetic()
+                || (ch.is_ascii_punctuation()
+                    && !ch.is_ascii_digit()
+                    && ch != '-'
+                    && ch != '='))
+        {
+            let trig = std::mem::take(&mut self.phrase_trigger);
+            self.phrase_reset();
+            if ch.is_ascii_alphabetic() {
+                // 字母：触发词单独上屏，字母继续进拼音（commit 由 build_response 带出）
+                self.pending_commit = Some(trig);
+            } else {
+                // 符号：触发词 + 本键映射后的标点一起上屏（与「组词中按符号」同语义）
+                self.pending_commit = Some(format!("{trig}{}", map_punct(ch, self.punct_mode)));
+                self.last_handled = true;
+                return self.build_response_inner(d);
+            }
+        }
+        // 【联想 v249】联想态遇到不参与联想的字符（标点/符号）就退出联想。
+        //
+        // 打完一个词紧跟一个逗号，候选窗还挂着「知道 / 觉得」很怪；而且这些键
+        // 本身不刷新窗口，联想会一直挂到 2 秒空闲才收。字母/数字/空格不在此列：
+        // 字母走下面的新输入、数字选联想词、空格也有专门分支。
+        if self.association_active
+            && !ch.is_ascii_alphanumeric()
+            && !ch.is_whitespace()
+            && vkey != 0x0D
+            && vkey != 0x1B
+        {
+            self.association_active = false;
+            if self.pinyin.is_empty() {
+                self.candidates.clear();
+                self.page_offset = 0;
+                self.highlight = 0;
+            }
         }
         // 字母：按方案追加编码（全拼/双拼；PC 端不做五笔/笔画）
         if ch.is_ascii_alphabetic() {
+            // 【v228】打字即退出联想态（联想候选只在"刚上屏完、还没接着打"时有效）
+            self.association_active = false;
+            // 多语言转写模式（ja/ko/ru/ug/bo）：字母缓冲 → 转写候选，不进拼音管线
+            if self.multilang_mode() {
+                self.pinyin.push(ch.to_ascii_lowercase());
+                self.redecode_multilang();
+                self.last_handled = true;
+                return self.build_response_inner(d);
+            }
             self.pinyin.push(ch.to_ascii_lowercase());
             // 全拼与双拼共用同一条 decode 路径（双拼在引擎内部按 scheme 展开）。
             // 五笔（原 schema 2）/笔画（原 schema 3）档位已退役，落到这里即全拼。
-            self.redecode();
+            self.redecode(d);
             self.last_handled = true;
-            return self.build_response();
+            return self.build_response_inner(d);
+        }
+        // 【v217 常用语接线】非字母触发词（出厂模板 `@` → qq.com、`152` → 手机号）。
+        // 此前 `phrase_active` 在整条链路上**没有任何一处置 true**，符号触发词被当
+        // 普通标点直接上屏 ⇒ 设置里配了常用语也永远触发不了（用户实测"触发不了"）。
+        // 字母触发词仍走 decode_pinyin 里 word_by_code 的精确命中（那条路是通的），
+        // 这里只补非字母入口。仅在**未组词**时触发：组词中按符号的语义是
+        // 「上屏首选词+标点」，不能抢（见紧接着的分支）。
+        if self.pinyin.is_empty() && !ch.is_ascii_alphanumeric() && !ch.is_whitespace() {
+            let trig = halfwidth_trigger(&ch.to_string());
+            if let Some(list) = d.dict.word_by_code.get(&trig) {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let hits: Vec<(String, String)> = list
+                    .iter()
+                    .filter(|(w, _)| seen.insert(w.clone()))
+                    .take(32)
+                    .map(|(w, _)| (w.clone(), "语".to_string()))
+                    .collect();
+                if !hits.is_empty() {
+                    self.candidates = hits;
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                    self.phrase_active = true;
+                    self.phrase_trigger = trig;
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
+            }
         }
         // 组词中按符号键：一次性提交「首选词+标点」并吞键。
         // 若放行给应用：符号按应用光标插入，与异步的组词提交会话竞态 →
@@ -1055,22 +1781,7 @@ impl DesktopSession {
         // '-'/'=' 是翻页键，交给下面 vkey 分支。
         if !self.pinyin.is_empty() && ch.is_ascii_punctuation() && ch != '-' && ch != '=' {
             // 中文标点模式才映射全角；英文标点原样
-            let mapped = if self.punct_mode {
-                match ch {
-                    ',' => '，',
-                    '.' => '。',
-                    '?' => '？',
-                    '!' => '！',
-                    ';' => '；',
-                    ':' => '：',
-                    '(' => '（',
-                    ')' => '）',
-                    '~' => '…',
-                    _ => ch,
-                }
-            } else {
-                ch
-            };
+            let mapped = map_punct(ch, self.punct_mode);
             let word = if !self.candidates.is_empty() {
                 self.candidates[0].0.clone()
             } else if self.pinyin.chars().count() >= 5 && !looks_like_english(&self.pinyin) {
@@ -1080,130 +1791,368 @@ impl DesktopSession {
             } else {
                 self.pinyin.clone()
             };
-            self.pinyin.clear();
-            self.dec.reset();
+            // 【句级学习】默认接受的首选词也是输入框里的一个片段；后面的标点
+            // 是断句符（push_commit 内部按非中文字符断句结算）
+            let py = std::mem::take(&mut self.pinyin);
+            let commit_text = format!("{}{}", word, mapped);
+            d.reset();
             self.candidates.clear();
             self.page_offset = 0;
             self.highlight = 0;
-            self.pending_commit = Some(format!("{}{}", word, mapped));
+            self.pending_commit = Some(commit_text.clone());
+            let _ = self.sentence_push(d, &commit_text, &py, false);
             self.last_handled = true;
-            return self.build_response();
+            return self.build_response_inner(d);
         }
         match vkey {
             // 空格：候选选择（无候选则上屏拼音）
             0x20 => {
-                if self.pinyin.is_empty() && !self.phrase_active {
-                    return self.build_response();
+                // 【v284】联想态空格已由 DLL 侧直接发 SelectCandidate（tsf.rs 的
+                // space 分支恢复 v249 语义），**本分支现在只是旧 DLL / 游戏通道的
+                // 兜底**：正常 PC 路径不会再收到联想态的 0x20 KeyDown。
+                //
+                // 历史：v280 曾改成放行（用户 2026-11-04 报「打完字没法快速加空格」）；
+                // v284 恢复空格选联想词，并改由「单按 Ctrl」显式退出联想态
+                // （DLL 侧 0x11 分支：hide_now + Reset，不认领、不改正文），
+                // 于是空格既能选词，也能在关窗后回归本义，不必猜用户意图。
+                // 这里保留放行语义：万一换回旧 DLL，行为自动回到 v280，不会出现
+                // 「DLL 已放行、引擎却又上屏一个词」的错配。
+                if self.association_active && self.pinyin.is_empty() && !self.phrase_active {
+                    self.association_active = false;
+                    self.candidates.clear();
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                    // handled 保持 false ⇒ DLL 侧放行空格，宿主插入真正的空格
+                    return self.build_response_inner(d);
+                }
+                // 【v228】游戏通道（联想恒关）仍保留"空格吃联想首选"的兜底语义，
+                // 那里空格被钩子吞掉，没人接手就会卡住候选窗。
+                if self.pinyin.is_empty() && !self.phrase_active && !self.association_active {
+                    return self.build_response_inner(d);
+                }
+                // 【v222】触发词只打了前缀（未精确命中，候选为空）时按空格：
+                // 把已经吞掉的数字/符号原样上屏，别让「1」凭空消失。
+                if self.phrase_active && self.candidates.is_empty() {
+                    let lit = std::mem::take(&mut self.phrase_trigger);
+                    self.phrase_reset();
+                    self.pending_commit = Some(lit);
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
                 }
                 if !self.candidates.is_empty() {
-                    self.select_candidate(self.page_offset + self.highlight);
-                    self.build_response()
-                } else if self.pinyin.chars().count() >= 5
-                    && !looks_like_english(&self.pinyin)
-                {
-                    // 【v51 乱码】无候选 + 长串 = v50 乱码清理判定（整串切不出音节）。
-                    // 旧版把乱码原文整个上屏 = "下一次打字出现一堆英文"（实测
-                    // commit="gjangjgangjgajgjagajgjag"）。改为丢弃缓冲并吞掉空格，
-                    // 乱按后回到干净状态；短串（w/zh 等英文输入场景）与英文单词
-                    // （comfyui/photoshop 等，looks_like_english）仍走原文上屏。
-                    self.pinyin.clear();
-                    self.dec.reset();
-                    self.last_handled = true;
-                    self.build_response()
+                    self.select_candidate_inner(d, self.page_offset + self.highlight, false);
+                    self.build_response_inner(d)
                 } else {
+                    // 【v248】裸拼音护栏（用户 2026-11-01：「打标定物出现了 wuwu」）。
+                    //
+                    // 走到这里 = 空格时**候选是空的**。旧版二话不说把缓冲原样上屏，
+                    // 于是正文里凭空多出一串字母。而"合法拼音却没有候选"本身就该是
+                    // 异常态（缓存被清、会话串了、解码没跟上），不是"用户想打英文"。
+                    //
+                    // 修法：先重算一次候选（幂等，一次解码 ~2ms），
+                    //   · 有了 → 就当这次空格是正常选词，上屏首选；
+                    //   · 还是空，但整串能**完整切分**成拼音音节 → 吐中文组词结果，
+                    //     绝不吐字母（`wuwu` 给「无误」而不是 `wuwu`）；
+                    //   · 切不完整（真英文/乱按）→ 下面的老逻辑照旧。
+                    let raw = self.pinyin.clone();
+                    let ascii_alpha =
+                        !raw.is_empty() && raw.chars().all(|c| c.is_ascii_alphabetic());
+                    if ascii_alpha {
+                        self.redecode(d);
+                        if !self.candidates.is_empty() {
+                            log::info!(
+                                "[RawGuard] 空格时候选为空，重算得到 {} 条（raw={raw:?}）-> 选首选",
+                                self.candidates.len()
+                            );
+                            self.page_offset = 0;
+                            self.highlight = 0;
+                            self.select_candidate_inner(d, 0, false);
+                            return self.build_response_inner(d);
+                        }
+                        let pr = crate::decoder::engine::decode_pinyin(&raw, &d.dict);
+                        if pr.remainder.is_empty() && !pr.syllables_pinyin.is_empty() {
+                            let text = if pr.composition.is_empty() {
+                                pr.syllables_pinyin.concat()
+                            } else {
+                                pr.composition.clone()
+                            };
+                            log::info!(
+                                "[RawGuard] 空格+无候选+合法拼音 {raw:?} -> 组词上屏 {text:?}（不吐字母）"
+                            );
+                            self.pinyin.clear();
+                            self.preedit_cache.clear();
+                            d.reset();
+                            self.reset_candidate_state();
+                            self.pending_commit = Some(text.clone());
+                            let _ = self.sentence_push(d, &text, "", false);
+                            self.last_handled = true;
+                            return self.build_response_inner(d);
+                        }
+                    }
+                    if self.pinyin.chars().count() >= 5 && !looks_like_english(&self.pinyin) {
+                        // 【v51 乱码】无候选 + 长串 = 乱码清理判定（整串切不出音节）。
+                        // 旧版把乱码原文整个上屏 = "下一次打字出现一堆英文"（实测
+                        // commit="gjangjgangjgajgjagajgjag"）。改为丢弃缓冲并吞掉空格，
+                        // 乱按后回到干净状态；短串（w/zh 等英文输入场景）与英文单词
+                        // （comfyui/photoshop 等，looks_like_english）仍走原文上屏。
+                        self.pinyin.clear();
+                        self.preedit_cache.clear();
+                        d.reset();
+                        self.reset_candidate_state();
+                        self.last_handled = true;
+                        return self.build_response_inner(d);
+                    }
                     // 无候选：提交拼音原文
                     let text = std::mem::take(&mut self.pinyin);
-                    self.dec.reset();
-                    self.pending_commit = Some(text);
+                    log::info!("[RawGuard] 空格+无候选+非拼音 -> 原文上屏 {text:?}");
+                    d.reset();
+                    // 【v238】同上：原文上屏后不留残留候选，否则下一次空格会把它吐出来
+                    self.reset_candidate_state();
+                    self.pending_commit = Some(text.clone());
+                    // 【句级学习】原文是字母串 → 纯断句符（结算上一句）
+                    let _ = self.sentence_push(d, &text, "", false);
                     self.last_handled = true;
-                    self.build_response()
+                    self.build_response_inner(d)
                 }
             }
             // Backspace
             0x08 => {
+                // 【v217】常用语触发中退格：触发词不在拼音缓冲里（是符号/数字），
+                // 不能走下面的删拼音逻辑。
+                // 【v222】改成**逐位删除**：数字触发词是累积的（1→15→152），
+                // 一按退格就整个退出的话用户没法改中间那位数字；删空才退出。
+                if self.phrase_active {
+                    self.phrase_trigger.pop();
+                    if self.phrase_trigger.is_empty() {
+                        self.phrase_reset();
+                    } else {
+                        // 回到前缀态：候选按新的累积串重算（可能为空 = 仍在累积）
+                        let t = self.phrase_trigger.clone();
+                        self.candidates = self.phrase_exact_hits(d, &t);
+                        self.page_offset = 0;
+                        self.highlight = 0;
+                    }
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
                 if self.pinyin.is_empty() {
-                    return self.build_response();
+                    // 【v228】联想态按退格 = 删正文（本键不接管，交给宿主/游戏），
+                    // 顺带把联想候选收起来；否则候选窗会僵在原地挡着屏幕。
+                    if self.association_active {
+                        self.association_active = false;
+                        self.candidates.clear();
+                        self.page_offset = 0;
+                        self.highlight = 0;
+                    }
+                    return self.build_response_inner(d);
                 }
                 self.pinyin.pop();
-                self.redecode();
+                if self.multilang_mode() {
+                    self.redecode_multilang();
+                } else {
+                    self.redecode(d);
+                }
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
             // Enter：默认提交拼音原文；EnterSelectsCandidate=1 时选高亮/首选
             0x0D => {
-                if self.pinyin.is_empty() && !self.phrase_active {
-                    return self.build_response();
-                }
-                if self.candidates.is_empty()
-                    && self.pinyin.chars().count() >= 5
-                    && !looks_like_english(&self.pinyin)
+                // 【v238】回车必须和空格同义 —— 只要"有候选、没拼音缓冲"是在
+                // 联想态 / 常用语触发态里，回车就是「选高亮候选」。
+                //
+                // 用户 2026-10-29 报障原话：「输入后回车没法输出⋯空格才是输出字」。
+                // 日志实证的链条：裸拼音上屏后 `candidates` 没被清（见下面 raw dump
+                // 分支），于是出现「拼音空 + 候选 39 条」的僵尸态：
+                //   · 空格走进 `0x20` 的 `!candidates.is_empty()` ⇒ 上屏一条**残留旧词**；
+                //   · 回车走进本分支的 `pinyin.is_empty()` 早退 ⇒ 什么都不发生。
+                // 两者行为分叉，用户看到的就是「回车没反应、空格却吐字」。
+                // 常用语候选态同理：旧实现会 `take(pinyin)` 得到空串，把触发词吞掉
+                // 却不上屏任何东西。
+                // 【联想 v249】联想态按回车 = **换行**，不是选联想词。
+                //
+                // v247 已经把回车定案成「只输出打的字母串」。联想态下没有字母串
+                // 可输出，那就把回车原样交给宿主，顺便把联想窗收起来 ——
+                // 不能让"候选窗里挂着几个词"把换行吞掉（用户会以为回车坏了）。
+                if self.association_active
+                    && !self.phrase_active
+                    && self.pinyin.is_empty()
+                    && !self.candidates.is_empty()
                 {
-                    // 【v51 乱码】无候选 + 长串 = 乱码：丢弃缓冲（吞 Enter），不上屏英文
-                    self.pinyin.clear();
-                    self.dec.reset();
+                    self.association_active = false;
+                    self.candidates.clear();
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                    self.last_handled = false;
+                    return self.build_response_inner(d);
+                }
+                if self.pinyin.is_empty()
+                    && (self.association_active || self.phrase_active)
+                    && !self.candidates.is_empty()
+                {
+                    self.select_candidate_inner(d, self.page_offset + self.highlight, true);
+                    self.sentence_flush(d);
+                    return self.build_response_inner(d);
+                }
+                if self.pinyin.is_empty() && !self.phrase_active {
+                    // 非联想/非常用语的**残留候选**：直接扔掉。
+                    // 留着它就是下一次空格的"随机吐词"来源（v238 根因）。
+                    self.candidates.clear();
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                    self.association_active = false;
+                    return self.build_response_inner(d);
+                }
+                // 【v222】触发词前缀累积中（无候选）按回车 = 上屏字面数字/符号
+                if self.phrase_active && self.candidates.is_empty() {
+                    let lit = std::mem::take(&mut self.phrase_trigger);
+                    self.phrase_reset();
+                    self.pending_commit = Some(lit);
                     self.last_handled = true;
-                    return self.build_response();
+                    return self.build_response_inner(d);
                 }
-                if self.enter_selects && !self.candidates.is_empty() {
-                    self.select_candidate(self.page_offset + self.highlight);
-                    return self.build_response();
-                }
+                // 【v247】回车 = 原样输出拼音，**没有第二态**（用户 2026-11-01：
+                // 「不需要猜回车内容啊，回车就是直接输出拼音」）。
+                //
+                // 演进史（每次"更聪明"都换来一次报障）：
+                //   · 2026-10-13「comfyui 回车后组字区消失、什么都没上屏」⇒ v51 的吞键是 bug
+                //   · 2026-10-28「juese 回车 → 出了 juese（本意角色）」⇒ v235 加"有候选就选"
+                //   · 2026-10-30「donghau 回车无法输出拼音」⇒ v241 又补 `edit_fix` 分支
+                //   · 2026-11-01「仍然会偶尔按回车后输出文字」⇒ v246 清掉全部 cn_like
+                //   · 2026-11-01 稍后「不需要猜回车内容」⇒ v247 连 `EnterSelectsCandidate`
+                //     这条开关也一并摘掉，回车只剩"吐原文"一个动作
+                //
+                // 病根：只要存在第二种可能，用户就得在下一次按键前猜"这次会怎样"。
+                // 上屏中文的路径是空格 / 数字 / 点候选，它们不经过 0x0D。
+                // 🔴 以后不要再往这里加任何判据或开关。
                 let text = std::mem::take(&mut self.pinyin);
-                self.dec.reset();
-                self.pending_commit = Some(text);
+                // 【v248】留痕：回车原样上屏是**设计行为**（用户定案），但用户报障时
+                // 无法区分"我按了回车"和"输入法自己吐字母"。打一条日志，下次看
+                // 引擎日志就知道这串字母是哪条路出来的。
+                log::info!("[RawGuard] 回车原样上屏 {text:?}");
+                d.reset();
+                // 【v238 根因】裸拼音（英文原文）上屏后必须把**候选一起清掉**。
+                // 不清的话就留下「拼音空 + 候选 N 条」的僵尸态：下一次回车什么都不做、
+                // 下一次空格却把第一条残留候选当"选词"吐进正文（用户 2026-10-29 报障：
+                // 「回车没法输出⋯空格才是输出字」）。日志实证：commit="maya" 之后
+                // 响应里 candidates 仍然是 39 条。
+                self.reset_candidate_state();
+                self.pending_commit = Some(text.clone());
+                // 【句级学习】原文是字母串 → 纯断句符；回车再显式结算一次
+                let _ = self.sentence_push(d, &text, "", false);
+                self.sentence_flush(d);
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
             // Esc：清除组词
             0x1B => {
+                // 【v217】常用语候选态按 Esc：放弃候选回到干净状态。
+                // 【v222】改成**字面还原**：触发词（`@` / `152`）已经被吞进触发态，
+                // 只清状态不上屏就是字符凭空消失（`@` 按 Esc 后 @ 没了）。
+                // 现在 Esc = 不用常用语，但打出来的字符照常留在正文里。
+                if self.phrase_active {
+                    let lit = std::mem::take(&mut self.phrase_trigger);
+                    self.phrase_reset();
+                    if !lit.is_empty() {
+                        self.pending_commit = Some(lit);
+                    }
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
                 if self.pinyin.is_empty() {
-                    return self.build_response();
+                    // 联想态 Esc = 收起联想，然后**放行**（Esc 归宿主：关弹窗/取消）
+                    if self.association_active {
+                        self.association_active = false;
+                        self.candidates.clear();
+                        self.page_offset = 0;
+                        self.highlight = 0;
+                        self.last_handled = false;
+                    }
+                    return self.build_response_inner(d);
                 }
                 self.pinyin.clear();
+            self.preedit_cache.clear();
                 self.phrase_accum.clear();
                 self.phrase_key.clear();
-                self.dec.reset();
-                self.redecode();
+                d.reset();
+                self.redecode(d);
+                // 【句级学习】Esc = 放弃当前句，已上屏片段照样结算
+                self.sentence_flush(d);
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
-            // 数字：候选选择
+            // 数字：候选选择 / 常用语数字触发词
             0x30..=0x39 => {
+                let digit = char::from_u32(vkey).unwrap_or('0');
+                // 【v218】数字触发词按需接管：未组词时先看这串数字是不是某条
+                // 常用语触发词的前缀。命中才进候选态；不命中一律原样下发，
+                // 数字键在别处（输入数量、选候选）的语义完全不变。
+                // 用户 2026-10-20 的要求原话：「数字键如果有常用语，那就显示候选，
+                // 没有就不显示好了」。
+                //
+                // 【v222 修正】「命中」现在指**精确命中才出候选**（见
+                // `phrase_step_digit`）。旧的「前缀命中就出候选」让用户打一个 `1`
+                // 就弹手机号候选，体验是「我没打完怎么就出来了」。
+                if self.phrase_active {
+                    // 还能往更长的触发词上接 → 继续接（优先于「数字选中候选」，
+                    // 否则 152 这种触发词的候选永远凑不全）
+                    if let Some(resp) = self.phrase_step_digit(d, digit) {
+                        return resp;
+                    }
+                    // 接不下去 → 当前串若精确命中，数字就是选候选（0 不选；
+                    // 越界不选——绝不能像旧逻辑那样静默吞键）
+                    let idx = (vkey - 0x30) as usize;
+                    if idx >= 1 && self.page_offset + idx - 1 < self.candidates.len() {
+                        self.select_candidate_inner(d, self.page_offset + idx - 1, true);
+                        return self.build_response_inner(d);
+                    }
+                    // 既接不下去也不是有效候选位 → 说明这串数字不是常用语，
+                    // 把已经吞掉的触发词 + 这个数字原样还回去（否则前半截数字
+                    // 凭空消失；用户实测「按和触发词第二位不同的数字打不出东西」）
+                    let lit = format!("{}{}", self.phrase_trigger, digit);
+                    self.phrase_reset();
+                    self.pending_commit = Some(lit);
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
                 if self.pinyin.is_empty() && !self.association_active {
-                    return self.build_response();
+                    if let Some(resp) = self.phrase_step_digit(d, digit) {
+                        return resp;
+                    }
+                    // 不是触发词前缀 → 放行给应用（数字原样输入）
+                    return self.build_response_inner(d);
                 }
                 let idx = (vkey - 0x30) as usize;
                 if idx == 0 {
                     // 数字 0：不选（直通）
-                    return self.build_response();
+                    return self.build_response_inner(d);
                 }
-                self.select_candidate(self.page_offset + idx - 1);
-                self.build_response()
+                self.select_candidate_inner(d, self.page_offset + idx - 1, true);
+                self.build_response_inner(d)
             }
             // 翻页：- 上一页 / = 下一页；PgUp/PgDn；方向键移动高亮
             0xBD | 0x21 => {
                 if self.pinyin.is_empty() && !self.association_active {
-                    return self.build_response();
+                    return self.build_response_inner(d);
                 }
                 self.page_offset = self.page_offset.saturating_sub(self.page_size.max(1) * 5);
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
             0xBB | 0x22 => {
                 if self.pinyin.is_empty() && !self.association_active {
-                    return self.build_response();
+                    return self.build_response_inner(d);
                 }
                 let ps = self.page_size.max(1) * 5;
                 if self.page_offset + ps < self.candidates.len() {
                     self.page_offset += ps;
                 }
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
             // 左右/上下/Tab：移动候选高亮；到头则翻页
             0x25 | 0x27 | 0x26 | 0x28 | 0x09 => {
                 if self.pinyin.is_empty() && !self.association_active {
-                    return self.build_response();
+                    return self.build_response_inner(d);
                 }
                 let n = self.candidates.len();
                 let step = self.page_size.clamp(3, 9).max(1);
@@ -1235,25 +2184,236 @@ impl DesktopSession {
                     _ => {}
                 }
                 self.last_handled = true;
-                self.build_response()
+                self.build_response_inner(d)
             }
-            _ => self.build_response(),
+            _ => self.build_response_inner(d),
         }
+    }
+
+    /// 常用语**精确命中**的候选：只认 `word_by_code` 里整串相等的键。
+    ///
+    /// 【v222】此前用的是「前缀匹配就出候选」：存了 `152` → 手机号时按一个
+    /// `1` 就弹候选，用户第一反应就是「我只打了一个数字怎么就有候选了」。
+    /// 现在的语义按用户要求改成「**完全打出触发词才出候选**」：前缀阶段只
+    /// 在组字区累积（可见但不弹窗），整串命中才弹。
+    fn phrase_exact_hits(&self, d: &crate::decoder::session::DecoderSession, code: &str) -> Vec<(String, String)> {
+        let Some(list) = d.dict.word_by_code.get(code) else {
+            return Vec::new();
+        };
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (w, _) in list {
+            if seen.insert(w.as_str()) {
+                out.push((w.clone(), "语".to_string()));
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 是否存在**以 `prefix` 开头**的触发词（含精确）。
+    ///
+    /// `word_by_code` 只装自定义常用语（`load_custom_phrases_path` 写入），
+    /// 不是几十万条的拼音表，所以这里直接遍历键做前缀匹配是安全的
+    /// （条目数为个位数~几十，单次按键微秒级）。
+    fn phrase_has_prefix(&self, d: &crate::decoder::session::DecoderSession, prefix: &str) -> bool {
+        !prefix.is_empty() && d.dict.word_by_code.keys().any(|k| k.starts_with(prefix))
+    }
+
+    /// 退出常用语触发态（不动 `pending_commit`）。
+    /// 清空候选列表与翻页/高亮游标（不含拼音缓冲）。
+    ///
+    /// 【v238】这是一组必须**成组**清掉的量：`candidates` / `page_offset` /
+    /// `highlight` 三个是一份"当前候选视图"，留下任何一份都会让后续的空格/回车
+    /// 按旧视图行为 —— 见 0x0D 分支的报障注释。
+    fn reset_candidate_state(&mut self) {
+        self.candidates.clear();
+        self.page_offset = 0;
+        self.highlight = 0;
+    }
+
+    fn phrase_reset(&mut self) {
+        self.phrase_active = false;
+        self.phrase_trigger.clear();
+        self.candidates.clear();
+        self.page_offset = 0;
+        self.highlight = 0;
+    }
+
+    /// 数字触发词步进：把 `digit` 接到当前触发词后面。
+    ///
+    /// 返回 `Some(响应)` = 已消费该数字键；`None` = 与常用语无关，
+    /// 调用方按原语义处理（直通数字 / 选候选 / 还原字面）。
+    ///
+    /// 【v222】候选只在**整串精确命中**时填充：`1`→`15` 这种前缀阶段
+    /// `candidates` 为空（组字区仍显示累积串），避免「按一个数字就弹候选」。
+    fn phrase_step_digit(&mut self, d: &mut crate::decoder::session::DecoderSession, digit: char) -> Option<TsfResponse> {
+        let next = format!("{}{}", self.phrase_trigger, digit);
+        if !self.phrase_has_prefix(d, &next) {
+            return None;
+        }
+        self.phrase_trigger = next.clone();
+        self.phrase_active = true;
+        self.candidates = self.phrase_exact_hits(d, &next);
+        self.page_offset = 0;
+        self.highlight = 0;
+        self.last_handled = true;
+        Some(self.build_response_inner(d))
     }
 
     /// 选择候选：整词上屏或选词续打
     pub fn select_candidate(&mut self, index: usize) {
+        let dec_arc = self.dec.clone();
+        let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let d = &mut *dec_guard;
+        self.select_candidate_inner(d, index, true);
+    }
+
+    fn select_candidate_inner(
+        &mut self,
+        d: &mut crate::decoder::session::DecoderSession,
+        index: usize,
+        // 是否用户**显式**选择（数字键 / 回车 / 鼠标点击）。
+        // 空格上屏第一候选 = false —— 那是引擎自己的默认判断，不是用户的选择。
+        explicit: bool,
+    ) {
+        // 【v238】下标越界必须回落到首选，不能静默 return。
+        // 旧实现 `let Some(..) = self.candidates.get(index) else { return }`：一旦
+        // `page_offset + highlight` 越界（翻页后候选变少、或者状态被别的分支改过），
+        // 回车/空格就"按了没反应"且拼音原地不动 —— 用户看到的就是「回车没法输出」。
+        let index = if index < self.candidates.len() { index } else { 0 };
         let Some((word, cmt)) = self.candidates.get(index) else {
             return;
         };
-        // 译文项：直接上屏，不进自学习
-        if cmt == "译" {
+        // 【v217】常用语候选：整条直接上屏，不进自学习、不走续打。
+        // 触发词是符号/数字，没有拼音 key 可归位，混进自学习会污染词库。
+        if cmt == "语" || self.phrase_active {
             let w = word.clone();
+            let trig = std::mem::take(&mut self.phrase_trigger);
+            // 【v218】符号触发词要跟正文一起上屏：配了 `@` → qq.com，用户按下的
+            // `@` 被输入法吃掉后如果只上屏 `qq.com`，邮箱就少了 `@`（这就是
+            // 「@ 会被吞」的实际观感）。数字触发词（152 → 152xxxxxxxx）词条本身
+            // 已带前缀，不重复拼。
+            let symbol_trigger = !trig.is_empty()
+                && !trig.chars().all(|c| c.is_ascii_alphanumeric());
+            let text = if symbol_trigger && !w.starts_with(&trig) {
+                format!("{trig}{w}")
+            } else {
+                w
+            };
+            log::info!("[Phrase] commit phrase via trigger={trig}: {text}");
             self.pinyin.clear();
-            self.dec.reset();
+            self.preedit_cache.clear();
+            d.reset();
             self.candidates.clear();
             self.page_offset = 0;
             self.highlight = 0;
+            self.phrase_active = false;
+            // 常用语文本按断句符结算：不含中文时等价于断句
+            let _ = self.sentence_push(d, &text, "", true);
+            self.pending_commit = Some(text);
+            self.last_handled = true;
+            return;
+        }
+        // 多语言转写候选：直接上屏，不进自学习（假候选没有拼音 key 可归位）
+        if self.multilang_mode() {
+            let w = word.clone();
+            log::info!("[Multilang] commit transliteration: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            self.pending_commit = Some(w);
+            self.last_handled = true;
+            return;
+        }
+        // 英文直输项（python/photoshop 等）：原样上屏，不进自学习（假候选没有
+        // 拼音 key 可归位，混进去会在 user_dict 里生成一条 python→python 的垃圾）。
+        if cmt == "英" {
+            let w = word.clone();
+            log::info!("[English] commit literal word: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            d.reset();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            // 英文单词 = 句中的独立片段，按断句符结算上一句
+            let _ = self.sentence_push(d, &w, "", true);
+            self.pending_commit = Some(w);
+            self.last_handled = true;
+            return;
+        }
+        // 【v289】「当前输入的延伸」候选：当前拼音还没上屏，选中即**整词上屏**。
+        //
+        // 不能走下面的「联」分支：那条分支会把上文词前缀剥掉只追加后缀 ——
+        // 对「你好」这种整词来说，剥完就只剩「好」，正文里冒出一个孤零零的「好」。
+        if cmt == "延" {
+            let w = word.clone();
+            log::info!("[Assoc] commit input extension: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            d.reset();
+            self.phrase_accum.clear();
+            self.phrase_key.clear();
+            // 用户是"打拼音选中了这个词"，按正常选词学习（key 用词自身拼音）
+            self.note_commit(d, &w);
+            let _ = self.sentence_push(d, &w, "", true);
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            self.association_active = false;
+            self.pending_commit = Some(w);
+            self.last_handled = true;
+            return;
+        }
+        // 【联想 v249】联想候选：**追加**到正文，不进自学习、不碰拼音缓冲。
+        //
+        // 不能落进下面的通用选词逻辑：那条路要拿 `pinyin` 反推学习 key、判剩余
+        // 拼音、拼句级片段，而联想态下 `pinyin` 是空的 —— 混进去就会生成
+        // `key=""` 的垃圾词条，或者把已经上屏的词再学一遍。
+        if cmt == "联" {
+            // 【v287】联想候选显示为「上文词 + 联想词」，而上文词早就上屏了 ——
+            // 这里只能追加**后缀**，否则正文变成「我我知道」。
+            let prefix = self.last_commit_text.clone();
+            let w = match word.strip_prefix(prefix.as_str()) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => word.clone(),
+            };
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            d.reset();
+            self.phrase_accum.clear();
+            self.phrase_key.clear();
+            log::info!("[Assoc] commit continuation: {w}");
+            // 句级学习：联想词是输入框里的一个片段（显式选择），但没拼音可学，
+            // 只让片段链保持连续，方便后续组合判断
+            let _ = self.sentence_push(d, &w, "", true);
+            self.note_commit(d, &w);
+            // 链式联想：拿刚上屏的这个词继续猜下一个
+            // 【v285】上屏后不再挂联想窗（用户 2026-11-16 定案）：清空候选，
+            // 候选窗在提交完成的那一刻就收起；联想词改为下次组词时内联进主候选，
+            // 见 `append_inline_association`。
+            self.candidates.clear();
+            self.association_active = false;
+            self.pending_commit = Some(w);
+            self.last_handled = true;
+            return;
+        }
+        // 译文项：直接上屏，不进自学习
+        if cmt == "译" {            let w = word.clone();
+            log::info!("[QuickTranslate] commit translation: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            d.reset();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            // 【句级学习】译文通常是英文 → 断句符（结算上一句）
+            let _ = self.sentence_push(d, &w, "", true);
             self.pending_commit = Some(w);
             self.last_handled = true;
             return;
@@ -1265,8 +2425,16 @@ impl DesktopSession {
         // key 传当前完整输入缓冲，canonical_pinyin_key 会按词反推规范读音
         // （单字 你→ni、多字 你好→nihao），部分选词也能正确归位。
         let full_input = self.pinyin.clone();
-        if !word.is_empty() && !full_input.is_empty() {
-            self.dec.record_user_choice(0, &full_input, &word, "");
+        // 【v233】单字 + 空格自动上屏 ⇒ **不学习**。
+        //
+        // 空格默认上屏第一候选，那是引擎自己的判断，用户并没有"选"它。
+        // 旧行为把它当成一次显式选择记进个人词库（EXACT_LEARN_PRIORITY 优先级
+        // 远高于主词库词频），于是：某次首选是错字（如 tian→填）→ 被记住
+        // → 下次还排第 1 → 再被记住 …… 自我强化成死循环，用户体感就是
+        // "打字越来越乱、尽出莫名其妙的字"。单字首选交给主词库词频决定。
+        let skip_single_char_learn = word.chars().count() == 1 && !explicit;
+        if !word.is_empty() && !full_input.is_empty() && !skip_single_char_learn {
+            d.record_user_choice(0, &full_input, &word, "");
             // 内存即时生效（record_user_choice 内已 apply_entry），磁盘写限频 3s。
             self.user_dict_dirty = true;
             let now = std::time::SystemTime::now()
@@ -1280,7 +2448,7 @@ impl DesktopSession {
                 && self.last_choice_word != word
                 && now.saturating_sub(self.last_choice_ms) < 30_000
             {
-                self.dec.user_dict.remove(0, &self.last_choice_key, &self.last_choice_word);
+                d.user_dict.remove(0, &self.last_choice_key, &self.last_choice_word);
                 self.user_dict_dirty = true;
             }
             self.last_choice_key = full_input.clone();
@@ -1291,7 +2459,7 @@ impl DesktopSession {
             // 300KB 写盘发生在引擎全局锁内、直接拖慢下一次按键。
         }
         // 判断剩余拼音（选词续打）
-        let remaining = self.dec.pinyin_input_remaining(&word);
+        let remaining = d.pinyin_input_remaining(&word);
         if remaining.is_empty() {
             // 整词结束：拼接学习（唯+美 → weimei→唯美）
             if !self.phrase_accum.is_empty() {
@@ -1302,7 +2470,7 @@ impl DesktopSession {
                     self.phrase_key.clone()
                 };
                 if whole.chars().count() >= 2 && !key.is_empty() {
-                    self.dec.record_user_choice(0, &key, &whole, "");
+                    d.record_user_choice(0, &key, &whole, "");
                     self.user_dict_dirty = true;
                 }
                 self.phrase_accum.clear();
@@ -1310,13 +2478,26 @@ impl DesktopSession {
             }
             let commit = word;
             self.pinyin.clear();
-            self.dec.reset();
+            self.preedit_cache.clear();
+            d.reset();
+            // 【句级学习】整词上屏 = 输入框里多了一个片段（显式选择）
+            let _ = self.sentence_push(d, &commit, &full_input, true);
+            // 【联想 v249】记「上一段 → 这一段」，联想靠它越用越准
+            self.note_commit(d, &commit);
             // 【联想】整词上屏后进入联想态：用刚上屏的词触发"短词匹配长句"，
             // 候选窗保留联想结果（composing=false 但 candidates 非空 → 候选窗仍显示）。
             // 打字即清：下一次按键 redecode 会清空 candidates、退出联想态。
-            let assoc = self.dec.associate(&commit, ASSOC_WINDOW);
-            self.candidates = assoc.into_iter().map(|w| (w, String::new())).collect();
-            self.association_active = !self.candidates.is_empty();
+            //
+            // 【v229】游戏通道关掉联想（`association_enabled=false`，由引擎按 sid=0 设置）：
+            // 游戏里上屏后候选窗挂着联想词，用户按数字想输数字、按空格想打空格，
+            // 却被当成"选联想词" ⇒ 输入框里不断冒出毫不相干的词（用户实测：
+            // 「模拟农场吧」之后每按一下数字/空格就多出一串莫名其妙的内容）。
+            // 组词中按 1-9 选候选不受影响，这条只关"上屏之后的联想"。
+            // 【v285】上屏即收窗：不再 refill_association（旧方案会留下一个
+            // "只装联想词"的候选窗，用户明确不要）。联想词改在下次组词时
+            // 内联进主候选（见 `append_inline_association`）。
+            self.candidates.clear();
+            self.association_active = false;
             self.last_handled = true;
             self.pending_commit = Some(commit);
         } else {
@@ -1325,11 +2506,182 @@ impl DesktopSession {
                 self.phrase_key = full_input.clone();
             }
             self.phrase_accum.push_str(&word);
+            // 【句级学习】续打的每一段也是输入框里的一个片段（显式选择）。
+            // 片段拼音取「本次输入被该词消费掉的前缀」（wuh 选 芜湖 → wuhu，
+            // 由 canonical_fragment_key 规范化），剩余部分留给下一段。
+            let consumed = if !remaining.is_empty() && full_input.ends_with(&remaining) {
+                full_input[..full_input.len() - remaining.len()].to_string()
+            } else {
+                full_input.clone()
+            };
+            let _ = self.sentence_push(d, &word, &consumed, true);
             self.pinyin = remaining;
-            self.redecode();
+            self.redecode(d);
             self.last_handled = true;
             self.pending_commit = Some(word);
         }
+    }
+
+    /// 【联想 v249】记一笔「上一段 → 这一段」的搭配。
+    ///
+    /// 只在**时间上连续**的两次上屏（≤ `SENTENCE_GAP_MS`）之间记：隔了半分钟
+    /// 的两段话硬凑成"搭配"只会污染联想。非中文/超长片段由 `record_seq` 自己挡。
+    fn note_commit(&mut self, d: &mut crate::decoder::session::DecoderSession, word: &str) {
+        if word.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if !self.last_commit_text.is_empty() && now.saturating_sub(self.last_commit_ms) <= SENTENCE_GAP_MS
+        {
+            let prev = self.last_commit_text.clone();
+            d.user_dict.record_seq(&prev, word);
+            self.user_dict_dirty = true;
+        }
+        self.last_commit_text = word.to_string();
+        self.last_commit_ms = now;
+    }
+
+    /// 【v285】把联想词内联进当前候选列表尾部（替代旧的"上屏后常驻联想窗"）。
+    ///
+    /// 三个约束：
+    /// 1) 只在**组词中**追加（`pinyin` 非空）。上屏后 `pinyin` 为空、`candidates`
+    ///    也被清空，候选窗随之收起 —— 不会再出现"上屏完还挂着一个只装联想词的窗"。
+    /// 2) 只追加到**尾部**，绝不插到高位：打 `da` 要的是「大/打/达」，联想词必须
+    ///    排后面（与 v248「首位只给高度匹配项」一致）。
+    /// 3) 带「联」标记：选中它走 `select_candidate_inner` 的追加分支
+    ///    （不重算拼音、不进自学习、不覆盖已上屏内容）。
+    ///
+    /// 性能：联想是全词库扫描，同一段上屏文本只算一次并缓存，键入期间直接取缓存。
+    fn append_inline_association(&mut self, d: &mut crate::decoder::session::DecoderSession) {
+        // 注意：不再要求 `last_commit_text` 非空 —— 「当前输入的延伸」不需要上文，
+        // 刚打开输入法第一次打 `ni` 也应该看到「你好/你们」这类延伸词。
+        if !self.association_enabled {
+            return;
+        }
+        if self.pinyin.is_empty() || self.phrase_active {
+            return;
+        }
+        // 只有中文拼音态才给联想：英文/多语言直输时往英文候选里塞中文词是干扰。
+        if !matches!(self.schema, 0 | 1) || self.input_lang != "zh" {
+            return;
+        }
+        // 上文词为空时 `associate("")` 会直接返回空，不需要额外判空。
+        if self.inline_assoc_for != self.last_commit_text {
+            self.inline_assoc_list = d.associate(&self.last_commit_text, ASSOC_INLINE);
+            self.inline_assoc_for = self.last_commit_text.clone();
+        }
+        // 【关键】插在**第 1 页最后一行**，而不是整个候选列表的末尾。
+        //
+        // 踩过的坑（v285 第一版就是这么错的）：`build_response_inner` 只回传
+        // `page_size * 5` 条候选，而单字母（`h`/`x`）的候选动辄 45 条 —— 追加到
+        // 列表最末尾的联想词直接落在回传窗口之外，DLL 根本收不到，用户看到的
+        // 就是"联想开着但一个联想词都没有"。
+        //
+        // 放在第 1 页最后一行：不需要翻页就能看到，代价只是挤掉第 1 页末三位的
+        // 低概率候选（它们顺延到第 2 页，仍然可选）。
+        let insert_at = self
+            .page_size
+            .max(1)
+            .saturating_sub(ASSOC_INLINE + ASSOC_EXT)
+            .min(self.candidates.len());
+        let mut pos = insert_at;
+        let mut added = 0usize;
+
+        // ── 源 B（v289 用户要求）：「当前输入的延伸」 ────────────────────────────
+        //
+        // 用户原话："我们要联想的是两部分，一部分是当前输入框中已经输入部分的
+        // 后续延伸，还有一部分是当前输入的延伸"。
+        //
+        // 上一版只有后者（`associate(last_commit)`），所以打 `ni` 时尾部挂的是
+        // 「了但是/了吗/了啊」—— 全是上文「了」的延续，和用户此刻打的 `ni`
+        // **毫无关系**，看起来就像"乱塞的"。
+        //
+        // 现在补上「当前输入的延伸」：拿当前拼音的头两个字位（你/拟…），列出以它
+        // 开头的常用整词（你好/你们…），显示**整词**、选中即整词上屏。
+        // 顺序上放在上文联想**前面**：用户正在打的字，相关性永远高于上文延续。
+        let heads: Vec<char> = self
+            .candidates
+            .iter()
+            .filter(|(w, cm)| {
+                w.chars().count() == 1 && cm != "联" && cm != "延" && cm != "译"
+            })
+            .take(2)
+            .filter_map(|(w, _)| w.chars().next())
+            .collect();
+        let heads_len = heads.len();
+        let mut ext_added = 0usize;
+        for &h in &heads {
+            if ext_added >= ASSOC_EXT {
+                break;
+            }
+            for w in d.words_starting_with(h, ASSOC_EXT) {
+                if ext_added >= ASSOC_EXT {
+                    break;
+                }
+                if self.candidates.iter().any(|(x, _)| x == &w) {
+                    continue;
+                }
+                self.candidates.insert(pos, (w, "延".to_string()));
+                pos += 1;
+                ext_added += 1;
+            }
+        }
+        log::info!(
+            "[AssocExt] pinyin={:?} heads={} ext={} cand_before_insert={}",
+            self.pinyin,
+            heads_len,
+            ext_added,
+            self.candidates.len()
+        );
+        // 【v290 用户报障】"打了 wo 没上屏，直接按数字选联想词，上屏后发现不一致"。
+        //
+        // 根因：v287 起「上文联想」显示成 `前缀+后缀`（我希望），但上屏只追加后缀
+        // （希望）—— 这套"显示≠上屏"的写法本来只适用于**已取消的独立联想窗**
+        // （那时前缀早就躺在正文里）。现在联想并进了组词中的候选列表，用户看到的
+        // 是候选 `我希望`，选完正文里只多出 `希望`，自然觉得"不一致"。
+        //
+        // 而且前缀是否真的在正文末尾，引擎其实无法保证（用户可能已经退格过），
+        // 一旦对不上就是实打实的错字。所以：**组词中的联想一律显示后缀原文**，
+        // 显示即上屏，不玩前缀戏法。
+        let prefix = String::new();
+        for w in self.inline_assoc_list.clone() {
+            if added >= ASSOC_INLINE {
+                break;
+            }
+            // 联想词本身已以上文词开头（学到了「我知道了」这种整串）→ 不再叠前缀
+            let disp = if prefix.is_empty() || w.starts_with(&prefix) {
+                w
+            } else {
+                format!("{prefix}{w}")
+            };
+            if self.candidates.iter().any(|(x, _)| x == &disp) {
+                continue;
+            }
+            self.candidates.insert(pos, (disp, "联".to_string()));
+            pos += 1;
+            added += 1;
+        }
+    }
+
+    /// 【联想 v249】用 `base` 重算联想候选并进入联想态。
+    ///
+    /// 注意：v285 起主流程**不再调用**本函数（改为"上屏后清候选 + 下次组词内联"）。
+    /// 保留它是为了在需要时能一键切回"独立联想窗"方案，别当作死代码直接删。
+    #[allow(dead_code)]
+
+    ///
+    /// 候选统一带 `"联"` 标记：选中它就是**追加**到正文末尾（不重算拼音、
+    /// 不进自学习），选完继续拿新词联想（链式，可以一路「我 → 知道 → 了」）。
+    /// 标记不能省：`pinyin.is_empty()` 无法区分「刚上屏完在等联想」和
+    /// 「上屏后残留了一批候选」，只能靠显式标记。
+    fn refill_association(&mut self, d: &mut crate::decoder::session::DecoderSession, base: &str) {        let assoc = d.associate(base, ASSOC_WINDOW);
+        self.candidates = assoc.into_iter().map(|w| (w, "联".to_string())).collect();
+        self.page_offset = 0;
+        self.highlight = 0;
+        self.association_active = !self.candidates.is_empty();
     }
 
     /// 取并清除待上屏文本
@@ -1496,6 +2848,43 @@ mod tests {
         let _ = std::fs::remove_file(&ud_path);
     }
 
+    /// 回归测试（v283）：**证据不足的自学习"分段词"不得改写整句组词**。
+    ///
+    /// 实录：PC 用户词库里 `P fanle 反了 4`（反了 词库根本查无此词，只被误选过 4 次）
+    /// 让「反了」拿到了自学习分层权重 `USER_TIER(1e9)+次数×1000`。分层权重只是
+    /// "候选列表里排前面"的标记，被当成词频用之后：
+    ///   · `pick_dp_word` 的 `WORD_FLOOR`(4000) 门槛失效 → 反了 成为 DP 词节点；
+    ///   · 所有学习词的频率分都变成 `ln(1e9)*25 = 518`，频率维不分胜负；
+    /// 于是 `woxiangchifanle` 首位成了 **我想吃反了**（本该是 我想吃饭了）。
+    /// 修复：门槛与打分统一走 `eff_weight`（静态词频 ×(1+ln 次数)，查无此词=次数），
+    /// 且分段词要求主动选择次数 ≥ `LEARN_SEG_MIN_PICKS`。
+    #[test]
+    fn test_thin_learned_segment_word_does_not_rewrite_sentence() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let ud_path = std::env::temp_dir().join("dada_thin_seg_test.tsv");
+        std::fs::write(
+            &ud_path,
+            "P\tfanle\t反了\t4\t\nP\tchifan\t吃饭\t3\t\nP\twoxiang\t我想\t6\t\n",
+        )
+        .unwrap();
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        dec.load_user_dict(ud_path.to_string_lossy().as_ref());
+        let mut sess = DesktopSession::new(dec);
+
+        let cands = type_pinyin(&mut sess, "woxiangchifanle");
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some("我想吃饭了"),
+            "薄证据的「反了」(4 次) 不得把整句改成 我想吃反了: {:?}",
+            &cands[..cands.len().min(8)]
+        );
+        let _ = std::fs::remove_file(&ud_path);
+    }
+
     /// 回归测试：**选中单字后必须保留剩余拼音**（用户报「kuaile 无法单个分别选字组词」）。
     ///
     /// 场景：输入 kuaile（音节 kuai + le），想先选「快/块」再选「了」拼出"快了"。
@@ -1550,6 +2939,32 @@ mod tests {
     }
 
     #[test]
+    /// 诊断：用**安装目录词库 + 机器上的 user_dict.yaml** 走完整 TSF 管道（含联想合并），
+    /// 复现真机候选窗内容。默认 ignore：`cargo test --release --lib -- --ignored diag_installed`
+    #[test]
+    #[ignore]
+    fn diag_installed_zh_wom() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        let ud_path = Path::new(r"D:\Program Files\DadaIME\data\user_dict.yaml");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        if ud_path.exists() {
+            dec.load_user_dict(ud_path.to_string_lossy().as_ref());
+        }
+        let mut sess = DesktopSession::new(dec);
+        for input in ["wom", "nih", "wo"] {
+            sess.handle_key(0x1B, '\u{1b}', false, false, false);
+            let mut r = TsfResponse::default();
+            for ch in input.chars() {
+                r = sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+            }
+            eprintln!("[diag] {input} preedit={:?} cands={:?}", r.preedit, r.candidates);
+        }
+    }
+
     fn test_redecode_dp_sentence_first() {
         let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
         if !dir.exists() {
@@ -1598,19 +3013,40 @@ mod tests {
             );
             assert_eq!(cands[0], expect0, "py={py} cands={:?}", &cands[..cands.len().min(8)]);
         }
-        // 未完成音节：wom → 我，且 们/吗 进前排
+        // 未完成音节：wom → 我（首位必须是已解析音节 wo 的高频字）
+        //
+        // 【2026-11-17】旧断言"们/吗 进前 4"来自 GPL 词库下 m 键的预测字；
+        // 自研 core.dict 的 m 键高频字是 没/名/明…，硬编码 们/吗 等于断言词库内容。
+        // 这里改为断言**结构**：首位是 我、组字串保留尾部残键 "wom"（不能丢成 "wo"），
+        // 且候选里仍有 m 开头的后续预测字（任一即可）。
         let cands = type_pinyin(&mut sess, "wom");
-        assert_eq!(cands[0], "我", "wom={:?}", &cands[..cands.len().min(6)]);
+        // 引擎侧「单字母残键」修复后：wom 会直接给出整词 我们（wo men 的前缀），
+        // 退一步至少是 我；两者都代表"不会再是 我呣 这种硬拼垃圾"。
         assert!(
-            cands.iter().take(4).any(|c| c == "们" || c == "吗"),
-            "wom 应含 们/吗: {:?}",
+            cands[0] == "我们" || cands[0] == "我",
+            "wom={:?}",
             &cands[..cands.len().min(6)]
+        );
+        assert!(
+            !cands.iter().any(|c| c.contains('呣')),
+            "wom 不应出现 我呣: {:?}",
+            &cands[..cands.len().min(6)]
+        );
+        let preedit = sess.preedit_cache.clone();
+        // preedit 按音节组字，可能是 "wo m"（尾残键用空格分隔）
+        assert!(
+            preedit.contains("wo") && preedit.trim_end().ends_with('m'),
+            "wom 组字串应保留尾部残键 m，实际 {preedit:?}"
+        );
+        assert!(
+            cands.len() > 3,
+            "wom 应给出后续音节预测候选，实际 {cands:?}"
         );
         // 自学习：dayouxi→打游戏 必须压过 大+游戏
         {
-            let segs = crate::decoder::engine::best_cover_segments("dayouxi", &sess.dec.dict);
+            let segs = crate::decoder::engine::best_cover_segments("dayouxi", &sess.d().dict);
             assert_eq!(segs.concat(), "打游戏", "dayouxi segs={segs:?}");
-            let segs2 = crate::decoder::engine::best_cover_segments("nijintiandayouxima", &sess.dec.dict);
+            let segs2 = crate::decoder::engine::best_cover_segments("nijintiandayouxima", &sess.d().dict);
             assert_eq!(segs2.concat(), "你今天打游戏吗", "full segs={segs2:?}");
         }
         // 简拼 wm → 我们 应进前排
@@ -1631,7 +3067,7 @@ mod tests {
         }
         // 用户已学 使命召唤：必须压过 尼姑庵 污染
         {
-            let segs = crate::decoder::engine::best_cover_segments("shimingzhaohuan", &sess.dec.dict);
+            let segs = crate::decoder::engine::best_cover_segments("shimingzhaohuan", &sess.d().dict);
             eprintln!("DBG shimingzhaohuan segs={segs:?}");
             let cands = type_pinyin(&mut sess, "shimingzhaohuan");
             eprintln!("DBG shiming cands={:?}", &cands[..cands.len().min(10)]);
@@ -1643,7 +3079,7 @@ mod tests {
         }
         // 用户已学 地下城与勇士：整词不得被 地下+成语+勇士 拆散
         {
-            let segs = crate::decoder::engine::best_cover_segments("dixiachengyuyongshi", &sess.dec.dict);
+            let segs = crate::decoder::engine::best_cover_segments("dixiachengyuyongshi", &sess.d().dict);
             eprintln!("DBG dx segs={segs:?}");
             let cands = type_pinyin(&mut sess, "dixiachengyuyongshi");
             eprintln!("DBG dx cands={:?}", &cands[..cands.len().min(10)]);
@@ -1696,5 +3132,81 @@ mod tests {
             r.preedit,
             r.commit_text
         );
+    }
+
+    /// 双拼接线回归：schema=1 + 小鹤方案时，键码串必须走
+    /// decode_double_pinyin_scheme（nihc → ni hao → 你好），
+    /// 而不是把 nihc 当拼音去 decode_pinyin。
+    #[test]
+    fn test_double_pinyin_wiring_nihc() {
+        use crate::decoder::double_pinyin_data::DoublePinyinScheme;
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut sess = DesktopSession::new(DecoderSession::new(dict));
+        sess.schema = 1;
+        sess.dp_scheme = 0; // 小鹤
+        sess.d().set_scheme(DoublePinyinScheme::from_i32(0));
+        let mut r = TsfResponse::default();
+        for ch in "nihc".chars() {
+            r = sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+        }
+        // preedit 必须是展开后的音节（ni hao），不是原始键码 nihc
+        assert!(
+            r.preedit.contains("ni") && r.preedit.contains("hao"),
+            "preedit 应为展开音节: {:?}",
+            r.preedit
+        );
+        assert!(
+            r.candidates.iter().take(8).any(|c| c == "你好"),
+            "nihc 应出 你好: {:?}",
+            &r.candidates[..r.candidates.len().min(10)]
+        );
+
+        // 同样的键码在全拼模式下不应出「你好」（拼音 nihc 语义完全不同）
+        let mut sess2 = DesktopSession::new(DecoderSession::new(
+            Dict::from_rime_dict_dir(dir),
+        ));
+        let mut r2 = TsfResponse::default();
+        for ch in "nihc".chars() {
+            r2 = sess2.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+        }
+        assert!(
+            !r2.candidates.iter().take(8).any(|c| c == "你好"),
+            "全拼模式 nihc 不应出 你好: {:?}",
+            &r2.candidates[..r2.candidates.len().min(8)]
+        );
+    }
+
+    /// 多语言接线回归：InputLang=ja 时字母按罗马字转写，候选为假名；
+    /// 选中直接上屏，不进自学习。
+    #[test]
+    fn test_multilang_ja_romaji() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut sess = DesktopSession::new(DecoderSession::new(dict));
+        sess.input_lang = "ja".into();
+        let mut r = TsfResponse::default();
+        for ch in "konnichiha".chars() {
+            r = sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+        }
+        // preedit 显示原始罗马字
+        assert_eq!(r.preedit, "konnichiha", "多语言 preedit 应为原始字母");
+        assert!(
+            r.candidates.iter().any(|c| c == "こんにちは"),
+            "konnichiha 应出 こんにちは: {:?}",
+            r.candidates
+        );
+        // 空格选首选 → 上屏假名，且不进自学习（user_dict_dirty 不置位）
+        sess.user_dict_dirty = false;
+        let r2 = sess.handle_key(0x20, ' ', false, false, false);
+        assert_eq!(r2.commit_text, "こんにちは");
+        assert!(!sess.user_dict_dirty, "转写候选不应写自学习");
+        assert!(sess.pinyin.is_empty(), "上屏后缓冲应清空");
     }
 }

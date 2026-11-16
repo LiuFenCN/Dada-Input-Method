@@ -178,3 +178,16 @@ build_log*.txt
 # 用户词库备份（用户数据，禁止入库/禁止随包分发）
 /data/
 packaging-win/staging/
+
+# ===== 根目录零散抓包/调试产物（2026-11-16 补漏）=====
+# /_* 已覆盖绝大多数下划线前缀的一次性脚本与目录（含设置程序每次启动生成的
+# _cef_profile_<pid>/：实测 111 个、约 1.8 GB，纯运行期缓存，删了会自动重建）。
+# 下面这些遗留物不以 _ 开头，逐个点名比再加通配更安全（避免误伤 build_* / install_*）。
+/ui3.xml
+/ascii_cap.ps1
+/cap_settings_win.ps1
+/check_setting_win.ps1
+/enum_windows.ps1
+/sample_px.ps1
+/track_ghost.ps1
+/refresh_input.ps1
