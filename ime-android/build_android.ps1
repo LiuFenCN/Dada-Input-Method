@@ -19,9 +19,21 @@ Write-Host "=== Build exit code: $exitCode ==="
 $so = "F:\work\vswin\dadashurufa\target\aarch64-linux-android\release\libime_android.so"
 if (($exitCode -eq 0) -and (Test-Path $so)) {
     Write-Host "=== .so built: $((Get-Item $so).Length) bytes ==="
-    $dst = "F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\jniLibs\arm64-v8a\libime_android.so"
-    Copy-Item $so $dst -Force
-    Write-Host "=== copied to jniLibs: $((Get-Item $dst).Length) bytes ==="
+    # 【踩过】工程里有**两份** jniLibs，打包合并时以 app 模块那份为准：
+    #   yuyanime\yuyansdk\src\main\jniLibs\arm64-v8a\   （库模块）
+    #   yuyanime\app\src\main\jniLibs\arm64-v8a\        （app 模块，优先级更高）
+    # 只更新第一份时，APK 里装的仍是 app 目录里那份旧库 —— 表现是「版本号新、行为旧」，
+    # 和 Windows 那次"只换 DLL 不换 engine"是同一类坑。两份必须一起写。
+    $targets = @(
+        "F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\jniLibs\arm64-v8a\libime_android.so",
+        "F:\work\vswin\dadashurufa\yuyanime\app\src\main\jniLibs\arm64-v8a\libime_android.so"
+    )
+    foreach ($dst in $targets) {
+        $dir = Split-Path -Parent $dst
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        Copy-Item $so $dst -Force
+        Write-Host "=== copied: $dst ($((Get-Item $dst).Length) bytes) ==="
+    }
 } else {
     Write-Host "=== .so NOT FOUND at $so ==="
 }
