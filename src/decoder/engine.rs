@@ -2029,12 +2029,25 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
     // ② 的判据是"音节数严格更少"，所以不会误伤正常输入（`xian`/`hello`/`time`）。
     let mut fixed: Option<String> = None;
     let mut by_swap = false;
-    if !full_match && !english_literal && !en_hit && parsed_ratio_ok {
+    // 【v326】正在打的英文单词前缀不纠错。
+    //
+    // 用户真机报障：「我已经按了多个键，但是一部分按键被吞显示了」，截图里
+    // 打 obsidian 时组字区只剩 `o`，候选首位「哦白」。
+    // 根因不是丢键：`obs` / `obsi` 能被 `best_adjacent_swap` 判成"只换一对键"，
+    // 纠错一旦置顶就会把 `remainder` 清掉（v275 为了不让 "动画u" 残留），
+    // 于是 composition 被截成已解析的 `o`，`bsi` 从显示里消失 —— 用户看到的
+    // 就是"按键被吞"。实际缓冲一直完整（回车能上屏 obsidian）。
+    //
+    // 判据：形态像英文单词（2+ 元音、无 3 连辅、长度 4~15）的串正在往英文打，
+    // 纠错只会把前缀吃掉。`zhidao`/`nihao` 这类真拼音要么能完整切分
+    //（`full_match`，本段根本不进），要么元音/辅音连串不满足英文特征。
+    let typing_english = looks_like_english_word(&full);
+    if !full_match && !english_literal && !en_hit && parsed_ratio_ok && !typing_english {
         if let Some((_, f)) = fuzzy_edit_correct(&full, dict) {
             fixed = Some(f);
         }
     }
-    if fixed.is_none() && !en_hit && full.chars().count() >= 4 {
+    if fixed.is_none() && !en_hit && !typing_english && full.chars().count() >= 4 {
         if let Some(f) = best_adjacent_swap(&full, dict, english_literal) {
             fixed = Some(f);
             by_swap = true;

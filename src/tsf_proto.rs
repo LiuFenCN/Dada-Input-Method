@@ -1380,10 +1380,40 @@ impl DesktopSession {
                     }
                 }
                 grouped.sort_by_key(|(k, i, _)| (*k, *i));
-                let mut o: Vec<(String, String)> =
-                    Vec::with_capacity(words.len() + grouped.len() + orphan.len());
+                // 【v326】每个音节先露 2 个字，再轮到下一个音节 —— 然后才是"每个音节剩下的"。
+                //
+                // 用户报障：「打多个键，一开始词库没这个组合，只有多个，轮到 jian 时
+                // 需要我翻页找」。上面的纯分组把第一音节的高频字（多/夺/躲/朵/度/垜/
+                // 舵/跺/堕…）全部堆在第一页，第二、第三音节的「个 / 见」要翻页才看得到
+                // —— 用户打多音节词时反而选不到后面音节的字。
+                //
+                // 保留「第一音节优先」（pianyi 的老要求：片/骗/偏 要在 应/硬 前面），
+                // 只把每音节的**前 2 个**做两轮铺开：第一轮每音节第 1 个（多、个、见），
+                // 第二轮每音节第 2 个（夺、各、件），其余按原音节序接在后面。
+                let mut pass1: Vec<(usize, usize, (String, String))> = Vec::new();
+                let mut pass2: Vec<(usize, usize, (String, String))> = Vec::new();
+                let mut rest: Vec<(usize, usize, (String, String))> = Vec::new();
+                // 每音节已放出的个数（音节序只有 ≤ 十来个，用 Vec 比 HashMap 划算）
+                let mut seen_cnt: Vec<usize> = vec![0; sylls.len()];
+                for (k, i, item) in grouped.into_iter() {
+                    let c = seen_cnt.get_mut(k).map(|x| {
+                        let v = *x;
+                        *x += 1;
+                        v
+                    }).unwrap_or(2);
+                    match c {
+                        0 => pass1.push((k, i, item)),
+                        1 => pass2.push((k, i, item)),
+                        _ => rest.push((k, i, item)),
+                    }
+                }
+                let mut o: Vec<(String, String)> = Vec::with_capacity(
+                    words.len() + pass1.len() + pass2.len() + rest.len() + orphan.len(),
+                );
                 o.extend(words);
-                o.extend(grouped.into_iter().map(|(_, _, x)| x));
+                o.extend(pass1.into_iter().map(|(_, _, x)| x));
+                o.extend(pass2.into_iter().map(|(_, _, x)| x));
+                o.extend(rest.into_iter().map(|(_, _, x)| x));
                 o.extend(orphan);
                 self.candidates = o;
             }
@@ -3329,6 +3359,31 @@ mod tests {
             cands.iter().any(|c| c == "机械"),
             "jix 仍应保留 机械 候选: {:?}",
             &cands[..cands.len().min(9)]
+        );
+
+        // 【v326】多音节、词库无整词时，第一页必须能看到后面音节的字。
+        // 旧序：第一音节的字把 9 个位置全占满（多/夺/躲/朵/度/垜/舵/跺/堕），
+        // 「个」「见」要翻页 —— 用户报「轮到 jian 时，需要我翻页找」。
+        let cands = type_pinyin(&mut sess, "duoge");
+        let page1: Vec<&String> = cands.iter().take(9).collect();
+        assert!(
+            page1.iter().any(|c| *c == "个"),
+            "duoge 第一页必须出现 个: {:?}",
+            page1
+        );
+        let cands = type_pinyin(&mut sess, "duogejian");
+        let page1: Vec<&String> = cands.iter().take(9).collect();
+        // 「个」通常已被整词候选「多个」吃掉，这里断言结构：第一页除了第一音节的
+        // 「多」，还必须能看到第三音节的字（见/件/间），否则用户依旧要翻页。
+        assert!(
+            page1.iter().any(|c| *c == "多"),
+            "duogejian 第一页应保留第一音节 多: {:?}",
+            page1
+        );
+        assert!(
+            page1.iter().any(|c| *c == "见" || *c == "件" || *c == "间"),
+            "duogejian 第一页必须有第三音节的 见/件/间: {:?}",
+            page1
         );
     }
 }
