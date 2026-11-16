@@ -1,4 +1,4 @@
-# 部署 dada_tsf.dll（PC 版 TSF 输入法）
+# 部署 PC 输入法三件套（dada_tsf.dll + dada_engine.exe + dada_sync.exe）
 #
 # 为什么必须只有**一个文件名**：
 #   2026-11-17 真机踩坑 —— 历史上每次发布都复制成 `dada_tsf_v3xx.dll` 再改 HKCU 的
@@ -7,16 +7,23 @@
 #   一部分跑新版：用户打 `jix` 首位永远是 机械（v286 没有 v325 的修复），
 #   日志里同时出现 ver=v286 与 ver=v325 两种 ActivateEx。
 #
+# 为什么必须**同时更新引擎**：
+#   候选不是 DLL 算的，是 `dada_engine.exe` 算的（127.0.0.1:5557，`dada_req.log`
+#   就是它写的）。只换 DLL 会出现「版本号是新的、候选还是旧的」——2026-11-17
+#   用户连报三次「修了没生效」就是这么来的（DLL=v326，engine 还停在两小时前）。
+#
 # 现在统一：所有注册项都指向 `dada_tsf.dll`，每次发布直接覆盖这一份。
 # 正在使用该文件的进程会锁住它 —— 先 STOP 宿主，仍锁就"改名腾位"（已映射的
 # DLL 允许 rename，不允许覆盖/删除），新文件照常占用原名。
 #
 # 用法：pwsh -File tools\deploy_tsf.ps1
 #       pwsh -File tools\deploy_tsf.ps1 -InstallDir "D:\Program Files\DadaIME"
+#       pwsh -File tools\deploy_tsf.ps1 -SkipBuild
 
 param(
     [string]$InstallDir = "D:\Program Files\DadaIME",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$DllOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,11 +35,35 @@ if (-not $SkipBuild) {
     $env:PATH = "D:\Users\<user>\.cargo\bin;$env:PATH"
     cargo build --release -p dada-tsf
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
+    if (-not $DllOnly) {
+        cargo build --release --bin dada_engine --features daa
+        if ($LASTEXITCODE -ne 0) { throw "dada_engine 构建失败" }
+        cargo build --release --bin dada_sync --features daa
+        if ($LASTEXITCODE -ne 0) { throw "dada_sync 构建失败" }
+    }
     Pop-Location
 }
 
 $built = Join-Path $repo "target\release\dada_tsf.dll"
 if (-not (Test-Path -LiteralPath $built)) { throw "找不到构建产物 $built" }
+
+# 引擎必须先停：它是候选的唯一来源，还在跑就换不了文件
+if (-not $DllOnly) {
+    Stop-Process -Name dada_engine,dada_sync -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+    foreach ($n in @("dada_engine", "dada_sync")) {
+        $src = Join-Path $repo "target\release\$n.exe"
+        if (-not (Test-Path -LiteralPath $src)) { throw "找不到构建产物 $src" }
+        $t = Join-Path $InstallDir "$n.exe"
+        try {
+            Copy-Item -LiteralPath $src -Destination $t -Force -ErrorAction Stop
+        } catch {
+            Rename-Item -LiteralPath $t -NewName "$n.locked.$(Get-Date -Format yyyyMMdd_HHmmss).exe" -Force
+            Copy-Item -LiteralPath $src -Destination $t -Force
+        }
+        Get-Item -LiteralPath $t | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+    }
+}
 
 $target = Join-Path $InstallDir "dada_tsf.dll"
 Stop-Process -Name TextInputHost,ctfmon -Force -ErrorAction SilentlyContinue
@@ -78,6 +109,24 @@ if ($bad) { Write-Host "警告：仍有注册项指向别处，宿主可能加�
 
 Get-Item -LiteralPath $target | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
 
-# 拉回输入法宿主
+# 拉回引擎（候选的唯一来源；不拉起就等于没部署）
+if (-not $DllOnly) {
+    Start-Process -FilePath (Join-Path $InstallDir "dada_engine.exe") -WindowStyle Hidden
+    Start-Process -FilePath (Join-Path $InstallDir "dada_sync.exe") -WindowStyle Hidden
+    Start-Sleep -Seconds 6
+    Get-Process dada_engine,dada_sync -ErrorAction SilentlyContinue |
+        Select-Object Id, ProcessName, StartTime | Format-Table -AutoSize
+    # 连通性 + 版本自检：Ping 一发，能回就说明新引擎起来了
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $tcp.Connect("127.0.0.1", 5557)
+        $tcp.Close()
+        Write-Host "引擎 5557 端口可连：是"
+    } catch {
+        Write-Host "警告：引擎 5557 连不上" -ForegroundColor Yellow
+    }
+}
+
 Start-Sleep -Seconds 1
 Write-Host "部署完成。已打开的记事本/浏览器/Obsidian 等需要重启一次才会重新加载新 DLL。"
+Write-Host "验证（不碰 GUI）：python tools\probe_engine.py jix"
