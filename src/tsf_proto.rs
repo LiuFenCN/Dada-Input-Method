@@ -1010,6 +1010,26 @@ impl DesktopSession {
                 }
             };
             let tier = |w: &str| -> u8 { tiers.get(w).copied().unwrap_or(3) };
+            // 【v327】"候选首字声母"：直接查 `word_to_pinyin` 里单字的读音首字母
+            // （每个汉字都有单字读音条目，O(1)，不必扫 `char_by_syll` 建表——
+            // 那会在每次按键都做上万次插入，输入法不能这么花时间）。
+            let raw_lead = in_rem.chars().next();
+            let head_init = |w: &str| -> u8 {
+                let Some(first) = w.chars().next() else {
+                    return 0;
+                };
+                let Some(lead) = raw_lead else { return 0 };
+                let key = first.to_string();
+                match d.dict.word_to_pinyin.get(&key) {
+                    Some((sp, _)) => {
+                        let reading: String =
+                            sp.chars().filter(|c| !c.is_whitespace()).collect();
+                        u8::from(reading.starts_with(lead))
+                    }
+                    // 查不到读音（英文串、生僻字）：不做惩罚，避免误伤 design 之类
+                    None => 1,
+                }
+            };
             cands.sort_by(|a, b| {
                 // 【v242】与原串**完全相同**的那条永远第一。
                 //
@@ -1025,6 +1045,35 @@ impl DesktopSession {
                 (b.0.as_str() == raw_exact.as_str())
                     .cmp(&(a.0.as_str() == raw_exact.as_str()))
                     .then_with(|| tier(&a.0).cmp(&tier(&b.0)))
+                    // 【v327】先看"到底吃掉了输入多少个字母"，再看"是否在词库里"。
+                    //
+                    // 用户真机报障（截图 `mssha`）：组字区完整显示 `mssha`，候选却是
+                    // 还/哈/好/行/还是/还有 —— 全是 `ha` 系的字，前面的 `mss` 一个字母
+                    // 都没参与匹配（他描述为"单字母后边继续拼音会被吞"）。
+                    // 根因：v322 为了修 `nzbc`（你真不错 vs assoc 伪词 你这不出）加的
+                    // 「简拼态词库真词优先」档，排在 match_len **之前** —— 于是只要
+                    // `ha` 的字在词库里就赢，哪怕它只对上了输入的最后两个字母。
+                    // 移到 match_len 之后：`秘书杀`(mi shu sha → 与 mssha 共同前缀 "m")
+                    // 先赢过 `还`(hai，共同前缀 0)；而 nzbc 场景两个候选 match_len 相同，
+                    // 仍然由 in_dict 决定真词优先，回归不破。
+                    .then_with(|| match_len(&b.0).cmp(&match_len(&a.0)))
+                    // 【v327·第二刀】简拼态：候选**首字的声母**必须和输入串首字母对得上。
+                    //
+                    // 上面那条 match_len 救不了 mssha 里的「美术啥」——它是 assoc 拼出来的
+                    // 组合，`word_to_pinyin` 查不到，match_len 恒为 0，于是又和「还」(hai，
+                    // 0 分) 打平，紧接着被 in_dict 那一档按"在词库里"判给「还」。
+                    // 用户看到的正是这个：打 `mssha`，`mss` 白打了，只剩 ha 系候选。
+                    //
+                    // 判据很朴素：简拼串的第一个字母就是首字声母。`还`(h) 对不上输入首字母
+                    // `m` ⇒ 降级；`美术啥`(m) 对得上 ⇒ 留下。非简拼态（有已解析音节）不启用，
+                    // duoge/duogejian 等排序完全不受影响。
+                    .then_with(|| {
+                        if initials_mode {
+                            head_init(&b.0).cmp(&head_init(&a.0))
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| {
                         if initials_mode {
                             in_dict(&b.0).cmp(&in_dict(&a.0))
@@ -1032,7 +1081,6 @@ impl DesktopSession {
                             std::cmp::Ordering::Equal
                         }
                     })
-                    .then_with(|| match_len(&b.0).cmp(&match_len(&a.0)))
                     .then_with(|| weight_of(&b.0).cmp(&weight_of(&a.0)))
             });
         }
@@ -1610,6 +1658,44 @@ impl DesktopSession {
             let mut seen: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(self.candidates.len());
             self.candidates.retain(|(w, _)| seen.insert(w.clone()));
+        }
+
+        // 【v327·末刀】简拼态最终收敛：首字声母对不上输入首字母的候选一律后移。
+        //
+        // 上面 `cands.sort_by` 里已经加过同一判据，但那一层之后还有三处会再插候选：
+        // 自学习 boost、DP 分词钉回、`append_inline_association`。真机实测（`mssha`）
+        // 就是「还是/还有」被其中一处插到第 5、6 位，第一页又混进 ha 系。
+        // 这里在全部插入、去重完成后做最后一次分区：能解释输入首字母的在前，
+        // 其余按原相对次序殿后 —— 不删候选，只把"对不上首字母"的往后放。
+        if self.last_sylls.is_empty() && !self.last_rem.is_empty() {
+            if let Some(lead) = self.last_rem.chars().next() {
+                let keeps_lead = |w: &str| -> bool {
+                    let Some(first) = w.chars().next() else {
+                        return false;
+                    };
+                    match d.dict.word_to_pinyin.get(&first.to_string()) {
+                        Some((sp, _)) => {
+                            let reading: String =
+                                sp.chars().filter(|c| !c.is_whitespace()).collect();
+                            reading.starts_with(lead)
+                        }
+                        // 英文串/生僻字查不到读音：不惩罚（design/android 这类要留在前）
+                        None => true,
+                    }
+                };
+                let mut keep: Vec<(String, String)> =
+                    Vec::with_capacity(self.candidates.len());
+                let mut moved: Vec<(String, String)> = Vec::new();
+                for item in self.candidates.drain(..) {
+                    if keeps_lead(&item.0) {
+                        keep.push(item);
+                    } else {
+                        moved.push(item);
+                    }
+                }
+                keep.extend(moved);
+                self.candidates = keep;
+            }
         }
 
         // preedit：双拼显示展开后的音节（ni'hao），多语言显示原始字母缓冲，
@@ -3384,6 +3470,26 @@ mod tests {
             page1.iter().any(|c| *c == "见" || *c == "件" || *c == "间"),
             "duogejian 第一页必须有第三音节的 见/件/间: {:?}",
             page1
+        );
+
+        // 【v327】单字母简拼前缀 + 尾部完整音节（mssha）：前面的 mss 不能被吞。
+        // 旧序把 `ha` 系的 还/哈/好 排在最前（它们只在词库里，只对上末尾 2 个字母），
+        // 用户看到的就是"单字母后面继续打的拼音被吞了"。
+        let cands = type_pinyin(&mut sess, "mssha");
+        assert!(
+            cands[0] != "还" && cands[0] != "哈" && cands[0] != "好",
+            "mssha 首位不应只是 ha 系的字: {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        assert!(
+            cands.iter().take(9).any(|c| c == "没说啥"
+                || c == "没啥啥"
+                || c == "美术啥"
+                || c == "没事啥"
+                || c == "描述啥"
+                || c == "秘书杀"),
+            "mssha 第一页应出现覆盖 m+s+sha 的拼词: {:?}",
+            &cands[..cands.len().min(9)]
         );
     }
 }
