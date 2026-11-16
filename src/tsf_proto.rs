@@ -1271,9 +1271,49 @@ impl DesktopSession {
         // 仅当含多字词/整句时才钉；单键 l 的 DP 产物是前缀单字，钉顶会把
         // 自学习「了」又挤下去（表现为选了很多次排名不动）。
         if dp_list.iter().any(|(w, _)| w.chars().count() >= 2) {
+            // 【v325】钉回 DP 之前先看自学习分数。
+            //
+            // 用户报障：「打了很多次 继续，但打 jix 首位是 机械」。
+            // jix = 音节 ji + 单字母残键 x。引擎侧 `diag_wt` 给的候选里
+            // `继续`（自学习 504 次）就在首位，可这一层 DP 钉回是**在自学习 boost 之后**
+            // 做的，DP 的 `机械` 直接插回 index 0，把 boost 结果整个盖掉。
+            //
+            // 现在按自学习分数决定落点：只越过高分自学习词，分数相同的仍按 DP 原序。
+            let learn_of = |w: &str| -> u64 {
+                let key = d
+                    .dict
+                    .word_to_pinyin
+                    .get(w)
+                    .map(|v| v.0.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                    .or_else(|| {
+                        d.user_dict
+                            .pinyin_spaced
+                            .get(w)
+                            .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                    });
+                key.and_then(|k| {
+                    d.user_dict
+                        .pinyin
+                        .get(&k)
+                        .and_then(|m| m.get(w).copied())
+                })
+                .unwrap_or(0)
+            };
             for (i, item) in dp_list.iter().enumerate() {
                 self.candidates.retain(|(x, _)| x != &item.0);
-                self.candidates.insert(i, item.clone());
+                let pos = if self.last_rem.is_empty() {
+                    // 完整音节输入：保持原语义（DP 顺序直接钉最前）。
+                    i
+                } else {
+                    // 带残键（jix/wom）：别让静态 DP 词越过高分自学习词。
+                    let own = learn_of(&item.0);
+                    self.candidates
+                        .iter()
+                        .take_while(|(w, _)| learn_of(w) > own)
+                        .count()
+                };
+                let pos = pos.min(self.candidates.len());
+                self.candidates.insert(pos, item.clone());
             }
         }
         // 尾部半截（wom→m）：仅当存在未完成音节时补 men/ma/… 的高频字（们/吗），
@@ -3272,6 +3312,22 @@ mod tests {
             cands[0],
             "为什么",
             "wsm 首位应为 为什么，实际 {:?}",
+            &cands[..cands.len().min(9)]
+        );
+
+        // 【v325】完整音节 + 单字母残键（jix = ji + x）：自学习过很多次的
+        // 「继续」(jixu, 504 次) 必须在首位，不能被 DP 分词钉回来的静态词
+        // 「机械」(jixie, 6 次) 盖掉。用户原话：「打了很多次继续，但打 jix 首位是机械」。
+        let cands = type_pinyin(&mut sess, "jix");
+        assert_eq!(
+            cands[0],
+            "继续",
+            "jix 首位应为自学习的 继续，实际 {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        assert!(
+            cands.iter().any(|c| c == "机械"),
+            "jix 仍应保留 机械 候选: {:?}",
             &cands[..cands.len().min(9)]
         );
     }

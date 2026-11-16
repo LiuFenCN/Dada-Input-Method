@@ -1648,6 +1648,44 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             // 会命中"我呣"这类拼字垃圾（词库/自学习里根本没有这个词，却占 u64::MAX/2 档
             // 压住真正的 我）。单字母残键的正确语义是"下一音节还没打完"，交给下方的
             // 前缀预测候选处理，不参与整词层。
+            // 【v325】单字母残键：只给「用户真选过 ≥3 次」的整词续接。
+            //
+            // 用户报障：「打了很多次 继续，但打 jix 首位是 机械」。
+            // jix = 音节 ji + 单字母残键 x。旧规则把单字母残键**整体排除在整词层**，
+            // 于是自学习的 `继续`(ji xu) 根本进不了候选，只剩静态词库按词频排的 机械。
+            // 断根因不是"排序不好"，而是"候选压根没生成"。
+            //
+            // 但也不能放开：残键单字母拿去硬拼会命中 我呣 这类拼字垃圾（词库查无此词
+            // 却占 MAX/2 档压住真正的 我）。所以这里**只认自学习词**（选中次数 ≥3），
+            // 枚举以残键为首字母的合法音节（x → xi/xia/xie/xin/xing/xiu/xu…），
+            // 拼成完整读音再查词库；静态词一律不进。
+            let learned_floor = LEARN_MIN_EVIDENCE;
+            if remainder.chars().count() == 1 {
+                let mut sylls: Vec<&String> = dict
+                    .char_by_syll
+                    .keys()
+                    .filter(|s| s.starts_with(&remainder))
+                    .collect();
+                sylls.sort();
+                for syll in sylls {
+                    let key = format!("{}{}", pinyin_so_far, syll);
+                    let Some(words) = dict.word_by_pinyin.get(&key) else {
+                        continue;
+                    };
+                    for (wi, wt) in words.iter().take(6) {
+                        let (w, wwt) = dict.word_at(*wi, *wt);
+                        let picked = crate::decoder::user_dict::user_learn_count(wwt)
+                            .unwrap_or(0);
+                        if picked < learned_floor {
+                            continue;
+                        }
+                        if !dict.pinyin_key_plausible(&w, &key) {
+                            continue;
+                        }
+                        cand.push((w, u64::MAX / 2 + wwt));
+                    }
+                }
+            }
             if !remainder.is_empty()
                 && !pinyin_so_far.is_empty()
                 && remainder.chars().count() >= 2
