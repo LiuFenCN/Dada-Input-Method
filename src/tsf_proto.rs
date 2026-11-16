@@ -990,6 +990,25 @@ impl DesktopSession {
                 .iter()
                 .map(|(w, _)| (w.clone(), tier_of(w)))
                 .collect();
+            // 【v322】简拼（nzbc/wm/wh 这类没有完整音节、只剩残串的输入）必须让
+            // **词库里真有的整词**压过 assoc 拼出来的伪整词。
+            //
+            // 症状：打 nzbc 候选是「1 你这不出 2 你真不错」——`你真不错` 在
+            // custom_core_extra.dict.yaml 里有（词频 7000），`你这不出` 是 assoc
+            // 用「你这/不出」拼出来的，词库查无此词。引擎 `initials_candidates`
+            // 已经把真词钉到 MAX/2+1e6，可**这一层排序把分数丢掉了**（只看
+            // tier/match_len/weight），伪整词和真词 match_len 都是 0，谁先插进来谁在前。
+            //
+            // 只在简拼态加这条：正常拼音/整句时，词库外的自学习词、英文串也会出现，
+            // 全局按「是否入库」排序会把它们压到单字后面，属于另一类回归。
+            let initials_mode = in_sylls.is_empty() && !in_rem.is_empty();
+            let in_dict = |w: &str| -> u8 {
+                if d.dict.word_to_pinyin.contains_key(w) {
+                    1
+                } else {
+                    0
+                }
+            };
             let tier = |w: &str| -> u8 { tiers.get(w).copied().unwrap_or(3) };
             cands.sort_by(|a, b| {
                 // 【v242】与原串**完全相同**的那条永远第一。
@@ -1006,6 +1025,13 @@ impl DesktopSession {
                 (b.0.as_str() == raw_exact.as_str())
                     .cmp(&(a.0.as_str() == raw_exact.as_str()))
                     .then_with(|| tier(&a.0).cmp(&tier(&b.0)))
+                    .then_with(|| {
+                        if initials_mode {
+                            in_dict(&b.0).cmp(&in_dict(&a.0))
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| match_len(&b.0).cmp(&match_len(&a.0)))
                     .then_with(|| weight_of(&b.0).cmp(&weight_of(&a.0)))
             });
@@ -1234,6 +1260,9 @@ impl DesktopSession {
             }
             for item in boosted.into_iter().rev() {
                 self.candidates.retain(|(x, _)| x != &item.0);
+                // retain 可能把首位自己删掉（boosted 就是首位时），此时 at=1 会越界；
+                // 夹到当前长度，保证永不 panic。
+                let at = at.min(self.candidates.len());
                 self.candidates.insert(at, item);
             }
 
@@ -3208,5 +3237,42 @@ mod tests {
         assert_eq!(r2.commit_text, "こんにちは");
         assert!(!sess.user_dict_dirty, "转写候选不应写自学习");
         assert!(sess.pinyin.is_empty(), "上屏后缓冲应清空");
+    }
+
+    /// 【v322】简拼候选：词库真词必须压过 assoc 拼出来的伪整词。
+    ///
+    /// 真机复现（Edge / 记事本，v320）：打 `nzbc` 显示 `1 你这不出 2 你真不错`。
+    /// 引擎侧 `diag_wt` 已经是 `你真不错` 首位（钉 MAX/2+1e6），但 TSF 这一层
+    /// 的排序只看 tier/match_len/词频，把引擎给的分数丢了；两者 match_len 都是 0，
+    /// 于是先插进来的 `你这不出`（assoc 用「你这/不出」拼的，词库查无此词）留在首位。
+    /// 修复：简拼态下把「词库里真有读音」的候选整体提到「词库外」前面。
+    #[test]
+    fn test_initials_real_word_first_in_proto() {
+        let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        let mut dec = DecoderSession::new(dict);
+        dec.load_user_dict(r"D:\Program Files\DadaIME\data\user_dict.yaml");
+        let mut sess = DesktopSession::new(dec);
+
+        let cands = type_pinyin(&mut sess, "nzbc");
+        assert!(!cands.is_empty(), "nzbc 无候选");
+        assert_eq!(
+            cands[0],
+            "你真不错",
+            "nzbc 首位必须是词库真词，实际 {:?}",
+            &cands[..cands.len().min(9)]
+        );
+
+        // wsm 同理：`为什么` 是词库词，不该被拼出来的伪整词顶掉
+        let cands = type_pinyin(&mut sess, "wsm");
+        assert_eq!(
+            cands[0],
+            "为什么",
+            "wsm 首位应为 为什么，实际 {:?}",
+            &cands[..cands.len().min(9)]
+        );
     }
 }

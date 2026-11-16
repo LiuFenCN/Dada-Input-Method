@@ -876,7 +876,7 @@ async fn handle_vault_request(
             Err(e) => err("500 Internal Server Error", e),
         },
         // ---- 数字身份（DAA）联动：保险箱条目与 DAA 加密库双向搬运 ----
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(feature = "daa", not(target_os = "android")))]
         ("GET", "/vault/daa/status") => {
             let path = crate::vault_daa::default_daa_path();
             ok(serde_json::json!({
@@ -885,7 +885,7 @@ async fn handle_vault_request(
                 "exists": path.exists(),
             }))
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(feature = "daa", not(target_os = "android")))]
         ("POST", "/vault/daa/export") => {
             let req: VaultDaaReq = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -920,7 +920,7 @@ async fn handle_vault_request(
                 Err(e) => err("500 Internal Server Error", e),
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(feature = "daa", not(target_os = "android")))]
         ("POST", "/vault/daa/import") => {
             let req: VaultDaaReq = match serde_json::from_slice(body) {
                 Ok(r) => r,

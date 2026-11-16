@@ -49,10 +49,15 @@ env_logger = "0.11"
 keepass = { version = "0.13.25", features = ["save_kdbx4"] }
 
 # 数字身份（DAA）联动：输入法「密码保险箱」与 DAA 加密库（SQLite + Argon2id + AES-GCM）
-# 互相导入/导出，见 src/vault_daa.rs。只在桌面端编译：Android 走 ime-android，
-# 不需要也不该把 rusqlite(bundled) 带进 APK。
+# 互相导入/导出，见 src/vault_daa.rs。
+# 【只给 dada_engine / dada_sync 开】构建时加 `--features daa`；TSF DLL 不带这个特性，
+# 否则 rusqlite(bundled) 会链进每个输入法宿主进程，DLL 从 4.28MB 涨到 5.85MB。
+[features]
+default = []
+daa = ["dep:vault-core"]
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
-vault-core = { path = "../Digital asset account/daa/crates/vault-core" }
+vault-core = { path = "../Digital asset account/daa/crates/vault-core", optional = true }
 
 # Windows-specific
 [target.'cfg(windows)'.dependencies]
