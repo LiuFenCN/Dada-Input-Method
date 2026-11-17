@@ -562,7 +562,7 @@ def step_build():
         record(SKIP, "S0 build", f"找不到仓库根 {REPO}，跳过构建")
         return
     rc, out = run(["cargo", "build", "--release", "-p", "ime-linux",
-                   "--bin", "dada-ibus", "--bin", "dada-panel"], timeout=1200)
+                   "--bin", "dada-ibus", "--bin", "dada-panel", "--bin", "dada-keyviz"], timeout=1200)
     if rc != 0:
         record(FAIL, "S0 cargo build", "编译失败", out)
         return
