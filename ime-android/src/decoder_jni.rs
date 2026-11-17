@@ -642,24 +642,15 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_t9SyncState(
                     chars.len(),
                     t0.elapsed()
                 );
-                // 候选 = 整词(words) + 单字(chars)：跨切分枚举出的「实际凹凸/凹凸」整词
-                // 直接可见可点。【全部返回，不截断】——任何数量限制都会让后面的候选
-                // 永远看不到（用户明确要求候选完整）。
-                // 【哒哒输入法-九键修复】已锁定拼音（forced 非空）时，候选首位必须
-                // 是锁定读音的词/字：words 首位匹配锁定读音（如"皮痒了"）则 words
-                // 优先；否则（词库无匹配整词，首位是"养了/气压你可"等无关词）把
-                // 单字候选置顶（chars 已把锁定段单字"皮/疲/脾"放最前），避免用户
-                // 选 pi 后候选被 qi 开头的无关词占据。
-                let has_forced = g.get_t9_forced().iter().any(|f| !f.is_empty());
-                let w_first_ok = words
-                    .first()
-                    .map(|w| g.t9_word_matches_locked(w))
-                    .unwrap_or(false);
-                let cands: Vec<String> = if has_forced && !w_first_ok {
-                    chars.iter().chain(words.iter()).cloned().collect()
-                } else {
-                    words.iter().chain(chars.iter()).cloned().collect()
-                };
+                // 候选 = 整词(words) + 单字(chars)，谁在前由
+                // `DecoderSession::t9_display_candidates` 统一决定（v329）。
+                //
+                // 旧逻辑写在这里：`has_forced && !w_first_ok ⇒ chars 全在前面`。
+                // 问题是锁定之后 words 只针对**未锁定段**生成，读音必然不含锁定段
+                // ⇒ `w_first_ok` 恒 false ⇒ 组合词永远排到单字后面几页（用户报障
+                // 「选多个分词后只见单字、看不到组合词」）。规则已下沉到 core，
+                // 剩余 ≥2 段时整词在前，剩余 1 段时才单字在前。
+                let cands: Vec<String> = g.t9_display_candidates();
                 let extra: Vec<String> = g
                     .get_t9_seg_extra()
                     .iter()

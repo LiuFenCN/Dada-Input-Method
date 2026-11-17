@@ -982,6 +982,52 @@ impl DecoderSession {
             .unwrap_or_default()
     }
 
+    /// 【v329·九键】候选栏显示序：整词（组合词）与单字谁在前 —— 安卓 JNI 唯一入口。
+    ///
+    /// 用户报障：「选择多个分词后不会出现组合词，一直显示的都是单字」。
+    /// 根因：旧规则是「已锁定拼音且首位词不匹配锁定读音 ⇒ 单字全部置前」，
+    /// 而**锁定之后整词只针对未锁定段生成**（`decode_t9_core` 的 `free`），
+    /// 这些词的读音天然不含锁定段 ⇒ `t9_word_matches_locked(first)` 恒 false
+    /// ⇒ 单字永远占据第一页，组合词（河间/何键/合建…）要翻页才看得到。
+    ///
+    /// 新规则按**剩余段数**判：
+    /// - 剩余 ≥2 段：整词在前 —— 多音节剩余本来就该先给词（这是"组合词"的全部意义）；
+    /// - 剩余 1 段：单字在前 —— 这一段只需挑一个汉字，词（往往是别的读音的同码词）
+    ///   不该占首位（历史「选 pi 后 气压你可 占首位」的诉求仍保住）；
+    /// - 未锁定或整词首位确实匹配锁定读音：整词在前（原行为）。
+    pub fn t9_display_candidates(&self) -> Vec<String> {
+        let chars = self.get_t9_chars();
+        let words = self.get_t9_words();
+        if words.is_empty() {
+            return chars;
+        }
+        let syll_count = self
+            .t9_cache
+            .as_ref()
+            .map(|res| res.syllables.len())
+            .unwrap_or(0);
+        // 锁定段：完整音节且用户显式选过（与 decode_t9_core 的 locked_n 同一判据）
+        let locked_n = self
+            .t9_forced
+            .iter()
+            .take_while(|f| {
+                !f.is_empty()
+                    && self.dict.char_by_syll.contains_key(f.as_str())
+                    && self.dict.syll_to_t9.contains_key(f.as_str())
+            })
+            .count();
+        let free_segs = syll_count.saturating_sub(locked_n);
+        let words_first = free_segs >= 2
+            || locked_n == 0
+            || self
+                .t9_word_matches_locked(&words[0]);
+        if words_first {
+            words.into_iter().chain(chars).collect()
+        } else {
+            chars.into_iter().chain(words).collect()
+        }
+    }
+
     /// 【哒哒输入法-九键修复】判断整词候选是否匹配已锁定拼音（forced 前缀）：
     /// 用户选 pi 后，只有 pi 开头的词才算"锁定读音匹配"；词库无匹配整词时
     /// （如没有"皮痒了"），首位词（养了/气压你可）不是锁定读音，JNI 侧据此
@@ -1774,6 +1820,44 @@ mod tests {
             "单键 d 首位异常: {:?}",
             &cands[..cands.len().min(5)]
         );
+    }
+
+    /// 【v329】九键逐字组词：选了前面的字之后，剩余多音节必须把**组合词**排在第一页，
+    /// 而不是被单字淹没（用户报障：选择多个分词后只看到单字）。
+    #[test]
+    fn test_t9_display_words_first_after_select() {
+        let d = load_dict();
+        let mut ss = DecoderSession::new(d);
+        // 多个键 = duo(386) ge(43) jian(5426)
+        for c in "386435426".chars() {
+            ss.append_t9_digit(c);
+        }
+        // 选「多」：剩余 435426（≥2 段），组合词必须在首位
+        assert!(ss.consume_t9_char('多'), "选「多」应消费成功");
+        let cands = ss.t9_display_candidates();
+        let first = cands.first().cloned().unwrap_or_default();
+        assert!(
+            first.chars().count() >= 2,
+            "选「多」后首位应是组合词而不是单字，实际 {:?}",
+            &cands[..cands.len().min(9)]
+        );
+        assert!(!ss.get_t9_words().is_empty(), "剩余 2 段应有整词候选");
+
+        // 单字优先的历史契约：锁定段后只剩 1 段时，单字在前（挑一个汉字）
+        let mut ss2 = DecoderSession::new(load_dict());
+        for c in "64426".chars() {
+            ss2.append_t9_digit(c);
+        }
+        ss2.set_t9_forced(&["ni".to_string(), String::new()]);
+        let cands2 = ss2.t9_display_candidates();
+        if !ss2.get_t9_words().is_empty() {
+            assert_eq!(
+                cands2.first().map(|s| s.chars().count()),
+                Some(1),
+                "锁定读音后剩余 1 段应单字在前: {:?}",
+                &cands2[..cands2.len().min(9)]
+            );
+        }
     }
 
     #[test]

@@ -620,10 +620,24 @@ object DecoderEngine {
      *  常用语只走"上屏后联想"（见 `association`），组词过程中一律不掺。 */
     private var cachedEmoji: List<CandidateListItem> = emptyList()
 
-    /** 九键 raw 候选拼接（整词优先；已锁定拼音 t9Forced 非空时单字优先） */
+    /** 九键 raw 候选拼接。
+     *
+     *  【v329】顺序必须和 native `t9_display_candidates` 一致，否则 selectT9Syllable /
+     *  选字上屏 / 退格重排这条路径（会清空 t9RawAll 改走本函数）又退回"单字铺满第一页"：
+     *  - 剩余 ≥2 段：整词（组合词）在前 —— 这是用户要的"选完字后还能看到组合词"；
+     *  - 剩余 1 段：单字在前（选读音后只需挑一个汉字，别让同码无关词占首位）；
+     *  - 未锁定：整词优先（原行为）。 */
     private fun allRawCandidates(): List<String> =
         if (t9RawAll.isNotEmpty()) t9RawAll
-        else if (t9Forced.any { it.isNotEmpty() }) t9RawChars + t9RawWords else t9RawWords + t9RawChars
+        else if (t9RawWords.isNotEmpty() && t9FreeSegCount() >= 2) t9RawWords + t9RawChars
+        else if (t9Forced.any { it.isNotEmpty() }) t9RawChars + t9RawWords
+        else t9RawWords + t9RawChars
+
+    /** 剩余（未锁定）音节段数：段数 - 已选读音段数，至少 0。 */
+    private fun t9FreeSegCount(): Int {
+        val locked = t9Forced.count { it.isNotEmpty() }
+        return (t9SyllableAlts.size - locked).coerceAtLeast(0)
+    }
 
     /** 显示列表总长度 = 解码候选 + emoji。
      *  【联想】上屏后的联想候选独立成列表，不再与解码候选混排。 */
