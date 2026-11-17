@@ -32,6 +32,13 @@ path = "src/bin/probe_component.rs"
 name = "dada-panel"
 path = "src/bin/dada-panel.rs"
 
+# 按键显示（Keyviz 风格）。Windows 端一直有 `dada_keyviz.exe`，Linux 端此前
+# **没有**这个功能 —— 这里新建一套：evdev 抓全局按键（X11 / Wayland 都有效），
+# X11 override-redirect 窗口 + ab_glyph 自绘键帽，不引 GTK/Qt。
+[[bin]]
+name = "dada-keyviz"
+path = "src/bin/dada-keyviz.rs"
+
 # 按键状态机自测：不需要 IBus /图形会话，验证「键码 → 候选 → 上屏」链路。
 [[bin]]
 name = "diag-engine"

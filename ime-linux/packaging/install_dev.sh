@@ -18,6 +18,8 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 BIN_SRC="$SRC/target/release/dada-ibus"
 PANEL_SRC="$SRC/target/release/dada-panel"
+KEYVIZ_SRC="$SRC/target-linux/release/dada-keyviz"
+[ -x "$KEYVIZ_SRC" ] || KEYVIZ_SRC="$SRC/target/release/dada-keyviz"
 DICT_SRC="$SRC/yuyanime/yuyansdk/src/main/assets/decoder"
 
 if [ ! -x "$BIN_SRC" ]; then
@@ -45,6 +47,40 @@ install -m 755 "$BIN_SRC" "$PREFIX/bin/dada-ibus"
 #     （2026-10-13 实测 SIGSEGV，同 Fedora bugzilla 2437635），面板也换成自己的：
 #     dada-panel 只管把候选画出来，选词/翻页全在引擎里。
 install -m 755 "$PANEL_SRC" "$PREFIX/bin/dada-panel"
+
+# 1c) 按键显示（Keyviz 风格）—— Windows 端一直有 dada_keyviz.exe，Linux 端此前没有，
+#     这一份是新建的：evdev 抓全局键 + X11 override-redirect 自绘键帽。
+#     需要读 /dev/input 的权限；没有权限时只写日志、不影响输入法本身。
+if [ -x "$KEYVIZ_SRC" ]; then
+  install -m 755 "$KEYVIZ_SRC" "$PREFIX/bin/dada-keyviz"
+  install -d -m 755 "$PREFIX/share/dada"
+  if [ ! -f "$HOME/.config/dada/keyviz.conf" ]; then
+    mkdir -p "$HOME/.config/dada"
+    cat > "$HOME/.config/dada/keyviz.conf" <<'EOF'
+# 哒哒输入法 · 按键显示（Linux）
+# 改完重跑 dada-keyviz 生效；enabled=0 时不显示。
+enabled=1
+font_px=28
+duration_ms=900
+opacity=234
+# 0 底部居中 1 顶部居中 2 左下 3 右下 4 左上 5 右上
+position=0
+# 深色=1 / 浅色=0
+dark=1
+# 键帽皮肤 0=minimal 1=laptop 2=lowprofile 3=pbt
+keycap=0
+# 鼠标指示器：1 = 显示左右中键与滚轮（对应 Windows 的 KeyvizMouseTrack）
+mouse_track=0
+# 1 = 鼠标移动也弹指示器（Windows KeyvizMouseFollow 默认关，这里同默认）
+mouse_follow=0
+# 鼠标图标尺寸，50 = 原始 44x52（对应 KeyvizIndicatorSize）
+indicator_size=50
+EOF
+  fi
+  echo "-- 按键显示已安装（首次使用需把用户加入 input 组：sudo usermod -aG input \$USER，重新登录生效）"
+else
+  echo "-- 跳过按键显示：未找到 dada-keyviz（cargo build --release --bin dada-keyviz）"
+fi
 
 # 2) 词库（只拷运行必需的；开发目录里的 wubi86.dict.yaml 是 GPL-3.0，
 #    **绝不能**进分发包 —— 这里显式排除，只在开发安装时也一并排除以免误用）
@@ -94,6 +130,25 @@ sed -e "s|^Exec=.*|Exec=$PREFIX/bin/dada-ibus|" \
     "$SRC/ime-linux/packaging/dadashurufa-ibus.desktop" \
     > "$PREFIX/applications/dadashurufa-ibus.desktop"
 chmod 644 "$PREFIX/applications/dadashurufa-ibus.desktop"
+
+# 3b) 按键显示随登录自启（对标 Windows 端 KeyvizEnabled=1 时由引擎拉起 exe）。
+#     放在 XDG autostart 而不是 systemd user unit：它要的是「图形会话起来后再建
+#     X11 窗口」，autostart 天生就在会话里，不需要额外写 WantedBy/After。
+if [ -x "$PREFIX/bin/dada-keyviz" ]; then
+  mkdir -p "$HOME/.config/autostart"
+  cat > "$HOME/.config/autostart/dada-keyviz.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=哒哒按键显示
+Comment=显示最近按下的按键（Keyviz 风格）
+Exec=$PREFIX/bin/dada-keyviz
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  chmod 644 "$HOME/.config/autostart/dada-keyviz.desktop"
+  echo "-- 按键显示自启动已写入 ~/.config/autostart/dada-keyviz.desktop"
+fi
 
 # 4) 许可文本（🔴 发行包必需，缺了就是一次合规回归）
 #    MIT/BSD 这类许可的"二进制分发条款"要求**随包复现**版权与许可全文，

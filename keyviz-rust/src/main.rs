@@ -225,6 +225,13 @@ struct RECT {
     bottom: LONG,
 }
 
+/// GDI 文字尺寸（GetTextExtentPoint32W 输出）：键帽宽度按它算，避免固定 92px 裁字。
+#[repr(C)]
+struct SIZE {
+    cx: LONG,
+    cy: LONG,
+}
+
 #[repr(C)]
 struct PAINTSTRUCT {
     hdc: HDC,
@@ -313,6 +320,8 @@ extern "system" {
         uFlags: UINT,
     ) -> BOOL;
     fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> c_int;
+    fn GetDC(hWnd: HWND) -> HDC;
+    fn ReleaseDC(hWnd: HWND, hDC: HDC) -> c_int;
 }
 
 #[link(name = "gdi32")]
@@ -347,6 +356,7 @@ extern "system" {
     fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     fn SetTextColor(hdc: HDC, crColor: DWORD) -> DWORD;
     fn SetBkMode(hdc: HDC, iBkMode: c_int) -> c_int;
+    fn GetTextExtentPoint32W(hdc: HDC, lpString: LPCWSTR, cchString: c_int, psizl: *mut SIZE) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -704,6 +714,51 @@ unsafe fn draw_mouse_icon(hdc: HDC, wpx: c_int, hpx: c_int, scale: f32) {
     SelectObject(hdc, oldp);
     DeleteObject(white_pen as HGDIOBJ);
 }
+/// 按键文本在键帽字体下的像素宽度（用键帽同一套字体度量）。
+/// 为什么必须实测：键帽宽度原来写死 `KEY_CAP_W = 92`，而 `DrawTextW` 是
+/// `DT_CENTER | DT_SINGLELINE` 不换行也不省略 —— 文本一旦宽于键帽
+/// （`Ctrl + Alt + Shift + Space`、`PageDown`、`←` 组合等）就被左右各裁一刀，
+/// 用户看到的就是"按键显示不完整"（截图里 `+ Alt` 左侧缺一截即此）。
+unsafe fn measure_key_text(text: &str) -> c_int {
+    if text.is_empty() {
+        return 0;
+    }
+    let hdc = GetDC(ptr::null_mut());
+    if hdc.is_null() {
+        return 0;
+    }
+    let font_face = w("Segoe UI");
+    let font = CreateFontW(
+        -G_FONT_SIZE, 0, 0, 0, FW_BOLD, 0, 0, 0,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH,
+        font_face.as_ptr(),
+    );
+    let old = SelectObject(hdc, font as HGDIOBJ);
+    let wtext = w(text);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, wtext.as_ptr(), (wtext.len() - 1) as c_int, &mut sz);
+    SelectObject(hdc, old);
+    DeleteObject(font as HGDIOBJ);
+    ReleaseDC(ptr::null_mut(), hdc);
+    sz.cx
+}
+
+/// 键帽尺寸：宽度 = 文本实测宽度 + 左右内边距（不小于基础键帽宽）。
+/// 键帽高度按字号联动（字号调大时 46px 固定高同样会裁上下）。
+unsafe fn keycap_size(text: &str) -> (c_int, c_int) {
+    let pad = 28;
+    let tw = measure_key_text(text);
+    let mut cap_w = (tw + pad * 2).max(KEY_CAP_W);
+    // 不许超出屏幕：超长组合到屏宽 - 40 为止，剩下的交给绘制端缩字号（不裁字）
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let max_w = (sw - 40).max(KEY_CAP_W);
+    if cap_w > max_w {
+        cap_w = max_w;
+    }
+    let cap_h = (G_FONT_SIZE + 20).max(KEY_CAP_H);
+    (cap_w, cap_h)
+}
+
 /// 绘制单个键帽（Keyviz 多按键模式），4 种皮肤：0=minimal 1=laptop 2=lowprofile 3=pbt
 unsafe fn draw_keycap(hdc: HDC, x: c_int, y: c_int, cw: c_int, ch: c_int, text: &str, bg: DWORD, fg: DWORD) {
     let edge = if G_BG_DARK != 0 { rgb(70, 74, 84) } else { rgb(190, 195, 205) };
@@ -760,9 +815,18 @@ unsafe fn draw_keycap(hdc: HDC, x: c_int, y: c_int, cw: c_int, ch: c_int, text: 
         }
     }
     // 键帽文字（居中）
+    // 【v330】窗口被屏幕宽度夹住时（超长组合），等比缩字号而不是裁字：
+    // 可用宽度 = 键帽宽 - 左右内边距，实测文本更宽就把字号按比例降下来。
+    let mut font_px = G_FONT_SIZE;
+    let avail = (cw - 24).max(24);
+    let tw = measure_key_text(text);
+    if tw > avail {
+        font_px = ((G_FONT_SIZE as f32) * (avail as f32) / (tw as f32)).floor() as c_int;
+        font_px = font_px.max(12);
+    }
     let font_face = w("Segoe UI");
     let font = CreateFontW(
-        -G_FONT_SIZE, 0, 0, 0, FW_BOLD, 0, 0, 0,
+        -font_px, 0, 0, 0, FW_BOLD, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH,
         font_face.as_ptr(),
     );
@@ -864,8 +928,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             G_MOUSE_MODE = 0;  // 切回键盘键帽模式
-            let bw = KEY_CAP_W + 24;
-            let bh = KEY_CAP_H + 24;
+            // 【键帽宽度按文本实测】不再固定 92px —— 长组合（Ctrl+Alt+Shift+Space、
+            // PageDown…）否则会被 DrawTextW 在左右各裁一刀，显示不完整。
+            let (cap_w, cap_h) = keycap_size(&text);
+            let bw = cap_w + 24;
+            let bh = cap_h + 24;
             let (x, y) = keyboard_pos(bw, bh);
             show_bubble(&text, x, y, bw, bh);
             G_PENDING = 0;
@@ -1055,8 +1122,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
                 let mut buf = vec![0u16; (len + 1) as usize];
                 GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
                 let text = String::from_utf16_lossy(&buf[..len as usize]);
-                let cap_w = KEY_CAP_W;
-                let cap_h = KEY_CAP_H;
+                // 键帽跟随窗口内边距（窗口 = 键帽 + 24），不再用固定宽度，
+                // 否则 MSG_KEY 已按文本放大窗口，绘制却还画 92px 的键帽，右侧留白/裁字。
+                let cap_w = (wpx - 24).max(KEY_CAP_W);
+                let cap_h = (hpx - 24).max(KEY_CAP_H);
                 let x = (wpx - cap_w) / 2;
                 let y = (hpx - cap_h) / 2;
                 let bg_color = if G_BG_DARK != 0 { rgb(24, 24, 28) } else { rgb(240, 240, 244) };
@@ -1078,6 +1147,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
 
 fn main() {
     unsafe {
+        // 【自测入口】--selftest：不装钩子、不建窗口，直接把若干组合的键帽尺寸
+        // 打出来（GDI 实测 + 屏幕夹取规则）。用来验证「长组合不再被裁」这条修复，
+        // 不需要人肉按键截图。输出用 UTF-8 写文件，避开 windows 子系统无控制台。
+        if std::env::args().any(|a| a == "--selftest") {
+            G_FONT_SIZE = 28;
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let mut out = String::new();
+            for t in [
+                "A", "F1", "Esc", "Ctrl + C", "Shift + A", "PageDown",
+                "Ctrl + Alt + Del", "Ctrl + Alt + Shift + Space",
+                "Ctrl + Alt + Shift + Win + PageDown + Insert",
+            ] {
+                let (cw, ch) = keycap_size(t);
+                let tw = measure_key_text(t);
+                let pad = 28;
+                let fits = tw <= cw - 12;
+                out.push_str(&format!(
+                    "{:<48} 文本宽={:>4}px 键帽={}x{} 窗口={}x{} 容纳={}\n",
+                    t, tw, cw, ch, cw + 24, ch + 24, fits
+                ));
+            }
+            out.push_str(&format!("屏幕宽={}px（键帽上限=屏宽-40）\n", sw));
+            let _ = std::fs::write("keyviz_selftest.txt", out);
+            return;
+        }
+
         // 单实例
         let mutex_name = w("Local\\DadaKeyviz");
         let _m = CreateMutexW(ptr::null(), 1, mutex_name.as_ptr());

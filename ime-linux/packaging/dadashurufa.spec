@@ -51,7 +51,7 @@ IBus 按组件描述按需拉起引擎。解码逻辑与词库随包分发（词
 %build
 # 依赖在构建机上已有 cargo 缓存；--offline 防止 rpmbuild 环境里悄悄联网。
 # 根包是 ime-core（workspace 根），必须 -p 指到 ime-linux，否则报 no bin target。
-cargo build --release --offline -p ime-linux --bin dada-ibus --bin dada-panel
+cargo build --release --offline -p ime-linux --bin dada-ibus --bin dada-panel --bin dada-keyviz
 
 %install
 rm -rf %{buildroot}
@@ -63,6 +63,8 @@ mkdir -p %{buildroot}%{_bindir} \
 
 install -m 755 target/release/dada-ibus      %{buildroot}%{_bindir}/dada-ibus
 install -m 755 target/release/dada-panel     %{buildroot}%{_bindir}/dada-panel
+# 按键显示：Windows 端一直有 dada_keyviz.exe，Linux 端 0.1.2 才补上
+install -m 755 target/release/dada-keyviz    %{buildroot}%{_bindir}/dada-keyviz
 
 # 引擎包装：<exec> 拉起的就是它，负责给用户词库等环境变量固化默认值
 cat > %{buildroot}%{_bindir}/dada-ibus-launch.sh <<'EOF'
@@ -149,6 +151,7 @@ echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登�
 %license LICENSE.txt THIRD_PARTY.txt
 %{_bindir}/dada-ibus
 %{_bindir}/dada-panel
+%{_bindir}/dada-keyviz
 %{_bindir}/dada-ibus-launch.sh
 %{_datadir}/dadashurufa/decoder/
 %{_datadir}/ibus/component/dada.xml

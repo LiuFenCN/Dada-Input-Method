@@ -63,13 +63,22 @@ function Build-Android {
 }
 
 function Build-Linux {
-    Write-Host "=== [3/3] Linux dada-ibus（WSL）==="
+    Write-Host "=== [3/3] Linux dada-ibus + dada-panel + dada-keyviz（WSL）==="
     wsl -d Ubuntu-24.04 -- bash -lc "cd /mnt/f/work/vswin/dadashurufa && CARGO_TARGET_DIR=/mnt/f/work/vswin/dadashurufa/target-linux cargo build --release -p ime-linux -j 2 2>&1 | tail -3"
-    $bin = "$repo\target-linux\release\dada-ibus"
-    if (Test-Path -LiteralPath $bin) {
-        Get-Item -LiteralPath $bin | Select-Object Name, Length, LastWriteTime
-    } else {
-        Write-Warning "没有找到 $bin"
+    foreach ($name in @("dada-ibus", "dada-panel", "dada-keyviz")) {
+        $bin = "$repo\target-linux\release\$name"
+        if (Test-Path -LiteralPath $bin) {
+            Get-Item -LiteralPath $bin | Select-Object Name, Length, LastWriteTime
+        } else {
+            Write-Warning "没有找到 $bin"
+        }
+    }
+    # 按键显示两端的键帽宽度规则必须一致：顺手跑一遍 Linux 版自测（不需要 X 会话）。
+    # WSL 里没有 CJK 字体，借用 Windows 的 msyh.ttc 才能量出真实字宽。
+    $kv = "$repo\target-linux\release\dada-keyviz"
+    if (Test-Path -LiteralPath $kv) {
+        Write-Host "=== dada-keyviz --selftest（键帽宽度是否容得下长组合）==="
+        wsl -d Ubuntu-24.04 -- bash -lc "cd /mnt/f/work/vswin/dadashurufa && DADA_KEYVIZ_FONT=/mnt/c/Windows/Fonts/msyh.ttc ./target-linux/release/dada-keyviz --selftest"
     }
 }
 

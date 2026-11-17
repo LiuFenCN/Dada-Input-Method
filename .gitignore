@@ -191,3 +191,9 @@ packaging-win/staging/
 /sample_px.ps1
 /track_ghost.ps1
 /refresh_input.ps1
+
+# ===== Linux 交叉目标目录（WSL 里用 CARGO_TARGET_DIR 指到这里，2026-11-17 补漏）=====
+/target-linux/
+
+# ===== keyviz 自测输出（每次 --selftest 生成，属于运行期产物）=====
+/keyviz-rust/keyviz_selftest.txt
