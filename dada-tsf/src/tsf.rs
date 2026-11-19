@@ -2947,13 +2947,23 @@ impl DadaTsf {
         ));
         // 【v222】同步常用语触发态：下一键若还是数字，据它决定本地选候选还是转发
         self.phrase.store(resp.phrase, Ordering::SeqCst);
-        // 同步 daemon 模式到本地缓存（重连/外部切换后恢复一致）+ 语言栏文字
-        // 不把 daemon 的 ascii_mode 写回本地（否则中文界面会被回写成英文）
-        // 仅在确实不一致时把本地状态推给 daemon
-        if resp.ascii_mode != self.ascii_mode.load(Ordering::SeqCst) {
-            let local = self.ascii_mode.load(Ordering::SeqCst);
-            let _ = self.request(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii: local });
-            dlog(&format!("push ascii {local} to daemon (was {})", resp.ascii_mode));
+        // 【v331】ascii 的**全局真源是 daemon**，不一致时以 daemon 为准回写本地。
+        //
+        // 为什么翻了这个方向（v330 还是「本地推给 daemon」）：宿主常常是**多进程**。
+        // 2026-11-20 实测证据 —— 用户在 daa-desktop 里按 Ctrl+空格：
+        //   · pid=48340 daa-desktop（顶层窗口所属，钩子装在这里）打出
+        //     `hook Ctrl+Space -> ascii=true`，图标也变成 EN；
+        //   · 真正吃键、真正出候选的是它的子进程 pid=30036 msedgewebview2
+        //     （webview 里那个 TIP 实例），它本地 ascii 仍是 false，
+        //     于是下一键照样按中文处理 —— 用户看到的就是"按了没反应"。
+        // 钩子只能装在前台窗口所属的进程里，翻转的必然是父进程那份；
+        // 只有把 daemon 当成跨进程的唯一真源，子进程下一键才会跟上。
+        let daemon_ascii = resp.ascii_mode;
+        if daemon_ascii != self.ascii_mode.load(Ordering::SeqCst) {
+            self.ascii_mode.store(daemon_ascii, Ordering::SeqCst);
+            crate::lang_bar::SHARED_ASCII.store(daemon_ascii, Ordering::SeqCst);
+            dlog(&format!("adopt ascii {daemon_ascii} from daemon"));
+            crate::lang_bar::refresh_text();
         }
         dlog(&format!("after set_ascii total {}ms", hk_t0.elapsed().as_millis()));
         if !resp.handled {
@@ -2961,6 +2971,13 @@ impl DadaTsf {
             // 恒为 true——若据此 clear_composition，会把正在组的词整个毁掉（daemon 其实
             // 已收到键并在处理），表现为"打字偶尔打不出中文"。离线时保留 composition 引用、
             // 下一键重连后 daemon 状态续接。
+            // 【v331】daemon 报英文态且不在组词 ⇒ 这个字母本来就该进正文。
+            // 上面刚把 daemon 的 ascii 采纳到本地；此时若还按老规则"字母一律吞掉"，
+            // 多进程宿主里"父进程翻转 → 子进程第一键"那一下就会把用户第一个字母吃掉。
+            if resp.ascii_mode && !resp.composing {
+                dlog("letter pass (daemon ascii=true)");
+                return false;
+            }
             // 字母绝不放行（含离线）：放行会把 w 漏进正文
             if is_letter {
                 dlog("letter eaten despite handled=false/offline");
@@ -3119,7 +3136,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v330 2026-11-19 hook-cspace+keyviz-fit (Ctrl+Space 由低级键盘钩子接管：msctf 在分发前吞掉 Ctrl+空格，TSF 键路径永远收不到；keyviz 键帽按实测文字宽自适应)";
+pub const DLL_VERSION: &str = "v331 2026-11-20 daemon-ascii-truth+hook-cspace (Ctrl+Space 由低级键盘钩子接管；ascii 以 daemon 为跨进程唯一真源，修 Electron/WebView2 父子进程不同步)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
