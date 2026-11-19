@@ -122,7 +122,6 @@ export default function StatsPage() {
     return keys.map((k) => ({
       date: k,
       chars: map.get(k)?.chars ?? 0,
-      estimated: !!map.get(k)?.estimated,
     }));
   }, [snap]);
 
@@ -247,10 +246,7 @@ export default function StatsPage() {
         />
       </div>
 
-      <CollapsibleCard
-        title="近 30 天"
-        desc={`单日最多 ${fmt(maxDay)} 字 · 描边柱为按词库推算`}
-      >
+      <CollapsibleCard title="近 30 天" desc={`单日最多 ${fmt(maxDay)} 字`}>
         <div className="flex h-[150px] items-end gap-[3px]">
           {days30.map((d) => {
             const h = Math.max(2, Math.round((d.chars / maxDay) * 120));
@@ -259,18 +255,14 @@ export default function StatsPage() {
               <div
                 key={d.date}
                 className="group relative flex flex-1 flex-col items-center justify-end"
-                title={`${d.date} · ${fmt(d.chars)} 字${
-                  d.estimated ? "（按词库推算，非真实逐键记录）" : ""
-                }`}
+                title={`${d.date} · ${fmt(d.chars)} 字`}
               >
                 <div
                   className={cn(
                     "w-full rounded-t-[3px] transition-colors",
                     isToday
                       ? "bg-primary"
-                      : d.estimated
-                        ? "bg-primary/20 ring-1 ring-inset ring-primary/40"
-                        : "bg-primary/35 group-hover:bg-primary/60",
+                      : "bg-primary/35 group-hover:bg-primary/60",
                   )}
                   style={{ height: `${h}px` }}
                 />
@@ -394,12 +386,6 @@ export default function StatsPage() {
         统计口径：字数 = 上屏文本里的非空白字符（空格、换行不计）；词频按一次上屏为一个词条；
         速度 = 最近 60 秒的字符量折算成「字/分钟」；连续天数在今天没打字时从昨天往回数。
         数据文件：data/input_stats.json（本机，可关闭、可清空）。
-        <br />
-        <span className="text-foreground/70">
-          标注为「推算」的日子不是逐键记录：真实计数只有统计上线当天之后才有；
-          更早的日子用 user_dict 历史备份里「同一批词计数涨了多少」反推，再按实测字/词比换算，
-          全部标记为 estimated，与真实数据分开显示，且绝不覆盖真实记录。
-        </span>
       </div>
     </div>
   );
