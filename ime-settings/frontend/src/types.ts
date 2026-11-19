@@ -151,6 +151,7 @@ export interface AppState {
 }
 
 export type NavKey =
+  | "stats"
   | "appearance"
   | "phrases"
   | "shortcuts"
@@ -159,6 +160,53 @@ export type NavKey =
   | "pair"
   | "userdict"
   | "vault";
+
+// ============ 输入统计（/api/stats） ============
+
+export interface StatsDay {
+  date: string;
+  chars: number;
+  commits: number;
+  keys: number;
+  selections: number;
+  peak_cpm: number;
+  /** 0-23 点字数 */
+  hours: number[];
+  /** 该日是按历史词库推算补出来的（不是真实逐键记录），UI 必须区别显示 */
+  estimated?: boolean;
+}
+
+export interface StatsLive {
+  enabled: boolean;
+  seq: number;
+  /** 60 秒窗口速度（字/分钟） */
+  cpm: number;
+  chars_last_60s: number;
+  session_chars: number;
+  session_ms: number;
+  last_commit_ms: number;
+  today_chars: number;
+  today_peak_cpm: number;
+  total_chars: number;
+}
+
+export interface StatsSnapshot {
+  version: number;
+  enabled: boolean;
+  total_chars: number;
+  total_commits: number;
+  total_keys: number;
+  total_selections: number;
+  first_ms: number;
+  updated_ms: number;
+  span_days: number;
+  /** 其中按历史词库推算的天数（estimated=true 的天条数） */
+  estimated_days?: number;
+  streak: number;  today: StatsDay;
+  days: StatsDay[];
+  words: { word: string; count: number }[];
+  live: StatsLive;
+}
 
 
 // ============ 密码保险箱（/vault/*） ============

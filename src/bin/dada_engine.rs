@@ -12,6 +12,7 @@
 use ime_core::decoder::dict::Dict;
 use ime_core::decoder::double_pinyin_data::DoublePinyinScheme;
 use ime_core::decoder::session::DecoderSession;
+use ime_core::stats::StatsStore;
 use ime_core::tsf_proto::*;
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -20,6 +21,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 const LISTEN_ADDR: &str = "127.0.0.1:5557";
+
+/// 输入统计的只读 HTTP 接口（设置页 / BongoCat 挂件共用）。
+///
+/// 为什么不复用设置端的 15987：那是 ime-core 的设置/同步服务，**不跟着打字**；
+/// 统计只存在于引擎进程里，要实时只能从引擎自己开口。端口固定 5558，
+/// 紧挨 5557 但互不干扰（一个说二进制帧，一个说 HTTP）。
+const STATS_ADDR: &str = "127.0.0.1:5558";
 
 /// 引擎版本标识（启动时进日志，便于实机排查"跑的是哪份构建"；
 /// 与 dada-tsf 的 DLL_VERSION 同一用途）。
@@ -252,6 +260,9 @@ struct Engine {
     ///
     /// 有了指纹：内容未变直接跳过写文件（序列化本身在锁外，成本可忽略）。
     user_dict_stamp: (usize, u64),
+    /// 输入统计（字数/词频/速度）。独立成一把锁：
+    /// 按键路径只做一次计数自增，HTTP 读快照不跟 32 个会话抢 Engine 大锁。
+    stats: Arc<Mutex<StatsStore>>,
 }
 
 /// 内容指纹：448KB 约 0.5ms，比一次磁盘写便宜两个数量级。
@@ -291,6 +302,7 @@ impl Engine {
             assoc_enabled: reg_dword("Association", 1) != 0,
             fuzzy_bits: 0,
             user_dict_stamp: (0, 0),
+            stats: Arc::new(Mutex::new(StatsStore::load_from_dir(data_dir()))),
         };
         let t_sess = std::time::Instant::now();
         let mut sess = DesktopSession::new(dec);
@@ -369,7 +381,29 @@ impl Engine {
         last
     }
 
+    /// 统计包一层：按键/点选/上屏都在这里记账，业务分支不必各自埋点。
+    ///
+    /// 只认 `commit_text` 非空这一条判据 —— 它是所有上屏路径（选词、常用语、
+    /// 回车直通、游戏通道 SendInput）唯一的汇合点，埋在这里不会漏。
     fn handle(&mut self, req: TsfRequest) -> TsfResponse {
+        let is_key = matches!(req, TsfRequest::KeyDown { .. });
+        let is_sel = matches!(req, TsfRequest::SelectCandidate { .. });
+        let resp = self.handle_inner(req);
+        if let Ok(mut st) = self.stats.lock() {
+            if is_key {
+                st.on_key();
+            }
+            if is_sel {
+                st.on_selection();
+            }
+            if !resp.commit_text.is_empty() {
+                st.on_commit(&resp.commit_text);
+            }
+        }
+        resp
+    }
+
+    fn handle_inner(&mut self, req: TsfRequest) -> TsfResponse {
         // 【多会话】任何带 sid 的请求到达前，先确保该会话存在。
         // sid=0 是引擎自建的主会话（游戏通道/默认），也在 sessions 里。
         if let Some(sid) = req.sid() {
@@ -1006,6 +1040,10 @@ fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
             }
             s.flush_user_dict();
         }
+        // 统计也趁这次收尾：退出最多丢 20 秒（定时器还没轮到的那一段）
+        if let Ok(mut st) = eng.stats.lock() {
+            st.save();
+        }
     }
     // 换件退出走的就是这条；留一行取证，否则"升级有没有吃掉尾部词条"无从判断
     dlog_engine(&format!("user_dict flush before exit (dirty_sessions={})", dirty));
@@ -1040,6 +1078,117 @@ fn spawn_user_dict_saver(engine: Arc<Mutex<Engine>>) {
             }
         }
     });
+}
+
+/// 输入统计的两条后台线：定时落盘 + 本地只读 HTTP。
+///
+/// 落盘：20 秒一次，且只在脏时序列化。按键路径只做内存自增，
+/// 这里锁住也只做 serde + 一次 write，不触碰解码器/会话锁。
+/// HTTP：GET /stats 全量、GET /stats/live 轻量（挂件每秒拉）、
+/// POST /stats/enabled、POST /stats/clear。只绑 127.0.0.1，不出网卡。
+fn spawn_stats_service(stats: Arc<Mutex<StatsStore>>) {
+    {
+        let st = stats.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(20_000));
+            if let Ok(mut s) = st.lock() {
+                s.save();
+            }
+        });
+    }
+    std::thread::spawn(move || {
+        let listener = match TcpListener::bind(STATS_ADDR) {
+            Ok(l) => l,
+            Err(e) => {
+                // 端口被占不该影响打字：统计只是附属功能
+                dlog_engine(&format!("[Stats] bind {} failed: {}", STATS_ADDR, e));
+                return;
+            }
+        };
+        for stream in listener.incoming().flatten() {
+            let st = stats.clone();
+            // 一连接一线程：调用方只有设置页和挂件，量很小；单线程串行会被慢连接拖住
+            std::thread::spawn(move || {
+                let _ = serve_stats_conn(stream, &st);
+            });
+        }
+    });
+}
+
+fn serve_stats_conn(
+    mut stream: TcpStream,
+    stats: &Arc<Mutex<StatsStore>>,
+) -> std::io::Result<()> {
+    use std::time::Duration;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+    let mut buf = vec![0u8; 4096];
+    let n = stream.read(&mut buf)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let mut first = req.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("");
+    let path = first.next().unwrap_or("/");
+    let path = path.split('?').next().unwrap_or(path);
+    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+
+    let (code, payload) = match (method, path) {
+        ("GET", "/health") => (
+            "200 OK",
+            r#"{"ok":true,"app":"dada-stats","port":5558}"#.to_string(),
+        ),
+        ("GET", "/stats") => match stats.lock() {
+            Ok(s) => ("200 OK", s.snapshot_json().to_string()),
+            Err(_) => ("500 Internal Server Error", r#"{"ok":false}"#.to_string()),
+        },
+        ("GET", "/stats/live") => match stats.lock() {
+            Ok(s) => (
+                "200 OK",
+                s.live_json(ime_core::stats::now_ms()).to_string(),
+            ),
+            Err(_) => ("500 Internal Server Error", r#"{"ok":false}"#.to_string()),
+        },
+        ("POST", "/stats/enabled") => {
+            let enabled = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+                .unwrap_or(true);
+            if let Ok(mut s) = stats.lock() {
+                s.set_enabled(enabled);
+                s.save();
+            }
+            ("200 OK", format!(r#"{{"ok":true,"enabled":{enabled}}}"#))
+        }
+        ("POST", "/stats/clear") => {
+            if let Ok(mut s) = stats.lock() {
+                s.clear();
+            }
+            ("200 OK", r#"{"ok":true,"cleared":true}"#.to_string())
+        }
+        // 【v332】按历史词库快照补「统计上线之前」的日序列。
+        // 结果一律带 estimated=true，设置页必须区别显示 —— 这是推算，不是测量。
+        ("POST", "/stats/backfill") => match stats.lock() {
+            Ok(mut s) => {
+                let report = s.backfill_from_lexicon(data_dir());
+                ("200 OK", serde_json::to_string(&report).unwrap_or_else(|_| r#"{"ok":false}"#.to_string()))
+            }
+            Err(_) => ("500 Internal Server Error", r#"{"ok":false}"#.to_string()),
+        },
+        _ => ("404 Not Found", r#"{"ok":false,"error":"not found"}"#.to_string()),
+    };
+
+    // 不给 `Access-Control-Allow-Origin`：设置页与本机挂件都是同源/原生调用，
+    // 浏览器里的任意网页不该能读到「这个人一天打多少字」。
+    let resp = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.as_bytes().len(),
+        payload
+    );
+    stream.write_all(resp.as_bytes())?;
+    let _ = stream.flush();
+    Ok(())
 }
 
 /// 句级学习空闲 tick（saver 线程每秒调一次）。
@@ -1096,6 +1245,14 @@ fn main() {
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
+    // 输入统计服务（落盘 + 127.0.0.1:5558）。放最前面：统计独立成锁，
+    // 不依赖词库补齐/托盘等其它线程的进度。
+    let stats_service = engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stats
+        .clone();
+    spawn_stats_service(stats_service);
     // 【v243】任务栏明暗看守：把「任务栏是深色还是浅色」算出来写进 data/theme.state，
     // 供各宿进程里的 DLL 挑中/英图标用（它们自己读注册表可能被沙箱挡掉）。
     // 注意**不依赖托盘模块**：托盘已停用（见下方 `// tray::spawn` 注释），

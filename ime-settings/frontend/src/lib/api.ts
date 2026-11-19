@@ -6,6 +6,7 @@ import type {
   DictBrowse,
   PairStatus,
   Phrase,
+  StatsSnapshot,
   VaultStatus,
   VaultEntryInfo,
   VaultEntryFull,
@@ -282,4 +283,30 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path, password }),
     }),
+
+  // 输入统计（只读本机数据；引擎 5558 提供实时速度）
+  stats: () => request<StatsSnapshot>("/api/stats"),
+  statsEnabled: (enabled: boolean) =>
+    request<{ enabled: boolean }>("/api/stats/enabled", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
+  statsClear: () =>
+    request<{ cleared: boolean }>("/api/stats/clear", {
+      method: "POST",
+      body: "{}",
+    }),
+  /** 按历史词库快照推算「统计上线之前」的每日数据（结果带 estimated 标记） */
+  statsBackfill: () =>
+    request<{
+      ok: boolean;
+      from: string;
+      to: string;
+      days: number;
+      words: number;
+      chars: number;
+      snapshots: number;
+      method: string;
+      reason: string;
+    }>("/api/stats/backfill", { method: "POST", body: "{}" }),
 };

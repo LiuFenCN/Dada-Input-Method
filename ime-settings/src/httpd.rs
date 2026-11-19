@@ -8,6 +8,9 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::config;
 
+/// 输入统计接口端口。与 `dada_engine` 的 `STATS_ADDR` 必须一致（5558）。
+const STATS_PORT: u16 = 5558;
+
 #[derive(rust_embed::RustEmbed)]
 #[folder = "frontend/dist/"]
 struct Assets;
@@ -323,6 +326,61 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             }
         }
         (Method::Get, "/api/state") => ok_resp(config::state()),
+        // ---- 输入统计（引擎 5558；引擎没起来时退回读落盘文件）----
+        (Method::Get, "/api/stats") => {
+            let resp = config::core_http(STATS_PORT, "GET", "/stats", "");
+            let payload = if resp.is_empty() {
+                // 历史数据不依赖进程：引擎被关闭/升级期间照样能看昨天的数
+                std::fs::read_to_string(config::data_dir().join("input_stats.json")).ok()
+            } else {
+                Some(resp)
+            };
+            match payload.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+                Some(v) => ok_resp(v),
+                None => fail_resp(200, "暂无统计数据（输入法引擎未启动）"),
+            }
+        }
+        (Method::Put, "/api/stats/enabled") => {
+            let Some(b) = read_body(req, 1 << 16) else {
+                return fail_resp(400, "JSON 解析失败");
+            };
+            let enabled = serde_json::from_str::<serde_json::Value>(&b)
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(|x| x.as_bool()));
+            let Some(enabled) = enabled else {
+                return fail_resp(400, "缺少 enabled");
+            };
+            let resp = config::core_http(
+                STATS_PORT,
+                "POST",
+                "/stats/enabled",
+                &format!("{{\"enabled\":{enabled}}}"),
+            );
+            if resp.is_empty() {
+                return fail_resp(200, "输入法引擎未启动，无法修改统计开关");
+            }
+            ok_resp(serde_json::json!({ "enabled": enabled }))
+        }
+        (Method::Post, "/api/stats/backfill") => {
+            // 【v332】按词库历史快照推算「统计上线前」的日序列（结果带 estimated 标记）
+            let resp = config::core_http(STATS_PORT, "POST", "/stats/backfill", "{}");
+            if resp.is_empty() {
+                return fail_resp(200, "输入法引擎未启动，无法推算历史数据");
+            }
+            match serde_json::from_str::<serde_json::Value>(&resp) {
+                Ok(v) => ok_resp(v),
+                Err(_) => fail_resp(500, "推算返回解析失败"),
+            }
+        }
+        (Method::Post, "/api/stats/clear") => {
+            let resp = config::core_http(STATS_PORT, "POST", "/stats/clear", "{}");
+            if resp.is_empty() {
+                // 引擎没跑：直接删文件，下次启动重新计数
+                let path = config::data_dir().join("input_stats.json");
+                let _ = std::fs::remove_file(&path);
+            }
+            ok_resp(serde_json::json!({ "cleared": true }))
+        }
         (Method::Put, "/api/appearance") => {
             let body = read_body(req, 1 << 16);
             match body.and_then(|b| serde_json::from_str::<AppearanceReq>(&b).ok()) {
