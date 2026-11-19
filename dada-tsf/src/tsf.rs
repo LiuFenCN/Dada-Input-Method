@@ -1273,7 +1273,143 @@ fn fire_and_forget(req: TsfRequest) {
 }
 
 pub fn send_ascii_fire_and_forget(ascii: bool) {
+    remember_mode_for_foreground(ascii);
     fire_and_forget(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii });
+}
+
+// ============ 【v334】每个窗口各自记住中/英状态 ============
+
+/// 窗口 → 中英状态（`true` = 英文/直通）。键是**顶层窗口**句柄的低位。
+///
+/// 用户要求：在一屏英文的窗口里切过一次英文，下次再切回这个窗口还是英文，
+/// 而不是跟着全局状态变成中文。所以按窗口记，切焦点时把目标窗口的状态套回来。
+///
+/// 为什么放在进程内：DLL 由每个宿主进程各加载一份，而"窗口"天然属于某个进程，
+/// 那个进程恰好就记着它的状态；跨应用切回来时同一进程的同一张表还活着。
+static MODE_BY_HWND: Mutex<Option<(Vec<(isize, bool)>, isize)>> = Mutex::new(None);
+/// 最近一次「按窗口恢复模式」的时刻（ms）：这段时间内不许用引擎回的旧 ascii
+/// 反向覆盖（SetAsciiMode 走的是独立后台连接，和紧接着的首键存在竞态）。
+static LAST_MODE_RESTORE_MS: AtomicU64 = AtomicU64::new(0);
+/// 进程内最多记多少个窗口（超出按最近最少使用淘汰）
+const MODE_HWND_CAP: usize = 48;
+
+fn fg_hwnd_key() -> isize {
+    let h = unsafe { GetForegroundWindow() };
+    let raw = h.0 as isize;
+    if raw == 0 {
+        return 0;
+    }
+    // 用顶层窗口（根）作键：同一个应用的不同子窗口不应各记一份，
+    // 而浏览器/Electron 的子窗口句柄换得很勤，子窗口做键会记不住。
+    let root = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::GetAncestor;
+        use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
+        GetAncestor(h, GA_ROOT)
+    };
+    let r = root.0 as isize;
+    if r != 0 { r } else { raw }
+}
+
+fn with_mode_map<R>(f: impl FnOnce(&mut Vec<(isize, bool)>, &mut isize) -> R) -> R {
+    let mut g = MODE_BY_HWND.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some((Vec::new(), 0));
+    }
+    let (map, last) = g.as_mut().unwrap();
+    f(map, last)
+}
+
+/// 记录「当前前台窗口此刻的中英状态」，供下次切回来时套用。
+fn remember_mode_for_foreground(ascii: bool) {
+    let key = fg_hwnd_key();
+    if key == 0 {
+        return;
+    }
+    with_mode_map(|map, _last| {
+        if let Some(e) = map.iter_mut().find(|(k, _)| *k == key) {
+            e.1 = ascii;
+            return;
+        }
+        map.push((key, ascii));
+        if map.len() > MODE_HWND_CAP {
+            map.remove(0);
+        }
+    });
+}
+
+/// 焦点换到别的窗口：先把**上一个**窗口的状态存好，再把目标窗口的状态套回来
+/// （目标窗口没见过就按当前状态记一份）。返回是否真的切换了窗口。
+pub fn switch_window_mode_on_focus() -> bool {
+    let key = fg_hwnd_key();
+    if key == 0 {
+        return false;
+    }
+    let cur = crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
+    let mut applied: Option<bool> = None;
+    let changed = with_mode_map(|map, last| {
+        if *last == key {
+            // 子窗口之间移动、或宿主重复发焦点事件：不当作切换窗口
+            if let Some(e) = map.iter_mut().find(|(k, _)| *k == key) {
+                e.1 = cur;
+            } else {
+                map.push((key, cur));
+            }
+            return false;
+        }
+        if *last != 0 {
+            match map.iter_mut().find(|(k, _)| *k == *last) {
+                Some(e) => e.1 = cur,
+                None => {
+                    map.push((*last, cur));
+                    if map.len() > MODE_HWND_CAP {
+                        map.remove(0);
+                    }
+                }
+            }
+        }
+        *last = key;
+        applied = Some(match map.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1,
+            None => {
+                map.push((key, cur));
+                if map.len() > MODE_HWND_CAP {
+                    map.remove(0);
+                }
+                cur
+            }
+        });
+        true
+    });
+    if !changed {
+        return false;
+    }
+    if let Some(want) = applied {
+        if want != cur {
+            LAST_MODE_RESTORE_MS.store(now_ms(), Ordering::SeqCst);
+            crate::lang_bar::SHARED_ASCII.store(want, Ordering::SeqCst);
+            LAST_PUSHED_ASCII.store(if want { 1 } else { 0 }, Ordering::SeqCst);
+            fire_and_forget(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii: want });
+            // 语言栏按钮/任务栏「中/英」跟着刷新
+            if let Some(tsf) = current_tsf() {
+                let tm = tsf.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let cid = tsf.client_id.load(Ordering::SeqCst);
+                if let Some(tm) = tm {
+                    crate::lang_bar::set_conversion_compartment(&tm, cid, want);
+                }
+            }
+            crate::lang_bar::refresh_text();
+            dlog(&format!(
+                "v334 focus window 0x{key:x} -> restore {}",
+                if want { "EN" } else { "CN" }
+            ));
+        } else {
+            dlog(&format!(
+                "v334 focus window 0x{key:x} -> keep {}",
+                if cur { "EN" } else { "CN" }
+            ));
+        }
+    }
+    true
 }
 
 /// 语言栏菜单设置输入方案：0 全拼 / 1 双拼。daemon 侧只有一个全局会话（sid 0），
@@ -3066,7 +3202,11 @@ impl DadaTsf {
         // 钩子只能装在前台窗口所属的进程里，翻转的必然是父进程那份；
         // 只有把 daemon 当成跨进程的唯一真源，子进程下一键才会跟上。
         let daemon_ascii = resp.ascii_mode;
-        if daemon_ascii != self.ascii_mode.load(Ordering::SeqCst) {
+        // 【v334】刚按窗口恢复过模式：这 400ms 内引擎回来的还是旧值（SetAsciiMode
+        // 走独立后台连接，和首键有竞态），不许反向覆盖，否则"切回英文窗口第一键
+        // 又变中文"。
+        let just_restored = now_ms().saturating_sub(LAST_MODE_RESTORE_MS.load(Ordering::SeqCst)) < 400;
+        if daemon_ascii != self.ascii_mode.load(Ordering::SeqCst) && !just_restored {
             self.ascii_mode.store(daemon_ascii, Ordering::SeqCst);
             crate::lang_bar::SHARED_ASCII.store(daemon_ascii, Ordering::SeqCst);
             dlog(&format!("adopt ascii {daemon_ascii} from daemon"));
@@ -3243,7 +3383,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v333 2026-11-20 resume-composition (弹窗抢焦点切回来后，同一文档原地重建组词：拼音与候选都还在，不用重打；现场 2 分钟过期)" ;
+pub const DLL_VERSION: &str = "v334 2026-11-20 per-window-mode (每个窗口各自记住中/英；切焦点套回该窗口上次的状态，首键 400ms 内不许引擎旧值反向覆盖)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3602,6 +3742,11 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
         pdimfocus: Ref<'_, ITfDocumentMgr>,
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
+        // 【v334】每个窗口各自记住中/英：切换窗口时把目标窗口的状态套回来。
+        // 游戏强制英文态期间不动（那时模式由游戏检测接管）。
+        if !self.this.game_forced_ascii.load(Ordering::SeqCst) {
+            switch_window_mode_on_focus();
+        }
         // 鐒︾偣鏂囨。鍙樺寲锛氳縼绉?context sink
         let new_ctx = pdimfocus.cloned().and_then(|d| unsafe { d.GetTop().ok() });
         let old = self.this.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone();
