@@ -846,7 +846,28 @@ pub struct DadaTsf {
     pub inflight_ctx: Mutex<Option<ITfContext>>,
     /// 最近一个**确认能执行编辑会话**的 context（写不进去时的回退目标）
     pub good_ctx: Mutex<Option<ITfContext>>,
+    /// 【v333】「弹窗抢焦点」现场：切走时把当前组词的 preedit + 候选存下来。
+    ///
+    /// 用户报障：正打着字，别的弹窗抢走焦点，切回来拼音没了、得重打。
+    /// 这里存一份现场，回到**同一个文档**就在光标处原地重建组词。
+    /// 只存一份（最新一份覆盖），并按 `RESUME_TTL_MS` 过期，绝不把旧窗口的
+    /// 半截输入凭空塞进别的窗口。
+    pub resume: Mutex<Option<ResumeSnap>>,
+    /// 最近一次喂给 `sync_composition` 的响应（重建组词时直接复用它的候选）
+    pub last_resp: Mutex<Option<TsfResponse>>,
 }
+
+/// 【v333】被打断的组词现场。
+struct ResumeSnap {
+    /// 组词原来所在文档（DocumentMgr 裸指针），只有回到这个文档才恢复
+    doc_id: u64,
+    preedit: String,
+    resp: TsfResponse,
+    at_ms: u64,
+}
+
+/// 现场有效期：超过两分钟就当用户已经放弃这半截拼音，不再恢复。
+const RESUME_TTL_MS: u64 = 120_000;
 
 impl Default for DadaTsf {
     fn default() -> Self {
@@ -896,6 +917,8 @@ impl Default for DadaTsf {
             last_req_ms: AtomicU64::new(0),
             inflight_ctx: Mutex::new(None),
             good_ctx: Mutex::new(None),
+            resume: Mutex::new(None),
+            last_resp: Mutex::new(None),
         }
     }
 }
@@ -1451,6 +1474,9 @@ impl DadaTsf {
 
     /// 鍐欎細璇濆唴锛氭洿鏂扮粍璇嶆枃鏈?+ 鍊欓€夌獥
     fn sync_composition(&self, resp: &TsfResponse) {
+        // 【v333】存一份最近的响应：焦点被抢走再回来时，靠它把拼音/候选原样重建
+        // （重建不需要再问引擎，引擎缓冲本来就没被清）。
+        *self.last_resp.lock().unwrap_or_else(|e| e.into_inner()) = Some(resp.clone());
         // 提交(EndComposition)是异步编辑会话：若刚提交完立即再组词(StartComposition)，
         // 两个编辑会话在宿主(Chromium)侧交叉 → fail fast 0xc0000409。
         // 提交后 80ms 内跳过编辑会话（只更新候选窗），下个键再补组词。
@@ -2202,6 +2228,87 @@ impl DadaTsf {
             move_caret_end(ec, &ctx, &range);
         });
     }
+    }
+
+    /// 【v333】焦点被弹窗抢走前，先把组词现场存好，并清掉**本地**状态。
+    ///
+    /// 与 `abandon_for_new_doc` / `clear_composition` 的区别：
+    /// * 不清引擎缓冲（`need_daemon_reset` 明确置 false）—— 那份拼音还要接着用；
+    /// * 不往任何文档写删改（焦点已经不在原文档上了，写了就是写错地方）；
+    /// * 只把 preedit/候选/文档 id 存进 `resume`，等焦点回来再原地重建。
+    ///
+    /// 返回是否真的存下了现场。
+    fn park_for_switch(&self, doc_id: u64) -> bool {
+        if doc_id == 0 || !self.composing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let preedit = self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let resp = self.last_resp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if preedit.is_empty() || resp.is_none() {
+            return false;
+        }
+        dlog(&format!(
+            "v333 park composition doc=0x{doc_id:x} preedit={preedit} cand={}",
+            resp.as_ref().map(|r| r.candidates.len()).unwrap_or(0)
+        ));
+        *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = Some(ResumeSnap {
+            doc_id,
+            preedit,
+            resp: resp.unwrap(),
+            at_ms: now_ms(),
+        });
+        // 本地状态清干净，但不碰文档、不碰引擎缓冲
+        self.composing.store(false, Ordering::SeqCst);
+        ANY_COMPOSING.store(false, Ordering::SeqCst);
+        self.rest_pending.store(false, Ordering::SeqCst);
+        self.phrase.store(false, Ordering::SeqCst);
+        *self.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.preedit_len.store(0, Ordering::SeqCst);
+        self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.comp_len.store(0, Ordering::SeqCst);
+        *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.hide_now();
+        }
+        true
+    }
+
+    /// 【v333】焦点回到**原来那个文档**：把存下的现场原地重建（拼音 + 候选都回来）。
+    ///
+    /// 重建走 `sync_composition`，它自己会先用 `last_preedit` 核实左侧是否已有
+    /// 一段同样的拼音（宿主没清干净的情况），核实通过就先删掉再写，
+    /// 所以不会出现「nihaoni hao」这种重复。
+    fn try_resume(&self, doc_id: u64) {
+        if doc_id == 0 || self.composing.load(Ordering::SeqCst) {
+            return;
+        }
+        let snap = {
+            let mut g = self.resume.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref() {
+                Some(s) if s.doc_id == doc_id => g.take(),
+                _ => None,
+            }
+        };
+        let Some(snap) = snap else { return };
+        let age = now_ms().saturating_sub(snap.at_ms);
+        if age > RESUME_TTL_MS {
+            dlog(&format!("v333 resume expired ({age}ms)"));
+            return;
+        }
+        dlog(&format!(
+            "v333 resume composition doc=0x{doc_id:x} age={age}ms preedit={} cand={}",
+            snap.preedit,
+            snap.resp.candidates.len()
+        ));
+        // 引擎里那份拼音从来没被 Reset 过，按原样接着用；这里明确清掉等待中的
+        // Reset 标志，否则下一次按键会把刚恢复的拼音清空。
+        self.need_daemon_reset.store(false, Ordering::SeqCst);
+        self.composing.store(true, Ordering::SeqCst);
+        ANY_COMPOSING.store(true, Ordering::SeqCst);
+        self.preedit_len
+            .store(snap.preedit.chars().count() as i32, Ordering::SeqCst);
+        *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = snap.preedit.clone();
+        self.sync_composition(&snap.resp);
     }
 
     fn clear_composition(&self) {
@@ -3136,7 +3243,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v332 2026-11-20 parent-gate+daemon-ascii-truth (Ctrl+Space 钩子认父进程：Electron/WebView2 顶层窗口在父进程、吃键 TIP 在子进程；ascii 以 daemon 为全局真源)";
+pub const DLL_VERSION: &str = "v333 2026-11-20 resume-composition (弹窗抢焦点切回来后，同一文档原地重建组词：拼音与候选都还在，不用重打；现场 2 分钟过期)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3621,18 +3728,39 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
             if just_killed {
                 dlog("OnSetFocus right after host killed composition -> keep state");
             } else if doc_changed {
+                // 【v333】换文档：先把当前组词现场存下来（回到原文档时原地重建），
+                // 再硬放弃 —— 绝不往新文档写任何东西。
+                let parked = self.this.park_for_switch(old_id);
                 self.this.abandon_for_new_doc();
-                dlog("OnSetFocus doc changed -> abandon");
+                if parked {
+                    dlog("OnSetFocus doc changed -> parked for resume + abandon");
+                } else {
+                    // 回到的正是刚才存下现场的那个文档 ⇒ 原地恢复
+                    self.this.try_resume(new_id);
+                    dlog("OnSetFocus doc changed -> abandon");
+                }
             } else if self.this.composing.load(Ordering::SeqCst) && !(flicker || (same_doc && never_lost)) {
-                // 同文档但**确实失焦过**（>300ms）：清，避免悬空组词
-                self.this.clear_composition();
-                dlog("OnSetFocus real switch -> clear composition");
+                // 【v333】同文档但确实失焦过（>300ms）：这就是「打字途中被弹窗抢焦点」。
+                // 旧行为是 clear_composition，拼音直接没了、用户得重打。
+                // 现在：存现场 → 本地清干净 → 立刻按现场重建（一个编辑会话，
+                // sync_composition 内部会先核实左侧那段拼音再整体替换，不会重复）。
+                if self.this.park_for_switch(new_id) {
+                    dlog("OnSetFocus real switch -> park + resume composition");
+                    self.this.try_resume(new_id);
+                } else {
+                    self.this.clear_composition();
+                    dlog("OnSetFocus real switch -> clear composition");
+                }
             } else if self.this.composing.load(Ordering::SeqCst) {
                 dlog(if same_doc && never_lost {
                     "OnSetFocus same doc (never lost) -> keep composition"
                 } else {
                     "OnSetFocus flicker -> keep composition"
                 });
+            } else {
+                // 焦点回到某个文档、手上又没有组词：若这正是刚才被抢走焦点的那个
+                // 文档，把存下的拼音 + 候选原地恢复。
+                self.this.try_resume(new_id);
             }
         }
         Ok(())
