@@ -3136,7 +3136,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v331 2026-11-20 daemon-ascii-truth+hook-cspace (Ctrl+Space 由低级键盘钩子接管；ascii 以 daemon 为跨进程唯一真源，修 Electron/WebView2 父子进程不同步)";
+pub const DLL_VERSION: &str = "v332 2026-11-20 parent-gate+daemon-ascii-truth (Ctrl+Space 钩子认父进程：Electron/WebView2 顶层窗口在父进程、吃键 TIP 在子进程；ascii 以 daemon 为全局真源)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4539,15 +4539,24 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 && modifier_held(VK_CONTROL)
                 && !modifier_held(VK_MENU)
                 && !shift_held()
-                && TIP_ACTIVE.load(Ordering::SeqCst)
-                && foreground_is_this_process()
-                && crate::config::current().shortcut_cn_en
-                && !is_any_composing()
             {
-                toggle_ascii_from_hook();
-                // 吞键：应用/PSReadLine 收不到（PSReadLine 默认把 Ctrl+Space 绑到
-                // MenuComplete，不吞的话会边切中英边弹补全菜单）。
-                return LRESULT(1);
+                let active = TIP_ACTIVE.load(Ordering::SeqCst);
+                let fg_ok = foreground_is_ime_host();
+                let enabled = crate::config::current().shortcut_cn_en;
+                let composing = is_any_composing();
+                if active && fg_ok && enabled && !composing {
+                    toggle_ascii_from_hook();
+                    // 吞键：应用/PSReadLine 收不到（PSReadLine 默认把 Ctrl+Space 绑到
+                    // MenuComplete，不吞的话会边切中英边弹补全菜单）。
+                    return LRESULT(1);
+                }
+                // 闸门挡住时也留一行：下一轮排查能直接看出是「钩子没跑」「本进程没激活」
+                // 「前台窗口不认得」还是「正在组词」，不用再猜。
+                dlog(&format!(
+                    "hook Ctrl+Space skipped (active={active} fg_ok={fg_ok} fg_pid={} self={} enabled={enabled} composing={composing})",
+                    foreground_pid(),
+                    std::process::id()
+                ));
             }
         }
     }
@@ -4578,7 +4587,7 @@ fn flip_caps_toggle_by_hook() {
 /// 【v330】前台窗口是否属于本进程（Ctrl+Space 钩子的作用域闸门）。
 ///
 /// 钩子是进程级的：同一个 DLL 可能同时住在十几个宿主里，每个都有自己的钩子线程。
-/// 不加这个闸门，只要某个老进程还停在 Activate 态（TF_ACTIVE 未清），它就会把
+/// 不加这个闸门，只要某个老进程还停在 Activate 态（TIP_ACTIVE 未清），它就会把
 /// **别的程序**里按下的 Ctrl+Space 抢走并切自己的 ascii，表现为「在 A 里按，B 里
 /// 图标变了」。加了闸门就只有「前台窗口本来就是本进程」的那一份钩子会动手。
 fn foreground_is_this_process() -> bool {
@@ -4591,6 +4600,76 @@ fn foreground_is_this_process() -> bool {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         pid != 0 && pid == std::process::id()
     }
+}
+
+/// 【v331】前台窗口的 pid（诊断 + 多进程宿主闸门用）。
+fn foreground_pid() -> u32 {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    }
+}
+
+/// 本进程的父进程 pid（0 = 还没取到）。多进程宿主闸门用，取到后恒定。
+static SELF_PARENT_PID: AtomicU32 = AtomicU32::new(0);
+
+/// 取一次本进程父 pid 并缓存（Toolhelp 快照，只在第一次按键时走一遍）。
+fn ensure_self_parent_pid() {
+    if SELF_PARENT_PID.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    unsafe {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let me = std::process::id();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == me {
+                    SELF_PARENT_PID.store(entry.th32ParentProcessID, Ordering::SeqCst);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        drop(snap);
+    }
+}
+
+/// 【v331】Ctrl+Space 的作用域闸门（取代 v330 的 `foreground_is_this_process`）。
+///
+/// 2026-11-20 实测：daa-desktop 里按 Ctrl+空格，**顶层窗口属于父进程**
+/// （`daa-desktop.exe`, pid=48340），而真正吃键、真正出候选的 TIP 实例在
+/// **子进程** `msedgewebview2.exe`（pid=30036）里 —— 父进程钩子翻转了自己那份
+/// ascii（日志 `hook Ctrl+Space -> ascii=true`），子进程那份纹丝不动，
+/// 下一键照样按中文处理 = 用户看到的"按了没反应"。
+/// Electron / WebView2 / QtWebEngine / 新版微信 QQ 全是这个结构，所以闸门必须
+/// 同时认「我自己」和「我的父进程」。
+fn foreground_is_ime_host() -> bool {
+    let fg = foreground_pid();
+    if fg == 0 {
+        return false;
+    }
+    if fg == std::process::id() {
+        return true;
+    }
+    ensure_self_parent_pid();
+    fg == SELF_PARENT_PID.load(Ordering::SeqCst)
 }
 
 /// 【v330】钩子线程里的中英切换。

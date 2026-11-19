@@ -4318,6 +4318,7 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "chrono",
+ "getrandom 0.2.17",
  "hkdf",
  "hmac 0.12.1",
  "keepass",
