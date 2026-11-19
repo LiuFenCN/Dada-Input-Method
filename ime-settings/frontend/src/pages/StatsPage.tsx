@@ -9,28 +9,35 @@ import { cn } from "@/lib/utils";
 const POLL_MS = 5000;
 
 /**
- * 书籍字数表（通行本 / 电子书版权页口径的约数，只用于「相当于写了多少本书」的趣味换算）。
+ * 书籍字数表：写够一本书的字数就点亮一本，只做「我现在写到哪一步」的参照，不折算「等于几本」。
  *
- * 为什么取这些数字：同名书按版本不同字数差很多（红楼梦就有 73 万 / 86 万 / 107 万几种口径），
- * 这里统一取最常见的那一个，并在卡片里注明「约数」，不假装精确。
- * 出处：《红楼梦》731,017 / 《三国演义》734,321 / 《西游记》82 万 / 《水浒传》96 万（通行本字数表）；
- * 《围城》23.89 万（QQ 阅读版权页）；《活着》12 万（余华自述）；《三体》三部曲 88.11 万（QQ 阅读）；
- * 《平凡的世界》104 万（新华网）；《论语》约 1.6 万、《道德经》约 5 千（通行本约数）。
+ * 同名书按版本不同字数差很多（《红楼梦》有 73 万 / 86 万 / 107 万几种口径），
+ * 这里一本只取一个值，取最常见的那个，卡片里标明「约」。
+ * 出处：《道德经》五千余言、《孙子兵法》约 6 千、《论语》约 1.6 万（通行本约数）；
+ * 《小王子》41,289（人文社 2018）；《活着》12 万（余华自述）；《三体I》189,106（微信读书）；
+ * 《围城》23.89 万（QQ 阅读）；《白鹿原》476,597（微信读书）；《红楼梦》731,017 /
+ * 《三国演义》734,321 / 《西游记》82 万 / 《水浒传》96 万（通行本字数表）；《三体》三部曲 88.11 万（QQ 阅读）；
+ * 《平凡的世界》104 万（新华网）；《明朝那些事儿》147.2 万（起点全集）。
  */
 const BOOKS: { name: string; chars: number }[] = [
   { name: "道德经", chars: 5_000 },
+  { name: "孙子兵法", chars: 6_000 },
   { name: "论语", chars: 16_000 },
+  { name: "小王子", chars: 41_289 },
   { name: "活着", chars: 120_000 },
-  { name: "围城", chars: 239_000 },
-  { name: "红楼梦", chars: 731_000 },
-  { name: "三国演义", chars: 734_000 },
+  { name: "三体I·地球往事", chars: 189_106 },
+  { name: "围城", chars: 238_900 },
+  { name: "白鹿原", chars: 476_597 },
+  { name: "红楼梦", chars: 731_017 },
+  { name: "三国演义", chars: 734_321 },
   { name: "西游记", chars: 820_000 },
-  { name: "三体（三部曲）", chars: 881_000 },
+  { name: "三体（三部曲）", chars: 881_100 },
   { name: "水浒传", chars: 960_000 },
   { name: "平凡的世界", chars: 1_040_000 },
+  { name: "明朝那些事儿", chars: 1_472_000 },
 ];
 
-/** 字数 → 万字文案（不足一万就报字） */
+/** 字数 → 读者口径（不足一万报字，一万以上报万字） */
 function wan(n: number): string {
   if (n >= 10_000) {
     const w = n / 10_000;
@@ -172,25 +179,18 @@ export default function StatsPage() {
     ? new Date(snap.first_ms).toLocaleDateString("zh-CN")
     : "—";
 
-  // 把累计字数折算成整本书：取「字数 ≤ 累计」里最长的一本作基准，
-  // 再告诉用户还差多少到下一本，进度条走的就是基准 → 下一本这一段。
-  const bookFit = BOOKS.filter((b) => b.chars <= snap.total_chars);
-  const bookBase = bookFit.length ? bookFit[bookFit.length - 1] : BOOKS[0];
-  const bookNext = BOOKS.find((b) => b.chars > snap.total_chars);
-  const ratio = snap.total_chars / bookBase.chars;
-  const ratioText =
-    ratio >= 100
-      ? String(Math.round(ratio))
-      : ratio >= 10
-        ? ratio.toFixed(1)
-        : ratio.toFixed(2);
+  // 写够一本书的字数就算「写完这本」；只关心达成到哪一本、下一本还差多少，
+  // 不做「相当于几本」的折算。
+  const booksDone = BOOKS.filter((b) => snap.total_chars >= b.chars);
+  const bookNext = BOOKS.find((b) => snap.total_chars < b.chars);
+  const bookLast = booksDone.length ? booksDone[booksDone.length - 1] : null;
   const bookPct = bookNext
     ? Math.max(
         0,
         Math.min(
           100,
-          ((snap.total_chars - bookBase.chars) /
-            (bookNext.chars - bookBase.chars)) *
+          ((snap.total_chars - (bookLast?.chars ?? 0)) /
+            (bookNext.chars - (bookLast?.chars ?? 0))) *
             100,
         ),
       )
@@ -268,22 +268,28 @@ export default function StatsPage() {
       </div>
 
       <CollapsibleCard
-        title="相当于写了多少书"
-        desc="累计字数折算成整本著作 · 字数为通行本约数"
+        title="写到哪本书了"
+        desc="累计字数够一本书的字数，就点亮一本 · 字数取常见版本"
       >
         <div className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-2xl font-semibold tabular-nums">{ratioText}</span>
+          <span className="text-2xl font-semibold tabular-nums">
+            {booksDone.length}
+          </span>
           <span className="text-sm text-muted-foreground">
-            本《{bookBase.name}》
+            本已写完
+            {bookLast && booksDone.length > 0 && (
+              <span className="text-foreground"> · 最长一本《{bookLast.name}》</span>
+            )}
           </span>
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          《{bookBase.name}》约 {wan(bookBase.chars)}
-          {bookNext
-            ? ` · 还差 ${wan(bookNext.chars - snap.total_chars)}到《${bookNext.name}》（${wan(
-                bookNext.chars,
-              )}）`
-            : " · 已超过表里最长的一本"}
+          {booksDone.length === 0
+            ? `第一本《${BOOKS[0].name}》还差 ${wan(BOOKS[0].chars - snap.total_chars)}`
+            : bookNext
+              ? `下一本《${bookNext.name}》（${wan(bookNext.chars)}）还差 ${wan(
+                  bookNext.chars - snap.total_chars,
+                )}`
+              : "表里最长的一本也写完了"}
         </div>
         <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
           <div
@@ -294,16 +300,23 @@ export default function StatsPage() {
 
         <div className="mt-3 space-y-0.5">
           {BOOKS.map((b) => {
-            const m = snap.total_chars / b.chars;
             const reached = snap.total_chars >= b.chars;
             return (
               <div
                 key={b.name}
                 className={cn(
-                  "flex items-center gap-3 rounded-lg px-2 py-1 text-xs",
-                  reached && "bg-foreground/[0.05]",
+                  "flex items-center gap-2 rounded-lg px-2 py-1 text-xs",
+                  reached && "bg-primary/[0.07]",
                 )}
               >
+                <span
+                  className={cn(
+                    "w-3 shrink-0 text-center",
+                    reached ? "text-primary" : "text-muted-foreground/40",
+                  )}
+                >
+                  {reached ? "✓" : "·"}
+                </span>
                 <span
                   className={cn(
                     "flex-1 truncate",
@@ -312,16 +325,16 @@ export default function StatsPage() {
                 >
                   《{b.name}》
                 </span>
-                <span className="w-20 shrink-0 text-right tabular-nums text-muted-foreground">
+                <span className="w-16 shrink-0 text-right tabular-nums text-muted-foreground">
                   {wan(b.chars)}
                 </span>
                 <span
                   className={cn(
-                    "w-14 shrink-0 text-right tabular-nums",
-                    reached ? "text-primary" : "text-muted-foreground/60",
+                    "w-24 shrink-0 text-right tabular-nums",
+                    reached ? "text-primary" : "text-muted-foreground/70",
                   )}
                 >
-                  ×{m >= 100 ? Math.round(m) : m.toFixed(m >= 10 ? 1 : 2)}
+                  {reached ? "已写完" : `还差 ${wan(b.chars - snap.total_chars)}`}
                 </span>
               </div>
             );
@@ -329,8 +342,7 @@ export default function StatsPage() {
         </div>
 
         <div className="mt-2 text-[11px] leading-snug text-muted-foreground">
-          同一本书按版本不同字数差很多（《红楼梦》另有 86 万 / 107
-          万等口径），这里统一取通行本约数，只作参照，不当精确值。
+          同一本书按版本不同字数有差异，这里一本只取一个常见值，作参照用，不当精确字数。
         </div>
       </CollapsibleCard>
 
