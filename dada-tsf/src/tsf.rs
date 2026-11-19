@@ -3119,7 +3119,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v327 2026-11-17 initials-head-sound-match+keep-typed-letters+syllable-page1+vault-daa (partial-syllable-prediction + t9-long-cap + thread-detach-no-shutdown + round-corner + dynamic-bg2)";
+pub const DLL_VERSION: &str = "v330 2026-11-19 hook-cspace+keyviz-fit (Ctrl+Space 由低级键盘钩子接管：msctf 在分发前吞掉 Ctrl+空格，TSF 键路径永远收不到；keyviz 键帽按实测文字宽自适应)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3140,6 +3140,9 @@ impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
         // 若懒安装（按键时才装），用户"先按 CapsLock 再打字母"会错过 CapsLock 事件，
         // toggle 不翻转 → 大写直通永不生效。
         ensure_caps_hook();
+        // 【v330】同 ActivateEx：激活态 + 预建消息窗口（见上）
+        TIP_ACTIVE.store(true, Ordering::SeqCst);
+        crate::box_translate::prepare_msg_window();
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -3159,6 +3162,10 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         // 【v187】激活时同步一次系统 CapsLock 态（详见 init_caps_from_system）
         init_caps_from_system();
         ensure_caps_hook();
+        // 【v330】标记「本进程输入法已激活」：Ctrl+Space 钩子靠它判断该不该接管。
+        TIP_ACTIVE.store(true, Ordering::SeqCst);
+        // 消息窗口在 TSF 线程上预建一次，钩子线程才有地方投递语言栏重画。
+        crate::box_translate::prepare_msg_window();
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -3166,6 +3173,9 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         dlog("Deactivate");
+        // 【v330】先撤激活态：Ctrl+Space 钩子的作用域闸门，晚一步就会在别的窗口
+        // 抢键（停用后这个进程不该再吃任何 Ctrl+Space）。
+        TIP_ACTIVE.store(false, Ordering::SeqCst);
         // 【v212】三空格翻译飞行中（读/在线翻译/替换）直接作废：焦点即将改变，
         // 替换阶段的焦点复核必失败；在此显式收尾，避免 stage 卡在非 0 挡住
         // 后续所有三连空格，同时销毁消息窗口（下一轮触发会重建）。
@@ -4449,6 +4459,15 @@ static CAPS_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 /// Ctrl+Alt+M 自测热键的下键边沿状态（防 auto-repeat 连弹菜单）
 static DEV_MENU_DOWN: AtomicBool = AtomicBool::new(false);
 
+/// 【v330】本进程内我们的 TIP 当前是否处于 Activate 态（Deactivate 清 false）。
+///
+/// 只用做 Ctrl+Space 钩子的作用域闸门：钩子是**进程级**的，若不加这个闸门，
+/// 一个还停在激活态、但焦点已经不在它窗口上的老进程会把别的程序的 Ctrl+Space
+/// 抢走。
+pub static TIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Ctrl+Space 下键边沿（防长按 auto-repeat 连翻中英）
+static CSPACE_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// 低级键盘钩子回调：CapsLock(0x14) 按下边沿翻转本地 toggle。
 /// 低级钩子回调运行在安装线程的消息循环中，键盘事件可靠送达（广播给所有钩子，
 /// 不竞争）。回调只访问静态 AtomicBool + 写日志，无宿主对象依赖，进程退出安全。
@@ -4479,6 +4498,41 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 return LRESULT(1);
             }
         }
+        // 【v330】Ctrl+Space 中英切换 —— 交给低级钩子，**这是唯一可信入口**。
+        //
+        // 为什么不在 TSF 键事件里做：msctf 把 Ctrl+Space 当系统热键在**分发前**
+        // 吃掉，TIP 的 OnTestKeyDown/OnKeyDown 根本收不到。日志实证：
+        // 8MB + 17MB 两份 dada_tsf.log 里 `Ctrl+Space -> ascii=` 与
+        // `OPENCLOSE(Ctrl held)` **各 0 次**，而同一时期的 CapsLock 钩子行成百上千
+        // —— 就是「在 PowerShell 里按 Ctrl+空格没反应」的直接原因（用户报的现象
+        // 在记事本/微信里同样成立，只是他先在 PS 里撞见）。
+        //
+        // 低级钩子在输入**分发之前**同步触发，还能吞键（宿主/PSReadLine 都收不到），
+        // 所以在这里接管。闸门三条，缺一不可：
+        //   1. 前台窗口属于本进程 —— 只接管「正在用本进程输入法的那个窗口」；
+        //   2. 本进程 TIP 处于 Activate 态 —— 换到别的输入法就不抢；
+        //   3. 设置里中英快捷键是开的（`shortcut_cn_en`）。
+        // 组词中不切也不吞键（与旧 OPENCLOSE 路径「composing 不切」语义一致），
+        // 把键留给候选选择/上屏。
+        if !kb.is_null() && (*kb).vkCode == 0x20 {
+            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+            let prev = CSPACE_HOOK_DOWN.swap(down, Ordering::SeqCst);
+            if down
+                && !prev
+                && modifier_held(VK_CONTROL)
+                && !modifier_held(VK_MENU)
+                && !shift_held()
+                && TIP_ACTIVE.load(Ordering::SeqCst)
+                && foreground_is_this_process()
+                && crate::config::current().shortcut_cn_en
+                && !is_any_composing()
+            {
+                toggle_ascii_from_hook();
+                // 吞键：应用/PSReadLine 收不到（PSReadLine 默认把 Ctrl+Space 绑到
+                // MenuComplete，不吞的话会边切中英边弹补全菜单）。
+                return LRESULT(1);
+            }
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -4502,6 +4556,40 @@ fn flip_caps_toggle_by_hook() {
     let cur = CAPS_LOCAL_TOGGLE.load(Ordering::SeqCst);
     CAPS_LOCAL_TOGGLE.store(!cur, Ordering::SeqCst);
     dlog(&format!("caps hook 0x14 down -> local toggle={}", !cur));
+}
+
+/// 【v330】前台窗口是否属于本进程（Ctrl+Space 钩子的作用域闸门）。
+///
+/// 钩子是进程级的：同一个 DLL 可能同时住在十几个宿主里，每个都有自己的钩子线程。
+/// 不加这个闸门，只要某个老进程还停在 Activate 态（TF_ACTIVE 未清），它就会把
+/// **别的程序**里按下的 Ctrl+Space 抢走并切自己的 ascii，表现为「在 A 里按，B 里
+/// 图标变了」。加了闸门就只有「前台窗口本来就是本进程」的那一份钩子会动手。
+fn foreground_is_this_process() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == std::process::id()
+    }
+}
+
+/// 【v330】钩子线程里的中英切换。
+///
+/// 钩子线程是**普通线程**：没进 COM 公寓，也不在 TSF 的线程上。所以这里只做
+/// 「纯原子 + 后台 TCP」，**绝不**直接调 `lang_bar::refresh_text()` ——
+/// 那是拿裸 `ITfLangBarItemSink` 指针逐个 `OnUpdate`，跨单元调用会直接崩宿主
+/// （这正是 v304 那批 failfast 的机制）。语言栏重画改为投递到 TSF 线程上的
+/// 消息窗口（`WM_DADA_LANGBAR_REFRESH`），窗口不存在就跳过（下次焦点变化会重画）。
+fn toggle_ascii_from_hook() {
+    let new_ascii = !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
+    crate::lang_bar::SHARED_ASCII.store(new_ascii, Ordering::SeqCst);
+    send_ascii_fire_and_forget(new_ascii);
+    LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+    dlog(&format!("hook Ctrl+Space -> ascii={new_ascii}"));
+    crate::box_translate::post_langbar_refresh();
 }
 
 /// 惰性启动 CapsLock 低级键盘钩子线程（消息循环常驻）。

@@ -44,6 +44,8 @@ use crate::tsf::dlog;
 
 /// 后台翻译完成 → TSF 线程（消息窗口 wndproc）执行替换。
 const WM_DADA_TRANSLATE_DONE: u32 = WM_APP + 0x300;
+/// 【v330】低级键盘钩子线程 → TSF 线程：重画语言栏中英图标。
+const WM_DADA_LANGBAR_REFRESH: u32 = WM_APP + 0x301;
 /// 三连空格时间窗（ms）。weasel 同值。
 const TRIPLE_WINDOW_MS: u64 = 300;
 /// 同一次按键的重复 Test 调用去重窗口（ms）。Word 类宿主会对同一次按键多次
@@ -479,6 +481,12 @@ unsafe extern "system" fn translate_wnd_proc(
         on_translate_done();
         return LRESULT(0);
     }
+    // 【v330】钩子线程发来的「重画语言栏」请求：这里在 TSF 线程上，
+    // `refresh_text()` 拿 ITfLangBarItemSink 指针调 OnUpdate 才是安全的。
+    if msg == WM_DADA_LANGBAR_REFRESH {
+        crate::lang_bar::refresh_text();
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -524,6 +532,34 @@ fn ensure_msg_window() -> Option<HWND> {
         MSG_HWND.store(hwnd.0 as isize as usize, Ordering::SeqCst);
         dlog("TRIPLE-SPACE msg window created");
         Some(hwnd)
+    }
+}
+
+/// 【v330】Activate 时在 TSF 线程上预建消息窗口。
+///
+/// 这条窗口是「钩子线程 → TSF 线程」的唯一回跳通道。必须**在 TSF 线程上**建：
+/// 若等钩子线程来建，wndproc 就绑在钩子线程的消息循环上，跨单元调
+/// `ITfLangBarItemSink` 反而更危险。
+pub(crate) fn prepare_msg_window() {
+    let _ = ensure_msg_window();
+}
+
+/// 【v330】低级键盘钩子线程：请求 TSF 线程重画语言栏中英图标。
+///
+/// 窗口不存在（未 Activate / 已 Deactivate）就直接放弃 —— 绝不在钩子线程
+/// 现建窗口，也不直接摸 sink 指针。下次焦点变化时语言栏本来就会重画。
+pub(crate) fn post_langbar_refresh() {
+    let raw = MSG_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_DADA_LANGBAR_REFRESH,
+            WPARAM(0),
+            LPARAM(0),
+        );
     }
 }
 
