@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::os::windows::process::CommandExt;
 use windows::core::{implement, Interface, IUnknown, IUnknownImpl, GUID, Ref, Result, BOOL};
@@ -859,7 +859,10 @@ pub struct DadaTsf {
 
 /// 【v333】被打断的组词现场。
 struct ResumeSnap {
-    /// 组词原来所在文档（DocumentMgr 裸指针），只有回到这个文档才恢复
+    /// 组词原来所在**窗口**（顶层句柄）。Chromium/Electron 每次重新聚焦常常换一个
+    /// DocumentMgr（文档 id 对不上），所以恢复只认窗口，不认文档。
+    hwnd: isize,
+    /// 原来的文档 id，仅用于日志
     doc_id: u64,
     preedit: String,
     resp: TsfResponse,
@@ -1290,6 +1293,8 @@ static MODE_BY_HWND: Mutex<Option<(Vec<(isize, bool)>, isize)>> = Mutex::new(Non
 /// 最近一次「按窗口恢复模式」的时刻（ms）：这段时间内不许用引擎回的旧 ascii
 /// 反向覆盖（SetAsciiMode 走的是独立后台连接，和紧接着的首键存在竞态）。
 static LAST_MODE_RESTORE_MS: AtomicU64 = AtomicU64::new(0);
+/// 当前所在窗口（顶层句柄）。组词现场按它存，所以在**焦点事件改变它之前**取值。
+static CURRENT_WIN: AtomicIsize = AtomicIsize::new(0);
 /// 进程内最多记多少个窗口（超出按最近最少使用淘汰）
 const MODE_HWND_CAP: usize = 48;
 
@@ -1325,6 +1330,7 @@ fn remember_mode_for_foreground(ascii: bool) {
     if key == 0 {
         return;
     }
+    CURRENT_WIN.store(key, Ordering::SeqCst);
     with_mode_map(|map, _last| {
         if let Some(e) = map.iter_mut().find(|(k, _)| *k == key) {
             e.1 = ascii;
@@ -1339,28 +1345,26 @@ fn remember_mode_for_foreground(ascii: bool) {
 
 /// 焦点换到别的窗口：先把**上一个**窗口的状态存好，再把目标窗口的状态套回来
 /// （目标窗口没见过就按当前状态记一份）。返回是否真的切换了窗口。
+///
+/// 同一个窗口重复发焦点事件时**什么都不做** —— 旧版会拿当前状态把记忆覆盖掉，
+/// 结果"切到英文窗口再点一下输入框就又被记成中文"，记忆形同虚设。
 pub fn switch_window_mode_on_focus() -> bool {
     let key = fg_hwnd_key();
     if key == 0 {
         return false;
     }
     let cur = crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
+    let prev = CURRENT_WIN.swap(key, Ordering::SeqCst);
+    if prev == key {
+        return false;
+    }
     let mut applied: Option<bool> = None;
-    let changed = with_mode_map(|map, last| {
-        if *last == key {
-            // 子窗口之间移动、或宿主重复发焦点事件：不当作切换窗口
-            if let Some(e) = map.iter_mut().find(|(k, _)| *k == key) {
-                e.1 = cur;
-            } else {
-                map.push((key, cur));
-            }
-            return false;
-        }
-        if *last != 0 {
-            match map.iter_mut().find(|(k, _)| *k == *last) {
+    with_mode_map(|map, last| {
+        if prev != 0 {
+            match map.iter_mut().find(|(k, _)| *k == prev) {
                 Some(e) => e.1 = cur,
                 None => {
-                    map.push((*last, cur));
+                    map.push((prev, cur));
                     if map.len() > MODE_HWND_CAP {
                         map.remove(0);
                     }
@@ -1378,11 +1382,7 @@ pub fn switch_window_mode_on_focus() -> bool {
                 cur
             }
         });
-        true
     });
-    if !changed {
-        return false;
-    }
     if let Some(want) = applied {
         if want != cur {
             LAST_MODE_RESTORE_MS.store(now_ms(), Ordering::SeqCst);
@@ -2375,7 +2375,13 @@ impl DadaTsf {
     ///
     /// 返回是否真的存下了现场。
     fn park_for_switch(&self, doc_id: u64) -> bool {
-        if doc_id == 0 || !self.composing.load(Ordering::SeqCst) {
+        // 【v333 修】组词一定发生在**当前窗口**里，用 `CURRENT_WIN` 记录，
+        // 而不是拿焦点事件里那个"新窗口"的 id。
+        let hwnd = {
+            let c = CURRENT_WIN.load(Ordering::SeqCst);
+            if c != 0 { c } else { fg_hwnd_key() }
+        };
+        if !self.composing.load(Ordering::SeqCst) {
             return false;
         }
         let preedit = self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2384,10 +2390,11 @@ impl DadaTsf {
             return false;
         }
         dlog(&format!(
-            "v333 park composition doc=0x{doc_id:x} preedit={preedit} cand={}",
+            "v333 park composition win=0x{hwnd:x} doc=0x{doc_id:x} preedit={preedit} cand={}",
             resp.as_ref().map(|r| r.candidates.len()).unwrap_or(0)
         ));
         *self.resume.lock().unwrap_or_else(|e| e.into_inner()) = Some(ResumeSnap {
+            hwnd,
             doc_id,
             preedit,
             resp: resp.unwrap(),
@@ -2409,19 +2416,23 @@ impl DadaTsf {
         true
     }
 
-    /// 【v333】焦点回到**原来那个文档**：把存下的现场原地重建（拼音 + 候选都回来）。
+    /// 【v333】焦点回到**原来那个窗口**：把存下的现场原地重建（拼音 + 候选都回来）。
+    ///
+    /// 只认窗口、不认文档：Chromium/Electron 每次重新聚焦往往换一个 DocumentMgr，
+    /// 拿文档 id 比会永远对不上（实测就是"切回来只剩拼音、候选没了" —— 现场存了
+    /// 但一次都没恢复）。
     ///
     /// 重建走 `sync_composition`，它自己会先用 `last_preedit` 核实左侧是否已有
-    /// 一段同样的拼音（宿主没清干净的情况），核实通过就先删掉再写，
-    /// 所以不会出现「nihaoni hao」这种重复。
-    fn try_resume(&self, doc_id: u64) {
-        if doc_id == 0 || self.composing.load(Ordering::SeqCst) {
+    /// 一段同样的拼音（宿主把组词固化成正文的情况），核实通过就先删掉再写，
+    /// 所以能把"已经掉进正文的那串拼音"重新变回组词。
+    fn try_resume(&self, hwnd: isize) {
+        if hwnd == 0 || self.composing.load(Ordering::SeqCst) {
             return;
         }
         let snap = {
             let mut g = self.resume.lock().unwrap_or_else(|e| e.into_inner());
             match g.as_ref() {
-                Some(s) if s.doc_id == doc_id => g.take(),
+                Some(s) if s.hwnd == hwnd => g.take(),
                 _ => None,
             }
         };
@@ -2432,7 +2443,8 @@ impl DadaTsf {
             return;
         }
         dlog(&format!(
-            "v333 resume composition doc=0x{doc_id:x} age={age}ms preedit={} cand={}",
+            "v333 resume composition win=0x{hwnd:x} doc=0x{:x} age={age}ms preedit={} cand={}",
+            snap.doc_id,
             snap.preedit,
             snap.resp.candidates.len()
         ));
@@ -2748,6 +2760,13 @@ impl DadaTsf {
         // 「msctf 吞掉已认领键却不送 OnKeyDown」而残留的 armed 标志（仅非空格键；
         // 空格键自己的 armed 由下面消费）。
         crate::box_translate::note_key_delivered(vkey);
+        // 【v333 兜底】有的宿主（尤其 Chromium 自绘框）切回来**不发 OnSetFocus**，
+        // 上一轮被弹窗打断的组词现场就永远等不到恢复。这里在按键入口补一次：
+        // 只认「同一个窗口 + 2 分钟内 + 现在没在组词」，命中就把拼音/候选画回来，
+        // 然后这一键照常送引擎（引擎缓冲没被清过，正好接着打）。
+        if !self.composing.load(Ordering::SeqCst) {
+            self.try_resume(fg_hwnd_key());
+        }
         // 【v212 三空格整框翻译】OnTestKeyDown 已认领的第三次空格在此执行并吞键。
         // 双保险只认「无修饰键的空格」：armed 只可能由该条件置起；万一因
         // msctf 吞键不送 OnKeyDown 而残留，下一个非空格键会经上面清掉。
@@ -3383,7 +3402,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v334 2026-11-20 per-window-mode (每个窗口各自记住中/英；切焦点套回该窗口上次的状态，首键 400ms 内不许引擎旧值反向覆盖)" ;
+pub const DLL_VERSION: &str = "v335 2026-11-20 resume-by-window (组词现场按窗口恢复，不再认文档 id；按键入口兜底恢复；按窗口中英记忆不再被重复焦点事件覆盖)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3742,11 +3761,6 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
         pdimfocus: Ref<'_, ITfDocumentMgr>,
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
-        // 【v334】每个窗口各自记住中/英：切换窗口时把目标窗口的状态套回来。
-        // 游戏强制英文态期间不动（那时模式由游戏检测接管）。
-        if !self.this.game_forced_ascii.load(Ordering::SeqCst) {
-            switch_window_mode_on_focus();
-        }
         // 鐒︾偣鏂囨。鍙樺寲锛氳縼绉?context sink
         let new_ctx = pdimfocus.cloned().and_then(|d| unsafe { d.GetTop().ok() });
         let old = self.this.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3880,8 +3894,8 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                 if parked {
                     dlog("OnSetFocus doc changed -> parked for resume + abandon");
                 } else {
-                    // 回到的正是刚才存下现场的那个文档 ⇒ 原地恢复
-                    self.this.try_resume(new_id);
+                    // 回到的正是刚才存下现场的那个**窗口** ⇒ 原地恢复
+                    self.this.try_resume(fg_hwnd_key());
                     dlog("OnSetFocus doc changed -> abandon");
                 }
             } else if self.this.composing.load(Ordering::SeqCst) && !(flicker || (same_doc && never_lost)) {
@@ -3891,7 +3905,7 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                 // sync_composition 内部会先核实左侧那段拼音再整体替换，不会重复）。
                 if self.this.park_for_switch(new_id) {
                     dlog("OnSetFocus real switch -> park + resume composition");
-                    self.this.try_resume(new_id);
+                    self.this.try_resume(fg_hwnd_key());
                 } else {
                     self.this.clear_composition();
                     dlog("OnSetFocus real switch -> clear composition");
@@ -3903,10 +3917,15 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                     "OnSetFocus flicker -> keep composition"
                 });
             } else {
-                // 焦点回到某个文档、手上又没有组词：若这正是刚才被抢走焦点的那个
-                // 文档，把存下的拼音 + 候选原地恢复。
-                self.this.try_resume(new_id);
+                // 焦点回到某个窗口、手上又没有组词：若这正是刚才被抢走焦点的那个
+                // 窗口，把存下的拼音 + 候选原地恢复。
+                self.this.try_resume(fg_hwnd_key());
             }
+        }
+        // 【v334】最后再按窗口套中英状态：放在组词现场处理**之后**，
+        // 这样 `park_for_switch` 读到的 `CURRENT_WIN` 还是原来那个窗口。
+        if !self.this.game_forced_ascii.load(Ordering::SeqCst) {
+            switch_window_mode_on_focus();
         }
         Ok(())
     }
