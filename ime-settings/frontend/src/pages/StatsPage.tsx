@@ -37,15 +37,6 @@ const BOOKS: { name: string; chars: number }[] = [
   { name: "明朝那些事儿", chars: 1_472_000 },
 ];
 
-/** 字数 → 读者口径（不足一万报字，一万以上报万字） */
-function wan(n: number): string {
-  if (n >= 10_000) {
-    const w = n / 10_000;
-    return `${w >= 100 ? w.toFixed(0) : w.toFixed(1)} 万字`;
-  }
-  return `${fmt(n)} 字`;
-}
-
 const fmt = (n: number) => (n || 0).toLocaleString("zh-CN");
 
 function pad(n: number) {
@@ -68,11 +59,13 @@ function Kpi({
   value,
   unit,
   hint,
+  extra,
 }: {
   label: string;
   value: string;
   unit?: string;
   hint?: string;
+  extra?: string;
 }) {
   return (
     <div className="rounded-2xl border border-border/50 bg-foreground/[0.04] px-4 py-3.5">
@@ -85,6 +78,11 @@ function Kpi({
           <span className="text-xs text-muted-foreground">{unit}</span>
         )}
       </div>
+      {extra && (
+        <div className="mt-1 text-[11px] leading-snug text-primary/90">
+          {extra}
+        </div>
+      )}
       {hint && (
         <div className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
           {hint}
@@ -180,21 +178,11 @@ export default function StatsPage() {
     : "—";
 
   // 写够一本书的字数就算「写完这本」；只关心达成到哪一本、下一本还差多少，
-  // 不做「相当于几本」的折算。
-  const booksDone = BOOKS.filter((b) => snap.total_chars >= b.chars);
-  const bookNext = BOOKS.find((b) => snap.total_chars < b.chars);
-  const bookLast = booksDone.length ? booksDone[booksDone.length - 1] : null;
-  const bookPct = bookNext
-    ? Math.max(
-        0,
-        Math.min(
-          100,
-          ((snap.total_chars - (bookLast?.chars ?? 0)) /
-            (bookNext.chars - (bookLast?.chars ?? 0))) *
-            100,
-        ),
-      )
-    : 100;
+  // 一句话对比：取「字数 ≤ 累计」里最长的一本，写成「相当于一本《XX》」。
+  const bookHit = BOOKS.filter((b) => snap.total_chars >= b.chars).pop();
+  const bookLine = bookHit
+    ? `相当于一本《${bookHit.name}》`
+    : `还没到一本《${BOOKS[0].name}》`;
 
   return (
     <div className="w-full space-y-4">
@@ -243,6 +231,7 @@ export default function StatsPage() {
           label="累计字数"
           value={fmt(snap.total_chars)}
           unit="字"
+          extra={bookLine}
           hint={`自 ${firstDay} 起 · 共 ${fmt(snap.total_commits)} 次上屏${
             snap.estimated_days
               ? ` · 其中 ${fmt(snap.estimated_days)} 天按词库推算`
@@ -266,85 +255,6 @@ export default function StatsPage() {
           )} 字`}
         />
       </div>
-
-      <CollapsibleCard
-        title="写到哪本书了"
-        desc="累计字数够一本书的字数，就点亮一本 · 字数取常见版本"
-      >
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-2xl font-semibold tabular-nums">
-            {booksDone.length}
-          </span>
-          <span className="text-sm text-muted-foreground">
-            本已写完
-            {bookLast && booksDone.length > 0 && (
-              <span className="text-foreground"> · 最长一本《{bookLast.name}》</span>
-            )}
-          </span>
-        </div>
-        <div className="mt-1 text-xs text-muted-foreground">
-          {booksDone.length === 0
-            ? `第一本《${BOOKS[0].name}》还差 ${wan(BOOKS[0].chars - snap.total_chars)}`
-            : bookNext
-              ? `下一本《${bookNext.name}》（${wan(bookNext.chars)}）还差 ${wan(
-                  bookNext.chars - snap.total_chars,
-                )}`
-              : "表里最长的一本也写完了"}
-        </div>
-        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
-          <div
-            className="h-full rounded-full bg-primary/70"
-            style={{ width: `${bookPct}%` }}
-          />
-        </div>
-
-        <div className="mt-3 space-y-0.5">
-          {BOOKS.map((b) => {
-            const reached = snap.total_chars >= b.chars;
-            return (
-              <div
-                key={b.name}
-                className={cn(
-                  "flex items-center gap-2 rounded-lg px-2 py-1 text-xs",
-                  reached && "bg-primary/[0.07]",
-                )}
-              >
-                <span
-                  className={cn(
-                    "w-3 shrink-0 text-center",
-                    reached ? "text-primary" : "text-muted-foreground/40",
-                  )}
-                >
-                  {reached ? "✓" : "·"}
-                </span>
-                <span
-                  className={cn(
-                    "flex-1 truncate",
-                    reached ? "text-foreground" : "text-muted-foreground",
-                  )}
-                >
-                  《{b.name}》
-                </span>
-                <span className="w-16 shrink-0 text-right tabular-nums text-muted-foreground">
-                  {wan(b.chars)}
-                </span>
-                <span
-                  className={cn(
-                    "w-24 shrink-0 text-right tabular-nums",
-                    reached ? "text-primary" : "text-muted-foreground/70",
-                  )}
-                >
-                  {reached ? "已写完" : `还差 ${wan(b.chars - snap.total_chars)}`}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="mt-2 text-[11px] leading-snug text-muted-foreground">
-          同一本书按版本不同字数有差异，这里一本只取一个常见值，作参照用，不当精确字数。
-        </div>
-      </CollapsibleCard>
 
       <CollapsibleCard
         title="近 30 天"
