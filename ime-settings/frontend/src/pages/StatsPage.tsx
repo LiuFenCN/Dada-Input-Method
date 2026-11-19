@@ -68,7 +68,7 @@ function Kpi({
   extra?: string;
 }) {
   return (
-    <div className="rounded-2xl border border-border/50 bg-foreground/[0.04] px-4 py-3.5">
+    <div className="flex h-full flex-col rounded-2xl border border-border/50 bg-foreground/[0.04] px-4 py-3.5">
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className="mt-1 flex items-baseline gap-1">
         <span className="text-2xl font-semibold tabular-nums leading-none">
@@ -79,12 +79,17 @@ function Kpi({
         )}
       </div>
       {extra && (
-        <div className="mt-1 text-[11px] leading-snug text-primary/90">
+        <div
+          className={cn(
+            "text-[11px] leading-snug text-primary/90",
+            hint ? "mt-1" : "mt-auto pt-2",
+          )}
+        >
           {extra}
         </div>
       )}
       {hint && (
-        <div className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+        <div className="mt-auto pt-2 text-[11px] leading-snug text-muted-foreground">
           {hint}
         </div>
       )}
