@@ -296,17 +296,4 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
-  /** 按历史词库快照推算「统计上线之前」的每日数据（结果带 estimated 标记） */
-  statsBackfill: () =>
-    request<{
-      ok: boolean;
-      from: string;
-      to: string;
-      days: number;
-      words: number;
-      chars: number;
-      snapshots: number;
-      method: string;
-      reason: string;
-    }>("/api/stats/backfill", { method: "POST", body: "{}" }),
 };

@@ -8,6 +8,37 @@ import { cn } from "@/lib/utils";
 
 const POLL_MS = 5000;
 
+/**
+ * 书籍字数表（通行本 / 电子书版权页口径的约数，只用于「相当于写了多少本书」的趣味换算）。
+ *
+ * 为什么取这些数字：同名书按版本不同字数差很多（红楼梦就有 73 万 / 86 万 / 107 万几种口径），
+ * 这里统一取最常见的那一个，并在卡片里注明「约数」，不假装精确。
+ * 出处：《红楼梦》731,017 / 《三国演义》734,321 / 《西游记》82 万 / 《水浒传》96 万（通行本字数表）；
+ * 《围城》23.89 万（QQ 阅读版权页）；《活着》12 万（余华自述）；《三体》三部曲 88.11 万（QQ 阅读）；
+ * 《平凡的世界》104 万（新华网）；《论语》约 1.6 万、《道德经》约 5 千（通行本约数）。
+ */
+const BOOKS: { name: string; chars: number }[] = [
+  { name: "道德经", chars: 5_000 },
+  { name: "论语", chars: 16_000 },
+  { name: "活着", chars: 120_000 },
+  { name: "围城", chars: 239_000 },
+  { name: "红楼梦", chars: 731_000 },
+  { name: "三国演义", chars: 734_000 },
+  { name: "西游记", chars: 820_000 },
+  { name: "三体（三部曲）", chars: 881_000 },
+  { name: "水浒传", chars: 960_000 },
+  { name: "平凡的世界", chars: 1_040_000 },
+];
+
+/** 字数 → 万字文案（不足一万就报字） */
+function wan(n: number): string {
+  if (n >= 10_000) {
+    const w = n / 10_000;
+    return `${w >= 100 ? w.toFixed(0) : w.toFixed(1)} 万字`;
+  }
+  return `${fmt(n)} 字`;
+}
+
 const fmt = (n: number) => (n || 0).toLocaleString("zh-CN");
 
 function pad(n: number) {
@@ -59,7 +90,6 @@ function Kpi({
 export default function StatsPage() {
   const [snap, setSnap] = useState<StatsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const timer = useRef<number | null>(null);
 
@@ -118,40 +148,6 @@ export default function StatsPage() {
     }
   };
 
-  /**
-   * 按历史词库快照推算「统计上线之前」的每日数据。
-   * 明确告诉用户这是推算：真实逐键记录只有统计上线那天之后才有。
-   */
-  const backfill = async () => {
-    if (
-      !window.confirm(
-        "用词库历史备份推算统计上线之前的每日数据？\n" +
-          "这些天会标记为「推算」，与真实记录分开显示，不会覆盖真实数据。",
-      )
-    )
-      return;
-    setBusy(true);
-    try {
-      const r = await api.statsBackfill();
-      if (!r.ok) {
-        setError(r.reason || "推算失败");
-        setNote(null);
-      } else {
-        setError(null);
-        setNote(
-          `已推算 ${r.from} ~ ${r.to} 共 ${r.days} 天（约 ${r.chars.toLocaleString(
-            "zh-CN",
-          )} 字，依据 ${r.snapshots} 份词库快照）`,
-        );
-      }
-      load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   if (!snap) {
     return (
       <div className="w-full space-y-4">
@@ -176,6 +172,30 @@ export default function StatsPage() {
     ? new Date(snap.first_ms).toLocaleDateString("zh-CN")
     : "—";
 
+  // 把累计字数折算成整本书：取「字数 ≤ 累计」里最长的一本作基准，
+  // 再告诉用户还差多少到下一本，进度条走的就是基准 → 下一本这一段。
+  const bookFit = BOOKS.filter((b) => b.chars <= snap.total_chars);
+  const bookBase = bookFit.length ? bookFit[bookFit.length - 1] : BOOKS[0];
+  const bookNext = BOOKS.find((b) => b.chars > snap.total_chars);
+  const ratio = snap.total_chars / bookBase.chars;
+  const ratioText =
+    ratio >= 100
+      ? String(Math.round(ratio))
+      : ratio >= 10
+        ? ratio.toFixed(1)
+        : ratio.toFixed(2);
+  const bookPct = bookNext
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          ((snap.total_chars - bookBase.chars) /
+            (bookNext.chars - bookBase.chars)) *
+            100,
+        ),
+      )
+    : 100;
+
   return (
     <div className="w-full space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -194,9 +214,6 @@ export default function StatsPage() {
               onCheckedChange={toggle}
             />
           </div>
-          <Button variant="outline" size="sm" disabled={busy} onClick={backfill}>
-            按词库补全历史
-          </Button>
           <Button variant="outline" size="sm" disabled={busy} onClick={clear}>
             清空
           </Button>
@@ -206,12 +223,6 @@ export default function StatsPage() {
       {error && (
         <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {error}
-        </div>
-      )}
-
-      {note && (
-        <div className="rounded-xl border border-border/60 bg-foreground/[0.04] px-3 py-2 text-xs text-muted-foreground">
-          {note}
         </div>
       )}
 
@@ -257,8 +268,75 @@ export default function StatsPage() {
       </div>
 
       <CollapsibleCard
+        title="相当于写了多少书"
+        desc="累计字数折算成整本著作 · 字数为通行本约数"
+      >
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-2xl font-semibold tabular-nums">{ratioText}</span>
+          <span className="text-sm text-muted-foreground">
+            本《{bookBase.name}》
+          </span>
+        </div>
+        <div className="mt-1 text-xs text-muted-foreground">
+          《{bookBase.name}》约 {wan(bookBase.chars)}
+          {bookNext
+            ? ` · 还差 ${wan(bookNext.chars - snap.total_chars)}到《${bookNext.name}》（${wan(
+                bookNext.chars,
+              )}）`
+            : " · 已超过表里最长的一本"}
+        </div>
+        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
+          <div
+            className="h-full rounded-full bg-primary/70"
+            style={{ width: `${bookPct}%` }}
+          />
+        </div>
+
+        <div className="mt-3 space-y-0.5">
+          {BOOKS.map((b) => {
+            const m = snap.total_chars / b.chars;
+            const reached = snap.total_chars >= b.chars;
+            return (
+              <div
+                key={b.name}
+                className={cn(
+                  "flex items-center gap-3 rounded-lg px-2 py-1 text-xs",
+                  reached && "bg-foreground/[0.05]",
+                )}
+              >
+                <span
+                  className={cn(
+                    "flex-1 truncate",
+                    reached ? "text-foreground" : "text-muted-foreground",
+                  )}
+                >
+                  《{b.name}》
+                </span>
+                <span className="w-20 shrink-0 text-right tabular-nums text-muted-foreground">
+                  {wan(b.chars)}
+                </span>
+                <span
+                  className={cn(
+                    "w-14 shrink-0 text-right tabular-nums",
+                    reached ? "text-primary" : "text-muted-foreground/60",
+                  )}
+                >
+                  ×{m >= 100 ? Math.round(m) : m.toFixed(m >= 10 ? 1 : 2)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-2 text-[11px] leading-snug text-muted-foreground">
+          同一本书按版本不同字数差很多（《红楼梦》另有 86 万 / 107
+          万等口径），这里统一取通行本约数，只作参照，不当精确值。
+        </div>
+      </CollapsibleCard>
+
+      <CollapsibleCard
         title="近 30 天"
-        desc={`单日最多 ${fmt(maxDay)} 字 · 斜纹柱为按词库推算`}
+        desc={`单日最多 ${fmt(maxDay)} 字 · 描边柱为按词库推算`}
       >
         <div className="flex h-[150px] items-end gap-[3px]">
           {days30.map((d) => {
@@ -405,7 +483,7 @@ export default function StatsPage() {
         数据文件：data/input_stats.json（本机，可关闭、可清空）。
         <br />
         <span className="text-foreground/70">
-          「按词库补全历史」是推算：真实逐键记录只有统计上线当天之后才有；
+          标注为「推算」的日子不是逐键记录：真实计数只有统计上线当天之后才有；
           更早的日子用 user_dict 历史备份里「同一批词计数涨了多少」反推，再按实测字/词比换算，
           全部标记为 estimated，与真实数据分开显示，且绝不覆盖真实记录。
         </span>

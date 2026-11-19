@@ -361,17 +361,6 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             }
             ok_resp(serde_json::json!({ "enabled": enabled }))
         }
-        (Method::Post, "/api/stats/backfill") => {
-            // 【v332】按词库历史快照推算「统计上线前」的日序列（结果带 estimated 标记）
-            let resp = config::core_http(STATS_PORT, "POST", "/stats/backfill", "{}");
-            if resp.is_empty() {
-                return fail_resp(200, "输入法引擎未启动，无法推算历史数据");
-            }
-            match serde_json::from_str::<serde_json::Value>(&resp) {
-                Ok(v) => ok_resp(v),
-                Err(_) => fail_resp(500, "推算返回解析失败"),
-            }
-        }
         (Method::Post, "/api/stats/clear") => {
             let resp = config::core_http(STATS_PORT, "POST", "/stats/clear", "{}");
             if resp.is_empty() {

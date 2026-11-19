@@ -1167,15 +1167,6 @@ fn serve_stats_conn(
             }
             ("200 OK", r#"{"ok":true,"cleared":true}"#.to_string())
         }
-        // 【v332】按历史词库快照补「统计上线之前」的日序列。
-        // 结果一律带 estimated=true，设置页必须区别显示 —— 这是推算，不是测量。
-        ("POST", "/stats/backfill") => match stats.lock() {
-            Ok(mut s) => {
-                let report = s.backfill_from_lexicon(data_dir());
-                ("200 OK", serde_json::to_string(&report).unwrap_or_else(|_| r#"{"ok":false}"#.to_string()))
-            }
-            Err(_) => ("500 Internal Server Error", r#"{"ok":false}"#.to_string()),
-        },
         _ => ("404 Not Found", r#"{"ok":false,"error":"not found"}"#.to_string()),
     };
 
