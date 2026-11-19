@@ -173,11 +173,7 @@ export default function StatsPage() {
   const maxHour = Math.max(1, ...hours);
   const topWords = snap.words.slice(0, 20);
   const maxWord = Math.max(1, ...topWords.map((w) => w.count));
-  const firstDay = snap.first_ms
-    ? new Date(snap.first_ms).toLocaleDateString("zh-CN")
-    : "—";
 
-  // 写够一本书的字数就算「写完这本」；只关心达成到哪一本、下一本还差多少，
   // 一句话对比：取「字数 ≤ 累计」里最长的一本，写成「相当于一本《XX》」。
   const bookHit = BOOKS.filter((b) => snap.total_chars >= b.chars).pop();
   const bookLine = bookHit
@@ -232,11 +228,6 @@ export default function StatsPage() {
           value={fmt(snap.total_chars)}
           unit="字"
           extra={bookLine}
-          hint={`自 ${firstDay} 起 · 共 ${fmt(snap.total_commits)} 次上屏${
-            snap.estimated_days
-              ? ` · 其中 ${fmt(snap.estimated_days)} 天按词库推算`
-              : ""
-          }`}
         />
         <Kpi
           label="实时速度"
