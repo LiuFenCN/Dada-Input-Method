@@ -872,6 +872,19 @@ struct ResumeSnap {
 /// 现场有效期：超过两分钟就当用户已经放弃这半截拼音，不再恢复。
 const RESUME_TTL_MS: u64 = 120_000;
 
+/// 【v336】最近一次「文档里确实写着一串等待上屏的拼音」的时刻（ms）。
+///
+/// v335 的恢复完全依赖 `park_for_switch`：只有焦点事件到达时 `composing` 还是 true
+/// 才存得下现场。实测微信（pid=13164）这一路**一条 park 日志都没有** ——
+/// 焦点被抢走那一刻本地状态已经被宿主终止组词/提交收尾清掉，现场没存成，
+/// 回来自然恢复不出候选，只剩文档里那截裸拼音。
+///
+/// 引擎缓冲其实一直是活的（焦点切换从不 Reset），所以真正的真源是 `last_resp`
+/// 里那串 preedit：只要它还非空、且窗口没换，回到同一窗口就把组词重建出来。
+static LAST_PREEDIT_MS: AtomicU64 = AtomicU64::new(0);
+/// 这个「无现场恢复」的有效期。太长了会把早已过期的半截拼音重新塞回正文。
+const RESUME_HINT_TTL_MS: u64 = 30_000;
+
 impl Default for DadaTsf {
     fn default() -> Self {
         init_panic_hook();
@@ -1735,6 +1748,11 @@ impl DadaTsf {
                 tsf.preedit_len.store(resp2.preedit.chars().count() as i32, Ordering::SeqCst);
                 // 【v239】记下"我们真正写进文档的那串字"，供下次左扩前核实
                 *tsf.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = resp2.preedit.clone();
+                // 【v336】文档里此刻是否有待上屏的拼音：给「无现场恢复」当闸门
+                LAST_PREEDIT_MS.store(
+                    if resp2.preedit.is_empty() { 0 } else { now_ms },
+                    Ordering::SeqCst,
+                );
             }
 
             // 棣栨锛氬甫 sink 鍒涘缓缁勮瘝锛坵easel 鍚屾锛?
@@ -2094,6 +2112,52 @@ impl DadaTsf {
     ///
     /// `keep_assoc`（【联想 v249】）：本次上屏之后引擎已经产出了联想候选，
     /// 候选窗要**留在新光标处**继续显示，不能立刻 hide_now 掉。
+    /// 【v336】上屏核实：读回光标左侧 `len(commit)` 个字符，确认这段字真写进了文档。
+    ///
+    /// commit1（SetText）和 commit2（EndComposition）是两个并发异步编辑会话，
+    /// 实测同毫秒进入。谁先跑不保证：宿主先 End 掉组词时，commit1 手上那个
+    /// range 已经死了 —— `SetText` 返回 S_OK 但文档一个字都没变，用户看到的就是
+    /// 「上屏那一刻整段消失」。这里在上屏收尾后只**读**一次核实，没落地才补写。
+    ///
+    /// 补写前两道闸：读不到（返回 None）不补；末尾还是 ASCII 字母（遗留拼音）
+    /// 也不补 —— 补中文会和那截拼音粘在一起，比缺字更糟。
+    unsafe fn verify_commit_landed(ec: u32, caret: &ITfRange, text: &str) {
+        let units = text.encode_utf16().count();
+        if units == 0 {
+            return;
+        }
+        let left = read_left_text(ec, caret, units);
+        if matches!(&left, Some(s) if s == text) {
+            return;
+        }
+        let Some(s) = left else {
+            dlog("v336 commit verify: left unreadable -> skip");
+            return;
+        };
+        if s.chars()
+            .rev()
+            .take(units)
+            .all(|c| c.is_ascii_alphabetic() || c == ' ')
+        {
+            dlog(&format!(
+                "v336 commit verify MISS pinyin-left {s:?} want={text:?} -> skip"
+            ));
+            return;
+        }
+        dlog(&format!(
+            "v336 commit verify MISS left={s:?} want={text:?} -> reinsert"
+        ));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if caret.SetText(ec, 0, &wide).is_ok() {
+            if let Some(ctx) = self_ctx() {
+                move_caret_end(ec, &ctx, caret);
+            }
+            dlog("v336 commit reinsert ok");
+        } else {
+            dlog("v336 commit reinsert ERR");
+        }
+    }
+
     fn commit_text(&self, text: String, keep_assoc: bool) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         // 自杀宽限戳：本次提交内部 EndComposition 触发的 OnCompositionTerminated
@@ -2219,6 +2283,7 @@ impl DadaTsf {
         });
         // v20 会话2：EndComposition（单独编辑会话，range 未被本次 SetText 触碰 → 收尾不卡）
         let comp_end = comp_owned.clone();
+        let text2 = text.clone();
         self.request_edit_session(move |ec| {
             dlog("commit2 edit start");
             if let Some(tsf) = current_tsf() {
@@ -2232,6 +2297,14 @@ impl DadaTsf {
                     dlog("commit2 EndComp done");
                     if let Some(r) = range {
                         let _ = r.Collapse(ec, TF_ANCHOR_END);
+                        // 【v336】上屏核实：commit1 的 SetText 和本会话是两个并发
+                        // 异步编辑会话（实测两个 DoEditSession 同毫秒进入）。宿主
+                        // 先执行 EndComposition 时，commit1 拿到的是**已死**的
+                        // 组词范围 —— SetText 返回 S_OK 却什么也没写进文档。
+                        // 表现就是微信里「打了一串，上屏那一刻整段不见了，重打一次
+                        // 才出现一次」（日志：同一句 `commit="内容多"` 提交两次）。
+                        // 这里在收尾后读回左侧文本核实，没落地就补写一次。
+                        Self::verify_commit_landed(ec, &r, &text2);
                         let new_sel = [TF_SELECTION {
                             range: ManuallyDrop::new(Some(r)),
                             style: TF_SELECTIONSTYLE {
@@ -2457,6 +2530,53 @@ impl DadaTsf {
             .store(snap.preedit.chars().count() as i32, Ordering::SeqCst);
         *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = snap.preedit.clone();
         self.sync_composition(&snap.resp);
+    }
+
+    /// 【v336】没有 park 现场时的兜底恢复：靠 `last_resp` 的 preedit 重建组词。
+    ///
+    /// 触发条件（全部必须满足，宁可少恢复也不乱恢复）：
+    /// * 现在没在组词；
+    /// * 目标窗口就是这套输入的窗口（`CURRENT_WIN`），换了窗口一律不动；
+    /// * 30 秒内文档里确实还写着一串 preedit（`LAST_PREEDIT_MS`）；
+    /// * `last_resp` 里还有那串 preedit。
+    ///
+    /// 重建走 `sync_composition`：它拿 `last_preedit` 核实左侧那段拼音后整体替换，
+    /// 所以「宿主把组词固化成正文」这种情况会被还原成组词，不会写第二遍。
+    fn resume_from_hint(&self, hwnd: isize) {
+        if hwnd == 0 || self.composing.load(Ordering::SeqCst) {
+            return;
+        }
+        let cur = CURRENT_WIN.load(Ordering::SeqCst);
+        if cur != 0 && cur != hwnd {
+            return;
+        }
+        // 有 park 现场时以现场为准（try_resume 已经在前面跑过）
+        if self.resume.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
+        let ts = LAST_PREEDIT_MS.load(Ordering::SeqCst);
+        if ts == 0 || now_ms().saturating_sub(ts) > RESUME_HINT_TTL_MS {
+            return;
+        }
+        let resp = match self.last_resp.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(r) => r,
+            None => return,
+        };
+        if resp.preedit.is_empty() {
+            return;
+        }
+        dlog(&format!(
+            "v336 resume from last preedit win=0x{hwnd:x} preedit={:?} cand={}",
+            resp.preedit,
+            resp.candidates.len()
+        ));
+        self.need_daemon_reset.store(false, Ordering::SeqCst);
+        self.composing.store(true, Ordering::SeqCst);
+        ANY_COMPOSING.store(true, Ordering::SeqCst);
+        self.preedit_len
+            .store(resp.preedit.chars().count() as i32, Ordering::SeqCst);
+        *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = resp.preedit.clone();
+        self.sync_composition(&resp);
     }
 
     fn clear_composition(&self) {
@@ -2766,6 +2886,8 @@ impl DadaTsf {
         // 然后这一键照常送引擎（引擎缓冲没被清过，正好接着打）。
         if !self.composing.load(Ordering::SeqCst) {
             self.try_resume(fg_hwnd_key());
+            // 【v336】没存下 park 现场时也用 last_resp 里的 preedit 重建
+            self.resume_from_hint(fg_hwnd_key());
         }
         // 【v212 三空格整框翻译】OnTestKeyDown 已认领的第三次空格在此执行并吞键。
         // 双保险只认「无修饰键的空格」：armed 只可能由该条件置起；万一因
@@ -3402,7 +3524,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v335 2026-11-20 resume-by-window (组词现场按窗口恢复，不再认文档 id；按键入口兜底恢复；按窗口中英记忆不再被重复焦点事件覆盖)" ;
+pub const DLL_VERSION: &str = "v336 2026-11-21 commit-verify+resume-hint (上屏后读回核实、没落地就补写一次；没有 park 现场时靠 last_resp 的 preedit 原地重建组词)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3898,6 +4020,8 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                     self.this.try_resume(fg_hwnd_key());
                     dlog("OnSetFocus doc changed -> abandon");
                 }
+                // 【v336】没存下现场（宿主早已终止组词）也照样恢复：靠 last_resp
+                self.this.resume_from_hint(fg_hwnd_key());
             } else if self.this.composing.load(Ordering::SeqCst) && !(flicker || (same_doc && never_lost)) {
                 // 【v333】同文档但确实失焦过（>300ms）：这就是「打字途中被弹窗抢焦点」。
                 // 旧行为是 clear_composition，拼音直接没了、用户得重打。
@@ -3910,6 +4034,7 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                     self.this.clear_composition();
                     dlog("OnSetFocus real switch -> clear composition");
                 }
+                self.this.resume_from_hint(fg_hwnd_key());
             } else if self.this.composing.load(Ordering::SeqCst) {
                 dlog(if same_doc && never_lost {
                     "OnSetFocus same doc (never lost) -> keep composition"
@@ -3920,6 +4045,8 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                 // 焦点回到某个窗口、手上又没有组词：若这正是刚才被抢走焦点的那个
                 // 窗口，把存下的拼音 + 候选原地恢复。
                 self.this.try_resume(fg_hwnd_key());
+                // 【v336】没有现场也补一手（v335 的一条 park 日志都没有，就是这条路）
+                self.this.resume_from_hint(fg_hwnd_key());
             }
         }
         // 【v334】最后再按窗口套中英状态：放在组词现场处理**之后**，
