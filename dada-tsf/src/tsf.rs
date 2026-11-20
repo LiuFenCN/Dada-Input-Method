@@ -2159,6 +2159,11 @@ impl DadaTsf {
     }
 
     fn commit_text(&self, text: String, keep_assoc: bool) {
+        // 【v337】上屏 = 这串拼音已经换成汉字，本地不再有「待上屏 preedit」。
+        // v336 第一版忘了清，导致上屏后 30 秒内每个焦点事件/按键都在拿旧 preedit
+        // 重建一次组词 —— 用户看到「继续ji xu」重复出现（日志连刷
+        // `v336 resume from last preedit`，而引擎回的一直是 `preedit=""`）。
+        LAST_PREEDIT_MS.store(0, Ordering::SeqCst);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         // 自杀宽限戳：本次提交内部 EndComposition 触发的 OnCompositionTerminated
         // 不得向 daemon 发 Reset（v53 部分选词续打要保留残余拼音续用）。
@@ -2532,16 +2537,18 @@ impl DadaTsf {
         self.sync_composition(&snap.resp);
     }
 
-    /// 【v336】没有 park 现场时的兜底恢复：靠 `last_resp` 的 preedit 重建组词。
+    /// 【v336】没有 park 现场时的兜底恢复：向引擎问一次真实状态再重建组词。
     ///
-    /// 触发条件（全部必须满足，宁可少恢复也不乱恢复）：
+    /// ⚠️ v336 第一版只看本地 `last_resp`，栽了个大跟头：那份 resp 在上屏后没人清，
+    /// 于是「刚提交完」的 30 秒里每次焦点事件/每个键都拿旧 preedit 重建一次，
+    /// 用户看到的是 `继续ji xu`、候选又冒出来（日志刷屏 `v336 resume from last preedit`，
+    /// 而引擎回的其实是 `preedit=""`）。所以真源必须是**引擎**，本地只当闸门。
+    ///
+    /// 触发条件（全部满足，宁可不恢复也不乱恢复）：
     /// * 现在没在组词；
     /// * 目标窗口就是这套输入的窗口（`CURRENT_WIN`），换了窗口一律不动；
-    /// * 30 秒内文档里确实还写着一串 preedit（`LAST_PREEDIT_MS`）；
-    /// * `last_resp` 里还有那串 preedit。
-    ///
-    /// 重建走 `sync_composition`：它拿 `last_preedit` 核实左侧那段拼音后整体替换，
-    /// 所以「宿主把组词固化成正文」这种情况会被还原成组词，不会写第二遍。
+    /// * 30 秒内本地认为文档里还有一串 preedit（`LAST_PREEDIT_MS`，上屏/清理时必清零）。
+    /// 命中后 `GetState`：引擎手上真有拼音才重建，没有就把闸门关掉。
     fn resume_from_hint(&self, hwnd: isize) {
         if hwnd == 0 || self.composing.load(Ordering::SeqCst) {
             return;
@@ -2558,29 +2565,31 @@ impl DadaTsf {
         if ts == 0 || now_ms().saturating_sub(ts) > RESUME_HINT_TTL_MS {
             return;
         }
-        let resp = match self.last_resp.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            Some(r) => r,
-            None => return,
-        };
-        if resp.preedit.is_empty() {
+        // 一次性闸门：不管引擎怎么答，这次问过就关，绝不连着恢复第二次
+        LAST_PREEDIT_MS.store(0, Ordering::SeqCst);
+        let st = self.request(TsfRequest::GetState { sid: cur_sid() });
+        if st.preedit.is_empty() {
+            dlog("v336 resume hint: engine has no preedit -> drop");
             return;
         }
         dlog(&format!(
-            "v336 resume from last preedit win=0x{hwnd:x} preedit={:?} cand={}",
-            resp.preedit,
-            resp.candidates.len()
+            "v336 resume from engine win=0x{hwnd:x} preedit={:?} cand={}",
+            st.preedit,
+            st.candidates.len()
         ));
         self.need_daemon_reset.store(false, Ordering::SeqCst);
         self.composing.store(true, Ordering::SeqCst);
         ANY_COMPOSING.store(true, Ordering::SeqCst);
         self.preedit_len
-            .store(resp.preedit.chars().count() as i32, Ordering::SeqCst);
-        *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = resp.preedit.clone();
-        self.sync_composition(&resp);
+            .store(st.preedit.chars().count() as i32, Ordering::SeqCst);
+        *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = st.preedit.clone();
+        self.sync_composition(&st);
     }
 
     fn clear_composition(&self) {
     unsafe {
+        // 【v337】明确清组词 ⇒ 本地那串 preedit 作废，别再被无现场恢复捞回来
+        LAST_PREEDIT_MS.store(0, Ordering::SeqCst);
         dlog(&format!("clear_composition from {}", std::panic::Location::caller()));
         let comp = { self.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         if let Some(c) = comp {
@@ -2696,6 +2705,8 @@ impl DadaTsf {
         self.preedit_len.store(0, Ordering::SeqCst);
         self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.comp_len.store(0, Ordering::SeqCst);
+        // 【v337】换文档 ⇒ 本地那串 preedit 不再作数，关掉无现场恢复的闸门
+        LAST_PREEDIT_MS.store(0, Ordering::SeqCst);
         *self.caret_pos.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         if let Some(c) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.hide();
@@ -3524,7 +3535,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v336 2026-11-21 commit-verify+resume-hint (上屏后读回核实、没落地就补写一次；没有 park 现场时靠 last_resp 的 preedit 原地重建组词)" ;
+pub const DLL_VERSION: &str = "v337 2026-11-21 fix-resume-hint (恢复前先问引擎真实 preedit；上屏/清组词/换文档时关掉恢复闸门，杜绝旧拼音被反复重建)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
