@@ -1063,8 +1063,18 @@ impl DadaTsf {
         };
         // 含 KeyDown 的批次单帧放宽到 350ms（引擎 ReloadConfig 持锁 110~260ms），
         // 整批封顶 500ms，避免重放多键时把宿主 UI 线程拖死。
-        let has_keydown = reqs.iter().any(|r| matches!(r, TsfRequest::KeyDown { .. }));
-        let frame_ms = if has_keydown { REQ_KEY_FRAME_TIMEOUT_MS } else { REQ_FRAME_TIMEOUT_MS };
+        //
+        // 【v338】选词/上屏同样按 350ms 算：实测（pid=24656，2026-11-21）
+        // `space select` 之后紧跟 `v285 req FAILED frame#0 read (201ms)` —— 200ms
+        // 不够等引擎的锁，请求被判超时、什么都没提交，空格却被我们吞掉 =
+        // 用户说的「打字偶尔空格无法上屏」。
+        let critical = reqs.iter().any(|r| {
+            matches!(
+                r,
+                TsfRequest::KeyDown { .. } | TsfRequest::SelectCandidate { .. } | TsfRequest::Commit { .. }
+            )
+        });
+        let frame_ms = if critical { REQ_KEY_FRAME_TIMEOUT_MS } else { REQ_FRAME_TIMEOUT_MS };
         let per_frame = std::time::Duration::from_millis(frame_ms);
         let _ = stream.set_read_timeout(Some(per_frame));
         let _ = stream.set_write_timeout(Some(per_frame));
@@ -3232,8 +3242,26 @@ impl DadaTsf {
                 // 与数字键 / 鼠标点击一致。
                 if n > 0 {
                     dlog(&format!("space select hl={} n={} assoc={}", disp, n, assoc));
-                    let (resp, _ok) = self.request_main(
+                    let (resp, ok) = self.request_main(
                         TsfRequest::SelectCandidate { sid, index: disp as u32 }, sid, allow_replay);
+                    // 【v338】超时兜底：引擎抢锁慢（ReloadConfig 110~260ms）时 200ms 的老
+                    // 超时会让这次选词整个丢掉。判超时后立刻用同一条新连接再要一次 350ms；
+                    // 成功就把 fail_prefix 存下的重放计划作废，免得下一键把旧字母重复送回。
+                    let mut resp = resp;
+                    if !ok {
+                        let (r2, ok2) = self.request_batch(
+                            &[TsfRequest::SelectCandidate { sid, index: disp as u32 }], false);
+                        dlog(&format!(
+                            "v338 space select retry ok={ok2} commit={:?} preedit={:?} composing={}",
+                            r2.commit_text, r2.preedit, r2.composing
+                        ));
+                        if ok2 {
+                            resp = r2;
+                            replay_clear();
+                            trace_set(sid, Vec::new());
+                            self.need_daemon_reset.store(false, Ordering::SeqCst);
+                        }
+                    }
                     self.after_select(resp);
                     return true;
                 }
@@ -3309,7 +3337,24 @@ impl DadaTsf {
                     self.cand_col.store((n - 1) as u32, Ordering::SeqCst);
                     n - 1
                 };
-                let resp = self.request(TsfRequest::SelectCandidate { sid: cur_sid(), index: disp as u32 });
+                let sid2 = cur_sid();
+                let (resp0, ok) = self.request_batch(
+                    &[TsfRequest::SelectCandidate { sid: sid2, index: disp as u32 }], false);
+                // 【v338】与空格选词同一套超时兜底：超时就是「按了没反应」
+                let mut resp = resp0;
+                if !ok {
+                    let (r2, ok2) = self.request_batch(
+                        &[TsfRequest::SelectCandidate { sid: sid2, index: disp as u32 }], false);
+                    dlog(&format!(
+                        "v338 digit select retry ok={ok2} commit={:?} preedit={:?}",
+                        r2.commit_text, r2.preedit
+                    ));
+                    if ok2 {
+                        resp = r2;
+                        replay_clear();
+                        trace_set(sid2, Vec::new());
+                    }
+                }
                 self.after_select(resp);
                 dlog(&format!("select disp={disp}"));
                 return true;
@@ -3535,7 +3580,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v337 2026-11-21 fix-resume-hint (恢复前先问引擎真实 preedit；上屏/清组词/换文档时关掉恢复闸门，杜绝旧拼音被反复重建)" ;
+pub const DLL_VERSION: &str = "v338 2026-11-21 space-select-timeout (选词/上屏请求按 350ms 等引擎；超时立刻重试一次，不再出现「空格按了没反应」)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
