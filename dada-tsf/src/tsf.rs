@@ -2122,6 +2122,54 @@ impl DadaTsf {
     ///
     /// `keep_assoc`（【联想 v249】）：本次上屏之后引擎已经产出了联想候选，
     /// 候选窗要**留在新光标处**继续显示，不能立刻 hide_now 掉。
+    ///
+    /// 【v340】选词回包丢了、但引擎其实已经把词选掉了的补救。
+    ///
+    /// 现场（pid=43348，2026-11-21 14:35）：
+    /// `select disp=20` → `v285 req FAILED read (214ms)` → 引擎 preedit 从
+    /// `yijuexinglai` 变成 `xing lai`，正文里却一个字都没有 —— 用户原话
+    /// 「我打的是 一觉醒来，前两个字被吞了」。请求被处理了，只是回包没回来，
+    /// 于是 `commit_text` 里那两个字没机会写进文档，而引擎已经把它们从缓冲里删了。
+    ///
+    /// 判据：超时后问一次 `GetState`，preedit 比选词前**短**了 ⇒ 选词生效。
+    /// 这时用本地候选窗里 index=disp 的那段文字补上屏（窗口内容与引擎一致），
+    /// 残余拼音交给 `after_select` 正常同步。
+    fn recover_lost_select(
+        &self,
+        sid: u64,
+        disp: usize,
+        prev_preedit: &str,
+    ) -> Option<TsfResponse> {
+        let before = prev_preedit.chars().count();
+        if before == 0 {
+            return None;
+        }
+        let st = self.request(TsfRequest::GetState { sid });
+        if st.preedit.chars().count() >= before {
+            return None;
+        }
+        let text = {
+            let g = self.cand.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().and_then(|cw| {
+                let s = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.candidates.get(disp).cloned()
+            })
+        };
+        match text {
+            Some(t) if !t.is_empty() => {
+                dlog(&format!(
+                    "v340 select ack lost -> local commit {t:?} ({prev_preedit:?} -> {:?})",
+                    st.preedit
+                ));
+                self.commit_text(t, true);
+            }
+            _ => dlog(&format!(
+                "v340 select ack lost but no local candidate disp={disp} -> nothing to commit"
+            )),
+        }
+        Some(st)
+    }
+
     /// 【v336】上屏核实：读回光标左侧 `len(commit)` 个字符，确认这段字真写进了文档。
     ///
     /// commit1（SetText）和 commit2（EndComposition）是两个并发异步编辑会话，
@@ -3259,11 +3307,21 @@ impl DadaTsf {
                     dlog(&format!("space select hl={} n={} assoc={}", disp, n, assoc));
                     let (resp, ok) = self.request_main(
                         TsfRequest::SelectCandidate { sid, index: disp as u32 }, sid, allow_replay);
-                    // 【v338】超时兜底：引擎抢锁慢（ReloadConfig 110~260ms）时 200ms 的老
-                    // 超时会让这次选词整个丢掉。判超时后立刻用同一条新连接再要一次 350ms；
-                    // 成功就把 fail_prefix 存下的重放计划作废，免得下一键把旧字母重复送回。
                     let mut resp = resp;
                     if !ok {
+                        // 【v340】先判断「引擎有没有其实已经选了」——回包丢了但选词生效
+                        // 是最常见的一种（日志实录 pid=43348：select disp=20 214ms 超时，
+                        // 引擎 preedit 已从 yijuexinglai 变成 xing lai，正文一个字没写）。
+                        let prev = self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(st) = self.recover_lost_select(sid, disp as usize, &prev) {
+                            replay_clear();
+                            trace_set(sid, Vec::new());
+                            self.after_select(st);
+                            return true;
+                        }
+                        // 【v338】确实没被处理：引擎抢锁慢（ReloadConfig 110~260ms）时
+                        // 超时会让整次选词丢掉，立刻用新连接再要一次；
+                        // 成功就把 fail_prefix 存下的重放计划作废，免得下一键重复送回字母。
                         let (r2, ok2) = self.request_batch(
                             &[TsfRequest::SelectCandidate { sid, index: disp as u32 }], false);
                         dlog(&format!(
@@ -3358,6 +3416,15 @@ impl DadaTsf {
                 // 【v338】与空格选词同一套超时兜底：超时就是「按了没反应」
                 let mut resp = resp0;
                 if !ok {
+                    // 【v340】先判断「引擎是否其实已经选了」—— 回包丢了但选词生效
+                    let prev = self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(st) = self.recover_lost_select(sid2, disp, &prev) {
+                        replay_clear();
+                        trace_set(sid2, Vec::new());
+                        self.after_select(st);
+                        dlog(&format!("select disp={disp}"));
+                        return true;
+                    }
                     let (r2, ok2) = self.request_batch(
                         &[TsfRequest::SelectCandidate { sid: sid2, index: disp as u32 }], false);
                     dlog(&format!(
@@ -3595,7 +3662,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v339 2026-11-21 keep-pinyin-after-kill (宿主把组词交成裸拼音时按拼音处理，不再清状态/Reset；刚被杀过组词时恢复只还原本地状态、不重建 composition)" ;
+pub const DLL_VERSION: &str = "v340 2026-11-21 select-ack-lost (选词回包超时但引擎已选词时，用本地候选补上屏；上屏核实+恢复闸门保留)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
