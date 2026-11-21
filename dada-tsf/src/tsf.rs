@@ -2541,10 +2541,25 @@ impl DadaTsf {
         self.need_daemon_reset.store(false, Ordering::SeqCst);
         self.composing.store(true, Ordering::SeqCst);
         ANY_COMPOSING.store(true, Ordering::SeqCst);
-        self.preedit_len
-            .store(snap.preedit.chars().count() as i32, Ordering::SeqCst);
         *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = snap.preedit.clone();
-        self.sync_composition(&snap.resp);
+        // 【v339】宿主刚刚杀过组词（<=2.5s）：那串拼音已经在**正文**里了，
+        // 立刻再 StartComposition 会立刻被宿主再杀一次 —— 日志实录
+        // `resume composition age=4ms` 后 14ms 就 `OnCompositionTerminated comp=""`，
+        // 然后状态被清空，拼音彻底卡死在正文（用户：「后两个也上不去」）。
+        // 这时只恢复**本地**组词状态（composing + last_preedit + 候选窗），
+        // 不建 composition：空格/数字照常选，提交时 commit1 走 comp=None 回退，
+        // 用 verified_prev_len 核实后把那截拼音替换成汉字。
+        let just_killed = now_ms().saturating_sub(self.term_killed_ms.load(Ordering::SeqCst)) < 2500;
+        self.preedit_len.store(
+            if just_killed { 0 } else { snap.preedit.chars().count() as i32 },
+            Ordering::SeqCst,
+        );
+        if just_killed {
+            dlog("v339 resume: host just killed composition -> restore local state only (no StartComposition)");
+            self.update_candidate_window(&snap.resp);
+        } else {
+            self.sync_composition(&snap.resp);
+        }
     }
 
     /// 【v336】没有 park 现场时的兜底恢复：向引擎问一次真实状态再重建组词。
@@ -3580,7 +3595,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v338 2026-11-21 space-select-timeout (选词/上屏请求按 350ms 等引擎；超时立刻重试一次，不再出现「空格按了没反应」)" ;
+pub const DLL_VERSION: &str = "v339 2026-11-21 keep-pinyin-after-kill (宿主把组词交成裸拼音时按拼音处理，不再清状态/Reset；刚被杀过组词时恢复只还原本地状态、不重建 composition)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4238,14 +4253,45 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
             }
         }
         let is_pinyin = !prev.is_empty() && comp_text == prev;
-        if !is_pinyin && now.saturating_sub(grace) <= 3000 {
+        // 【v339】comp 文本读回来是空的，但**文档左侧**恰好就是我们那串 preedit ——
+        // 宿主（Electron / 微信这类 CEF 宿主）在焦点或光标跳动时会直接把组词
+        // 当成正文交出去：此刻 `comp_text` 已是空串，`is_pinyin` 判据失效，旧代码
+        // 走「外部强杀」分支 → 清 composing + 置 need_daemon_reset ⇒ 引擎里的拼音
+        // 被冲掉，正文里那截 `xing lai` 永远变不成汉字。
+        // 用户报障原话：「前两个字被吞了，后两个也上不去，经常卡在这里」。
+        // 只读文档核实一次就能分辨：是裸拼音就按拼音处理，保住组词状态。
+        let doc_pinyin = if is_pinyin || prev.is_empty() {
+            false
+        } else {
+            let units = prev.encode_utf16().count();
+            let mut hit = false;
+            unsafe {
+                if let Some(ctx) = self_ctx() {
+                    let mut sel = [TF_SELECTION::default()];
+                    let mut fetched = 0u32;
+                    if ctx
+                        .GetSelection(ecwrite, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+                        .is_ok()
+                        && fetched > 0
+                    {
+                        if let Some(r) = (*sel[0].range).clone() {
+                            if let Some(s) = read_left_text(ecwrite, &r, units) {
+                                hit = s == prev;
+                            }
+                        }
+                    }
+                }
+            }
+            hit
+        };
+        if !is_pinyin && !doc_pinyin && now.saturating_sub(grace) <= 3000 {
             dlog(&format!(
                 "terminated -> 自杀宽限：保留候选窗与 composing，交给 commit2 收尾 (comp={comp_text:?})"
             ));
             return Ok(());
         }
         dlog(&format!(
-            "OnCompositionTerminated fired (app killed composition) comp={comp_text:?} prev={prev:?} is_pinyin={is_pinyin}"
+            "OnCompositionTerminated fired (app killed composition) comp={comp_text:?} prev={prev:?} is_pinyin={is_pinyin} doc_pinyin={doc_pinyin}"
         ));
         // 【v262】宿主（Chromium/CEF，微信同源）会在 IME 组词**空闲约 400ms**
         // 后自己 EndComposition。此刻文档里的 composition 文本还是**裸拼音**，
@@ -4264,7 +4310,7 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
         //      **不** Reset daemon、**不**关候选窗、**不**清 composing ——
         //      引擎里的拼音和候选都有效，用户接着按空格/数字照常上屏。
         //   ③ 不是拼音（commit1 已替换成汉字 / 本来就空）⇒ 走自杀宽限。
-        if is_pinyin {
+        if is_pinyin || doc_pinyin {
             // 🚫 这里**绝对不能**写文档（`range.SetText`）。
             // v261 / v270 / v271 三次尝试都证明：在 OnCompositionTerminated
             // 回调里改文档会让 Chromium 的 TSF 状态机进入"只返回 S_OK、
@@ -4276,7 +4322,7 @@ impl ITfCompositionSink_Impl for DadaTsf_Impl {
             // 只读判断 + 保留状态：文档里那截拼音交给下次提交的
             // `verified_prev_len` 核实删除（v239 机制，支持半截前缀匹配）。
             dlog(&format!(
-                "terminated -> host killed composition, keep pinyin for later verify&shrink (comp={comp_text:?})"
+                "terminated -> host killed composition, keep pinyin for later verify&shrink (comp={comp_text:?} doc_pinyin={doc_pinyin})"
             ));
             self.this.term_killed_ms.store(now, Ordering::SeqCst);
             *self.this.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
