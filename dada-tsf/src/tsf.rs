@@ -2995,9 +2995,8 @@ impl DadaTsf {
                 self.searchhost.load(Ordering::SeqCst)
             ));
         }
-        if self.searchhost.load(Ordering::SeqCst) {
-            return false;
-        }
+        // 【v341】不再对 SearchHost 直接透传：安全模式也要能打中文。
+        // 早期这里是 `if searchhost { return false; }`，等于任务栏搜索框只能打字母。
         // 【v284】OnKeyDown 兜底：Chromium 自绘输入框对**纯修饰键**不一定派发
         // OnTestKeyDown（v281 回车那条已实证宿主差异），只放在 Test 阶段会漏。
         // 这里用同一个判据再兜一次：Test 阶段若已处理过，窗已隐藏 ⇒ 这里
@@ -3662,30 +3661,39 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v340 2026-11-21 select-ack-lost (选词回包超时但引擎已选词时，用本地候选补上屏；上屏核实+恢复闸门保留)" ;
+pub const DLL_VERSION: &str = "v341 2026-11-27 searchhost-safe-mode (任务栏搜索框启用最小链路按键/组词/候选窗，跳过语言栏与全局钩子)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
         dlog(&format!("ActivateEx client_id={} ver={}", tid, DLL_VERSION));
-        // SearchHost(系统搜索框)在 msctf 0x33733 反复崩：该进程内零 TSF 集成(直通)
+        // 【v341】SearchHost（任务栏搜索框）此前是「零 TSF 集成、按键直通」：
+        // 当年在 msctf 里反复崩（v-early 注释），直接 return 了事。
+        // 用户报「点搜索框打不了中文」—— 该进程里 DLL 其实是加载了的
+        // （Get-Process 7104 模块表可见 dada_tsf.dll），只是 Activate 早退，
+        // 按键走 handle_key 的 searchhost 分支原样透传，所以只能打出字母。
+        // 现在改成「安全模式」：只装按键 + 组词 + 候选窗这条最小链路，
+        // 语言栏 / 全局键盘钩子 / 游戏轮询 / 翻译消息窗一律不碰（当年最可能
+        // 在 shell 进程里惹事的就是这些）。
         let sh = current_proc_name().map(|n| n.contains("searchhost")).unwrap_or(false);
         self.this.searchhost.store(sh, Ordering::SeqCst);
         if sh {
-            dlog("SearchHost 最小模式: skip TSF");
-            return Ok(());
+            dlog("v341 SearchHost 安全模式：只装按键/组词，跳过语言栏与全局钩子");
+        } else {
+            spawn_game_checker();
         }
-        spawn_game_checker();
         // 【v187】输入法激活时用系统键盘状态同步一次 CapsLock 本地 toggle：
         // 若用户在激活前就已开启 CapsLock，我们没收到过 0x14 事件，toggle 停在
         // false 会导致大写态不生效。仅初始化这一次，之后一律以事件流为准。
-        init_caps_from_system();
-        // 【v178】输入法激活时立即安装 CapsLock 低级键盘钩子，不等第一次按键：
-        // 若懒安装（按键时才装），用户"先按 CapsLock 再打字母"会错过 CapsLock 事件，
-        // toggle 不翻转 → 大写直通永不生效。
-        ensure_caps_hook();
-        // 【v330】同 ActivateEx：激活态 + 预建消息窗口（见上）
+        // 【v178】激活时立即装 CapsLock 低级键盘钩子（懒安装会错过 CapsLock 事件）。
+        if !sh {
+            init_caps_from_system();
+            ensure_caps_hook();
+        }
+        // 【v330】激活态 + 预建消息窗口
         TIP_ACTIVE.store(true, Ordering::SeqCst);
-        crate::box_translate::prepare_msg_window();
+        if !sh {
+            crate::box_translate::prepare_msg_window();
+        }
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -3696,19 +3704,22 @@ impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
 impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
         dlog(&format!("Activate client_id={}", tid));
+        // 【v341】SearchHost 安全模式，说明见 ActivateEx
         let sh = current_proc_name().map(|n| n.contains("searchhost")).unwrap_or(false);
         self.this.searchhost.store(sh, Ordering::SeqCst);
         if sh {
-            dlog("SearchHost 最小模式: skip TSF");
-            return Ok(());
+            dlog("v341 SearchHost 安全模式：只装按键/组词，跳过语言栏与全局钩子");
+        } else {
+            // 【v187】激活时同步一次系统 CapsLock 态（详见 init_caps_from_system）
+            init_caps_from_system();
+            ensure_caps_hook();
         }
-        // 【v187】激活时同步一次系统 CapsLock 态（详见 init_caps_from_system）
-        init_caps_from_system();
-        ensure_caps_hook();
         // 【v330】标记「本进程输入法已激活」：Ctrl+Space 钩子靠它判断该不该接管。
         TIP_ACTIVE.store(true, Ordering::SeqCst);
         // 消息窗口在 TSF 线程上预建一次，钩子线程才有地方投递语言栏重画。
-        crate::box_translate::prepare_msg_window();
+        if !sh {
+            crate::box_translate::prepare_msg_window();
+        }
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
         self._advise_all()
@@ -3839,7 +3850,8 @@ impl DadaTsf_Impl {
         }
         // 【v77】语言栏进程级引用计数（模块内部判断首实例/末实例）：
         // 多实例对同一 GUID 的 AddItem/RemoveItem 互相打架是按钮消失根因。
-        {
+        // 【v341】SearchHost 跳过语言栏 —— shell 进程里画语言栏按钮当年就是崩溃嫌疑点。
+        if !self.this.searchhost.load(Ordering::SeqCst) {
             let cid = self.this.client_id.load(Ordering::SeqCst);
             let tm_cur = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(tm_cur) = tm_cur {
@@ -3847,7 +3859,9 @@ impl DadaTsf_Impl {
             }
         }
         // v106 ReloadConfig
-        {
+        // 【v341】SearchHost 跳过：这是激活栈里的**同步 TCP**，shell 进程里阻塞
+        // msctf 回调没有好处（配置在首次按键时照样会拉）。
+        if !self.this.searchhost.load(Ordering::SeqCst) {
             let _ = self.request(TsfRequest::ReloadConfig);
             dlog("sent ReloadConfig to daemon");
         }
