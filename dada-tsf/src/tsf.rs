@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId,
     SetWindowsHookExW, CallNextHookEx, KBDLLHOOKSTRUCT, GetMessageW, TranslateMessage,
     DispatchMessageW, WINDOWS_HOOK_ID, HHOOK, MSG, HC_ACTION, WM_KEYDOWN, WM_SYSKEYDOWN,
+    UnhookWindowsHookEx, PeekMessageW, PM_NOREMOVE, PostThreadMessageW,
 };
 
 const DAEMON_ADDR: &str = "127.0.0.1:5557";
@@ -3661,7 +3662,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v341 2026-11-27 searchhost-safe-mode (任务栏搜索框启用最小链路按键/组词/候选窗，跳过语言栏与全局钩子)" ;
+pub const DLL_VERSION: &str = "v342 2026-11-27 hook-on-demand (全局键盘钩子只在前台属于本进程时安装，离开几个键后自动卸载；游戏里不再有十几个钩子陪跑)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -3678,21 +3679,26 @@ impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
         self.this.searchhost.store(sh, Ordering::SeqCst);
         if sh {
             dlog("v341 SearchHost 安全模式：只装按键/组词，跳过语言栏与全局钩子");
-        } else {
-            spawn_game_checker();
         }
+        // 【v342】不再起 spawn_game_checker：它的结论（GAME_ACTIVE）只被 dead_code
+        // 的 is_game_active() 读，游戏内输入早已交给引擎侧 game_ime。留着等于每个
+        // 宿主进程养一个 5s 轮询线程 + 每 5s 一次 OpenProcess 查前台进程名。
         // 【v187】输入法激活时用系统键盘状态同步一次 CapsLock 本地 toggle：
         // 若用户在激活前就已开启 CapsLock，我们没收到过 0x14 事件，toggle 停在
         // false 会导致大写态不生效。仅初始化这一次，之后一律以事件流为准。
-        // 【v178】激活时立即装 CapsLock 低级键盘钩子（懒安装会错过 CapsLock 事件）。
+        // 【v342】激活时**不再**装全局钩子：那是每个宿主进程一份，十几个进程一起
+        // 陪每个按键跑。改成「本进程拿到焦点/自己的键事件进来」时按需安装
+        // （见 hook_install 与 OnSetFocus / OnTestKeyDown）。
         if !sh {
             init_caps_from_system();
-            ensure_caps_hook();
         }
         // 【v330】激活态 + 预建消息窗口
         TIP_ACTIVE.store(true, Ordering::SeqCst);
         if !sh {
             crate::box_translate::prepare_msg_window();
+            // 【v342】激活就代表「这个进程此刻在前台、随时会打字」，装一份钩子
+            // （只为 Ctrl+Space 与 CapsLock 翻转；离开前台 3 个键内自动卸）。
+            hook_install();
         }
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
@@ -3711,14 +3717,16 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
             dlog("v341 SearchHost 安全模式：只装按键/组词，跳过语言栏与全局钩子");
         } else {
             // 【v187】激活时同步一次系统 CapsLock 态（详见 init_caps_from_system）
+            // 【v342】激活不装钩子，改按前台归属按需安装（见 hook_install）
             init_caps_from_system();
-            ensure_caps_hook();
         }
         // 【v330】标记「本进程输入法已激活」：Ctrl+Space 钩子靠它判断该不该接管。
         TIP_ACTIVE.store(true, Ordering::SeqCst);
         // 消息窗口在 TSF 线程上预建一次，钩子线程才有地方投递语言栏重画。
         if !sh {
             crate::box_translate::prepare_msg_window();
+            // 【v342】同 ActivateEx：激活即装一份，离开前台自动卸
+            hook_install();
         }
         self.this.client_id.store(tid, Ordering::SeqCst);
         *self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()) = ptim.cloned();
@@ -3727,6 +3735,8 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         dlog("Deactivate");
+        // 【v342】停用（切到别的输入法）⇒ 钩子立刻卸掉，没必要再监听全局按键
+        hook_uninstall();
         // 【v330】先撤激活态：Ctrl+Space 钩子的作用域闸门，晚一步就会在别的窗口
         // 抢键（停用后这个进程不该再吃任何 Ctrl+Space）。
         TIP_ACTIVE.store(false, Ordering::SeqCst);
@@ -4035,6 +4045,11 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
         pdimfocus: Ref<'_, ITfDocumentMgr>,
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
+        // 【v342】本进程的文档拿到焦点 ⇒ 这个进程可能马上要打字，把全局钩子装上。
+        // 只装这一份；别的进程在前台时它们的钩子会在几个键内自己卸掉。
+        if !self.this.searchhost.load(Ordering::SeqCst) {
+            hook_install();
+        }
         // 鐒︾偣鏂囨。鍙樺寲锛氳縼绉?context sink
         let new_ctx = pdimfocus.cloned().and_then(|d| unsafe { d.GetTop().ok() });
         let old = self.this.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -4592,7 +4607,9 @@ fn on_test_key_down_impl(
         }
     }
     dlog(&format!("testkdown vkey=0x{:X}", vkey));
-    ensure_caps_hook();
+    // 【v342】本进程正在被输入 ⇒ 确保钩子在（CapsLock 翻转/Ctrl+Space 要用）。
+    // 已经装着时这次调用等价于一次原子读，零成本。
+    hook_install();
     // 【v177】CapsLock 状态另有 GetKeyboardState 权威读 + 低级钩子兜底（见 caps_lock_on）。
     let ch = vkey_to_char(vkey, false);
     // 【v218】GameMode 语义已变更：原来是「检测到游戏就强制英文直通」，等于放弃
@@ -5070,9 +5087,27 @@ fn flip_caps_on_capskey() {
 /// 低级键盘钩子是否安装成功。成功则钩子是 CapsLock 状态的唯一写入者。
 static CAPS_HOOK_OK: AtomicBool = AtomicBool::new(false);
 
+/// 【v342】全局键盘钩子改成「按前台归属装/卸」。
+///
+/// 现场实测：12 个宿主进程各自常驻一个 WH_KEYBOARD_LL（日志里累计 58 个进程
+/// 装过），每按一个键系统都要把回调派发到这十几条钩子线程。用户说得对 ——
+/// 打游戏按 WASD 是操作不是打字，这些钩子却照样一个键跑十几遍，纯属浪费。
+/// 真正需要钩子的只有「前台窗口属于本进程」的那一刻（CapsLock 翻转、
+/// Ctrl+Space 中英切换都只对本进程的输入法有意义）。
+///
+/// 策略：
+///   · 本进程的文档拿到焦点 / 自己的键事件进来 ⇒ 安装；
+///   · 钩子回调发现前台不是本进程，连续 `HOOK_IDLE_KEYS` 个键 ⇒ 自己退出
+///     （退出由钩子线程在消息循环外做 Unhook，见 hook_install 的线程体）。
+static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_WANTED: AtomicBool = AtomicBool::new(false);
+static HOOK_FOREIGN_KEYS: AtomicU32 = AtomicU32::new(0);
+const HOOK_IDLE_KEYS: u32 = 3;
+/// DllMain 保存的 DLL 自身模块句柄（register.rs 在 DLL_PROCESS_ATTACH 写入），
+/// 低级全局钩子必须带"回调所在模块"的有效句柄（见 hook_install）。
+pub static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
 
-/// CapsLock 低级键盘钩子线程是否已启动（只启动一次）。
-static CAPS_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 /// 上次 CapsLock 按下态（防 auto-repeat 重复计数）
 static CAPS_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 /// Ctrl+Alt+M 自测热键的下键边沿状态（防 auto-repeat 连弹菜单）
@@ -5091,6 +5126,19 @@ static CSPACE_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 /// 低级钩子回调运行在安装线程的消息循环中，键盘事件可靠送达（广播给所有钩子，
 /// 不竞争）。回调只访问静态 AtomicBool + 写日志，无宿主对象依赖，进程退出安全。
 unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // 【v342】前台已经不是本进程：这个钩子对用户没有任何用处（CapsLock 翻转、
+        // Ctrl+Space 切换都只服务本进程的输入法），连续几个键后自我卸载，
+        // 别在游戏里陪着每键广播一遍。
+        if !foreground_is_ime_host() {
+            let n = HOOK_FOREIGN_KEYS.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= HOOK_IDLE_KEYS {
+                hook_uninstall();
+            }
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        HOOK_FOREIGN_KEYS.store(0, Ordering::SeqCst);
+    }
     if code == HC_ACTION as i32 {
         let kb = lparam.0 as *const KBDLLHOOKSTRUCT;
         if !kb.is_null() && (*kb).vkCode == 0x14 {
@@ -5290,23 +5338,25 @@ fn toggle_ascii_from_hook() {
     crate::box_translate::post_langbar_refresh();
 }
 
-/// 惰性启动 CapsLock 低级键盘钩子线程（消息循环常驻）。
-/// 线程只访问静态 AtomicBool/全局 API/写日志，进程退出时随进程消亡，无需显式卸载
-/// （低级钩子与安装线程绑定，线程结束系统自动移除）。
-pub static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
-fn ensure_caps_hook() {
-    if CAPS_HOOK_STARTED.swap(true, Ordering::SeqCst) {
-        return;
+/// 【v342】按需安装全局键盘钩子（前台归属策略见 HOOK_* 注释）。
+fn hook_install() {
+    if HOOK_WANTED.swap(true, Ordering::SeqCst) {
+        return; // 已经在装 / 已装
     }
     std::thread::spawn(|| unsafe {
         use windows::core::PCWSTR;
-        // 【v183】装钩子时先同步系统锁存位：钩子装晚（用户先按 CapsLock 再激活输入法）
-        // 会错过开启事件，本地 toggle 停在 false → 大写直通永不触发。GetAsyncKeyState
-        // 低位是全局锁存位（任何线程可读），直接作为初始值。
-        CAPS_LOCAL_TOGGLE.store(
-            (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 1) != 0,
-            Ordering::SeqCst,
-        );
+        // 先建线程消息队列：PostThreadMessageW 必须打到已存在的队列上，
+        // 否则 tid 还没存下来就卸载会直接失败。
+        let mut msg0 = MSG::default();
+        let _ = PeekMessageW(&mut msg0, None, 0, 0, PM_NOREMOVE);
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        // 每次安装都重新同步一次系统 CapsLock：卸载期间用户可能按过 CapsLock，
+        // 本地 toggle 必须重新对齐（读取方式与 init_caps_from_system 一致，
+        // 不用 GetAsyncKeyState 的最低位 —— 那是一次性锁存位，读一次就清）。
+        let mut ks = [0u8; 256];
+        if GetKeyboardState(&mut ks).is_ok() {
+            CAPS_LOCAL_TOGGLE.store((ks[VK_CAPITAL.0 as usize] & 0x01) != 0, Ordering::SeqCst);
+        }
         // 【v180】直接用 DllMain 保存的 DLL 自身模块句柄（register.rs 在 DLL_PROCESS_ATTACH 写入），
         // 低级全局钩子(线程=0)必须带"回调所在模块"的有效句柄：
         //   - hMod=NULL        → 1426 ERROR_INVALID_HOOK_FILTER(无效的挂接程序类型)
@@ -5325,6 +5375,8 @@ fn ensure_caps_hook() {
             );
             if hmod.0.is_null() {
                 dlog("caps hook: DLL_MODULE=0 且反查失败, 放弃安装");
+                HOOK_WANTED.store(false, Ordering::SeqCst);
+                HOOK_TID.store(0, Ordering::SeqCst);
                 return;
             }
             Some(HINSTANCE(hmod.0))
@@ -5337,10 +5389,11 @@ fn ensure_caps_hook() {
             hook_hmod,
             0,
         ) {
-            Ok(_hook) => {
-                // 钩子成功 → 它成为 CapsLock 状态的唯一写入者
+            Ok(hook) => {
+                HOOK_HANDLE.store(hook.0 as isize, Ordering::SeqCst);
                 CAPS_HOOK_OK.store(true, Ordering::SeqCst);
-                dlog("caps hook installed ok (sole caps writer)");
+                HOOK_FOREIGN_KEYS.store(0, Ordering::SeqCst);
+                dlog("caps hook installed ok (foreground-scoped, sole caps writer)");
                 let mut msg = MSG::default();
                 loop {
                     let r = GetMessageW(&mut msg, None, 0, 0);
@@ -5350,13 +5403,43 @@ fn ensure_caps_hook() {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                let _ = UnhookWindowsHookEx(hook);
+                // 【v342】只在「登记的仍是我这条」时才清状态：Deactivate→Activate
+                // 快切会先卸后装，旧线程收尾若盲清，会把新线程刚写好的 HOOK_TID /
+                // HOOK_WANTED 抹掉 —— 下一次卸载就找不到线程，钩子留下来不走。
+                if HOOK_HANDLE.load(Ordering::SeqCst) == hook.0 as isize {
+                    HOOK_HANDLE.store(0, Ordering::SeqCst);
+                    HOOK_TID.store(0, Ordering::SeqCst);
+                    CAPS_HOOK_OK.store(false, Ordering::SeqCst);
+                    HOOK_FOREIGN_KEYS.store(0, Ordering::SeqCst);
+                    HOOK_WANTED.store(false, Ordering::SeqCst);
+                }
+                dlog("caps hook uninstalled (left foreground)");
             }
             Err(e) => {
                 dlog(&format!("caps hook install FAILED: {}", e));
+                HOOK_TID.store(0, Ordering::SeqCst);
+                HOOK_WANTED.store(false, Ordering::SeqCst);
             }
         }
     });
 }
+
+/// 【v342】请求卸载钩子：投递 WM_QUIT 让钩子线程自己跳出消息循环并 Unhook
+/// （在钩子回调里直接 Unhook 自己是不安全的，必须回到循环外做）。
+fn hook_uninstall() {
+    let tid = HOOK_TID.load(Ordering::SeqCst);
+    if !HOOK_WANTED.swap(false, Ordering::SeqCst) && tid == 0 {
+        return;
+    }
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, 0x0012, WPARAM(0), LPARAM(0)); // WM_QUIT
+        }
+        dlog("caps hook uninstall requested");
+    }
+}
+
 
 /// 【v56 续打光标】回退插入（comp=None，SetText 到选区）后把光标移到插入文本末尾。
 /// 正常组词提交靠 commit2 的 EndComposition 收尾移动光标；回退路径没有 composition，
