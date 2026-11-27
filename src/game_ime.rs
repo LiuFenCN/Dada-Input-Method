@@ -624,6 +624,29 @@ where
             // 定时器消息在 GameUi 的 wnd_proc 里只负责唤醒；配置检查放这里，
             // 避免在 wnd_proc 里装/卸钩子（同线程允许，但集中一处更好排查）
             if msg.message == WM_TIMER && msg.hwnd == ui.hwnd {
+                // 【v343】残留候选窗治理（用户截图：切回游戏/桌面后，两排候选还压在
+                // 画面上，不点不消失）。这个窗是 WS_EX_TOPMOST + 不激活的，一旦亮着
+                // 就永远是最上层，唯一的收拾机会就在这里（1.5s 一跳的定时器）：
+                //   · 闸门已经关了（Esc/回车/空闲/GameMode 关了）——没人会再管它；
+                //   · 或者前台已经不是开闸时锁定的那款游戏（Alt-Tab 走了）。
+                // 只在**窗口真的可见**时才付这几次系统调用的钱，平时零成本。
+                if IsWindowVisible(ui.hwnd).as_bool() {
+                    let gate_on = GATE.load(Ordering::SeqCst);
+                    let engaged = GATE_PROC
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or(None);
+                    let fg_same = match (&engaged, foreground_proc()) {
+                        (Some(g), Some((_, name))) => *g == name,
+                        _ => false,
+                    };
+                    if !gate_on || !fg_same {
+                        ui.hide();
+                        log::info!(
+                            "[GameIME] v343 cand hidden (gate_on={gate_on} same_proc={fg_same})"
+                        );
+                    }
+                }
                 if now_ms().saturating_sub(last_cfg_check) >= TIMER_MS {
                     last_cfg_check = now_ms();
                     // 提示逻辑已按用户要求整体移除；定时器只做配置检查

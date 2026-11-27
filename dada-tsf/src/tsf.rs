@@ -3662,7 +3662,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v342 2026-11-27 hook-on-demand (全局键盘钩子只在前台属于本进程时安装，离开几个键后自动卸载；游戏里不再有十几个钩子陪跑)" ;
+pub const DLL_VERSION: &str = "v343 2026-11-27 cand-ghost-fix (候选窗残留：失焦且前台换人就 hide_now，另加首个外键兜底；全局钩子仍按前台归属装卸)" ;
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4294,6 +4294,9 @@ impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
             "OnKillThreadFocus keep cand composing={}",
             self.this.composing.load(Ordering::SeqCst)
         ));
+        // 【v343】但「失焦 + 前台换人」不算 QQ 弹窗那种同进程打扰：那是真的走了，
+        // 候选窗必须收（详见 hide_cand_if_foreground_left 的现场说明）。
+        schedule_cand_hide_on_unfocus();
         // 【v70 回滚 v66】不清 key_sink_thread / key_sink——msctf 侧注册持续有效，
         // _register_key_sink 的 thread/idempotent 检查会跳过重 Advise（v65 稳定模式）。
         Ok(())
@@ -5132,6 +5135,11 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
         // 别在游戏里陪着每键广播一遍。
         if !foreground_is_ime_host() {
             let n = HOOK_FOREIGN_KEYS.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // 【v343】兜底：有些宿主切走时根本不发 OnKillThreadFocus。第一个
+                // 落在别人家前台的键就顺手把候选窗抹了（本来就是给别人打的键）。
+                hide_cand_if_foreground_left("first foreign key");
+            }
             if n >= HOOK_IDLE_KEYS {
                 hook_uninstall();
             }
@@ -5320,6 +5328,48 @@ fn foreground_is_ime_host() -> bool {
     }
     ensure_self_parent_pid();
     fg == SELF_PARENT_PID.load(Ordering::SeqCst)
+}
+
+/// 【v343】残留候选窗治理：**失焦后如果前台已经不是本进程，直接抹掉候选窗**。
+///
+/// 实测现场（用户截图）：切到游戏后，屏幕上还糊着两排候选「1.啊啊啊啊啊啊…」
+/// 「1.第五位…」，鼠标移上去也没有反应，只能等下次打字才消失。
+///
+/// 为什么旧逻辑留着它：`CandidateWindow::hide()` 在组词态/展开态**故意不隐藏**
+/// （防微信/Electron 每敲一段 EndComposition 就把候选闪没）；而失焦
+/// （OnKillThreadFocus）更是明确"只记时间、不动候选"。于是「组词中 Alt-Tab 走人」
+/// 这条路径没有任何人会去收窗 —— 那是宿主进程里的 WS_EX_TOPMOST 窗口，
+/// 换到游戏/桌面后照样压在最上面。
+///
+/// 所以这里用"前台归属"做判据，而不是"有没有在组词"：只要前台不是本进程
+/// （含父进程，Electron/WebView2 结构），候选窗就没有理由留在屏幕上。
+/// 走 `hide_now()`：清 state + 立刻 SW_HIDE，不走宽限期，也不看 expanded/composing。
+fn hide_cand_if_foreground_left(why: &str) {
+    if foreground_is_ime_host() {
+        return;
+    }
+    if let Ok(g) = crate::cand_window::slot().lock() {
+        if let Some(cw) = g.as_ref() {
+            cw.hide_now();
+            dlog(&format!("v343 cand force-hide (foreground left us, {why})"));
+        }
+    }
+}
+
+/// 失焦时预约一次"稍后再看"：Alt-Tab 的那一瞬间前台可能还没切成目标窗口
+/// （OnKillThreadFocus 常常早于焦点真正落到对方窗口），所以先看一次，不成立就
+/// 300ms 后再看一次。用原子闸门保证同一时刻只有一个延时检查线程。
+static UNFOCUS_HIDE_PENDING: AtomicBool = AtomicBool::new(false);
+fn schedule_cand_hide_on_unfocus() {
+    hide_cand_if_foreground_left("immediate");
+    if UNFOCUS_HIDE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        UNFOCUS_HIDE_PENDING.store(false, Ordering::SeqCst);
+        hide_cand_if_foreground_left("after 300ms");
+    });
 }
 
 /// 【v330】钩子线程里的中英切换。
