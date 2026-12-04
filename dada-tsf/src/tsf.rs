@@ -3071,9 +3071,8 @@ impl DadaTsf {
             .store(!resp.preedit.is_empty(), Ordering::SeqCst);
         // 这一轮到底有没有往文档里提交东西。
         let had_commit = !resp.commit_text.is_empty();
-        // 【v255】必须在下面 `cand_expanded.store(false)` 之前读：展开网格里
-        // 选中"只吃掉一部分拼音"的候选（如打 jielun 选单字「杰」）时，
-        // 残余拼音绝不写进文档，只留在引擎 + 候选窗。
+        // 【v354】展开态标志只用于日志（v195~v353 曾据它跳过写残余拼音，
+        // 现已取消：看不见拼音的代价比偶发残留更大）。
         let was_expanded = self.cand_expanded.load(Ordering::SeqCst);
         if had_commit {
             // 【v350】记下这次上屏的现场，供退格回溯。
@@ -3159,31 +3158,19 @@ impl DadaTsf {
             // 编辑会话、时序不保证）；普通部分选词照常把残余拼音写进文档，
             // 用户能看到、能改。微信里的固化风险改由「退格回溯」兜（v352 已修好
             // ShiftStart 判定，删字那一步真的能执行了）。
-            if had_commit && was_expanded {
-                // 【v255】展开网格 + 部分选词（commit 有值、preedit 还有剩）。
-                //
-                // 这条路径上 TSF 必然会开三个 TF_ES_ASYNC 编辑会话
-                // （commit1 SetText / commit2 EndComposition / sync 写残余拼音），
-                // 三者时序不保证 ⇒ 实测（`_ui_test_partial_v252.py`，EDIT 控件；
-                // 微信/CEF 同源问题）残余拼音会固化进正文：
-                //   v252 之前：`lunlun`
-                //   v253 延迟 sync 后：`杰lun` → 再选「伦」→ **`杰lun伦`**
-                // 而 `verified_prev_len` 在这种状态下读不到左侧（日志
-                // `read_left: GetText got=0 n=3 moved=0`，`ShiftStart` 完全不动，
-                // 跨已终止 composition 的边界读不出来），所以"核实后删除"这条路
-                // 走不通 —— 只能保证不删，保证不了删掉。
-                //
-                // 于是改从源头断掉：**残余拼音不写进文档**，只保留在引擎侧
-                // （候选窗仍显示「论/伦/轮…」供继续选）。代价是这时光标处看不到
-                // 裸拼音；换来的是正文永远干净 —— 宁可少显示，不能写脏。
-                // 展开网格是低频操作，正常连续打字的续打路径不受影响。
-                dlog(&format!(
-                    "v347 after_select partial commit -> keep residual preedit out of doc (rest={:?})",
-                    resp.preedit
-                ));
-                // 只画候选窗，不碰文档：把残余拼音的候选留在屏幕上继续可选。
-                self.update_candidate_window(&resp);
-            } else if current_tsf().is_some_and(|t| t.commit_lost.swap(false, Ordering::SeqCst)) {
+            // 【v354】展开网格也不再跳过写残余拼音。
+            //
+            // v255 起的理由：展开态选词必然开三个异步编辑会话
+            // （commit1 SetText / commit2 EndComposition / sync 写残余拼音），
+            // 时序不保证 ⇒ 实测残留 `杰lun伦`。但「不写」的代价是用户**完全
+            // 看不到自己在打什么**：2026-12-04 用户在展开网格里选了「握」之后，
+            // 残余 "zhi dao" 没进文档，屏幕上只剩「握」和一堆候选 ——
+            // 报障原话「dao 还是不见了」。
+            //
+            // 产品判断：看不见拼音比偶发残留更不可接受。残留改由两条兜底：
+            //   ① 下一次按键的 sync_composition 会先核实并清掉旧 preedit；
+            //   ② v352 修好的退格回溯能把整次输入退回候选重选。
+            if current_tsf().is_some_and(|t| t.commit_lost.swap(false, Ordering::SeqCst)) {
                 // 【v345】上一次提交连可写范围都没拿到 —— 正文里可能已经留着宿主
                 // 固化的裸拼音，再写一遍就会变成「dada」「lunlun」。宁可这轮少显示
                 // 裸拼音（候选窗照常可继续选），也不能把正文写脏。
@@ -3198,7 +3185,10 @@ impl DadaTsf {
                 // 用户一直用得好好的时序 —— 所以撤回，只保留展开网格那条
                 // 异常路径的规避。
                 self.sync_composition(&resp);
-                dlog(&format!("after_select continue preedit={:?}", resp.preedit));
+                dlog(&format!(
+                    "after_select continue preedit={:?} expanded={was_expanded}",
+                    resp.preedit
+                ));
             }
         } else {
             // 绝不 Reset：超时/空响应时 Reset 会把剩余分词冲掉
@@ -4092,7 +4082,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v353 2026-12-04 show-residual-preedit (部分选词后残余拼音重新写进文档：修「dao 不见了」，只对展开网格跳过)";
+pub const DLL_VERSION: &str = "v354 2026-12-04 always-show-residual (展开网格选词后也把残余拼音写进文档：修「dao 还是不见了」，残留由下一次 sync 与退格回溯兜)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
