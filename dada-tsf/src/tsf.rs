@@ -3148,20 +3148,18 @@ impl DadaTsf {
             // 【v244】不再紧跟一次 `update_candidate_window`：`sync_composition`
             // 内部已经刷过（闭包内按真实 caret 坐标 + 闭包外各一次），这里再调
             // 就是同一帧画两遍。用户报「打字卡顿」的重复刷新有一半来自这类叠加。
-            // 【v347】从「只在展开网格跳过」放宽到「任何部分选词都跳过」。
+            // 【v353】撤掉 v347 的「任何部分选词都跳过写残余拼音」。
             //
-            // 2026-12-04 微信实录（pid=25952，选「蓝」那一轮）：
-            //   commit="蓝" preedit="xing" → 走 else 分支把 `xing` 写进文档
-            //   → 再选 xing 的候选时 `commit1 GetRange ERR` + `read_left: GetText
-            //   got=0`（微信里读回恒为 0，v253 的"核实后收缩"在它身上完全失效）
-            //   → 旧 `xing` 没被替换，汉字直接插在后面 → 正文变成 `蓝xing姓`；
-            //   两轮下来就是用户截图里的 **`xingxing星`**。
+            // v347 是为了治微信 `xingxing星`（残余拼音固化成正文）才这么做的，
+            // 代价是**残余拼音完全不显示**：用户打 wozhidao 选了「我之」之后，
+            // 屏幕上只剩「我之」和一堆「到/刀/道」候选，却看不到自己在打 `dao`
+            // —— 用户 2026-12-04 直接报「dao 不见了」。
             //
-            // 结论：只要这一轮是「提交了汉字、但引擎还有残余拼音」，就绝不能把
-            // 残余拼音再写进文档 —— 写的每一次，在微信/CEF 上都是一次不可回收的
-            // 固化。残余拼音只留在引擎侧（候选窗照常显示、照常能选），下一键
-            // sync 会用新的完整串重建组词。
-            if had_commit && (!resp.preedit.is_empty() || was_expanded) {
+            // 取舍回到 v255：只对**展开网格**这条低频路径跳过（它必然会开三个异步
+            // 编辑会话、时序不保证）；普通部分选词照常把残余拼音写进文档，
+            // 用户能看到、能改。微信里的固化风险改由「退格回溯」兜（v352 已修好
+            // ShiftStart 判定，删字那一步真的能执行了）。
+            if had_commit && was_expanded {
                 // 【v255】展开网格 + 部分选词（commit 有值、preedit 还有剩）。
                 //
                 // 这条路径上 TSF 必然会开三个 TF_ES_ASYNC 编辑会话
@@ -4094,7 +4092,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v352 2026-12-04 undo-shiftstart-abs (修 ShiftStart 反向 moved 为负导致回溯永远 abort：正文没删、候选却弹出的漂移态)";
+pub const DLL_VERSION: &str = "v353 2026-12-04 show-residual-preedit (部分选词后残余拼音重新写进文档：修「dao 不见了」，只对展开网格跳过)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
