@@ -3420,9 +3420,23 @@ impl DadaTsf {
             }
         }
         // 退格：仅组词中吞键；未组词必须放行给应用（否则正文里的字删不掉）
+        //
+        // 【v348】判据补一条「界面上真有拼音」（`last_preedit` 非空）。
+        // 用户报障（2026-12-04）：「多个字已经上屏前几个，发现选错，按退格想回
+        // 到候选重选，回不去」。部分选词后 `composing` 会被宿主的
+        // OnCompositionTerminated 清掉、候选窗也可能被 v343 收掉，
+        // `func_keys_active()` 全 false ⇒ 退格直接 pass-through，
+        // 键跑到宿主那里删掉正文里刚上屏的汉字，候选永远回不来。
+        // 而引擎侧其实还留着残余拼音，只要把这一键送过去，preedit 就会缩短、
+        // 候选窗跟着回到上一个拼音状态 —— 这才是用户按退格的预期。
         if vkey == 0x08 {
-            if !self.func_keys_active() {
-                dlog("backspace pass-through (not composing)");
+            let live_preedit = !self
+                .last_preedit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if !self.func_keys_active() && !live_preedit {
+                dlog("backspace pass-through (not composing, no preedit)");
                 return false;
             }
             let (resp, _delivered) = self.request_main(TsfRequest::KeyDown {
@@ -3747,7 +3761,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v347 2026-12-04 partial-commit-clean (部分选词后不再把残余拼音写进正文：修微信 xingxing星 这类裸拼音固化)";
+pub const DLL_VERSION: &str = "v348 2026-12-04 backspace-live-preedit (部分选词后按退格能回到候选：退格认领与吞键都按「界面上是否真有拼音」判定)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4917,8 +4931,26 @@ fn on_test_key_down_impl(
     } else if vkey == 0x20 && shift_held() {
         // Shift+Space = 全半角切换，handle_key 必吞
         true
+    } else if vkey == 0x08 {
+        // 【v348】退格单独判定：只看「界面上真有拼音」。
+        //
+        // 不能沿用 `func_keys_active()`：它把「候选窗可见（联想态）」也算成真，
+        // 而联想态下引擎对退格返回 handled=false ⇒ handle_key 会 return false
+        // 放行，但 OnTestKeyDown 已经认领 ⇒ CEF/IMM 桥宿主把这个键当成
+        // 「输入法已消费」直接吞掉（与 v209 踩过的坑同源）。
+        // 用户症状就是「按退格毫无反应」。
+        //
+        // 反过来也不能只看 composing：部分选词后宿主会终止 composition，
+        // composing 被清，但 `last_preedit` 里还有残余拼音 —— 那时必须认领，
+        // 才能让退格去删拼音、把候选退回上一状态。
+        !owner
+            .this
+            .last_preedit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     } else if is_nav
-        || matches!(vkey, 0x20 | 0x08 | 0x0D | 0x1B | 0xBD | 0xBB)
+        || matches!(vkey, 0x20 | 0x0D | 0x1B | 0xBD | 0xBB)
         || (0x31..=0x39).contains(&vkey)
     {
         owner.this.func_keys_active()
