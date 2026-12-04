@@ -754,6 +754,10 @@ pub struct DadaTsf {
     /// OnLayoutChange throttle timestamp (ms)
     pub layout_last_ms: AtomicU64,
     pub last_commit_ms: AtomicU64,
+    /// 【v345】上次提交没能拿到可写的范围（宿主在选词瞬间收回选区/组词）。
+    /// 此时正文里可能还留着宿主固化下来的裸拼音；紧接着再写一遍残余拼音就会
+    /// 变成 `dada` / `lunlun` 这种重复（用户 2026-12-03 QQ 报障）。
+    pub commit_lost: AtomicBool,
     pub searchhost: AtomicBool,
     /// 缁勮瘝鏂囨湰闀垮害锛堝瓧绗︽暟锛夛紝鐢ㄤ簬绾?selection 缁勮瘝鏂规
     pub comp_len: AtomicI32,
@@ -908,6 +912,7 @@ impl Default for DadaTsf {
             key_sink_thread: AtomicU32::new(0),
             layout_last_ms: AtomicU64::new(0),
             last_commit_ms: AtomicU64::new(0),
+            commit_lost: AtomicBool::new(false),
             searchhost: AtomicBool::new(false),
             comp_len: AtomicI32::new(0),
             caret_pos: Mutex::new((0, 0)),
@@ -1903,6 +1908,34 @@ impl DadaTsf {
             ));
         }
         let cfg = crate::config::refresh();
+        // 【v346】显示列表与「引擎全局下标」一起算：二者必须同序等长。
+        // 展开态会跳过模糊音（产品决策，别动），跳过后显示序号就和引擎切片序号
+        // 错开了；再加上引擎候选本身是从 page_start 起的切片 —— 选词必须靠这张
+        // 表换算，不能拿「页内第几项」当 index 发（用户报的错位就是这个）。
+        let (disp_cands, disp_src) = {
+            let expanded = self.cand_expanded.load(Ordering::SeqCst);
+            let n = if expanded {
+                cfg.page_size.clamp(3, 9) * 5
+            } else {
+                cfg.page_size.clamp(3, 9).max(9)
+            };
+            let mut out: Vec<String> = Vec::new();
+            let mut src: Vec<usize> = Vec::new();
+            for (i, w) in resp.candidates.iter().enumerate() {
+                if out.len() >= n {
+                    break;
+                }
+                // 翻页/展开不显示模糊音
+                if expanded
+                    && resp.comments.get(i).map(|c| c == "模糊").unwrap_or(false)
+                {
+                    continue;
+                }
+                out.push(w.clone());
+                src.push(resp.page_start + i);
+            }
+            (out, src)
+        };
         let st = CandidateState {
             assoc: resp.assoc,
             visible: {
@@ -1919,29 +1952,8 @@ impl DadaTsf {
             x,
             y: y + 4,
             horizontal: cfg.horizontal,
-            candidates: {
-                let expanded = self.cand_expanded.load(Ordering::SeqCst);
-                let n = if expanded {
-                    cfg.page_size.clamp(3, 9) * 5
-                } else {
-                    cfg.page_size.clamp(3, 9).max(9)
-                };
-                let mut out: Vec<String> = Vec::new();
-                for (i, w) in resp.candidates.iter().enumerate() {
-                    if out.len() >= n {
-                        break;
-                    }
-                    // 翻页/展开不显示模糊音
-                    if expanded {
-                        let is_fuzzy = resp.comments.get(i).map(|c| c == "模糊").unwrap_or(false);
-                        if is_fuzzy {
-                            continue;
-                        }
-                    }
-                    out.push(w.clone());
-                }
-                out
-            },
+            candidates: disp_cands,
+            src_index: disp_src,
             comments: {
                 let n = if self.cand_expanded.load(Ordering::SeqCst) {
                     cfg.page_size.clamp(3, 9) * 5
@@ -2223,6 +2235,7 @@ impl DadaTsf {
         // 重建一次组词 —— 用户看到「继续ji xu」重复出现（日志连刷
         // `v336 resume from last preedit`，而引擎回的一直是 `preedit=""`）。
         LAST_PREEDIT_MS.store(0, Ordering::SeqCst);
+        self.commit_lost.store(false, Ordering::SeqCst);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         // 自杀宽限戳：本次提交内部 EndComposition 触发的 OnCompositionTerminated
         // 不得向 daemon 发 Reset（v53 部分选词续打要保留残余拼音续用）。
@@ -2242,18 +2255,38 @@ impl DadaTsf {
             let Some(ctx) = self_ctx() else { dlog("commit1 no ctx"); return };
             let mut sel = [TF_SELECTION::default()];
             let mut fetched = 0u32;
-            if ctx
+            let sel_ok = ctx
                 .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
-                .is_err()
-                || fetched == 0
-            {
-                return;
-            }
-            let mut sel_range = match (*sel[0].range).clone() {
-                Some(r) => r,
-                None => return,
+                .is_ok()
+                && fetched > 0;
+            let mut sel_range = if sel_ok {
+                (*sel[0].range).clone()
+            } else {
+                None
             };
-            dlog("commit1 got sel");
+            if sel_range.is_none() {
+                // 【v345】QQ 这类宿主在"选词后紧接着再提交"的瞬间取不到选区。
+                // 旧行为是静默 return ⇒ 这一整段汉字凭空消失，残余拼音固化成
+                // 正文（用户 2026-12-03：差距[空格]tingda[3][空格] → 「差距dada大」，
+                // 日志 read_left got=0 后没有任何 commit1 记录）。
+                // 组词范围本来就是替换 preedit 的正主，拿它顶上。
+                if let Some(c) = current_tsf().and_then(|t| {
+                    t.composition.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                }) {
+                    if let Ok(r) = c.GetRange() {
+                        dlog("commit1 sel missing -> use comp range");
+                        sel_range = Some(r);
+                    }
+                }
+            }
+            let Some(mut sel_range) = sel_range else {
+                dlog("commit1 dropped: no sel, no live comp");
+                if let Some(t) = current_tsf() {
+                    t.commit_lost.store(true, Ordering::SeqCst);
+                }
+                return;
+            };
+            dlog("commit1 got target");
             let text_wide: Vec<u16> = text1.encode_utf16().collect();
             if let Some(tsf) = current_tsf() {
                 let comp_opt = { tsf.composition.lock().unwrap_or_else(|e| e.into_inner()).clone() };
@@ -2861,6 +2894,14 @@ impl DadaTsf {
                     "after_select expanded partial -> keep preedit out of doc (rest={:?})",
                     resp.preedit
                 ));
+            } else if current_tsf().is_some_and(|t| t.commit_lost.swap(false, Ordering::SeqCst)) {
+                // 【v345】上一次提交连可写范围都没拿到 —— 正文里可能已经留着宿主
+                // 固化的裸拼音，再写一遍就会变成「dada」「lunlun」。宁可这轮少显示
+                // 裸拼音（候选窗照常可继续选），也不能把正文写脏。
+                dlog(&format!(
+                    "after_select skip residual (last commit lost) rest={:?}",
+                    resp.preedit
+                ));
             } else {
                 // 【v255】日常续打保持 v252 行为（立即写 preedit）。
                 // v253 曾把有提交的那一轮延后到 commit2 再写，实测在本机
@@ -2874,6 +2915,23 @@ impl DadaTsf {
             // 绝不 Reset：超时/空响应时 Reset 会把剩余分词冲掉
             dlog("after_select no preedit (leave session as-is)");
         }
+    }
+
+    /// 【v346】把「候选窗里第 pos 项」换算成**引擎全局候选下标**。
+    ///
+    /// 引擎的 `SelectCandidate{index}` 收的是全表下标（它内部空格/回车路径发的都是
+    /// `page_offset + highlight`）；而窗口里显示的是「page_start 起的切片」，
+    /// 展开态还滤掉了模糊音。以前这里直接用 pos 当 index ⇒ 翻页/展开后按数字
+    /// 上屏的不是看到的那一项。src_index 由 update_candidate_window 与候选同时写，
+    /// 拿不到（老状态/空表）就按 pos 兜底，保持原行为不变。
+    fn cand_src_index(&self, pos: usize) -> usize {
+        if let Some(cw) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let st = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = st.src_index.get(pos) {
+                return *v;
+            }
+        }
+        pos
     }
 
     /// 候选窗此刻是否真的显示在屏幕上。
@@ -3304,9 +3362,14 @@ impl DadaTsf {
                 // 联想与普通候选共用同一条 SelectCandidate 路径，选的是窗口高亮 disp，
                 // 与数字键 / 鼠标点击一致。
                 if n > 0 {
-                    dlog(&format!("space select hl={} n={} assoc={}", disp, n, assoc));
+                    // 【v346】pos 是窗口里的第几项；sel 才是引擎要的全局下标
+                    let sel = self.cand_src_index(disp);
+                    dlog(&format!(
+                        "space select hl={} sel={} n={} assoc={}",
+                        disp, sel, n, assoc
+                    ));
                     let (resp, ok) = self.request_main(
-                        TsfRequest::SelectCandidate { sid, index: disp as u32 }, sid, allow_replay);
+                        TsfRequest::SelectCandidate { sid, index: sel as u32 }, sid, allow_replay);
                     let mut resp = resp;
                     if !ok {
                         // 【v340】先判断「引擎有没有其实已经选了」——回包丢了但选词生效
@@ -3323,7 +3386,7 @@ impl DadaTsf {
                         // 超时会让整次选词丢掉，立刻用新连接再要一次；
                         // 成功就把 fail_prefix 存下的重放计划作废，免得下一键重复送回字母。
                         let (r2, ok2) = self.request_batch(
-                            &[TsfRequest::SelectCandidate { sid, index: disp as u32 }], false);
+                            &[TsfRequest::SelectCandidate { sid, index: sel as u32 }], false);
                         dlog(&format!(
                             "v338 space select retry ok={ok2} commit={:?} preedit={:?} composing={}",
                             r2.commit_text, r2.preedit, r2.composing
@@ -3400,8 +3463,13 @@ impl DadaTsf {
                 .unwrap_or(0);
             if avail == 0 {
                 dlog("digit: active but zero cand -> fall through to daemon");
+            } else if n > avail {
+                // 【v346】窗里只有 avail 项，却按了第 n 个数字：以前会把越界下标发给
+                // 引擎，引擎那条「越界回落首选」直接上屏第 1 项 —— 用户看到「我按 9，
+                // 出来的是 1」。现在当作普通数字放行给 daemon，不硬选。
+                dlog(&format!("digit {n} > cand {avail} -> fall through"));
             } else {
-                let disp = if self.cand_expanded.load(Ordering::SeqCst) {
+                let pos = if self.cand_expanded.load(Ordering::SeqCst) {
                     let cols = cfg.page_size.clamp(3, 9).max(1) as usize;
                     let row = self.cand_row.load(Ordering::SeqCst) as usize;
                     self.cand_col.store((n - 1) as u32, Ordering::SeqCst);
@@ -3410,23 +3478,25 @@ impl DadaTsf {
                     self.cand_col.store((n - 1) as u32, Ordering::SeqCst);
                     n - 1
                 };
+                // 【v346】pos = 窗口里的第几项；sel = 引擎全表下标（翻页/展开滤模糊后不同）
+                let sel = self.cand_src_index(pos);
                 let sid2 = cur_sid();
                 let (resp0, ok) = self.request_batch(
-                    &[TsfRequest::SelectCandidate { sid: sid2, index: disp as u32 }], false);
+                    &[TsfRequest::SelectCandidate { sid: sid2, index: sel as u32 }], false);
                 // 【v338】与空格选词同一套超时兜底：超时就是「按了没反应」
                 let mut resp = resp0;
                 if !ok {
                     // 【v340】先判断「引擎是否其实已经选了」—— 回包丢了但选词生效
                     let prev = self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(st) = self.recover_lost_select(sid2, disp, &prev) {
+                    if let Some(st) = self.recover_lost_select(sid2, pos, &prev) {
                         replay_clear();
                         trace_set(sid2, Vec::new());
                         self.after_select(st);
-                        dlog(&format!("select disp={disp}"));
+                        dlog(&format!("select pos={pos} idx={sel}"));
                         return true;
                     }
                     let (r2, ok2) = self.request_batch(
-                        &[TsfRequest::SelectCandidate { sid: sid2, index: disp as u32 }], false);
+                        &[TsfRequest::SelectCandidate { sid: sid2, index: sel as u32 }], false);
                     dlog(&format!(
                         "v338 digit select retry ok={ok2} commit={:?} preedit={:?}",
                         r2.commit_text, r2.preedit
@@ -3438,7 +3508,7 @@ impl DadaTsf {
                     }
                 }
                 self.after_select(resp);
-                dlog(&format!("select disp={disp}"));
+                dlog(&format!("select pos={pos} idx={sel}"));
                 return true;
             }
         }
@@ -3662,7 +3732,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v343 2026-11-27 cand-ghost-fix (候选窗残留：失焦且前台换人就 hide_now，另加首个外键兜底；全局钩子仍按前台归属装卸)" ;
+pub const DLL_VERSION: &str = "v346 2026-12-04 cand-index-map (选词按显示项换算引擎全局下标：修翻页/展开后按数字上屏的不是看到那一项)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

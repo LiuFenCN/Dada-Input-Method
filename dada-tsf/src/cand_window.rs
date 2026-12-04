@@ -27,6 +27,14 @@ pub struct CandidateState {
     pub horizontal: bool,
     /// 候选词
     pub candidates: Vec<String>,
+    /// 【v346】每个显示项对应的**引擎全局候选下标**（与 candidates 同序，等长）。
+    ///
+    /// 为什么要这张表：引擎下发的 `resp.candidates` 是从 `page_start` 开始的切片，
+    /// 而它的 `SelectCandidate{index}` 用的是**全表**下标。窗口以前直接把「页内第几项」
+    /// 当 index 发过去，于是**翻页后 / 展开态过滤模糊音后**，按 3 出来的不是看到的第 3 项
+    /// —— 用户报的就是「选的数字和看到的一致，输出不是那个」。
+    /// 这里把「显示位 → 全表位」记下来，选词一律按它换算，永不错位。
+    pub src_index: Vec<usize>,
     /// 拼音注释（与候选同序）
     pub comments: Vec<String>,
     /// 高亮候选索引（页内）
@@ -433,6 +441,8 @@ impl CandidateWindow {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.visible = false;
             s.candidates.clear();
+            // 【v346】下标映射必须跟候选一起清，否则下一批候选会拿到上一批的映射
+            s.src_index.clear();
             s.hint.clear();
         }
         let h = self.hwnd_val();
@@ -1050,9 +1060,10 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             let x = rect.left + L.pad_x + L.col_x.get(col).copied().unwrap_or(0);
             let y = row_y + ((L.line_h - text_h) / 2).max(0);
             let label = item_label(s, i, col, c);
-            let tw = theme::text_width(hdc, &label);
 
             if i == s.highlight {
+                // 列起点由布局给出，仅高亮底板需要此项的实际宽度。
+                let tw = theme::text_width(hdc, &label);
                 theme::pill(hdc, x - 4, row_y + 2, x + tw + 10, row_y + L.line_h - 2, 8, s.hl_bg);
             }
             let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_fg } else { s.fg }));
