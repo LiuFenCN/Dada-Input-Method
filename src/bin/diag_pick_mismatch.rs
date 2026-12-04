@@ -186,4 +186,46 @@ fn main() {
         slice2.get(1),
         s2.pending_commit
     );
+
+    // ---------- 场景 E：展开网格里「模糊音被过滤」造成的错位 ----------
+    //
+    // 微信日志实录（pid=25952）：打 lanxing 选「蓝」后剩 xing，按 `*` 展开 5 行，
+    // 按 6（第 2 行第 6 个）→ 引擎 disp=14 → 上屏「姓」。用户以为自己选的是「星」。
+    // 展开态构造显示列表时会**跳过 comments=="模糊" 的候选**，被跳过的位置让后面
+    // 每一项在窗口里前移 → 看到的序号与引擎下标错开。
+    println!("\n================ 场景 E: xing 展开后模糊音导致的序号错位 ================");
+    let mut s3 = new_session();
+    ty(&mut s3, "xing");
+    let cols = s3.page_size.clamp(3, 9).max(1);
+    let all: Vec<(String, String)> = s3.candidates.clone();
+    println!("xing 全表 {} 项，每行 {cols} 个", all.len());
+    println!("前 30 项（★=模糊音，展开态会被跳过）：");
+    for (i, (w, c)) in all.iter().take(30).enumerate() {
+        println!(
+            "   引擎[{i:>2}] {w:<6} <{c}>{}{}",
+            if c == "模糊" { " ★" } else { "" },
+            if i == 14 || i == 15 || i == 16 {
+                "   <= 微信日志里 disp=14 那一片"
+            } else {
+                ""
+            }
+        );
+    }
+    // 模拟展开态的显示列表（跳过模糊音）
+    let shown: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, c))| c != "模糊")
+        .map(|(i, _)| i)
+        .collect();
+    let pos = 1 * cols + 5; // 第 2 行第 6 个（0-based 行 1 列 5）
+    println!(
+        "\n展开态「第 2 行第 6 个」= 显示位 {pos} → 引擎下标 {:?}，即 {:?}",
+        shown.get(pos),
+        shown.get(pos).and_then(|i| all.get(*i)).map(|x| x.0.clone())
+    );
+    println!(
+        "旧逻辑直接发 {pos} → 引擎实际取到 {:?}",
+        all.get(pos).map(|x| x.0.clone())
+    );
 }
