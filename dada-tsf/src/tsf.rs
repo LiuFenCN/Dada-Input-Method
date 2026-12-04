@@ -2614,10 +2614,29 @@ impl DadaTsf {
                 if del_units > 0 {
                     let mut moved = 0i32;
                     let hr = range.ShiftStart(ec, -del_units, &mut moved, std::ptr::null());
-                    if hr.is_err() || moved != del_units {
+                    // 【v352 关键】`ShiftStart` 传负数时 `moved` 也返回**负数**
+                    //（实测日志 `n=3 moved=-3`）。v349/v350 拿 `moved != del_units`
+                    // 比较（-3 != 3）⇒ 永远判定失败 ⇒ 每一次回溯都在这里 abort，
+                    // 但上面已经把引擎设成了整串拼音、退格也被吞掉，于是正文没删、
+                    // 候选却弹出来（用户看到的「dao 不见了/候选冒出来」）。
+                    // 必须比绝对值。
+                    if hr.is_err() || moved.abs() != del_units {
                         dlog(&format!(
-                            "v349 undo ShiftStart n={del_units} moved={moved} err={hr:?} -> abort"
+                            "v352 undo ShiftStart n={del_units} moved={moved} err={hr:?} -> abort"
                         ));
+                        // 【v352】删不掉时（实测微信/部分 CEF 框 `moved=0`，光标根本
+                        // 不动）必须把引擎与本地状态一起复原：`try_undo_commit` 已经
+                        // 把引擎设成整串拼音、还吞掉了这个退格键 —— 不复原就是
+                        // 「正文没删、候选却弹出来、拼音无处显示」的漂移态。
+                        if let Some(tsf) = current_tsf() {
+                            let _ = tsf.request(TsfRequest::Reset { sid: cur_sid() });
+                            tsf.last_preedit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
+                            tsf.composing.store(false, Ordering::SeqCst);
+                            tsf.force_hide_cand();
+                        }
                         return;
                     }
                     let empty: Vec<u16> = Vec::new();
@@ -4075,7 +4094,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v351 2026-12-04 undo-only-with-residual (只有还有拼音没上屏时退格才回候选；整串上屏后退格直接删字)";
+pub const DLL_VERSION: &str = "v352 2026-12-04 undo-shiftstart-abs (修 ShiftStart 反向 moved 为负导致回溯永远 abort：正文没删、候选却弹出的漂移态)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
