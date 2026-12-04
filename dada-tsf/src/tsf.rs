@@ -2706,6 +2706,20 @@ impl DadaTsf {
             ));
             return false;
         }
+        // 【v351】只有「还有拼音没上屏」才回溯。
+        //
+        // 用户 2026-12-04 明确边界：「全部拼音打完了、都上屏了，这时候按退格
+        // 不需要出现候选，直接删输出内容就行。我说的功能是**还有拼音没上屏**时，
+        // 想修改前几个选择」。整串上屏后弹候选反而是干扰。
+        //
+        // 判据必须问引擎：DLL 的 `last_preedit` 在 v347 之后不再随残余拼音更新，
+        // 单看本地状态分不清「还有残余」和「整串已上屏」。GetState 一次往返 ~1ms，
+        // 退格不是高频键，代价可接受。
+        let st = self.request(TsfRequest::GetState { sid: cur_sid() });
+        if st.preedit.is_empty() && !st.composing {
+            dlog("v351 undo skipped: whole run already committed (no residual)");
+            return false;
+        }
         let resp = self.request(TsfRequest::SetPreedit {
             sid: cur_sid(),
             pinyin: snap.preedit.clone(),
@@ -3171,6 +3185,32 @@ impl DadaTsf {
             }
         } else {
             // 绝不 Reset：超时/空响应时 Reset 会把剩余分词冲掉
+            //
+            // 【v351】整串拼音已经全部上屏（引擎没有残余拼音）→ 本地不能再留着
+            // 那串 preedit。留着会让后面每一次「退格」都被当成「还有拼音要删」：
+            // 用户报障原话：「全部拼音打完了、都上屏了，这时候按退格不需要出现
+            // 候选，直接删输出内容就行」。清掉之后退格会正常交还宿主删字。
+            if had_commit {
+                let had = !self
+                    .last_preedit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if had {
+                    self.last_preedit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    dlog("v351 whole run committed -> clear local preedit");
+                }
+                // 整串都上屏了，没有「还没上屏的字」可退回 —— 快照也一起清掉，
+                // 免得下一次退格又被回溯逻辑接走（用户要的是直接删字）。
+                let mut g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_some() {
+                    dlog("v351 whole run committed -> drop undo snapshot");
+                    *g = None;
+                }
+            }
             dlog("after_select no preedit (leave session as-is)");
         }
     }
@@ -4035,7 +4075,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v350 2026-12-04 undo-whole-run (退格回溯整次输入：用引擎下发的整串拼音，累积已上屏文本，部分选词也一次退回)";
+pub const DLL_VERSION: &str = "v351 2026-12-04 undo-only-with-residual (只有还有拼音没上屏时退格才回候选；整串上屏后退格直接删字)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5206,48 +5246,26 @@ fn on_test_key_down_impl(
         // Shift+Space = 全半角切换，handle_key 必吞
         true
     } else if vkey == 0x08 {
-        // 【v348】退格单独判定：只看「界面上真有拼音」。
+        // 【v348/v351】退格单独判定：只看「界面上真有拼音」（`last_preedit` 非空）。
         //
         // 不能沿用 `func_keys_active()`：它把「候选窗可见（联想态）」也算成真，
         // 而联想态下引擎对退格返回 handled=false ⇒ handle_key 会 return false
         // 放行，但 OnTestKeyDown 已经认领 ⇒ CEF/IMM 桥宿主把这个键当成
-        // 「输入法已消费」直接吞掉（与 v209 踩过的坑同源）。
-        // 用户症状就是「按退格毫无反应」。
+        // 「输入法已消费」直接吞掉（与 v209 踩过的坑同源）。用户症状就是
+        // 「按退格毫无反应」。
         //
-        // 反过来也不能只看 composing：部分选词后宿主会终止 composition，
-        // composing 被清，但 `last_preedit` 里还有残余拼音 —— 那时必须认领，
-        // 才能让退格去删拼音、把候选退回上一状态。
+        // 也不能只看 composing：部分选词后宿主会终止 composition，composing 被清，
+        // 但还有残余拼音没上屏 —— 那时必须认领，退格才能回到候选继续改前面的选择。
         //
-        // 【v349】还要覆盖「刚上屏、没有拼音」的时刻：那正是退格回溯的入口。
-        // 只有快照新鲜且在同一个窗口才认领，避免把普通删字的退格吞掉。
-        {
-            let live = !owner
-                .this
-                .last_preedit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
-            if live {
-                true
-            } else {
-                let snap_ok = {
-                    let g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
-                    match g.as_ref() {
-                        Some(s) => {
-                            let fresh = now_ms().saturating_sub(s.ts) <= 20_000;
-                            let fg = fg_hwnd_key();
-                            let same_win = s.hwnd == 0 || fg == 0 || s.hwnd == fg;
-                            fresh && same_win && !s.text.is_empty()
-                        }
-                        None => false,
-                    }
-                };
-                // 【v350】不再要求「当前没有候选窗/组词」：部分选词后还有残余拼音，
-                // 那正是用户想整串退回去的时刻。只要有新鲜快照就认领，交给
-                // `try_undo_commit` 决定；它拒绝时会 return false，走原来的删拼音。
-                snap_ok
-            }
-        }
+        // 【v351】整串拼音全部上屏时，`after_select` 会把 `last_preedit` 清空，
+        // 所以这里的判断正好等于「还有拼音没上屏」：有 → 认领（回到候选），
+        // 没有 → 不认领，退格交给宿主直接删正文（用户明确要求的行为）。
+        !owner
+            .this
+            .last_preedit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     } else if is_nav
         || matches!(vkey, 0x20 | 0x0D | 0x1B | 0xBD | 0xBB)
         || (0x31..=0x39).contains(&vkey)
