@@ -2576,6 +2576,30 @@ impl DadaTsf {
                     dlog("v349 undo no ctx");
                     return;
                 };
+                // 【v350】先把可能还挂在文档里的残余组词清掉。
+                // 部分选词后宿主有时仍留着 composition（用户截图里正文出现
+                // `真不cu`），不清就会「把拼音也算进要删的字数」，删错位置。
+                // 顺序必须是先把那段文本置空、再 EndComposition ——
+                // 直接 End 会把裸拼音固化进正文。
+                //
+                // 必须在取 selection 之前做：composition 一结束，之前取的 range
+                // 可能已经被宿主调整过，拿旧 range 去 ShiftStart 会删错位置。
+                if let Some(tsf) = current_tsf() {
+                    let comp = tsf
+                        .composition
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(c) = comp {
+                        if let Ok(cr) = c.GetRange() {
+                            let empty: Vec<u16> = Vec::new();
+                            let _ = cr.SetText(ec, 0, &empty);
+                        }
+                        let _ = c.EndComposition(ec);
+                        *tsf.composition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        dlog("v350 undo: cleared residual composition");
+                    }
+                }
                 let mut sel = [TF_SELECTION::default()];
                 let mut fetched = 0u32;
                 if ctx
@@ -2622,15 +2646,22 @@ impl DadaTsf {
                             ANY_COMPOSING.store(true, Ordering::SeqCst);
                             *tsf.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) =
                                 owned.clone();
-                            tsf.preedit_len.store(text.len() as i32, Ordering::SeqCst);
+                            tsf.preedit_len.store(owned.chars().count() as i32, Ordering::SeqCst);
                             LAST_PREEDIT_MS.store(now_ms(), Ordering::SeqCst);
                         }
                         match r {
                             Some(r) => match r.SetText(ec, 0, &text) {
-                                Ok(_) => dlog(&format!("v349 undo rebuild preedit={owned:?}")),
-                                Err(e) => dlog(&format!("v349 undo rebuild SetText ERR {e:?}")),
+                                Ok(_) => {
+                                    // 【v350】写完必须把光标挪到 preedit 末尾。
+                                    // 不挪的话下一次按键/候选窗定位会按组词起点算，
+                                    // 再打的字母会插到拼音前面（用户看到 `niha` 变成
+                                    // `oniha` 这类乱序）。
+                                    move_caret_end(ec, &ctx, &r);
+                                    dlog(&format!("v350 undo rebuild preedit={owned:?}"));
+                                }
+                                Err(e) => dlog(&format!("v350 undo rebuild SetText ERR {e:?}")),
                             },
-                            None => dlog("v349 undo comp GetRange failed"),
+                            None => dlog("v350 undo comp GetRange failed"),
                         }
                     }
                     Err(e) => dlog(&format!("v349 undo StartComposition ERR: {e}")),
@@ -2639,27 +2670,23 @@ impl DadaTsf {
         });
     }
 
-    /// 【v349】按退格时尝试「撤回上一次上屏」。
+    /// 【v350】按退格时尝试「撤回上一次上屏」（整次输入退回候选区重选）。
     ///
     /// 触发条件（全部满足才动手，任何一条不满足就交回原来的退格逻辑）：
-    /// ① 当前没有残余拼音（`last_preedit` 为空）—— 有拼音时退格当然先删拼音；
-    /// ② 没有组词/候选窗在挡着（`func_keys_active()` 为假）；
-    /// ③ 上一次上屏在 20 秒内、且还是在同一个窗口里（换窗口后光标位置不可信）；
-    /// ④ 引擎认得这份拼音（`SetPreedit` 返回非空 preedit）—— 不认就一个字符都不动。
+    /// ① 有「上一次上屏」的快照，且在 20 秒内、还是同一个窗口；
+    /// ② 引擎认得快照里的整串拼音（`SetPreedit` 返回非空 preedit）——不认就一个字都不动。
+    /// 不再要求「当前没有残余拼音 / 没有候选窗」：部分选词后正是要整串退回的那一刻。
     ///
-    /// 成功返回 true（这一键已由输入法消费），否则 false。
+    /// 【v350】不再要求「当前没有残余拼音」。
+    ///
+    /// v349 加了这条限制，结果用户实测（打 zhenbucuo，前两个字已上屏、还剩 `cu`）
+    /// 按退格只是把 `cu` 删成 `c`，永远回不到 `zhenbucuo` 的候选 —— 因为这轮
+    /// 退格被「删拼音」抢走了。用户要的是**整次输入退回去重选**，所以只要
+    /// 有这颗「上一次上屏」的快照，就优先回溯，哪怕还有残余拼音。
+    ///
+    /// 残余拼音不用手动清：`SetPreedit` 会把引擎缓冲整体替换成整串，DLL 侧下面
+    /// 的 `undo_commit_to_preedit` 直接重建组词，旧的残余组词会被新组词覆盖。
     fn try_undo_commit(&self) -> bool {
-        if self.func_keys_active() {
-            return false;
-        }
-        if !self
-            .last_preedit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            return false;
-        }
         let snap = {
             let g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
             match g.as_ref() {
@@ -2674,7 +2701,7 @@ impl DadaTsf {
         let fg = fg_hwnd_key();
         if snap.hwnd != 0 && fg != 0 && snap.hwnd != fg {
             dlog(&format!(
-                "v349 undo skipped: window changed 0x{:x} -> 0x{fg:x}",
+                "v350 undo skipped: window changed 0x{:x} -> 0x{fg:x}",
                 snap.hwnd
             ));
             return false;
@@ -2685,17 +2712,17 @@ impl DadaTsf {
         });
         if resp.preedit.is_empty() {
             dlog(&format!(
-                "v349 undo skipped: engine refused pinyin={:?}",
+                "v350 undo skipped: engine refused pinyin={:?}",
                 snap.preedit
             ));
             return false;
         }
-        // 快照只用来回退一次：连续退格要退到更早的上屏，需要用户重新走一遍输入，
-        // 否则我们会一路删掉他根本不想动的正文。
+        // 快照只用来回退一次：连续退格要继续往前退，就得有更多快照，
+        // 否则会一路删掉用户根本不想动的正文。
         *LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let del = snap.text.encode_utf16().count() as i32;
         dlog(&format!(
-            "v349 undo commit: text={:?} preedit={:?} del={del}",
+            "v350 undo commit: text={:?} preedit={:?} del={del}",
             snap.text, snap.preedit
         ));
         self.undo_commit_to_preedit(del, &resp.preedit);
@@ -3016,23 +3043,52 @@ impl DadaTsf {
         // 残余拼音绝不写进文档，只留在引擎 + 候选窗。
         let was_expanded = self.cand_expanded.load(Ordering::SeqCst);
         if had_commit {
-            // 【v349】记下这次上屏的现场：撤回了什么、原来的完整拼音是什么、
-            // 当时在哪个窗口。退格回溯就靠它把字退回候选区。
-            // 此刻 `last_preedit` 还是**这次提交前**写进文档的那串完整拼音
-            //（下面 `commit_text` / `sync_composition` 才会改它），正是要的。
-            let before = self
-                .last_preedit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if !before.is_empty() {
-                *LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(CommitSnap {
-                        text: resp.commit_text.clone(),
-                        preedit: before,
-                        ts: now_ms(),
-                        hwnd: fg_hwnd_key(),
-                    });
+            // 【v350】记下这次上屏的现场，供退格回溯。
+            //
+            // 与 v349 的区别：
+            // · 拼音取**引擎下发的整串**（`resp.full_pinyin`，如 "zhenbucuo"），
+            //   不是 `last_preedit`。部分选词后 `last_preedit` 可能已经不是整串，
+            //   v349 用户实测退格回来的是别的词的拼音，就是这个来源。
+            // · 同一次输入里多次选词（先「真」再「不」）**累加**文本、拼音保持整串，
+            //   这样退格一次能把整次输入都撤回去重选。
+            let full = if !resp.full_pinyin.is_empty() {
+                resp.full_pinyin.clone()
+            } else {
+                self.last_preedit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            let now = now_ms();
+            let fg = fg_hwnd_key();
+            let mut g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+            let same_run = match g.as_ref() {
+                Some(s) => {
+                    now.saturating_sub(s.ts) <= 20_000
+                        && (s.hwnd == 0 || fg == 0 || s.hwnd == fg)
+                        && !s.preedit.is_empty()
+                }
+                None => false,
+            };
+            if same_run {
+                let s = g.as_mut().unwrap();
+                s.text.push_str(&resp.commit_text);
+                s.ts = now;
+                dlog(&format!(
+                    "v350 commit snap append text={:?} full={:?}",
+                    s.text, s.preedit
+                ));
+            } else if !full.is_empty() {
+                *g = Some(CommitSnap {
+                    text: resp.commit_text.clone(),
+                    preedit: full,
+                    ts: now,
+                    hwnd: fg,
+                });
+                dlog(&format!(
+                    "v350 commit snap new text={:?} full={:?}",
+                    resp.commit_text, resp.full_pinyin
+                ));
             }
         }
         if had_commit {
@@ -3221,14 +3277,27 @@ impl DadaTsf {
             replay_clear();
             trace_set(cur_sid(), Vec::new());
         }
-        // 【v349】除退格外的任何按键都作废「退格回溯」快照。
+        // 【v350】只有「开始新一次输入」才作废退格回溯快照。
         //
-        // 回溯的语义是「刚上屏、马上发现按错了，退格撤回」。一旦用户按了别的键
-        // （字母/方向键/空格/回车），说明他已经接受这段上屏、在继续做别的事，
-        // 此时再退格必须是普通删字 —— 否则会把他正文里整段字吞回拼音。
-        if vkey != 0x08 {
+        // v349 是「任何非退格键都清」，结果**选词自己就把快照清了**（数字/空格
+        // 也是按键），退格回溯几乎不可能触发。正确语义：
+        //   · 字母键 + 当前界面上没有拼音 = 用户开始了新一串输入 → 旧的不能退了；
+        //   · 回车 / Esc = 明确放弃本次组词 → 一起清掉。
+        // 数字 / 空格 / 鼠标选词不清：它们结束时会由 `after_select` 刷新/累加快照。
+        if is_abandon_key(vkey) {
+            let mut g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        } else if (0x41..=0x5A).contains(&vkey)
+            && self
+                .last_preedit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            && !self.cand_window_visible()
+        {
             let mut g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_some() {
+                dlog("v350 new input -> drop undo snapshot");
                 *g = None;
             }
         }
@@ -3966,7 +4035,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v349 2026-12-04 undo-commit (上屏后按退格可撤回该字并回到候选重选：删正文 + SetPreedit 重建组词)";
+pub const DLL_VERSION: &str = "v350 2026-12-04 undo-whole-run (退格回溯整次输入：用引擎下发的整串拼音，累积已上屏文本，部分选词也一次退回)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5173,7 +5242,10 @@ fn on_test_key_down_impl(
                         None => false,
                     }
                 };
-                snap_ok && !owner.this.func_keys_active()
+                // 【v350】不再要求「当前没有候选窗/组词」：部分选词后还有残余拼音，
+                // 那正是用户想整串退回去的时刻。只要有新鲜快照就认领，交给
+                // `try_undo_commit` 决定；它拒绝时会 return false，走原来的删拼音。
+                snap_ok
             }
         }
     } else if is_nav

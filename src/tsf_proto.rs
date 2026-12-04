@@ -131,6 +131,10 @@ pub struct TsfResponse {
     pub show_candidates: bool,
     /// 候选窗翻页位置（当前页起始索引）
     pub page_start: usize,
+    /// 【v350】本次提交**之前**的完整拼音缓冲（如 "zhenbucuo"），供 DLL 的
+    /// 「退格回溯」把整串拼音放回去重选。空串表示这一轮没有可回溯的输入。
+    #[serde(default)]
+    pub full_pinyin: String,
     /// 会话是否在中文模式
     pub ascii_mode: bool,
     /// 组词是否激活（候选窗/预编辑显示控制）
@@ -175,6 +179,7 @@ impl Default for TsfResponse {
             caret: 0,
             show_candidates: false,
             page_start: 0,
+            full_pinyin: String::new(),
             ascii_mode: false,
             composing: false,
             full_shape: false,
@@ -389,7 +394,13 @@ pub struct DesktopSession {
     pub phrase_trigger: String,
     /// 当前解码的候选+注释缓存
     pub candidates: Vec<(String, String)>,
-    /// 候选翻页偏移
+    /// 【v350】最近一次提交**之前**的完整拼音缓冲。
+    ///
+    /// 退格回溯要用它：部分选词后 `self.pinyin` 只剩残余（"cu"），而用户想退回的
+    /// 是整串（"zhenbucuo"）。DLL 那边只能看到残余，所以必须由引擎在这里留一份
+    /// 提交前的全串，随响应下发（`TsfResponse::full_pinyin`）。
+    pub last_full_pinyin: String,
+    /// 候选窗翻页位置（当前页起始索引）
     pub page_offset: usize,
     /// 上次按键是否有处理
     pub last_handled: bool,
@@ -608,6 +619,7 @@ impl DesktopSession {
             phrase_active: false,
             phrase_trigger: String::new(),
             candidates: Vec::new(),
+            last_full_pinyin: String::new(),
             page_offset: 0,
             last_handled: false,
             pending_commit: None,
@@ -1784,6 +1796,7 @@ impl DesktopSession {
             // 【v280】把联想态下发到 DLL：DLL 的空格分支必须知道窗里列的是联想词，
             // 否则它会照旧把空格换成 SelectCandidate（用户就没法"打完字加个空格"）。
             assoc: self.association_active,
+            full_pinyin: self.last_full_pinyin.clone(),
             ..Default::default()
         };
         if !self.candidates.is_empty() {
@@ -2504,6 +2517,11 @@ impl DesktopSession {
         // 空格上屏第一候选 = false —— 那是引擎自己的默认判断，不是用户的选择。
         explicit: bool,
     ) {
+        // 【v350】先留一份「提交前的完整拼音」再动缓冲，供 DLL 的退格回溯使用：
+        // 部分选词后 `self.pinyin` 只剩残余（"cu"），而用户要退回的是整串
+        // （"zhenbucuo"）。放在所有分支之前，常用语/英文/联想这些分支也会带上，
+        // 它们本来就没有残余拼音，多带一份不会误伤。
+        self.last_full_pinyin = self.pinyin.clone();
         // 【v238】下标越界必须回落到首选，不能静默 return。
         // 旧实现 `let Some(..) = self.candidates.get(index) else { return }`：一旦
         // `page_offset + highlight` 越界（翻页后候选变少、或者状态被别的分支改过），
