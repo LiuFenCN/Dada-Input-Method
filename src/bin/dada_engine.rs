@@ -640,6 +640,14 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
+            // 【v349】退格回溯：前端撤回已上屏的字之后，把那次提交前的拼音放回来重选
+            TsfRequest::SetPreedit { sid, pinyin } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => s.set_preedit(&pinyin),
+                    None => TsfResponse::default(),
+                }
+            }
         }
     }
 }
@@ -1741,6 +1749,7 @@ fn req_name(req: &TsfRequest) -> &'static str {
         TsfRequest::DeleteUserEntry { .. } => "DeleteUserEntry",
         TsfRequest::ClearUserDict => "ClearUserDict",
         TsfRequest::GetState { .. } => "GetState",
+        TsfRequest::SetPreedit { .. } => "SetPreedit",
     }
 }
 fn chrono_lite() -> String {

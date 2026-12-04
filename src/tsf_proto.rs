@@ -66,6 +66,18 @@ pub enum TsfRequest {
     SetSchema { sid: u64, schema: u8 },
     /// 获取当前状态（重连后恢复 UI）
     GetState { sid: u64 },
+    /// 【v349 退格回溯】把拼音缓冲整体设为给定串并重新解码。
+    ///
+    /// 场景：一句话打了一半已经上屏（如 lanxing 选了「蓝」），发现选错，按退格
+    /// 要把已上屏的字撤回候选区重选。前端删掉正文里那几个字之后，用本请求把
+    /// **那次提交前的完整拼音**（"lanxing"）放回引擎，引擎重新解码出候选，
+    /// 用户就能在原位置重选。
+    ///
+    /// 为什么不让前端逐字母重放 KeyDown：
+    ///   · 每个字母都会走一次完整解码 + 联想/学习记账，回退一次要 6~8 次往返；
+    ///   · 重放会触发 `note_commit` 之类的学习副作用，把错误选择记进词库。
+    /// 直接设缓冲只有一次往返，且不产生学习记录。
+    SetPreedit { sid: u64, pinyin: String },
 }
 
 impl TsfRequest {
@@ -94,6 +106,7 @@ impl TsfRequest {
             | TogglePunctMode { sid }
             | ToggleTradMode { sid }
             | GetState { sid }
+            | SetPreedit { sid, .. }
             | DestroySession { sid } => Some(*sid),
         }
     }
@@ -549,6 +562,33 @@ impl DesktopSession {
     #[inline]
     pub fn d(&self) -> std::sync::MutexGuard<'_, crate::decoder::session::DecoderSession> {
         self.dec.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 【v349】退格回溯：把拼音缓冲整体设为给定串并重新解码。
+    ///
+    /// 与「逐字母重放 KeyDown」相比：一次往返、不产生学习副作用、不污染
+    /// `note_commit` 的搭配统计。详见 `TsfRequest::SetPreedit` 的说明。
+    ///
+    /// 缓冲只接受字母（全拼的拼音、双拼的键码都是纯字母）；空格等一律滤掉，
+    /// 避免把非键码字符塞进解码器。
+    pub fn set_preedit(&mut self, pinyin: &str) -> TsfResponse {
+        let dec_arc = self.dec.clone();
+        let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let d = &mut *dec_guard;
+        self.pinyin = pinyin
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        self.page_offset = 0;
+        self.highlight = 0;
+        self.association_active = false;
+        self.last_handled = true;
+        if self.multilang_mode() {
+            self.redecode_multilang();
+        } else {
+            self.redecode(d);
+        }
+        self.build_response_inner(d)
     }
 
     /// 用**共享**解码器创建会话：各 sid 只独占输入缓冲，词库/自学习只有一份。
