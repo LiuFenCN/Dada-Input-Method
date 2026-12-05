@@ -4264,7 +4264,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v361 2026-12-06 shortcuts-untouched (Ctrl+A 与退格完全按系统默认，输入法不加任何组合键；只保留长按自动重复防抖)";
+pub const DLL_VERSION: &str = "v362 2026-12-06 caps-cross-process (CapsLock 任何前台都翻本地 toggle；钩子不再空闲卸载；装钩子时在按键线程同步大写态)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5754,33 +5754,36 @@ static CSPACE_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 /// 低级钩子回调运行在安装线程的消息循环中，键盘事件可靠送达（广播给所有钩子，
 /// 不竞争）。回调只访问静态 AtomicBool + 写日志，无宿主对象依赖，进程退出安全。
 unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        // 【v342】前台已经不是本进程：这个钩子对用户没有任何用处（CapsLock 翻转、
-        // Ctrl+Space 切换都只服务本进程的输入法），连续几个键后自我卸载，
-        // 别在游戏里陪着每键广播一遍。
-        if !foreground_is_ime_host() {
-            let n = HOOK_FOREIGN_KEYS.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 1 {
-                // 【v343】兜底：有些宿主切走时根本不发 OnKillThreadFocus。第一个
-                // 落在别人家前台的键就顺手把候选窗抹了（本来就是给别人打的键）。
-                hide_cand_if_foreground_left("first foreign key");
-            }
-            if n >= HOOK_IDLE_KEYS {
-                hook_uninstall();
-            }
-            return CallNextHookEx(None, code, wparam, lparam);
-        }
-        HOOK_FOREIGN_KEYS.store(0, Ordering::SeqCst);
+    if code != HC_ACTION as i32 {
+        return CallNextHookEx(None, code, wparam, lparam);
     }
-    if code == HC_ACTION as i32 {
-        let kb = lparam.0 as *const KBDLLHOOKSTRUCT;
-        if !kb.is_null() && (*kb).vkCode == 0x14 {
-            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-            let prev = CAPS_HOOK_DOWN.swap(down, Ordering::SeqCst);
-            if down && !prev {
-                flip_caps_toggle_by_hook();
-            }
+    let kb = lparam.0 as *const KBDLLHOOKSTRUCT;
+    // 【v362】CapsLock 是**系统级锁定键**，与前台是哪个进程无关：任何程序里按下
+    // 都要翻本进程的 toggle。原来这段在「前台不是本进程」的早退之后，切走期间
+    // 按的 CapsLock 全丢，切回来 toggle 还是旧值 —— 中文态下大写英文字母被当拼音
+    // 吃掉（用户实测：开着大写键在密码框里打不出大写）。
+    if !kb.is_null() && (*kb).vkCode == 0x14 {
+        let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+        let prev = CAPS_HOOK_DOWN.swap(down, Ordering::SeqCst);
+        if down && !prev {
+            flip_caps_toggle_by_hook();
         }
+    }
+    // 【v342】前台已经不是本进程：这个钩子剩下的部分（Ctrl+Space、候选窗）对用户
+    // 没有任何用处。第一个落在别人家前台的键顺手把候选窗抹了。
+    if !foreground_is_ime_host() {
+        let n = HOOK_FOREIGN_KEYS.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            // 【v343】兜底：有些宿主切走时根本不发 OnKillThreadFocus。
+            hide_cand_if_foreground_left("first foreign key");
+        }
+        // 【v362】不再按空闲卸载：v342 的「连续 N 键自我卸载」省下的是每键一次
+        // 前台 pid 查询，代价却是卸载期间按下的 CapsLock 丢失、切回来大写态就错。
+        // 钩子本体只剩一个 pid 比较，常驻成本远小于一次错判。
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    HOOK_FOREIGN_KEYS.store(0, Ordering::SeqCst);
+    {
         // 【v360 回退】Ctrl+A 一律放行给系统，不做任何拦截。
         //
         // v357~v359 曾在这里吞掉「组词态 Ctrl+A」并清空拼音，用户明确判定为
@@ -6024,6 +6027,19 @@ fn toggle_ascii_from_hook() {
 fn hook_install() {
     if HOOK_WANTED.swap(true, Ordering::SeqCst) {
         return; // 已经在装 / 已装
+    }
+    // 【v362】在**调用线程**（TSF 按键线程，输入队列里就有最新键盘状态）同步一次
+    // CapsLock。钩子线程是新建的普通线程，GetKeyboardState 读的是它自己的空队列，
+    // 同步值可能永远是 false —— 「切回来大写态失效」的另一个来源。
+    unsafe {
+        let sys_on = GetKeyState(VK_CAPITAL.0 as i32) as u16 & 0x0001 != 0;
+        let before = CAPS_LOCAL_TOGGLE.load(Ordering::SeqCst);
+        if sys_on != before {
+            CAPS_LOCAL_TOGGLE.store(sys_on, Ordering::SeqCst);
+            dlog(&format!(
+                "v362 caps resync on hook install: {before} -> {sys_on}"
+            ));
+        }
     }
     std::thread::spawn(|| unsafe {
         use windows::core::PCWSTR;
