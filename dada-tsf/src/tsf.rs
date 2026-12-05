@@ -1523,6 +1523,13 @@ pub fn switch_window_mode_on_focus() -> bool {
     if prev == key {
         return false;
     }
+    // 【v370】设置里新增「记住每个窗口的中英文状态」，默认开。
+    // 关掉后：CURRENT_WIN 仍然更新（写入前的窗口归属校验要用它），
+    // 但不再按窗口套用/记录中英状态 —— 全局一个状态，切窗口不变，
+    // 与微软拼音的行为一致。
+    if reg_dword("RememberWindowMode", 1) == 0 {
+        return false;
+    }
     let mut applied: Option<bool> = None;
     with_mode_map(|map, last| {
         if prev != 0 {
@@ -4337,7 +4344,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v369 2026-12-06 langbar-guard (前台不属于本进程时不再 reshow 语言栏：任务栏托盘溢出面板会被反复唤起并抢走前台，记事本因此失焦丢输入状态；另含 v368 的 1.5s 伪换文档判定)";
+pub const DLL_VERSION: &str = "v370 2026-12-06 winmode-setting (「记住每个窗口的中英文状态」搬进设置页: HKCU\\Software\\Dadashurufa\\DadaIME\\RememberWindowMode, 默认 1; 关掉后切窗口不改中英); 含 v369 语言栏守卫 + v368 伪换文档判定";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

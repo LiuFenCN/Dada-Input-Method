@@ -159,6 +159,10 @@ pub struct AppState {
     pub shortcut_full_half: bool,
     pub shortcut_punct: bool,
     pub shortcut_page: bool,
+    /// 是否按窗口记住中英文状态。
+    /// 默认开：每个窗口各自保留上次的中/英状态（TSF 侧 MODE_BY_HWND）。
+    /// 关掉后：切窗口不改中英文，全局一个状态，跟微软拼音一样。
+    pub remember_window_mode: bool,
     // 剪贴板
     pub clipboard_enabled: bool,
     pub clipboard_port: i32,
@@ -1448,6 +1452,11 @@ pub fn shortcut_page() -> bool {
     reg_read_dword("ShortcutPage", 1) != 0
 }
 
+/// 按窗口记住中英文状态（TSF 壳里的 MODE_BY_HWND）。默认开。
+pub fn remember_window_mode() -> bool {
+    reg_read_dword("RememberWindowMode", 1) != 0
+}
+
 pub fn clipboard_enabled() -> bool {
     reg_read_dword("ClipboardSyncEnabled", 1) != 0
 }
@@ -2130,11 +2139,21 @@ pub fn apply_theme_mode(mode: i32) -> bool {
     reg_write_dword("ThemeMode", m as u32)
 }
 
-pub fn apply_shortcuts(cn_en: bool, full_half: bool, punct: bool, page: bool) -> bool {
+pub fn apply_shortcuts(
+    cn_en: bool,
+    full_half: bool,
+    punct: bool,
+    page: bool,
+    remember_window_mode: bool,
+) -> bool {
     let ok = reg_write_dword("ShortcutCnEn", if cn_en { 1 } else { 0 })
         & reg_write_dword("ShortcutFullHalf", if full_half { 1 } else { 0 })
         & reg_write_dword("ShortcutPunct", if punct { 1 } else { 0 })
-        & reg_write_dword("ShortcutPage", if page { 1 } else { 0 });
+        & reg_write_dword("ShortcutPage", if page { 1 } else { 0 })
+        & reg_write_dword(
+            "RememberWindowMode",
+            if remember_window_mode { 1 } else { 0 },
+        );
     ok
 }
 
@@ -2428,18 +2447,120 @@ fn run_detached(exe: &Path, args: &[&str]) -> bool {
 // ============ ime-core 本地 HTTP 调用（配对） ============
 
 /// 调用 ime-core 的本地 HTTP 接口（127.0.0.1:port），返回响应体文本（失败返回空串）。
+///
+/// 新架构里这套接口由 `dada_sync.exe` 提供。如果它没在运行（开机自启失败、
+/// 用户手动结束后台进程、旧安装没带守护进程），设置页的保险箱/配对会一直
+/// 报“无法连接 ime-core”。这里在连接失败时尝试拉起同目录的 `dada_sync.exe`，
+/// 等它绑定端口后再重试一次。
 pub fn core_http(port: u16, method: &str, path: &str, body: &str) -> String {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
+    core_http_with_timeout(port, method, path, body, 1500, 3000)
+}
+
+/// Long-running local call: DAA may keep the request open while the user reads
+/// and approves it in the desktop window.
+pub fn core_http_long(port: u16, method: &str, path: &str, body: &str) -> String {
+    core_http_with_timeout(port, method, path, body, 3000, 200_000)
+}
+
+fn core_http_with_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    connect_ms: u64,
+    read_ms: u64,
+) -> String {
+    core_http_with_recovery(port, method, path, body, connect_ms, read_ms, || {
+        if !ensure_core_running() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        true
+    })
+}
+
+fn core_http_with_recovery(
+    port: u16, method: &str, path: &str, body: &str,
+    connect_ms: u64, read_ms: u64, recover: impl FnOnce() -> bool,
+) -> String {
+    use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
-    let addr = format!("127.0.0.1:{port}");
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(1500))
-    else {
-        return String::new();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = connect_with_recovery(
+        || TcpStream::connect_timeout(&addr, Duration::from_millis(connect_ms)),
+        recover,
+    );
+    // Only connection establishment is retried; a POST may have taken effect
+    // even if the peer closes the socket without sending a response.
+    match stream {
+        Ok(stream) => core_http_exchange(stream, port, method, path, body, read_ms),
+        Err(_) => String::new(),
+    }
+}
+
+fn connect_with_recovery<T>(
+    mut connect: impl FnMut() -> std::io::Result<T>,
+    recover: impl FnOnce() -> bool,
+) -> std::io::Result<T> {
+    match connect() {
+        Err(_) if recover() => connect(),
+        result => result,
+    }
+}
+
+fn claim_spawn_slot(last: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_secs(5)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// 拉起同目录的 dada_sync.exe；5 秒内只尝试一次，避免设置页轮询时反复弹进程。
+fn ensure_core_running() -> bool {
+    use std::{sync::Mutex, time::Instant};
+
+    static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let daemon = dir.join("dada_sync.exe");
+    if !daemon.is_file() {
+        return false;
+    }
+    if !claim_spawn_slot(&LAST_SPAWN) {
+        return false;
+    }
+
+    let mut cmd = std::process::Command::new(&daemon);
+    cmd.current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().is_ok()
+}
+
+fn core_http_exchange(
+    mut stream: std::net::TcpStream,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    read_ms: u64,
+) -> String {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(read_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(read_ms)));
     let body_bytes = body.as_bytes();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2462,6 +2583,69 @@ pub fn core_http(port: u16, method: &str, path: &str, body: &str) -> String {
     match s.find("\r\n\r\n") {
         Some(idx) => s[idx + 4..].to_string(),
         None => s,
+    }
+}
+
+#[cfg(test)]
+mod core_transport_tests {
+    use super::{claim_spawn_slot, connect_with_recovery, core_http_with_recovery};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn empty_post_reply_needs_no_recovery() {
+        for reply in [b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), b""] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n{}") {
+                        let mut byte = [0];
+                        peer.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    assert!(request.starts_with(b"POST /test HTTP/1.1\r\n"));
+                    peer.write_all(reply).unwrap();
+                });
+                let body = core_http_with_recovery(addr.port(), "POST", "/test", "{}", 2000, 2000,
+                    || panic!("a connected POST must never trigger recovery"));
+                assert!(body.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn failed_connect_retries_only_once_if_recovered() {
+        for recover in [false, true] {
+            let mut attempts = 0;
+            let result = connect_with_recovery(|| {
+                attempts += 1;
+                Err::<(), _>(ErrorKind::ConnectionRefused.into())
+            }, || recover);
+            assert!(result.is_err());
+            assert_eq!(attempts, if recover { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn simultaneous_callers_share_one_spawn_slot() {
+        let last = Mutex::new(None);
+        let start = Barrier::new(8);
+        let winners = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                start.wait();
+                claim_spawn_slot(&last)
+            })).collect();
+            threads.into_iter().map(|t| t.join().unwrap() as usize).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        *last.lock().unwrap() = Some(Instant::now() - Duration::from_secs(5));
+        assert!(claim_spawn_slot(&last));
     }
 }
 
@@ -2524,6 +2708,7 @@ pub fn state() -> AppState {
         shortcut_full_half: shortcut_full_half(),
         shortcut_punct: shortcut_punct(),
         shortcut_page: shortcut_page(),
+        remember_window_mode: remember_window_mode(),
         clipboard_enabled: clipboard_enabled(),
         clipboard_port: clipboard_port(),
         clipboard_receive_dir: clipboard_receive_dir(),

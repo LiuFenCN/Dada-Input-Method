@@ -130,6 +130,7 @@ export interface AppState {
   shortcut_full_half: boolean;
   shortcut_punct: boolean;
   shortcut_page: boolean;
+  remember_window_mode: boolean;
   // 剪贴板
   clipboard_enabled: boolean;
   clipboard_port: number;

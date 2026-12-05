@@ -73,6 +73,7 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
     full_half: state.shortcut_full_half,
     punct: state.shortcut_punct,
     page: state.shortcut_page,
+    remember_window_mode: state.remember_window_mode,
   });
   const [saved, setSaved] = useState(false);
 
@@ -123,6 +124,21 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
               onChange={(v) => update(s.key, v)}
             />
           ))}
+        </CardContent>
+      </CollapsibleCard>
+
+      <CollapsibleCard
+        title="窗口输入状态"
+        desc="切换窗口时，每个窗口是否各自保留上次的中/英状态"
+      >
+        <CardContent className="divide-y">
+          <Row
+            title="记住每个窗口的中英文状态"
+            desc="开着：记事本切成英文、微信切成中文，切来切去各自不变。关掉：切窗口不改中英文，全局共用一个状态（跟微软拼音一致）"
+            switchable
+            checked={vals.remember_window_mode}
+            onChange={(v) => update("remember_window_mode", v)}
+          />
         </CardContent>
       </CollapsibleCard>
     </div>

@@ -126,6 +126,7 @@ struct ShortcutsReq {
     full_half: Option<bool>,
     punct: Option<bool>,
     page: Option<bool>,
+    remember_window_mode: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -548,6 +549,7 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         s.full_half.unwrap_or(st.shortcut_full_half),
                         s.punct.unwrap_or(st.shortcut_punct),
                         s.page.unwrap_or(st.shortcut_page),
+                        s.remember_window_mode.unwrap_or(st.remember_window_mode),
                     ))
                 }
                 None => fail_resp(400, "JSON 解析失败"),
@@ -826,6 +828,9 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
         (Method::Get, "/api/vault/daa/status") => proxy_vault(req, "GET", "/vault/daa/status"),
         (Method::Post, "/api/vault/daa/export") => proxy_vault(req, "POST", "/vault/daa/export"),
         (Method::Post, "/api/vault/daa/import") => proxy_vault(req, "POST", "/vault/daa/import"),
+        (Method::Post, "/api/vault/daa/request") => proxy_vault_long(req, "POST", "/vault/daa/request"),
+        (Method::Post, "/api/clipboard/sensitive") => proxy_vault(req, "POST", "/clipboard/sensitive"),
+        (Method::Post, "/api/clipboard/clear") => proxy_vault(req, "POST", "/clipboard/clear"),
         _ => {
             if path.starts_with("/api/") {
                 fail_resp(404, "接口不存在")
@@ -842,6 +847,26 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
 fn proxy_vault(req: &mut Request, method: &str, path: &str) -> Response<Cursor<Vec<u8>>> {
     let body = read_body(req, 1 << 20).unwrap_or_default();
     proxy_vault_raw(method, path, &body)
+}
+
+/// DAA 授权请求会一直挂到用户点“允许”，不能套 3 秒的普通超时。
+fn proxy_vault_long(req: &mut Request, method: &str, path: &str) -> Response<Cursor<Vec<u8>>> {
+    let body = read_body(req, 1 << 20).unwrap_or_default();
+    let port = config::clipboard_port() as u16;
+    let resp = config::core_http_long(port, method, path, &body);
+    if resp.is_empty() {
+        return fail_resp(200, "无法连接 ime-core，请确认输入法已启动");
+    }
+    match serde_json::from_str::<serde_json::Value>(&resp) {
+        Ok(v) => {
+            if let Some(e) = v.get("error") {
+                fail_resp(200, e.as_str().unwrap_or("操作失败"))
+            } else {
+                ok_resp(v)
+            }
+        }
+        Err(_) => fail_resp(200, "ime-core 返回异常"),
+    }
 }
 
 /// 同上，但 body 由调用方给出（GET 请求没有 body，参数要从 query 转出来）

@@ -127,6 +127,7 @@ export const api = {
     full_half?: boolean;
     punct?: boolean;
     page?: boolean;
+    remember_window_mode?: boolean;
   }) =>
     request<void>("/api/shortcuts", { method: "PUT", body: JSON.stringify(s) }),
 
@@ -282,6 +283,29 @@ export const api = {
     }>("/api/vault/daa/import", {
       method: "POST",
       body: JSON.stringify({ path, password }),
+    }),
+  vaultDaaRequest: (hint: string) =>
+    request<{
+      request_id: string;
+      id: string;
+      username: string | null;
+      password: string | null;
+      totp_secret: string | null;
+    }>("/api/vault/daa/request", {
+      method: "POST",
+      body: JSON.stringify({ hint }),
+    }),
+
+  // 凭据专用剪贴板：不进 Win+V 历史、不上云、不参与局域网同步，45 秒自动清空
+  copySensitive: (text: string) =>
+    request<{ ok: boolean; auto_clear_seconds: number }>("/api/clipboard/sensitive", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  clearSensitiveClipboard: () =>
+    request<{ ok: boolean }>("/api/clipboard/clear", {
+      method: "POST",
+      body: "{}",
     }),
 
   // 输入统计（只读本机数据；引擎 5558 提供实时速度）
