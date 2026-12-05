@@ -790,11 +790,6 @@ impl ITfEditSession_Impl for EditSession_Impl {
     ITfThreadFocusSink,
     ITfCompositionSink,
     ITfTextLayoutSink,
-    // 【v365】组词显示属性提供者：TSF 通过 CLSID 拿到本对象，再 QI 这个接口，
-    // 枚举我们定义的「未转换输入」属性（下划线）。没有它，SetDisplayAttribute
-    // 找不到任何 provider —— 文档里的组词只能保持原样，这就是用户长期看不到
-    // 「自己在打什么」的机制原因。
-    ITfDisplayAttributeProvider,
 )]
 pub struct DadaTsf {
     pub thread_mgr: Mutex<Option<ITfThreadMgr>>,
@@ -1885,11 +1880,7 @@ impl DadaTsf {
                                     }
                                 }
                                 match r.SetText(ec, 0, &text) {
-                                    Ok(_) => {
-                                        dlog("sync SetText replace ok");
-                                        // 【v365】给这段组词打「未转换输入」下划线
-                                        apply_input_display_attr(&r);
-                                    }
+                                    Ok(_) => dlog("sync SetText replace ok"),
                                     Err(e) => dlog(&format!("sync SetText ERR {e:?}")),
                                 }
                             } else {
@@ -1904,8 +1895,6 @@ impl DadaTsf {
                 }
             } else {
                 let _ = write_range.SetText(ec, 0, &text);
-                // 【v365】已有组词：替换文本后重新打属性（替换会清掉旧属性）
-                apply_input_display_attr(&write_range);
             }
             if let Some(tsf) = current_tsf() {
                 tsf.preedit_len.store(resp2.preedit.chars().count() as i32, Ordering::SeqCst);
@@ -4348,7 +4337,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v366 2026-12-06 offline-recover (连接失效立即允许重连、退避 300→80ms；压短引擎重启后吞键窗口)";
+pub const DLL_VERSION: &str = "v367 2026-12-06 no-display-attr (撤销 v365 的 ITfDisplayAttributeProvider：给主服务对象多挂接口会让记事本 0xc0000005 崩溃；保留 v366 的断线快速恢复)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -6370,167 +6359,6 @@ fn cursor_pos() -> (i32, i32) {
         } else {
             (0, 0)
         }
-    }
-}
-
-// ==================== 【v365】组词显示属性 ====================
-//
-// 用户长期报「看不见自己在打什么」：组词（拼音）写进文档后没有任何视觉标记，
-// TAB / 切窗口 / 宿主重绘之后就跟正文混在一起。TSF 提供的解法是
-// `ITfRange::SetDisplayAttribute` + 一个 **ITfDisplayAttributeProvider**：
-// 前者给范围打属性，后者定义属性长什么样（颜色、线型）。
-//
-// 我们以前只做了 SetText，从没注册 provider 也没打过属性 —— 所以文档里
-// 什么标记都不会有。这里两件事一起补上：provider（本段）+ 打属性（调用点）。
-
-/// 「未转换输入」属性对象：蓝色实线下划线，不改变文字/背景色。
-#[implement(ITfDisplayAttributeInfo)]
-pub struct DadaAttrInfo;
-
-impl ITfDisplayAttributeInfo_Impl for DadaAttrInfo_Impl {
-    fn GetGUID(&self) -> Result<GUID> {
-        Ok(crate::register::GUID_DISPLAY_ATTR_INPUT)
-    }
-    fn GetDescription(&self) -> Result<windows::core::BSTR> {
-        Ok(windows::core::BSTR::from("哒哒组词"))
-    }
-    fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if pda.is_null() {
-            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
-        }
-        let none = TF_DA_COLOR {
-            r#type: TF_CT_NONE,
-            Anonymous: TF_DA_COLOR_0 { nIndex: 0 },
-        };
-        // 蓝 #288CF2 → COLORREF 是 0x00BBGGRR
-        let blue = TF_DA_COLOR {
-            r#type: TF_CT_COLORREF,
-            Anonymous: TF_DA_COLOR_0 {
-                cr: windows::Win32::Foundation::COLORREF(0x00F2_8C28),
-            },
-        };
-        unsafe {
-            *pda = TF_DISPLAYATTRIBUTE {
-                crText: none,
-                crBk: none,
-                lsStyle: TF_LS_SOLID,
-                fBoldLine: BOOL(1),
-                crLine: blue,
-                bAttr: TF_ATTR_INPUT,
-            };
-        }
-        Ok(())
-    }
-    fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
-        Ok(())
-    }
-    fn Reset(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// 属性枚举器：本输入法只定义一项（未转换输入）。
-#[implement(IEnumTfDisplayAttributeInfo)]
-pub struct DadaAttrEnum {
-    pub pos: Cell<usize>,
-}
-
-impl IEnumTfDisplayAttributeInfo_Impl for DadaAttrEnum_Impl {
-    fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        let com: ComObject<DadaAttrEnum> = DadaAttrEnum { pos: Cell::new(self.pos.get()) }.into();
-        Ok(com.to_interface())
-    }
-    fn Next(
-        &self,
-        ulcount: u32,
-        rginfo: *mut Option<ITfDisplayAttributeInfo>,
-        pcfetched: *mut u32,
-    ) -> Result<()> {
-        let mut n = 0u32;
-        if ulcount > 0 && self.pos.get() == 0 && !rginfo.is_null() {
-            let com: ComObject<DadaAttrInfo> = DadaAttrInfo.into();
-            unsafe {
-                *rginfo = Some(com.to_interface());
-            }
-            self.pos.set(1);
-            n = 1;
-        }
-        if !pcfetched.is_null() {
-            unsafe {
-                *pcfetched = n;
-            }
-        }
-        Ok(())
-    }
-    fn Reset(&self) -> Result<()> {
-        self.pos.set(0);
-        Ok(())
-    }
-    fn Skip(&self, ulcount: u32) -> Result<()> {
-        if ulcount > 0 && self.pos.get() == 0 {
-            self.pos.set(1);
-        }
-        Ok(())
-    }
-}
-
-impl ITfDisplayAttributeProvider_Impl for DadaTsf_Impl {
-    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        let com: ComObject<DadaAttrEnum> = DadaAttrEnum { pos: Cell::new(0) }.into();
-        Ok(com.to_interface())
-    }
-    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        if guid.is_null() {
-            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
-        }
-        if unsafe { *guid } == crate::register::GUID_DISPLAY_ATTR_INPUT {
-            let com: ComObject<DadaAttrInfo> = DadaAttrInfo.into();
-            Ok(com.to_interface())
-        } else {
-            Err(TF_E_NOPROVIDER.into())
-        }
-    }
-}
-
-/// 给刚写好的组词范围打「未转换输入」属性（下划线）。
-///
-/// `ITfRange::SetDisplayAttribute` 没有被 windows crate 导出（metadata 里缺），
-/// 自己按 msctf.h 的 vtable 布局取：IUnknown 3 槽 + 22 个公开方法 = 下标 25。
-/// 失败只记日志、不影响打字；宿主不支持属性时这里会直接返回错误。
-unsafe fn apply_input_display_attr(range: &ITfRange) {
-    let Some(tsf) = current_tsf() else { return };
-    let tm = tsf
-        .thread_mgr
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(tm) = tm else { return };
-    let Ok(dam) = tm.cast::<ITfDisplayAttributeMgr>() else {
-        dlog("v365 no ITfDisplayAttributeMgr");
-        return;
-    };
-    let mut info: Option<ITfDisplayAttributeInfo> = None;
-    if dam
-        .GetDisplayAttributeInfo(
-            &crate::register::GUID_DISPLAY_ATTR_INPUT,
-            &mut info,
-            std::ptr::null_mut(),
-        )
-        .is_err()
-    {
-        dlog("v365 GetDisplayAttributeInfo failed (provider not registered?)");
-        return;
-    }
-    let Some(info) = info else { return };
-    let raw = Interface::as_raw(range);
-    let vt = *(raw as *mut *const usize);
-    let f: unsafe extern "system" fn(
-        *mut core::ffi::c_void,
-        *mut core::ffi::c_void,
-    ) -> windows::core::HRESULT = std::mem::transmute(*vt.add(25));
-    let hr = f(raw, Interface::as_raw(&info));
-    if hr.is_err() {
-        dlog(&format!("v365 SetDisplayAttribute hr={hr:?}"));
     }
 }
 
