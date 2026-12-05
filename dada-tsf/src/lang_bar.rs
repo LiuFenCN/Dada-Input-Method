@@ -37,8 +37,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::TextServices::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, CreateIconIndirect, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LR_LOADFROMFILE, LoadImageW,
+    CopyIcon, CreateIconIndirect, GetForegroundWindow, GetWindowThreadProcessId, HICON,
+    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, LoadImageW,
 };
 
 use crate::register::CLSID_TEXT_SERVICE;
@@ -336,6 +336,29 @@ pub fn sync_keyboard_open(tm: &ITfThreadMgr, cid: u32) -> bool {
 /// 焦点回到本 TIP 窗口时：强制 Show+刷新（修复中英图标点走再点回消失）。
 pub fn reshow_for_focus(tm: &ITfThreadMgr, cid: u32) {
     unsafe {
+        // 【v369】前台不属于本进程 ⇒ 什么都不做，直接返回。
+        //
+        // 实测（Win11 记事本，pid=29000，2026-12-06 07:18:54）：
+        //   用户点正文 → 正常获得焦点
+        //   0.6s 后 前台变成 explorer 的 `TopLevelWindowForOverflowXamlIsland`
+        //   （任务栏托盘溢出面板），记事本失焦，用户看到「等一下就丢输入状态」
+        // 同一时刻本进程日志里正是 `CB[哒哒] Show(true)` + `langbar reshow_for_focus`。
+        //
+        // 机制：前台已切到任务栏时我们仍对语言栏项 Show(true)+OnUpdate，
+        // 任务栏的 XAML 溢出面板被重新唤起并**再次抢前台** —— 正反馈，
+        // 面板弹一次、我们 reshow 一次，直到用户手动点走。
+        // 前台不是本进程的窗口时，语言栏状态本来也不该由我们刷新。
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut fgpid = 0u32;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fgpid));
+            if fgpid != 0 && fgpid != std::process::id() {
+                dlog(&format!(
+                    "langbar reshow_for_focus SKIPPED (foreground pid={fgpid} not ours)"
+                ));
+                return;
+            }
+        }
         let tid = GetCurrentThreadId();
         ensure_keyboard_open(tm, cid);
         set_conversion_compartment(tm, cid, SHARED_ASCII.load(Ordering::SeqCst));

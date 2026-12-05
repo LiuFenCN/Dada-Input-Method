@@ -4337,7 +4337,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v367 2026-12-06 no-display-attr (撤销 v365 的 ITfDisplayAttributeProvider：给主服务对象多挂接口会让记事本 0xc0000005 崩溃；保留 v366 的断线快速恢复)";
+pub const DLL_VERSION: &str = "v369 2026-12-06 langbar-guard (前台不属于本进程时不再 reshow 语言栏：任务栏托盘溢出面板会被反复唤起并抢走前台，记事本因此失焦丢输入状态；另含 v368 的 1.5s 伪换文档判定)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4820,12 +4820,24 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                 .map(|d| d.as_raw() as usize as u64)
                 .unwrap_or(0);
             let old_id = self.this.focus_doc_id.swap(new_id, Ordering::SeqCst);
-            let doc_changed = old_id != 0 && new_id != 0 && old_id != new_id;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
             let lost = self.this.focus_lost_ms.load(Ordering::SeqCst);
+            // 【v368】刚失焦又马上回来 ⇒ 伪换文档，不能清状态。
+            //
+            // 实测（Win11 记事本 / RichEditD2DPT）：用户点一下任务栏、再点回
+            // 记事本正文，宿主会换出一个**新的 DocumentMgr 对象**，指针必然
+            // 不同；旧判定据此认定「换了文档」→ 走 abandon_for_new_doc，
+            // 把候选窗 hide、caret 归零、preedit 清空，用户看到的就是
+            // 「点一下，输入状态没了」。
+            //
+            // 1.5s 内回来一律按「还是那个文档」处理。安全性由 CURRENT_WIN
+            // 的窗口归属检查兜底（换窗口后写入会被拒绝），不会把字写错地方。
+            let quick_back = lost > 0 && now.saturating_sub(lost) < 1500;
+            let doc_changed =
+                old_id != 0 && new_id != 0 && old_id != new_id && !quick_back;
             let flicker = lost > 0 && now.saturating_sub(lost) < 300;
             // 【v257】同文档 + 从未收到过线程失焦 ⇒ 这是宿主**重复发的**
             // OnSetFocus，不是真的切换焦点。
