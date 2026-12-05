@@ -263,6 +263,15 @@ struct Engine {
     /// 输入统计（字数/词频/速度）。独立成一把锁：
     /// 按键路径只做一次计数自增，HTTP 读快照不跟 32 个会话抢 Engine 大锁。
     stats: Arc<Mutex<StatsStore>>,
+    /// 【v355】上一次真正应用 `ReloadConfig` 的时间（ms）。
+    ///
+    /// 背景（2026-12-05 日志）：宿主（豆包 Chromium）在一次输入里会反复发
+    /// `OnSetFocus doc changed`，每次 `ActivateEx` 都带一条 `ReloadConfig`。
+    /// 单日实测 809 次，每次都要在**引擎全局锁内**读 9 项注册表 —— 其中一次
+    /// 实测耗时 **999ms**，期间所有按键请求在锁外排队，DLL 侧 350ms 判超时后
+    /// 吞键重放，用户看到的就是「连打一串字，中间几个字母消失、候选不刷新」。
+    /// 配置（模糊音位图/页大小/方案）不会在 1 秒内变两次，节流后语义不变。
+    last_reload_ms: u64,
 }
 
 /// 内容指纹：448KB 约 0.5ms，比一次磁盘写便宜两个数量级。
@@ -303,6 +312,7 @@ impl Engine {
             fuzzy_bits: 0,
             user_dict_stamp: (0, 0),
             stats: Arc::new(Mutex::new(StatsStore::load_from_dir(data_dir()))),
+            last_reload_ms: 0,
         };
         let t_sess = std::time::Instant::now();
         let mut sess = DesktopSession::new(dec);
@@ -388,7 +398,16 @@ impl Engine {
     fn handle(&mut self, req: TsfRequest) -> TsfResponse {
         let is_key = matches!(req, TsfRequest::KeyDown { .. });
         let is_sel = matches!(req, TsfRequest::SelectCandidate { .. });
+        // 【v355】慢请求取证：2026-12-05 的「连打时字母消失」只能看到 DLL 侧
+        // `req FAILED read (350ms)`，看不出是引擎哪一步慢。这里在**持有引擎锁**
+        // 的路径上计时，>30ms 立刻记下请求名与耗时，下一次故障可直接归因。
+        let slow_name = req_name(&req);
+        let t_handle = std::time::Instant::now();
         let resp = self.handle_inner(req);
+        let el = t_handle.elapsed().as_millis();
+        if el >= 30 {
+            dlog_engine(&format!("[SLOW] req={} {}ms", slow_name, el));
+        }
         if let Ok(mut st) = self.stats.lock() {
             if is_key {
                 st.on_key();
@@ -575,6 +594,22 @@ impl Engine {
                 })
             }
             TsfRequest::ReloadConfig => {
+                // 【v355】节流：1 秒内重复的 ReloadConfig 直接吃掉。
+                //
+                // 每次 `ActivateEx` 都会发这条（设计如此，让设置页热生效），但宿主
+                // 在一次输入里可能连着发十几条（豆包 Chromium 的 `OnSetFocus doc
+                // changed` 风暴，单日 1168 次）。读 9 项注册表在引擎全局锁内执行，
+                // 实测有一次 **999ms**，期间所有按键排队超时 → 字母被吞。
+                // 配置不会在 1s 内变两次；设置页保存后最多晚 1s 生效。
+                let now_reload = now_ms();
+                if self.last_reload_ms != 0
+                    && now_reload.saturating_sub(self.last_reload_ms) < 1000
+                {
+                    let mut r = TsfResponse::default();
+                    r.handled = true;
+                    return r;
+                }
+                self.last_reload_ms = now_reload;
                 // 完整重载（含重建模糊音/用户词索引）只在主会话做一次 ——
                 // 那些索引在共享解码器上，重建一次就够，重复做纯属白烧 300ms。
                 //

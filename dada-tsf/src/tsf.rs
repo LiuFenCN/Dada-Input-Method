@@ -3012,6 +3012,28 @@ impl DadaTsf {
                 return;
             }
         }
+        // 【v355】刚上屏 1.5s 内且当前没在组词 = 「上屏后的联想态」。
+        //
+        // 豆包（Chromium）一次输入里能发上千次 `OnSetFocus doc changed`（单日
+        // 1168 次，pid=6308）。上屏那一刻 we 刚把候选换成联想词、把撤回快照
+        // （`LAST_COMMIT_SNAP`，v349~v354 的退格回溯靠它）挂好；这时候来一发
+        // 伪换文档，旧代码会 hide 候选 + 置 `need_daemon_reset`，用户看到的
+        // 就是「刚上屏候选闪一下没了」「按退格想改上一个字却弹不出候选」。
+        // 联想态本身不往文档写任何东西，保留它没有脏文档风险；真换窗口由
+        // v343 的前台归属兜底（`hide_cand_if_foreground_left`）负责收窗。
+        if !self.composing.load(Ordering::SeqCst) {
+            let last_commit = self.last_commit_ms.load(Ordering::SeqCst);
+            if last_commit > 0
+                && now_ms().saturating_sub(last_commit) < 1500
+                && LAST_COMMIT_SNAP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            {
+                dlog("abandon_for_new_doc: 刚上屏(联想态+撤回快照) -> keep state");
+                return;
+            }
+        }
         // 【候选窗误消失修复】若此刻仍在组词中，判定为**伪换文档**：
         // 浏览器 / Electron / QQ 这类宿主在输入元素重绘、焦点在子框架间移动时，
         // 会换 DocumentMgr 对象但**用户并没有换窗口**。
@@ -4082,7 +4104,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v354 2026-12-04 always-show-residual (展开网格选词后也把残余拼音写进文档：修「dao 还是不见了」，残留由下一次 sync 与退格回溯兜)";
+pub const DLL_VERSION: &str = "v355 2026-12-05 focus-flicker-keep (宿主 doc 抖动不再打断刚上屏的联想态/撤回快照；引擎侧 ReloadConfig 节流 + 慢请求埋点)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
