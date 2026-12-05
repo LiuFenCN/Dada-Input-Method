@@ -465,29 +465,67 @@ impl Engine {
                 sid,
                 index,
                 cand_gen,
+                expect,
             } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        // 【v363】版本校验：前端按下的那一屏候选必须就是引擎现在的这一屏。
-                        // 不一致（翻页/新输入/联想插入把下标挤掉）就拒绝，退回 stale 响应，
-                        // 由前端当"没选"处理 —— 宁可这一下没反应，也不能把别的词写进正文。
-                        if cand_gen != 0 && cand_gen != s.cand_gen {
-                            log::info!(
-                                "[v363] stale select rejected: got={cand_gen} cur={} idx={index}",
-                                s.cand_gen
-                            );
-                            let mut r = TsfResponse::default();
-                            r.stale = true;
-                            r.cand_gen = s.cand_gen;
-                            r.preedit = s.preedit_cache.clone();
-                            r.composing = !s.pinyin.is_empty();
-                            r.ascii_mode = s.ascii_mode;
-                            r
+                        let idx = s.page_offset + index as usize;
+                        // 【v364】按「前端看到的那一项文字」定位，而不是死信下标：
+                        //   · 那一项还在原位 → 正常选；
+                        //   · 被挤到别处（翻页/联想插入）→ 按文字找到它再选，选中的
+                        //     仍然是用户看到的词；
+                        //   · 全文都找不到（引擎已经重新解码成别的串）→ stale，什么都不选。
+                        // 这样迟到的响应、多算一次的联想都不会把正常选词拒掉，
+                        // 而"按 3 上屏别的位置的词"依旧被挡住。
+                        let pick = if expect.is_empty() {
+                            if cand_gen != 0 && cand_gen != s.cand_gen {
+                                log::info!(
+                                    "[v364] stale select (no expect): gen={cand_gen} cur={} idx={idx}",
+                                    s.cand_gen
+                                );
+                                None
+                            } else {
+                                Some(idx)
+                            }
                         } else {
-                            // index = 显示下标（与 self.candidates 一致，译文已在列表内）
-                            s.select_candidate(s.page_offset + index as usize);
-                            s.build_response()
+                            match s.candidates.get(idx) {
+                                Some((w, _)) if w == &expect => Some(idx),
+                                _ => {
+                                    match s.candidates.iter().position(|(w, _)| w == &expect) {
+                                        Some(p) => {
+                                            log::info!(
+                                                "[v364] select by text relocated: {:?} {} -> {}",
+                                                expect, idx, p
+                                            );
+                                            Some(p)
+                                        }
+                                        None => {
+                                            log::info!(
+                                                "[v364] stale select (text gone): {:?} idx={} cur_gen={} n={}",
+                                                expect, idx, s.cand_gen, s.candidates.len()
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        match pick {
+                            Some(p) => {
+                                // index = 显示下标（与 self.candidates 一致，译文已在列表内）
+                                s.select_candidate(p);
+                                s.build_response()
+                            }
+                            None => {
+                                let mut r = TsfResponse::default();
+                                r.stale = true;
+                                r.cand_gen = s.cand_gen;
+                                r.preedit = s.preedit_cache.clone();
+                                r.composing = !s.pinyin.is_empty();
+                                r.ascii_mode = s.ascii_mode;
+                                r
+                            }
                         }
                     }
                     None => TsfResponse::default(),
@@ -1936,7 +1974,7 @@ mod user_dict_save_tests {
                 "mini 词库没能出候选，用例前提不成立"
             );
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0, expect: String::new() });
             assert!(
                 e.sessions[&0].user_dict_dirty,
                 "选词应把会话标脏（写盘交给后台线程）"
@@ -1998,7 +2036,7 @@ mod user_dict_save_tests {
                 });
             }
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0, expect: String::new() });
             word
         };
 
@@ -2056,7 +2094,7 @@ mod user_dict_save_tests {
                 });
             }
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0, expect: String::new() });
             word
         };
         if let Some((_, path, out)) = take_pending_user_dict(&engine) {

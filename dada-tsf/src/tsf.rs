@@ -3376,6 +3376,18 @@ impl DadaTsf {
         pos
     }
 
+    /// 【v364】窗口里第 pos 项的文字。选词时带回引擎，引擎按文字定位，
+    /// 避免"下标错位 → 选到别的词"，也避免"计数对不上 → 正常选词被拒"。
+    fn cand_src_text(&self, pos: usize) -> String {
+        if let Some(cw) = self.cand.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let st = cw.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = st.candidates.get(pos) {
+                return t.clone();
+            }
+        }
+        String::new()
+    }
+
     /// 候选窗此刻是否真的显示在屏幕上。
     /// 由 UI 线程单一维护，与实际显示严格一致，不受 `composing` 竞态影响。
     fn cand_window_visible(&self) -> bool {
@@ -3876,15 +3888,18 @@ impl DadaTsf {
                 if n > 0 {
                     // 【v346】pos 是窗口里的第几项；sel 才是引擎要的全局下标
                     let sel = self.cand_src_index(disp);
+                    // 【v364】把"窗口里那一项的字"一起送过去，引擎按文字定位
+                    let expect = self.cand_src_text(disp);
                     dlog(&format!(
-                        "space select hl={} sel={} n={} assoc={}",
-                        disp, sel, n, assoc
+                        "space select hl={} sel={} n={} assoc={} expect={:?}",
+                        disp, sel, n, assoc, expect
                     ));
                     let (resp, ok) = self.request_main(
                         TsfRequest::SelectCandidate {
                             sid,
                             index: sel as u32,
                             cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                            expect: expect.clone(),
                         }, sid, allow_replay);
                     let mut resp = resp;
                     if !ok {
@@ -3906,6 +3921,7 @@ impl DadaTsf {
                                 sid,
                                 index: sel as u32,
                                 cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                                expect: expect.clone(),
                             }], false);
                         dlog(&format!(
                             "v338 space select retry ok={ok2} commit={:?} preedit={:?} composing={}",
@@ -4030,12 +4046,15 @@ impl DadaTsf {
                 };
                 // 【v346】pos = 窗口里的第几项；sel = 引擎全表下标（翻页/展开滤模糊后不同）
                 let sel = self.cand_src_index(pos);
+                // 【v364】窗口里那一项的字
+                let expect = self.cand_src_text(pos);
                 let sid2 = cur_sid();
                 let (resp0, ok) = self.request_batch(
                     &[TsfRequest::SelectCandidate {
                         sid: sid2,
                         index: sel as u32,
                         cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                        expect: expect.clone(),
                     }], false);
                 // 【v338】与空格选词同一套超时兜底：超时就是「按了没反应」
                 let mut resp = resp0;
@@ -4054,6 +4073,7 @@ impl DadaTsf {
                         sid: sid2,
                         index: sel as u32,
                         cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                        expect: expect.clone(),
                     }], false);
                     dlog(&format!(
                         "v338 digit select retry ok={ok2} commit={:?} preedit={:?}",
@@ -4301,7 +4321,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v363 2026-12-06 cand-generation (选词带回候选版本号；引擎判定版本不一致就拒绝，防止按 3 却上屏别的位置的词)";
+pub const DLL_VERSION: &str = "v364 2026-12-06 select-by-text (选词带回窗口里那一项的字，引擎按文字定位；修 v363 计数错位把正常选词拒成「按空格没反应」)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

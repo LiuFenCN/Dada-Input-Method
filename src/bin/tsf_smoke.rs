@@ -64,7 +64,7 @@ fn main() {
     println!("show_candidates: {}, composing: {}", r.show_candidates, r.composing);
 
     // 4. 选候选 0（实际）
-    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
+    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0, expect: String::new() });
     println!("after select 0: commit={:?} preedit={:?}", r.commit_text, r.preedit);
     println!("candidates[0..5]: {:?}", &r.candidates[..r.candidates.len().min(5)]);
 

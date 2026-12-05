@@ -39,6 +39,11 @@ pub enum TsfRequest {
         index: u32,
         #[serde(default)]
         cand_gen: u64,
+        /// 【v364】前端**看到的那一项文字**。引擎优先按这个文字在候选里定位，
+        /// 找不到才判 stale。比版本号稳：迟到的响应、多算一次的联想都不影响，
+        /// 只要"那个词还在"就能选上，不会因为计数错位把正常选词拒掉。
+        #[serde(default)]
+        expect: String,
     },
     /// 翻页（+1 下一页 / -1 上一页）
     PageUp { sid: u64 },
