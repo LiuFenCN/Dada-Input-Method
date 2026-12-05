@@ -1084,7 +1084,15 @@ impl DadaTsf {
         let now = now_ms();
         let last = LAST_CONNECT_TRY_MS.load(Ordering::SeqCst);
         let streak = CONNECT_FAIL_STREAK.load(Ordering::SeqCst).min(3);
-        let backoff = 300u64 << streak;
+        // 【v366】退避 300ms 起 → 80ms 起（封顶 640ms）。
+        //
+        // 用户实测「记事本经常丢输入」：引擎重启/重载的那几百毫秒里，旧 socket
+        // `write_all` 失败 → offline=true，后面的字母全被吞（日志实录
+        // `v285 req FAILED frame#0 write` + 连续 5 条 `letter eaten`）。
+        // 旧退避 300/600/1200/2400ms 让这段"吞键期"最长拖到 2.4 秒 —— 用户打完
+        // 一整句才发现字没了。打字场景里连接尝试只有 60ms 超时，缩到 80ms 起
+        // 完全安全，恢复窗口压到 0.6 秒内。
+        let backoff = 80u64 << streak;
         if last != 0 && now.saturating_sub(last) < backoff {
             self.offline.store(true, Ordering::SeqCst);
             return false;
@@ -1214,6 +1222,14 @@ impl DadaTsf {
         macro_rules! req_fail {
             ($why:expr, $idx:expr) => {{
                 self.offline.store(true, Ordering::SeqCst);
+                // 【v366】连接本身坏了（write 失败 / 对端关闭）⇒ 不计入"退避"：
+                // 表示引擎刚重启或刚被替换，此时应当**立刻**允许下一次重连，
+                // 而不是让用户再等 80~640ms。超时（timeout）不走这条：那多半是
+                // 引擎持锁慢，重连风暴只会更糟。
+                if $why == "write" || $why == "eof" {
+                    LAST_CONNECT_TRY_MS.store(0, Ordering::SeqCst);
+                    CONNECT_FAIL_STREAK.store(0, Ordering::SeqCst);
+                }
                 dlog(&format!("v285 req FAILED frame#{} {} ({} frames, {}ms)",
                     $idx, $why, reqs.len(), batch_t0.elapsed().as_millis()));
                 if allow_discard {
@@ -4332,7 +4348,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v365 2026-12-06 display-attr + correction-lex (组词下发 TF_ATTR_INPUT 显示属性做下划线；引擎按 correction.jsonl 把改对过的词提到首选)";
+pub const DLL_VERSION: &str = "v366 2026-12-06 offline-recover (连接失效立即允许重连、退避 300→80ms；压短引擎重启后吞键窗口)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
