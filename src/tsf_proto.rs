@@ -216,6 +216,86 @@ impl Default for TsfResponse {
     }
 }
 
+// ==================== 【v365】纠错词表 ====================
+//
+// 数据来源：DLL 从 v357 起在 `data/correction.jsonl` 里记样本 ——
+// 「这一串被退格改过几次」+「最后上屏的是什么词」。
+//
+// 这里只做**排序提示**：同一串下次再被完整打出时，上次改对的那个词提到最前。
+// 不动解码器、不动候选池、不改词频统计，出错最多是"首位不是首选"，
+// 退回原顺序即可。这也是薄荷「错字纠错」那类做法的轻量版。
+
+use std::collections::HashMap;
+
+struct CorrLex {
+    map: HashMap<String, Vec<(String, u32)>>,
+}
+
+static CORR_LEX: std::sync::OnceLock<std::sync::Mutex<CorrLex>> = std::sync::OnceLock::new();
+
+fn corr_lex() -> &'static std::sync::Mutex<CorrLex> {
+    CORR_LEX.get_or_init(|| {
+        std::sync::Mutex::new(CorrLex {
+            map: HashMap::new(),
+        })
+    })
+}
+
+/// 从 `correction.jsonl` 重建词表。返回条目数（日志用）。
+pub fn correction_lex_load(path: &std::path::Path) -> usize {
+    let txt = std::fs::read_to_string(path).unwrap_or_default();
+    let mut agg: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    for line in txt.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let wrong = v.get("wrong").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let word = v.get("word").and_then(|x| x.as_str()).unwrap_or("").trim();
+        // 退格一次就上屏的不算「打错」——那多半是正常改字（`xuexi` → 的 这种
+        // 噪声样本会把不相干的词顶到首位）。两次以上才收。
+        let backs = v.get("backs").and_then(|x| x.as_u64()).unwrap_or(0);
+        if backs < 2 {
+            continue;
+        }
+        // 只收「像拼音的低短串」：长串多半是乱按，超长词不适合顶到首位
+        if wrong.len() < 2 || wrong.len() > 24 || word.is_empty() {
+            continue;
+        }
+        if !wrong.chars().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        if word.chars().count() > 12 {
+            continue;
+        }
+        *agg.entry(wrong.to_string())
+            .or_default()
+            .entry(word.to_string())
+            .or_insert(0) += 1;
+    }
+    let mut map = HashMap::new();
+    for (k, m) in agg {
+        let mut v: Vec<(String, u32)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(3);
+        map.insert(k, v);
+    }
+    let n = map.len();
+    *corr_lex().lock().unwrap_or_else(|e| e.into_inner()) = CorrLex { map };
+    n
+}
+
+/// 某个拼音串的纠错提升词（次数降序，最多 3 个）。
+pub fn correction_boost(pinyin: &str) -> Vec<String> {
+    if pinyin.is_empty() {
+        return Vec::new();
+    }
+    let g = corr_lex().lock().unwrap_or_else(|e| e.into_inner());
+    match g.map.get(pinyin) {
+        Some(v) => v.iter().map(|(w, _)| w.clone()).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// 判定一串「无候选」的字母是否疑似用户故意输入的英文。
 ///
 /// 背景：v51 防乱码规则把「无候选 + 长度>=5」的字母串一律丢弃
@@ -1855,6 +1935,29 @@ impl DesktopSession {
                 );
             }
             self.last_rank_probe = (preedit.clone(), first);
+        }
+        // 【v365】纠错词表：这一串以前被退格改过 → 把改好的词提到最前。
+        // 只认「整串」匹配（不是前缀），避免打到一半就把不相关的词顶上来；
+        // 新词插入只在第一页（page_offset==0），翻页时不打乱已有分页。
+        if !self.pinyin.is_empty() && preedit.chars().count() >= 2 && !self.phrase_active {
+            let key_full = preedit.replace(' ', "");
+            let mut boosts = correction_boost(&key_full);
+            if boosts.is_empty() && key_full != self.pinyin {
+                boosts = correction_boost(&self.pinyin);
+            }
+            if !boosts.is_empty() {
+                for w in boosts.iter().rev() {
+                    // 只重排、不新建：能进纠错表的词必须本来就是这串拼音的候选，
+                    // 否则采集噪声（`xuexi` → 的）会把不相干的词硬塞到首位。
+                    if let Some(pos) = self.candidates.iter().position(|(c, _)| c == w) {
+                        if pos > 0 {
+                            let item = self.candidates.remove(pos);
+                            self.candidates.insert(0, item);
+                        }
+                    }
+                }
+                log::debug!("[v365] correction boost {:?} -> {:?}", key_full, boosts);
+            }
         }
         // 【v363】候选版本号：内容变了才 +1（不是每次响应都加）。
         // 前端选词时原样带回，引擎据此判断「他按的那一屏」还是不是「现在这一屏」。

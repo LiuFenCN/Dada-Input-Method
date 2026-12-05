@@ -272,6 +272,18 @@ struct Engine {
     /// 吞键重放，用户看到的就是「连打一串字，中间几个字母消失、候选不刷新」。
     /// 配置（模糊音位图/页大小/方案）不会在 1 秒内变两次，节流后语义不变。
     last_reload_ms: u64,
+    /// 【v365】纠错词表对应的 `correction.jsonl` 修改时间（秒）。变了才重建。
+    corr_stamp: u64,
+}
+
+/// 【v365】文件修改时间（秒），拿不到就是 0。
+fn corr_mtime(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 内容指纹：448KB 约 0.5ms，比一次磁盘写便宜两个数量级。
@@ -313,7 +325,16 @@ impl Engine {
             user_dict_stamp: (0, 0),
             stats: Arc::new(Mutex::new(StatsStore::load_from_dir(data_dir()))),
             last_reload_ms: 0,
+            corr_stamp: 0,
         };
+        // 【v365】纠错词表（`correction.jsonl` → 排序提示）。启动加载一次，
+        // 之后靠 `ReloadConfig` 按 mtime 增量重建。
+        {
+            let p = data_dir().join("correction.jsonl");
+            let n = ime_core::tsf_proto::correction_lex_load(&p);
+            log::info!("[v365] correction lex loaded {} keys from {}", n, p.display());
+            e.corr_stamp = corr_mtime(&p);
+        }
         let t_sess = std::time::Instant::now();
         let mut sess = DesktopSession::new(dec);
         log::info!("[Startup] DesktopSession::new = {:?}", t_sess.elapsed());
@@ -669,6 +690,18 @@ impl Engine {
                     return r;
                 }
                 self.last_reload_ms = now_reload;
+                // 【v365】纠错词表：`correction.jsonl` 变了才重建（mtime 判断，
+                // 文件可能几百 KB，不跟着每次激活读）。设置页/纠错样本更新后
+                // 最多 1 秒生效。
+                {
+                    let p = data_dir().join("correction.jsonl");
+                    let mt = corr_mtime(&p);
+                    if mt != self.corr_stamp {
+                        let n = ime_core::tsf_proto::correction_lex_load(&p);
+                        self.corr_stamp = mt;
+                        log::info!("[v365] correction lex reloaded {} keys", n);
+                    }
+                }
                 // 完整重载（含重建模糊音/用户词索引）只在主会话做一次 ——
                 // 那些索引在共享解码器上，重建一次就够，重复做纯属白烧 300ms。
                 //
