@@ -3652,6 +3652,30 @@ impl DadaTsf {
             dlog(&format!("Enter: live preedit {live:?} -> engine raw commit (v247)"));
         }
         let is_letter = ch.is_ascii_alphabetic() && !ctrl && !alt;
+        // 【v359】长按防抖：同一个字母在 30ms 内又响一次 = 键盘自动重复，不是用户
+        // 在打字。旧行为把每一帧重复都塞进拼音缓冲，按住 a 不松几秒就涨到 40 字，
+        // 撞上下面「超长且无候选的垃圾串」护栏，整串被清空 —— 用户看到的
+        // 「按住一个键不松，某个时刻全没了」。
+        // 只在中文组词态生效：英文态要原样放行（否则长按删字母）。
+        if is_letter && self.has_live_preedit() {
+            static LAST_MS: AtomicU64 = AtomicU64::new(0);
+            static LAST_VK: AtomicU32 = AtomicU32::new(0);
+            static REPEAT_LOGGED: AtomicU32 = AtomicU32::new(0);
+            let now = now_ms();
+            let gap = now.saturating_sub(LAST_MS.load(Ordering::SeqCst));
+            let same = LAST_VK.load(Ordering::SeqCst) == vkey;
+            LAST_MS.store(now, Ordering::SeqCst);
+            LAST_VK.store(vkey, Ordering::SeqCst);
+            if same && gap < 30 {
+                if REPEAT_LOGGED.fetch_add(1, Ordering::SeqCst) % 50 == 0 {
+                    dlog(&format!(
+                        "v359 auto-repeat swallowed vk=0x{vkey:X} gap={gap}ms (swallowed={})",
+                        REPEAT_LOGGED.load(Ordering::SeqCst)
+                    ));
+                }
+                return true;
+            }
+        }
         // offline 不直接放行：继续走 request 尝试重连，否则中文打不出
         if self.offline.load(Ordering::SeqCst) {
             dlog("offline but continue request (reconnect)");
@@ -3915,15 +3939,10 @@ impl DadaTsf {
         // 组词串是输入法自己的 composition，宿主 Ctrl+A 选不到它；不拦的话
         // 宿主会去选整篇正文，把 composition 打散成残留拼音。
         if vkey == 0x41 && ctrl && !alt {
-            let live = self.composing.load(Ordering::SeqCst)
-                || !self
-                    .last_preedit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-            if live {
+            if self.has_live_preedit() {
                 SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-                dlog("v357 ctrl+a in composing -> arm select-all");
+                dlog("v359 ctrl+a in composing -> drop all preedit");
+                self.drop_all_preedit();
                 return true;
             }
         }
@@ -4184,10 +4203,15 @@ impl DadaTsf {
         if resp.composing {
             self.composing.store(true, Ordering::SeqCst);
             ANY_COMPOSING.store(true, Ordering::SeqCst);
-            if resp.candidates.is_empty() && resp.preedit.chars().count() > 40 {
+            // 【v359】超长无候选护栏从 40 放宽到 64：v359 的自动重复防抖之后，
+            // 正常长按不会再堆出长串；这条只兜真正卡键/乱码，别误伤。
+            if resp.candidates.is_empty() && resp.preedit.chars().count() > 64 {
                 self.clear_composition();
                 let _ = self.request(TsfRequest::Reset { sid: cur_sid() });
-                dlog("clear long garbage preedit (no cands)");
+                dlog(&format!(
+                    "clear long garbage preedit (no cands) len={}",
+                    resp.preedit.chars().count()
+                ));
                 return true;
             }
             // 【v244】这里原来先 `update_candidate_window` 再 `sync_composition`，
@@ -4296,7 +4320,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v358 2026-12-06 ctrl-a-hook (组词态 Ctrl+A 改由低级钩子拦截并吞键，不再让宿主全选正文把拼音打散；退格一次清空全部拼音)";
+pub const DLL_VERSION: &str = "v359 2026-12-06 longpress-guard (组词态 Ctrl+A 当场清空拼音；按住同一键的自动重复不再堆进拼音缓冲，超长护栏 40→64)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5460,7 +5484,8 @@ fn on_test_key_down_impl(
     // 主路径是低级钩子（见 hook 里的 v358 分支）；这里是钩子没装上时的兜底。
     if ctrl && !alt && vkey == 0x41 && owner.this.has_live_preedit() {
         SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-        dlog("v358 testkdown Ctrl+A composing -> arm select-all, claim");
+        owner.this.drop_all_preedit();
+        dlog("v359 testkdown Ctrl+A composing -> drop all preedit, claim");
         return Ok(BOOL::from(true));
     }
     // WM_KEYDOWN 的 lParam 位 16..23 = 硬件扫描码（与键盘布局无关）。Ctrl+` 在本机
@@ -5836,7 +5861,22 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 && is_any_composing()
             {
                 SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-                dlog("v358 hook Ctrl+A in composing -> arm select-all (swallow key)");
+                // 【v359】Ctrl+A 直接清空拼音。
+                // 用户反馈：看不到"全选"的高亮（composition 里的拼音不是文档选区，
+                // 宿主画不出蓝底，我们也不让宿主去选正文），按完 Ctrl+A 像没反应，
+                // 必须再按退格才删，反而怀疑失灵。既然组词态 Ctrl+A 的唯一用途
+                // 就是丢弃这串，那就当场清掉；紧接着的退格由 SELECT_ALL_MS 吞掉，
+                // 不会误删正文。
+                let instant = match current_dada() {
+                    Some(t) => {
+                        t.drop_all_preedit();
+                        true
+                    }
+                    None => false,
+                };
+                dlog(&format!(
+                    "v359 hook Ctrl+A in composing -> drop all preedit (instant={instant}, swallow key)"
+                ));
                 return LRESULT(1);
             }
         }
