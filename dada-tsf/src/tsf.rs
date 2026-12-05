@@ -984,16 +984,6 @@ struct CommitSnap {
 }
 static LAST_COMMIT_SNAP: Mutex<Option<CommitSnap>> = Mutex::new(None);
 
-/// 【v357】Ctrl+A 之后的下一次退格 = 一次抹掉界面上**所有**未上屏拼音。
-///
-/// 用户报障（2026-12-06）：「输入一大堆拼音后不上屏，Ctrl+A 全选拼音，按退格，
-/// 没法全部删除」。TSF 的组词串是输入法自己持有的 composition，宿主的 Ctrl+A
-/// 选中不到它；退格进到 `handle_key` 后只按引擎逻辑删一个字母。
-/// 这里把「Ctrl+A 在组词态」记成一个显式意图，下一次退格直接整串清空。
-static SELECT_ALL_MS: AtomicU64 = AtomicU64::new(0);
-/// 【v358】Ctrl+A 的按下沿（低级钩子边沿检测，防长按重复触发）
-static CTRL_A_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
-
 /// 【v357】纠错样本：用户打错 → 退格 → 重打时把两串配对记下来。
 ///
 /// 目的不是立刻改排序（学错一次就污染词库），而是先攒**真实现场**：
@@ -3935,33 +3925,14 @@ impl DadaTsf {
         // 键跑到宿主那里删掉正文里刚上屏的汉字，候选永远回不来。
         // 而引擎侧其实还留着残余拼音，只要把这一键送过去，preedit 就会缩短、
         // 候选窗跟着回到上一个拼音状态 —— 这才是用户按退格的预期。
-        // 【v357】组词态下 Ctrl+A：记成「他全选了」，下一次退格整串清空。
-        // 组词串是输入法自己的 composition，宿主 Ctrl+A 选不到它；不拦的话
-        // 宿主会去选整篇正文，把 composition 打散成残留拼音。
-        if vkey == 0x41 && ctrl && !alt {
-            if self.has_live_preedit() {
-                SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-                dlog("v359 ctrl+a in composing -> drop all preedit");
+        if vkey == 0x08 {
+            // 【v360】组词态 Ctrl+退格 = 一次清空整串拼音。
+            // v357~v359 用的是 Ctrl+A，被用户判定为「动了全局快捷键」，已回退。
+            // Ctrl+退格只在**真有未上屏拼音**时接管；没有拼音时原样交给宿主去删词。
+            if ctrl && !alt && self.has_live_preedit() {
+                dlog("v360 ctrl+backspace -> drop whole preedit");
                 self.drop_all_preedit();
                 return true;
-            }
-        }
-        if vkey == 0x08 {
-            // 【v357/v358】Ctrl+A 之后紧跟着的退格：一次抹掉全部未上屏拼音。
-            // 用户报障：「全选拼音按退格没法全部删除」——引擎侧一次只删一个音节。
-            if SELECT_ALL_MS.load(Ordering::SeqCst) != 0 {
-                let armed = SELECT_ALL_MS.swap(0, Ordering::SeqCst);
-                if now_ms().saturating_sub(armed) < 5_000 {
-                    if self.has_live_preedit() {
-                        dlog("v358 select-all + backspace -> drop whole preedit");
-                        self.drop_all_preedit();
-                    } else {
-                        // Ctrl+A 那一下已经清干净（钩子分支），这一下退格是顺手
-                        // 确认 —— 绝不能再让宿主删掉正文一个字。
-                        dlog("v358 backspace right after select-all -> swallow");
-                    }
-                    return true;
-                }
             }
             // 【v349】先问一句「这一键是不是要撤回刚才上屏的字」。
             // 用户预期：打错字、字已经上屏了，按退格应该把它退回候选区重选，
@@ -4320,7 +4291,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v359 2026-12-06 longpress-guard (组词态 Ctrl+A 当场清空拼音；按住同一键的自动重复不再堆进拼音缓冲，超长护栏 40→64)";
+pub const DLL_VERSION: &str = "v360 2026-12-06 ctrl-a-reverted (Ctrl+A 完全还给系统，不再拦截/清空；整串清空改用组词态 Ctrl+退格；长按自动重复防抖保留)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5480,21 +5451,22 @@ fn on_test_key_down_impl(
     let is_nav = matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22);
     let ctrl = modifier_held(VK_CONTROL);
     let alt = modifier_held(VK_MENU);
-    // 【v358】组词态 Ctrl+A：认领并 arm，下一次退格整串清空。
-    // 主路径是低级钩子（见 hook 里的 v358 分支）；这里是钩子没装上时的兜底。
-    if ctrl && !alt && vkey == 0x41 && owner.this.has_live_preedit() {
-        SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-        owner.this.drop_all_preedit();
-        dlog("v359 testkdown Ctrl+A composing -> drop all preedit, claim");
-        return Ok(BOOL::from(true));
-    }
+    // 【v360】Ctrl+A 不在这里做任何事：组词态也照常不认领，交给系统全选。
     // WM_KEYDOWN 的 lParam 位 16..23 = 硬件扫描码（与键盘布局无关）。Ctrl+` 在本机
     // 收到的 vkey 是 0xDE 而不是 0xC0（v198 实测），放行判定必须和 handle_key 一样带扫描码。
     let scan = (((lparam.0 as u32) >> 16) & 0xFF) as u32;
     let r = if ctrl || alt {
         // Ctrl/Alt 组合：只认领本输入法确定消费的自有热键。daemon 对 ctrl/alt 一律
         // 返回未处理，多认领一个就是在 legacy 控件里把 Ctrl+C/V/A 变没。
-        ctrl && !alt && (vkey == 0x20 || vkey == 0xC0 || vkey == 0xDE || vkey == 0xBE || scan == 0x29)
+        // 【v360】Ctrl+退格：只有「真有未上屏拼音」时才认领（handle_key 会整串清空），
+        // 无拼音时照旧不认领，宿主仍按自己的「删除前一个词」处理。
+        ctrl && !alt
+            && (vkey == 0x20
+                || vkey == 0xC0
+                || vkey == 0xDE
+                || vkey == 0xBE
+                || scan == 0x29
+                || (vkey == 0x08 && owner.this.has_live_preedit()))
     } else if vkey == 0x20 && shift_held() {
         // Shift+Space = 全半角切换，handle_key 必吞
         true
@@ -5843,43 +5815,13 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 flip_caps_toggle_by_hook();
             }
         }
-        // 【v358】组词态 Ctrl+A：一次抹掉全部未上屏拼音。
+        // 【v360 回退】Ctrl+A 一律放行给系统，不做任何拦截。
         //
-        // 为什么必须在低级钩子里做：msctf 对「OnTestKeyDown 未认领」的 Ctrl+A
-        // 直接派给宿主，OnKeyDown 根本不到 TIP（实测日志里 Ctrl+A 从没进过
-        // handle_key），宿主全选正文把 composition 打散，残余拼音跑进正文；
-        // 用户接着打字，拼音就越拼越长（「反而会变得更多」）。
-        // 钩子在分发前同步触发且能吞键，正好阻断这条路径。
-        if !kb.is_null() && (*kb).vkCode == 0x41 {
-            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-            let prev = CTRL_A_HOOK_DOWN.swap(down, Ordering::SeqCst);
-            if down
-                && !prev
-                && modifier_held(VK_CONTROL)
-                && !modifier_held(VK_MENU)
-                && !shift_held()
-                && is_any_composing()
-            {
-                SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
-                // 【v359】Ctrl+A 直接清空拼音。
-                // 用户反馈：看不到"全选"的高亮（composition 里的拼音不是文档选区，
-                // 宿主画不出蓝底，我们也不让宿主去选正文），按完 Ctrl+A 像没反应，
-                // 必须再按退格才删，反而怀疑失灵。既然组词态 Ctrl+A 的唯一用途
-                // 就是丢弃这串，那就当场清掉；紧接着的退格由 SELECT_ALL_MS 吞掉，
-                // 不会误删正文。
-                let instant = match current_dada() {
-                    Some(t) => {
-                        t.drop_all_preedit();
-                        true
-                    }
-                    None => false,
-                };
-                dlog(&format!(
-                    "v359 hook Ctrl+A in composing -> drop all preedit (instant={instant}, swallow key)"
-                ));
-                return LRESULT(1);
-            }
-        }
+        // v357~v359 曾在这里吞掉「组词态 Ctrl+A」并清空拼音，用户明确判定为
+        // 重大错误：Ctrl+A 是全局通用快捷键，输入法不能按"有没有拼音"改变它的
+        // 语义，否则任何场景下按 Ctrl+A 都可能什么都没选中。
+        // 「一次清空整串拼音」改用不影响系统的 **Ctrl+退格**（见 handle_key 的
+        // 退格分支）：无拼音时该组合原样交给宿主删词。
         // 【v202 自测通道】Ctrl+Alt+M 在鼠标处弹主题菜单。主路径是语言栏右键，
         // 但那条要人手点任务栏图标，我没法自动化；留这个组合键让我能用 SendKeys
         // 自己触发 + 截图核对样式，避免"只过语法检查就交付"。
