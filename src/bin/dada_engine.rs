@@ -722,9 +722,12 @@ fn engine_lock(engine: &Arc<Mutex<Engine>>) -> std::sync::MutexGuard<'_, Engine>
 mod logfile {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    /// 队列上限：超了丢最老的（日志而已，绝不因为写不出去把内存吃光）
+    const QUEUE_CAP: usize = 8192;
 
     struct Entry {
         key: String,
@@ -733,44 +736,93 @@ mod logfile {
     }
 
     static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    /// 【v356】待写队列 —— 按键路径只做一次 push（微秒级），绝不碰文件系统。
+    ///
+    /// 2026-12-06 02:16 实证：`[SLOW] req=Reset 38ms`（Reset 分支只有几次
+    /// `String::clear`，不可能算 38ms）、`req=KeyDown 158ms`。同一条线程里的
+    /// 唯一重活是 `logfile::append` 的同步 `write_all` —— 全局一把 TABLE 锁，
+    /// 任意一个有日志要写的线程被杀软/磁盘拖住 30ms，其它线程（包括正在持
+    /// **引擎大锁**处理按键的那条）就一起排 30ms。用户看到的是连打 14 个键、
+    /// 14 个都 350ms 超时被吞（`letter eaten` ×14）。
+    /// 改成"入队 + 后台 100ms 批量写"后，按键路径与磁盘彻底解耦。
+    static QUEUE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-    pub fn append(dir: &std::path::Path, name: &str, text: &str) {
-        let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = match table.iter().position(|e| e.key == name) {
-            Some(i) => i,
-            None => {
-                table.push(Entry {
-                    key: name.to_string(),
-                    file: None,
-                    written: 0,
-                });
-                table.len() - 1
+    /// 入队（非阻塞）。`dir` 保留是为了调用点不用改。
+    pub fn append(_dir: &std::path::Path, name: &str, text: &str) {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= QUEUE_CAP {
+            q.remove(0);
+        }
+        q.push((name.to_string(), text.to_string()));
+    }
+
+    /// 后台刷盘线程：100ms 一次，把队列按文件分组一次性写出去。
+    ///
+    /// 只在主进程启动时拉起一条；不持引擎锁、不持会话锁。
+    pub fn start_flusher(dir: PathBuf) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let batch = {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
+            if batch.is_empty() {
+                continue;
             }
+            drain(&dir, batch);
+        });
+    }
+
+    /// 退出前把队列写干净（进程要走了，最多等这一次）。
+    pub fn flush_now(dir: &std::path::Path) {
+        let batch = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
         };
-        let entry = &mut table[idx];
-        if entry.file.is_none() {
-            let path = dir.join(name);
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if size > MAX_BYTES {
-                // 轮转：保留上一代，避免无限增长拖慢一切（旧日志曾涨到 78MB）
-                let old = dir.join(format!("{name}.old"));
-                let _ = std::fs::remove_file(&old);
-                let _ = std::fs::rename(&path, &old);
-                entry.written = 0;
-            } else {
-                entry.written = size;
-            }
-            entry.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        if !batch.is_empty() {
+            drain(dir, batch);
         }
-        if let Some(f) = entry.file.as_mut() {
-            if f.write_all(text.as_bytes()).is_ok() {
-                entry.written = entry.written.saturating_add(text.len() as u64);
-            } else {
-                entry.file = None; // 句柄坏了（被删/盘满）：下次重开
+    }
+
+    fn drain(dir: &std::path::Path, batch: Vec<(String, String)>) {
+        let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, text) in batch {
+            let idx = match table.iter().position(|e| e.key == name) {
+                Some(i) => i,
+                None => {
+                    table.push(Entry {
+                        key: name.clone(),
+                        file: None,
+                        written: 0,
+                    });
+                    table.len() - 1
+                }
+            };
+            let entry = &mut table[idx];
+            if entry.file.is_none() {
+                let path = dir.join(&name);
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if size > MAX_BYTES {
+                    // 轮转：保留上一代，避免无限增长拖慢一切（旧日志曾涨到 78MB）
+                    let old = dir.join(format!("{name}.old"));
+                    let _ = std::fs::remove_file(&old);
+                    let _ = std::fs::rename(&path, &old);
+                    entry.written = 0;
+                } else {
+                    entry.written = size;
+                }
+                entry.file = OpenOptions::new().create(true).append(true).open(&path).ok();
             }
-        }
-        if entry.written > MAX_BYTES {
-            entry.file = None; // 触顶：下次写入时轮转
+            if let Some(f) = entry.file.as_mut() {
+                if f.write_all(text.as_bytes()).is_ok() {
+                    entry.written = entry.written.saturating_add(text.len() as u64);
+                } else {
+                    entry.file = None; // 句柄坏了（被删/盘满）：下次重开
+                }
+            }
+            if entry.written > MAX_BYTES {
+                entry.file = None; // 触顶：下次写入时轮转
+            }
         }
     }
 }
@@ -1258,6 +1310,8 @@ fn main() {
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = f;
     }
+    // 【v356】异步日志刷盘线程：按键路径只入队，写盘全在后台，见 `logfile` 的注释。
+    logfile::start_flusher(data_dir());
     env_logger_maybe_init();
     log::info!("[Startup] === dada_engine {} ===", ENGINE_VERSION);
     // panic 默认只写 stderr，而守护拉起的进程 stderr 等于丢掉 ⇒ 实机那次"输入法整体

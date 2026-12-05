@@ -2872,7 +2872,9 @@ impl DesktopSession {
                 ext_added += 1;
             }
         }
-        log::info!(
+        // 【v356】降为 debug：这一行**每个按键**都要打（单日上万条），而它只是
+        // 联想扩展计数，没有任何故障判据价值。留 info 的代价是日志量翻倍。
+        log::debug!(
             "[AssocExt] pinyin={:?} heads={} ext={} cand_before_insert={}",
             self.pinyin,
             heads_len,
