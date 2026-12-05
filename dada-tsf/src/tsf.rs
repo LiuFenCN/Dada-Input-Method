@@ -252,6 +252,78 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 【v357】纠错采样：当前这串拼音被放弃（Esc / 全选删除 / 换窗口）时，如果
+/// 它中途退格过，就当作「打错的串」暂存，等下一次上屏配对成一条样本。
+fn note_correction_abandon() {
+    let mut c = CORR.lock().unwrap_or_else(|e| e.into_inner());
+    if c.typed.is_empty() {
+        return;
+    }
+    if c.backs == 0 {
+        // 没退格过：不是纠错，纯粹是放弃
+        c.typed.clear();
+        return;
+    }
+    let wrong = c.typed.replace(' ', "").replace('\'', "");
+    let backs = c.backs;
+    c.typed.clear();
+    c.backs = 0;
+    if wrong.is_empty() {
+        return;
+    }
+    dlog(&format!(
+        "v357 correction: abandon wrong={:?} backs={}",
+        wrong, backs
+    ));
+    *CORR_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((wrong, backs, now_ms()));
+}
+
+/// 【v357】纠错采样：一串输入最终上屏时，把「之前的错误串 → 这次的词」写进
+/// `data/correction.jsonl`。只记录、不参与排序（先攒够真实样本）。
+fn record_correction(committed: &str) {
+    if committed.is_empty() {
+        return;
+    }
+    let pend = {
+        let mut g = CORR_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            // 15 秒内才算同一次纠错；太久只是两件不相干的事
+            Some((_, _, ts)) if now_ms().saturating_sub(*ts) <= 15_000 => g.take(),
+            _ => {
+                *g = None;
+                None
+            }
+        }
+    };
+    let Some((wrong, backs, ts)) = pend else {
+        return;
+    };
+    let line = format!(
+        "{{\"ts\":{},\"wrong\":\"{}\",\"backs\":{},\"word\":\"{}\",\"hwnd\":\"0x{:x}\"}}\n",
+        ts / 1000,
+        wrong.replace('\\', "\\\\").replace('"', "\\\""),
+        backs,
+        committed.replace('\\', "\\\\").replace('"', "\\\""),
+        fg_hwnd_key() as usize
+    );
+    let path = data_dir().join("correction.jsonl");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+        Err(e) => dlog(&format!("v357 correction write fail: {e}")),
+    }
+    dlog(&format!(
+        "v357 correction: wrong={:?} -> word={:?} backs={}",
+        wrong, committed, backs
+    ));
+}
+
 /// 按键音效（设置 SoundEnabled/SoundWav）。SND_ASYNC 不阻塞按键线程。
 fn play_typing_sound() {
     let cfg = crate::config::refresh();
@@ -911,6 +983,34 @@ struct CommitSnap {
     hwnd: isize,
 }
 static LAST_COMMIT_SNAP: Mutex<Option<CommitSnap>> = Mutex::new(None);
+
+/// 【v357】Ctrl+A 之后的下一次退格 = 一次抹掉界面上**所有**未上屏拼音。
+///
+/// 用户报障（2026-12-06）：「输入一大堆拼音后不上屏，Ctrl+A 全选拼音，按退格，
+/// 没法全部删除」。TSF 的组词串是输入法自己持有的 composition，宿主的 Ctrl+A
+/// 选中不到它；退格进到 `handle_key` 后只按引擎逻辑删一个字母。
+/// 这里把「Ctrl+A 在组词态」记成一个显式意图，下一次退格直接整串清空。
+static SELECT_ALL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 【v357】纠错样本：用户打错 → 退格 → 重打时把两串配对记下来。
+///
+/// 目的不是立刻改排序（学错一次就污染词库），而是先攒**真实现场**：
+/// 哪串拼音是他真正敲出来的错串、他退了几次、最后上屏的是什么词。
+/// 落到 `data/correction.jsonl`，后续用它做「同错串优先给回上次修好的词」。
+#[derive(Default)]
+struct CorrTrace {
+    /// 本次输入当前完整的拼音（去空格），每次按键后用引擎回来的 preedit 覆盖
+    typed: String,
+    /// 本次输入按了几次退格
+    backs: u32,
+}
+static CORR: Mutex<CorrTrace> = Mutex::new(CorrTrace {
+    typed: String::new(),
+    backs: 0,
+});
+/// 被退格放弃掉的错误串（串、退格次数、时间），等下一次上屏配对
+static CORR_PENDING: Mutex<Option<(String, u32, u64)>> = Mutex::new(None);
+
 
 impl Default for DadaTsf {
     fn default() -> Self {
@@ -2994,6 +3094,26 @@ impl DadaTsf {
     }
     }
 
+    /// 【v357】Ctrl+A → 退格：把界面上**所有**未上屏拼音一次清空。
+    ///
+    /// 只清 composition 不够：引擎侧还留着那串拼音，下一次按键会接着旧串继续
+    /// 组词（用户看到的就是"删不干净、一按又冒出来"）。`clear_composition`
+    /// 的反手清理由它的调用方负责，这里用 `need_daemon_reset` 把引擎 Reset
+    /// 延后到下一次按键（回调线程里不做 TCP，避免 350ms 超时吞键）。
+    fn drop_all_preedit(&self) {
+        dlog(&format!(
+            "v357 drop all preedit: composing={} preedit_len={}",
+            self.composing.load(Ordering::SeqCst),
+            self.preedit_len.load(Ordering::SeqCst)
+        ));
+        self.clear_composition();
+        self.need_daemon_reset.store(true, Ordering::SeqCst);
+        *LAST_COMMIT_SNAP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        note_correction_abandon();
+    }
+
     /// 换窗口/换文档：丢弃组词，**禁止**往新文档 SetText/EndComposition。
     /// 旧文档可能残留 preedit，但绝不能把上个窗口没上屏的项写进新窗口。
     /// daemon 侧拼音缓冲用 need_daemon_reset 延后到下一次按键再清（回调内不做 TCP）。
@@ -3097,6 +3217,8 @@ impl DadaTsf {
         // 现已取消：看不见拼音的代价比偶发残留更大）。
         let was_expanded = self.cand_expanded.load(Ordering::SeqCst);
         if had_commit {
+            // 【v357】纠错配对：之前被退格放弃的错串 + 这次上屏的词 = 一条样本
+            record_correction(&resp.commit_text);
             // 【v350】记下这次上屏的现场，供退格回溯。
             //
             // 与 v349 的区别：
@@ -3345,6 +3467,8 @@ impl DadaTsf {
         if is_abandon_key(vkey) {
             replay_clear();
             trace_set(cur_sid(), Vec::new());
+            // 【v357】Esc/回车放弃了一串退格过的拼音 → 记为纠错样本的错误串
+            note_correction_abandon();
         }
         // 【v350】只有「开始新一次输入」才作废退格回溯快照。
         //
@@ -3369,6 +3493,8 @@ impl DadaTsf {
                 dlog("v350 new input -> drop undo snapshot");
                 *g = None;
             }
+            // 【v357】界面上没有拼音、又按字母 = 上一串已经结束 → 结算纠错样本
+            note_correction_abandon();
         }
         // 【v212】任何真实按键交付都证明上一波空格事件已结束：清掉可能因
         // 「msctf 吞掉已认领键却不送 OnKeyDown」而残留的 armed 标志（仅非空格键；
@@ -3765,7 +3891,39 @@ impl DadaTsf {
         // 键跑到宿主那里删掉正文里刚上屏的汉字，候选永远回不来。
         // 而引擎侧其实还留着残余拼音，只要把这一键送过去，preedit 就会缩短、
         // 候选窗跟着回到上一个拼音状态 —— 这才是用户按退格的预期。
+        // 【v357】组词态下 Ctrl+A：记成「他全选了」，下一次退格整串清空。
+        // 组词串是输入法自己的 composition，宿主 Ctrl+A 选不到它；不拦的话
+        // 宿主会去选整篇正文，把 composition 打散成残留拼音。
+        if vkey == 0x41 && ctrl && !alt {
+            let live = self.composing.load(Ordering::SeqCst)
+                || !self
+                    .last_preedit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+            if live {
+                SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
+                dlog("v357 ctrl+a in composing -> arm select-all");
+                return true;
+            }
+        }
         if vkey == 0x08 {
+            // 【v357】Ctrl+A 之后紧跟着的退格：一次抹掉全部未上屏拼音。
+            // 用户报障：「全选拼音按退格没法全部删除」——引擎侧一次只删一个音节。
+            if SELECT_ALL_MS.load(Ordering::SeqCst) != 0 {
+                let armed = SELECT_ALL_MS.swap(0, Ordering::SeqCst);
+                let live = self.composing.load(Ordering::SeqCst)
+                    || !self
+                        .last_preedit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                if live && now_ms().saturating_sub(armed) < 5_000 {
+                    dlog("v357 select-all + backspace -> drop whole preedit");
+                    self.drop_all_preedit();
+                    return true;
+                }
+            }
             // 【v349】先问一句「这一键是不是要撤回刚才上屏的字」。
             // 用户预期：打错字、字已经上屏了，按退格应该把它退回候选区重选，
             // 而不是让宿主把字删掉、候选再也回不来。
@@ -3796,6 +3954,14 @@ impl DadaTsf {
             ));
             // 【v222】退格可能把常用语触发词删空 → 触发态要跟着更新
             self.phrase.store(resp.phrase, Ordering::SeqCst);
+            // 【v357】纠错采样：一次有效退格算一次「打错后悔」
+            if resp.handled {
+                let mut c = CORR.lock().unwrap_or_else(|e| e.into_inner());
+                c.backs += 1;
+                if !resp.preedit.is_empty() {
+                    c.typed = resp.preedit.replace(' ', "");
+                }
+            }
             if resp.composing || !resp.preedit.is_empty() {
                 self.composing.store(true, Ordering::SeqCst);
                 ANY_COMPOSING.store(true, Ordering::SeqCst);
@@ -3909,6 +4075,12 @@ impl DadaTsf {
             resp.ascii_mode,
             delivered
         ));
+        // 【v357】纠错采样：用引擎回来的 preedit 当本次输入的真实拼音串。
+        // 只记 handled 的键，超时/离线的响应里 preedit 是空的，会把现场抹掉。
+        if resp.handled && !resp.preedit.is_empty() {
+            let mut c = CORR.lock().unwrap_or_else(|e| e.into_inner());
+            c.typed = resp.preedit.replace(' ', "");
+        }
         // 【v222】同步常用语触发态：下一键若还是数字，据它决定本地选候选还是转发
         self.phrase.store(resp.phrase, Ordering::SeqCst);
         // 【v331】ascii 的**全局真源是 daemon**，不一致时以 daemon 为准回写本地。
@@ -4104,7 +4276,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v355 2026-12-05 focus-flicker-keep (宿主 doc 抖动不再打断刚上屏的联想态/撤回快照；引擎侧 ReloadConfig 节流 + 慢请求埋点)";
+pub const DLL_VERSION: &str = "v357 2026-12-06 select-all-drop (组词态 Ctrl+A 后按退格一次清空全部拼音；纠错样本落 correction.jsonl；多音节第一页补音节单字)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

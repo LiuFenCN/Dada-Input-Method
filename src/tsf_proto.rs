@@ -1750,6 +1750,58 @@ impl DesktopSession {
             }
         }
 
+        // 【v357】多音节输入：保证第一页有「按音节拆开的单字」可选。
+        //
+        // 用户实测（2026-12-06）：打 `meitichu`，第一页全是整句/多字词，没有一个
+        // 单字，想改其中一个字（"没提出"→"每题出"）只能翻页碰运气。
+        // 做法：第一页里一个单字都没有时，把每个音节的首选单字按音节序插到首位
+        // 之后（首位保留解码最优整句）。已经在第一页的单字不动；排在后面页的
+        // 同一个字从原位**抬**到前面，不复制（v320 去重）。
+        if !self.last_sylls.is_empty() && self.last_sylls.len() >= 2 && !self.pinyin.is_empty() {
+            // 判据取「第一页」（page_size 条），不是整批 5 行：用户报的正是
+            // 「第一行候选一个单字都没有」。单字排在第二页也算没给到。
+            let first_page = self.page_size.max(1);
+            let has_single = self
+                .candidates
+                .iter()
+                .take(first_page)
+                .any(|(w, _)| w.chars().count() == 1);
+            if !has_single {
+                let mut ins: Vec<String> = Vec::new();
+                for syl in self.last_sylls.iter().take(4) {
+                    let Some(list) = d.dict.char_by_syll.get(syl) else {
+                        continue;
+                    };
+                    let Some((ch, _)) = list.first() else {
+                        continue;
+                    };
+                    if ins.iter().any(|w| w == ch) {
+                        continue;
+                    }
+                    ins.push(ch.clone());
+                }
+                if !ins.is_empty() {
+                    log::info!(
+                        "[v357] single chars for preedit={:?} sylls={:?} -> {:?}",
+                        self.preedit_cache,
+                        self.last_sylls,
+                        ins
+                    );
+                    for (i, ch) in ins.into_iter().enumerate() {
+                        // 已在第一页：位置已经满足，不重复抬
+                        if let Some(p) = self.candidates.iter().position(|(w, _)| w == &ch) {
+                            if p < first_page {
+                                continue;
+                            }
+                            self.candidates.remove(p);
+                        }
+                        let pos = (1 + i).min(self.candidates.len());
+                        self.candidates.insert(pos, (ch, String::new()));
+                    }
+                }
+            }
+        }
+
         // preedit：双拼显示展开后的音节（ni'hao），多语言显示原始字母缓冲，
         // 全拼显示音节串
         let preedit = if self.phrase_active {
