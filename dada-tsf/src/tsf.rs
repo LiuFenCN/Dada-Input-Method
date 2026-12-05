@@ -3086,26 +3086,6 @@ impl DadaTsf {
     }
     }
 
-    /// 【v357】Ctrl+A → 退格：把界面上**所有**未上屏拼音一次清空。
-    ///
-    /// 只清 composition 不够：引擎侧还留着那串拼音，下一次按键会接着旧串继续
-    /// 组词（用户看到的就是"删不干净、一按又冒出来"）。`clear_composition`
-    /// 的反手清理由它的调用方负责，这里用 `need_daemon_reset` 把引擎 Reset
-    /// 延后到下一次按键（回调线程里不做 TCP，避免 350ms 超时吞键）。
-    fn drop_all_preedit(&self) {
-        dlog(&format!(
-            "v357 drop all preedit: composing={} preedit_len={}",
-            self.composing.load(Ordering::SeqCst),
-            self.preedit_len.load(Ordering::SeqCst)
-        ));
-        self.clear_composition();
-        self.need_daemon_reset.store(true, Ordering::SeqCst);
-        *LAST_COMMIT_SNAP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        note_correction_abandon();
-    }
-
     /// 换窗口/换文档：丢弃组词，**禁止**往新文档 SetText/EndComposition。
     /// 旧文档可能残留 preedit，但绝不能把上个窗口没上屏的项写进新窗口。
     /// daemon 侧拼音缓冲用 need_daemon_reset 延后到下一次按键再清（回调内不做 TCP）。
@@ -3926,14 +3906,7 @@ impl DadaTsf {
         // 而引擎侧其实还留着残余拼音，只要把这一键送过去，preedit 就会缩短、
         // 候选窗跟着回到上一个拼音状态 —— 这才是用户按退格的预期。
         if vkey == 0x08 {
-            // 【v360】组词态 Ctrl+退格 = 一次清空整串拼音。
-            // v357~v359 用的是 Ctrl+A，被用户判定为「动了全局快捷键」，已回退。
-            // Ctrl+退格只在**真有未上屏拼音**时接管；没有拼音时原样交给宿主去删词。
-            if ctrl && !alt && self.has_live_preedit() {
-                dlog("v360 ctrl+backspace -> drop whole preedit");
-                self.drop_all_preedit();
-                return true;
-            }
+            // 【v361】退格一切照旧：不做任何组合键扩展，Ctrl+退格也不拦。
             // 【v349】先问一句「这一键是不是要撤回刚才上屏的字」。
             // 用户预期：打错字、字已经上屏了，按退格应该把它退回候选区重选，
             // 而不是让宿主把字删掉、候选再也回不来。
@@ -4291,7 +4264,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v360 2026-12-06 ctrl-a-reverted (Ctrl+A 完全还给系统，不再拦截/清空；整串清空改用组词态 Ctrl+退格；长按自动重复防抖保留)";
+pub const DLL_VERSION: &str = "v361 2026-12-06 shortcuts-untouched (Ctrl+A 与退格完全按系统默认，输入法不加任何组合键；只保留长按自动重复防抖)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5458,15 +5431,8 @@ fn on_test_key_down_impl(
     let r = if ctrl || alt {
         // Ctrl/Alt 组合：只认领本输入法确定消费的自有热键。daemon 对 ctrl/alt 一律
         // 返回未处理，多认领一个就是在 legacy 控件里把 Ctrl+C/V/A 变没。
-        // 【v360】Ctrl+退格：只有「真有未上屏拼音」时才认领（handle_key 会整串清空），
-        // 无拼音时照旧不认领，宿主仍按自己的「删除前一个词」处理。
-        ctrl && !alt
-            && (vkey == 0x20
-                || vkey == 0xC0
-                || vkey == 0xDE
-                || vkey == 0xBE
-                || scan == 0x29
-                || (vkey == 0x08 && owner.this.has_live_preedit()))
+        // 【v361】不含 Ctrl+退格 —— 退格/全选都按系统默认，不做组合键扩展。
+        ctrl && !alt && (vkey == 0x20 || vkey == 0xC0 || vkey == 0xDE || vkey == 0xBE || scan == 0x29)
     } else if vkey == 0x20 && shift_held() {
         // Shift+Space = 全半角切换，handle_key 必吞
         true
