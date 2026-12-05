@@ -65,7 +65,7 @@ fn main() {
     type_input(&mut stream, "zhenbucuo");
     let r = send(&mut stream, &TsfRequest::GetState { sid: SID });
     println!("[1] preedit={:?} cand={:?}", r.preedit, &r.candidates[..r.candidates.len().min(5)]);
-    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: SID, index: 0 });
+    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: SID, index: 0, cand_gen: 0 });
     println!(
         "[2] commit={:?} preedit={:?} full_pinyin={:?}",
         r.commit_text, r.preedit, r.full_pinyin
@@ -79,7 +79,7 @@ fn main() {
 
     // 场景 2：部分选词（选第 3 项，通常是单字），看残余 + full_pinyin
     type_input(&mut stream, "zhenbucuo");
-    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: SID, index: 2 });
+    let r = send(&mut stream, &TsfRequest::SelectCandidate { sid: SID, index: 2, cand_gen: 0 });
     println!(
         "[3] part commit={:?} preedit={:?} full_pinyin={:?}",
         r.commit_text, r.preedit, r.full_pinyin

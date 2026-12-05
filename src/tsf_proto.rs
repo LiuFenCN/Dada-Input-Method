@@ -31,7 +31,15 @@ pub enum TsfRequest {
     /// 按键抬起（目前仅用于长按 Shift 上屏英文等场景）
     KeyUp { sid: u64, vkey: u32 },
     /// 选择候选（数字键/点击）
-    SelectCandidate { sid: u64, index: u32 },
+    /// 【v363】cand_gen 是前端看到的那一屏候选的版本号（`TsfResponse::cand_gen`）。
+    /// 引擎校验不一致就拒绝（返回 `stale`），避免翻页/新输入之后仍按旧下标
+    /// 选到别的词。0 = 老前端，不校验。
+    SelectCandidate {
+        sid: u64,
+        index: u32,
+        #[serde(default)]
+        cand_gen: u64,
+    },
     /// 翻页（+1 下一页 / -1 上一页）
     PageUp { sid: u64 },
     PageDown { sid: u64 },
@@ -166,6 +174,13 @@ pub struct TsfResponse {
     /// TSF 侧据此把**空格放行**（用户要打空格），联想词只认数字键。
     #[serde(default)]
     pub assoc: bool,
+    /// 【v363】候选版本号：候选列表每变一次 +1。前端选词时原样带回，
+    /// 使「前端看到的候选」和「引擎当前的候选」可以对齐。
+    #[serde(default)]
+    pub cand_gen: u64,
+    /// 【v363】本次 SelectCandidate 因版本不一致被拒绝（前端不应上屏任何字）。
+    #[serde(default)]
+    pub stale: bool,
 }
 
 impl Default for TsfResponse {
@@ -190,6 +205,8 @@ impl Default for TsfResponse {
             ok: false,
             phrase: false,
             assoc: false,
+            cand_gen: 0,
+            stale: false,
         }
     }
 }
@@ -412,14 +429,19 @@ pub struct DesktopSession {
     pub last_save_ms: u64,
     /// 自学习有未落盘变更
     pub user_dict_dirty: bool,
-    /// 【v279】诊断用：上一个 (preedit, 首位候选)。
-    ///
+    /// 【v279】诊断用：上一个 (preedit, 首位候选)。    ///
     /// 用户报「第一次上屏的不是我要的，第二次打首位就对了」。引擎侧探针实测
     /// 同一串连续 5 次首位恒定（`jielun` 5/5「杰伦」、`nihao` 5/5「你好」），
     /// 说明排序本身不随机 ⇒ 现象只能来自**会话/词频状态变化**。
     /// 这里只在「同一个 preedit 的首位变了」时打一行日志，频率极低，
     /// 下次复现时日志里能直接看到前后两个值，不必再靠用户回忆。
     pub last_rank_probe: (String, String),
+    /// 【v363】候选版本号：候选列表内容每变一次 +1，随响应下发。
+    /// 前端选词时把它带回来，引擎发现不一致就拒绝这次选择 —— 治的是
+    /// 「屏幕上还是 nihao 的候选，手指按下去引擎那边已经变成 nie 了」这类错位。
+    pub cand_gen: u64,
+    /// 上次下发过的候选快照（只用来判断 cand_gen 要不要 +1）
+    last_cand_snapshot: Vec<(String, String)>,
     /// 误选降权：上一次选词记录（同一 key 短时间内改选其它词 → 前词判定误选移除）
     pub last_choice_key: String,
     pub last_choice_word: String,
@@ -626,6 +648,8 @@ impl DesktopSession {
             last_save_ms: 0,
             user_dict_dirty: false,
             last_rank_probe: (String::new(), String::new()),
+            cand_gen: 0,
+            last_cand_snapshot: Vec::new(),
             last_choice_key: String::new(),
             last_choice_word: String::new(),
             last_choice_ms: 0,
@@ -1827,6 +1851,19 @@ impl DesktopSession {
             }
             self.last_rank_probe = (preedit.clone(), first);
         }
+        // 【v363】候选版本号：内容变了才 +1（不是每次响应都加）。
+        // 前端选词时原样带回，引擎据此判断「他按的那一屏」还是不是「现在这一屏」。
+        if self.candidates != self.last_cand_snapshot {
+            self.cand_gen = self.cand_gen.wrapping_add(1);
+            self.last_cand_snapshot = self.candidates.clone();
+            log::debug!(
+                "[v363] cand_gen -> {} (cand={}, preedit={:?})",
+                self.cand_gen,
+                self.candidates.len(),
+                self.preedit_cache
+            );
+        }
+        let cand_gen = self.cand_gen;
         let mut resp = TsfResponse {
             handled: self.last_handled,
             preedit: preedit.clone(),
@@ -1849,6 +1886,7 @@ impl DesktopSession {
             // 否则它会照旧把空格换成 SelectCandidate（用户就没法"打完字加个空格"）。
             assoc: self.association_active,
             full_pinyin: self.last_full_pinyin.clone(),
+            cand_gen,
             ..Default::default()
         };
         if !self.candidates.is_empty() {

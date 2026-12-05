@@ -351,6 +351,12 @@ fn play_typing_sound() {
 ///（键路径已处理时，系统可能再推一次 OPENCLOSE，不抑制会切回去）。
 pub static LAST_CSPACE_MS: AtomicU64 = AtomicU64::new(0);
 pub static UI_GEN: AtomicU64 = AtomicU64::new(0);
+/// 【v363】当前**屏幕上那一屏候选**对应的引擎版本号（`TsfResponse::cand_gen`）。
+///
+/// 只跟着「候选窗真正画了什么」走：数字键/空格选词时原样带回去，
+/// 引擎发现它比自己手里的旧就直接拒绝 —— 治的是「屏幕还显示 nihao 的候选，
+/// 引擎那边已经翻页/重新解码，手指按下去选到别的词」这类错位。
+static CAND_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 安装目录 = 本 DLL 所在目录（regsvr32 注册指向哪，这里就解析到哪）。
 pub fn install_dir() -> std::path::PathBuf {
@@ -1937,6 +1943,9 @@ impl DadaTsf {
 
     /// 鍊欓€夌獥鏇存柊锛堝畾浣?+ 鍐呭锛?
     fn update_candidate_window(&self, resp: &TsfResponse) {
+        // 【v363】窗口要画的这一屏是什么版本，就记什么版本 —— 之后用户按数字键/
+        // 空格时把它带回引擎做校验（见 CAND_GEN 注释）。
+        CAND_GEN.store(resp.cand_gen, Ordering::SeqCst);
         let gen = UI_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
         // 自愈：窗口线程异常退出后 hwnd 失效（PostMessage 静默失败 →
@@ -3166,6 +3175,18 @@ impl DadaTsf {
     /// 閿洏涓诲叆鍙ｏ細鍙?daemon 鈫?娓叉煋
     /// 选词后：整词 Reset；部分选词续打则保留剩余拼音
     fn after_select(&self, resp: TsfResponse) {
+        // 【v363】这一下选词被引擎判为 stale（我们按的是上一屏的序号）：
+        // 一个字都不许写，也不改任何本地状态，只拉一次最新状态把候选窗对齐。
+        // 宁可这一下"没反应"，也不能按 3 却上屏了别的位置上的词。
+        if resp.stale {
+            dlog(&format!(
+                "v363 select stale: gen={} -> refresh only, nothing committed",
+                resp.cand_gen
+            ));
+            let r = self.request(TsfRequest::GetState { sid: cur_sid() });
+            self.update_candidate_window(&r);
+            return;
+        }
         // 【v222】选词后 daemon 会清掉常用语触发态，本地镜像必须同时更新
         // （下面的 GetState 可能覆盖 resp，所以先取值）
         self.phrase.store(resp.phrase, Ordering::SeqCst);
@@ -3860,7 +3881,11 @@ impl DadaTsf {
                         disp, sel, n, assoc
                     ));
                     let (resp, ok) = self.request_main(
-                        TsfRequest::SelectCandidate { sid, index: sel as u32 }, sid, allow_replay);
+                        TsfRequest::SelectCandidate {
+                            sid,
+                            index: sel as u32,
+                            cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                        }, sid, allow_replay);
                     let mut resp = resp;
                     if !ok {
                         // 【v340】先判断「引擎有没有其实已经选了」——回包丢了但选词生效
@@ -3877,7 +3902,11 @@ impl DadaTsf {
                         // 超时会让整次选词丢掉，立刻用新连接再要一次；
                         // 成功就把 fail_prefix 存下的重放计划作废，免得下一键重复送回字母。
                         let (r2, ok2) = self.request_batch(
-                            &[TsfRequest::SelectCandidate { sid, index: sel as u32 }], false);
+                            &[TsfRequest::SelectCandidate {
+                                sid,
+                                index: sel as u32,
+                                cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                            }], false);
                         dlog(&format!(
                             "v338 space select retry ok={ok2} commit={:?} preedit={:?} composing={}",
                             r2.commit_text, r2.preedit, r2.composing
@@ -4003,7 +4032,11 @@ impl DadaTsf {
                 let sel = self.cand_src_index(pos);
                 let sid2 = cur_sid();
                 let (resp0, ok) = self.request_batch(
-                    &[TsfRequest::SelectCandidate { sid: sid2, index: sel as u32 }], false);
+                    &[TsfRequest::SelectCandidate {
+                        sid: sid2,
+                        index: sel as u32,
+                        cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                    }], false);
                 // 【v338】与空格选词同一套超时兜底：超时就是「按了没反应」
                 let mut resp = resp0;
                 if !ok {
@@ -4017,7 +4050,11 @@ impl DadaTsf {
                         return true;
                     }
                     let (r2, ok2) = self.request_batch(
-                        &[TsfRequest::SelectCandidate { sid: sid2, index: sel as u32 }], false);
+                        &[TsfRequest::SelectCandidate {
+                        sid: sid2,
+                        index: sel as u32,
+                        cand_gen: CAND_GEN.load(Ordering::SeqCst),
+                    }], false);
                     dlog(&format!(
                         "v338 digit select retry ok={ok2} commit={:?} preedit={:?}",
                         r2.commit_text, r2.preedit
@@ -4264,7 +4301,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v362 2026-12-06 caps-cross-process (CapsLock 任何前台都翻本地 toggle；钩子不再空闲卸载；装钩子时在按键线程同步大写态)";
+pub const DLL_VERSION: &str = "v363 2026-12-06 cand-generation (选词带回候选版本号；引擎判定版本不一致就拒绝，防止按 3 却上屏别的位置的词)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

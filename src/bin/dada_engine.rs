@@ -461,13 +461,34 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
-            TsfRequest::SelectCandidate { sid, index } => {
+            TsfRequest::SelectCandidate {
+                sid,
+                index,
+                cand_gen,
+            } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        // index = 显示下标（与 self.candidates 一致，译文已在列表内）
-                        s.select_candidate(s.page_offset + index as usize);
-                        s.build_response()
+                        // 【v363】版本校验：前端按下的那一屏候选必须就是引擎现在的这一屏。
+                        // 不一致（翻页/新输入/联想插入把下标挤掉）就拒绝，退回 stale 响应，
+                        // 由前端当"没选"处理 —— 宁可这一下没反应，也不能把别的词写进正文。
+                        if cand_gen != 0 && cand_gen != s.cand_gen {
+                            log::info!(
+                                "[v363] stale select rejected: got={cand_gen} cur={} idx={index}",
+                                s.cand_gen
+                            );
+                            let mut r = TsfResponse::default();
+                            r.stale = true;
+                            r.cand_gen = s.cand_gen;
+                            r.preedit = s.preedit_cache.clone();
+                            r.composing = !s.pinyin.is_empty();
+                            r.ascii_mode = s.ascii_mode;
+                            r
+                        } else {
+                            // index = 显示下标（与 self.candidates 一致，译文已在列表内）
+                            s.select_candidate(s.page_offset + index as usize);
+                            s.build_response()
+                        }
                     }
                     None => TsfResponse::default(),
                 }
@@ -1915,7 +1936,7 @@ mod user_dict_save_tests {
                 "mini 词库没能出候选，用例前提不成立"
             );
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
             assert!(
                 e.sessions[&0].user_dict_dirty,
                 "选词应把会话标脏（写盘交给后台线程）"
@@ -1977,7 +1998,7 @@ mod user_dict_save_tests {
                 });
             }
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
             word
         };
 
@@ -2035,7 +2056,7 @@ mod user_dict_save_tests {
                 });
             }
             let word = e.sessions[&0].candidates[0].0.clone();
-            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0 });
+            e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0 });
             word
         };
         if let Some((_, path, out)) = take_pending_user_dict(&engine) {
