@@ -991,6 +991,8 @@ static LAST_COMMIT_SNAP: Mutex<Option<CommitSnap>> = Mutex::new(None);
 /// 选中不到它；退格进到 `handle_key` 后只按引擎逻辑删一个字母。
 /// 这里把「Ctrl+A 在组词态」记成一个显式意图，下一次退格直接整串清空。
 static SELECT_ALL_MS: AtomicU64 = AtomicU64::new(0);
+/// 【v358】Ctrl+A 的按下沿（低级钩子边沿检测，防长按重复触发）
+static CTRL_A_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 【v357】纠错样本：用户打错 → 退格 → 重打时把两串配对记下来。
 ///
@@ -3440,6 +3442,24 @@ impl DadaTsf {
         true
     }
 
+    /// 【v358】界面上是否真有未上屏拼音。
+    ///
+    /// 比 `func_keys_active()` 更严：那条把「候选窗可见（联想态）」也算 true，
+    /// 联想态其实已经没有拼音了。Ctrl+A 全删的判据必须是「真有拼音」。
+    fn has_live_preedit(&self) -> bool {
+        self.composing.load(Ordering::SeqCst)
+            || !self
+                .last_preedit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || self
+                .composition
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
     /// 【v209】功能键（空格/退格/回车/Esc/数字/±/导航）到底会不会被本输入法吞掉。
     ///
     /// 【为什么必须和 OnTestKeyDown 共用】在非 TSF 的自绘控件里（Explorer 重命名框、
@@ -3908,19 +3928,19 @@ impl DadaTsf {
             }
         }
         if vkey == 0x08 {
-            // 【v357】Ctrl+A 之后紧跟着的退格：一次抹掉全部未上屏拼音。
+            // 【v357/v358】Ctrl+A 之后紧跟着的退格：一次抹掉全部未上屏拼音。
             // 用户报障：「全选拼音按退格没法全部删除」——引擎侧一次只删一个音节。
             if SELECT_ALL_MS.load(Ordering::SeqCst) != 0 {
                 let armed = SELECT_ALL_MS.swap(0, Ordering::SeqCst);
-                let live = self.composing.load(Ordering::SeqCst)
-                    || !self
-                        .last_preedit
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                if live && now_ms().saturating_sub(armed) < 5_000 {
-                    dlog("v357 select-all + backspace -> drop whole preedit");
-                    self.drop_all_preedit();
+                if now_ms().saturating_sub(armed) < 5_000 {
+                    if self.has_live_preedit() {
+                        dlog("v358 select-all + backspace -> drop whole preedit");
+                        self.drop_all_preedit();
+                    } else {
+                        // Ctrl+A 那一下已经清干净（钩子分支），这一下退格是顺手
+                        // 确认 —— 绝不能再让宿主删掉正文一个字。
+                        dlog("v358 backspace right after select-all -> swallow");
+                    }
                     return true;
                 }
             }
@@ -4276,7 +4296,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v357 2026-12-06 select-all-drop (组词态 Ctrl+A 后按退格一次清空全部拼音；纠错样本落 correction.jsonl；多音节第一页补音节单字)";
+pub const DLL_VERSION: &str = "v358 2026-12-06 ctrl-a-hook (组词态 Ctrl+A 改由低级钩子拦截并吞键，不再让宿主全选正文把拼音打散；退格一次清空全部拼音)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5436,6 +5456,13 @@ fn on_test_key_down_impl(
     let is_nav = matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22);
     let ctrl = modifier_held(VK_CONTROL);
     let alt = modifier_held(VK_MENU);
+    // 【v358】组词态 Ctrl+A：认领并 arm，下一次退格整串清空。
+    // 主路径是低级钩子（见 hook 里的 v358 分支）；这里是钩子没装上时的兜底。
+    if ctrl && !alt && vkey == 0x41 && owner.this.has_live_preedit() {
+        SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
+        dlog("v358 testkdown Ctrl+A composing -> arm select-all, claim");
+        return Ok(BOOL::from(true));
+    }
     // WM_KEYDOWN 的 lParam 位 16..23 = 硬件扫描码（与键盘布局无关）。Ctrl+` 在本机
     // 收到的 vkey 是 0xDE 而不是 0xC0（v198 实测），放行判定必须和 handle_key 一样带扫描码。
     let scan = (((lparam.0 as u32) >> 16) & 0xFF) as u32;
@@ -5789,6 +5816,28 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
             let prev = CAPS_HOOK_DOWN.swap(down, Ordering::SeqCst);
             if down && !prev {
                 flip_caps_toggle_by_hook();
+            }
+        }
+        // 【v358】组词态 Ctrl+A：一次抹掉全部未上屏拼音。
+        //
+        // 为什么必须在低级钩子里做：msctf 对「OnTestKeyDown 未认领」的 Ctrl+A
+        // 直接派给宿主，OnKeyDown 根本不到 TIP（实测日志里 Ctrl+A 从没进过
+        // handle_key），宿主全选正文把 composition 打散，残余拼音跑进正文；
+        // 用户接着打字，拼音就越拼越长（「反而会变得更多」）。
+        // 钩子在分发前同步触发且能吞键，正好阻断这条路径。
+        if !kb.is_null() && (*kb).vkCode == 0x41 {
+            let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+            let prev = CTRL_A_HOOK_DOWN.swap(down, Ordering::SeqCst);
+            if down
+                && !prev
+                && modifier_held(VK_CONTROL)
+                && !modifier_held(VK_MENU)
+                && !shift_held()
+                && is_any_composing()
+            {
+                SELECT_ALL_MS.store(now_ms(), Ordering::SeqCst);
+                dlog("v358 hook Ctrl+A in composing -> arm select-all (swallow key)");
+                return LRESULT(1);
             }
         }
         // 【v202 自测通道】Ctrl+Alt+M 在鼠标处弹主题菜单。主路径是语言栏右键，
