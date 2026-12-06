@@ -2123,27 +2123,38 @@ impl DesktopSession {
             // 残值（会话级字段，Reset 不清），混进手机号候选后面就是「打 152 出
             // 手机号 + 主 + 着」这种莫名条目。
             if self.page_offset == 0 && !self.phrase_active {
-                let mut extra = 0;
-                // 【v374】纠错候选插到第 2 位起，不放末尾。
+                // 【v374 改】纠错只补在「候选稀少」的时候，而且放末尾。
                 //
-                // 放末尾时用户根本看不见：`bihao` 有 12 个主候选，首键纠错出来的
-                // 「你好」排到第 13 位，得翻两页 —— 等于没做。首位不动（正常输入的
-                // 首选永远是它），从第 2 位开始插，一屏就能看到，且带「纠错」标记。
-                for c in &self.correct_tail {
-                    if extra >= 2 {
-                        break;
-                    }
-                    // 只收多字词：单字纠错几乎没有价值（单字候选本来就一大把），
-                    // 噪声却很大 —— 实测 `jintina`（多打一个 a）会纠出一个孤零零的
-                    // 「音」挤在第 2 位，用户完全无法理解。
-                    if c.chars().count() < 2 {
-                        continue;
-                    }
-                    if !resp.candidates.iter().any(|x| x == c) {
-                        let pos = (1 + extra).min(resp.candidates.len());
-                        resp.candidates.insert(pos, c.clone());
-                        resp.comments.insert(pos, "纠错".to_string());
-                        extra += 1;
+                // 第一版把它插到第 2 位，用户 2026-12-06 立刻反问「候选第 2 位
+                // 不是固定放英文翻译吗，怎么变了」—— 说明任何常态位置都不该被
+                // 纠错挤占（译文在 v248 已按用户要求挪到首页末位，第 2 位是留给
+                // 正常读音候选的）。纠错是**救急**：只有这串本来就打不出东西
+                // （主候选 < 3）时才补，主候选充足的串一点都不动。
+                let mut extra = 0;
+                // 判据不是「候选少」，而是「首位就是原串本身」——那说明这一串
+                // 根本没解出词（`vihao` 首位是 "vihao"，后面跟几个单字凑数）。
+                // 只按数量判会把这种最该救的情况漏掉（它有 5 个候选 ≥ 3）。
+                let compact_in: String = preedit.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+                let head_is_raw = match resp.candidates.first() {
+                    Some(h) => h.eq_ignore_ascii_case(&compact_in),
+                    None => true,
+                };
+                if resp.candidates.len() < 3 || head_is_raw {
+                    for c in &self.correct_tail {
+                        if extra >= 2 {
+                            break;
+                        }
+                        // 只收多字词：单字纠错几乎没有价值（单字候选本来就一大把），
+                        // 噪声却很大 —— 实测 `jintina`（多打一个 a）会纠出一个孤零零的
+                        // 「音」挤在第 2 位，用户完全无法理解。
+                        if c.chars().count() < 2 {
+                            continue;
+                        }
+                        if !resp.candidates.iter().any(|x| x == c) {
+                            resp.candidates.push(c.clone());
+                            resp.comments.push("纠错".to_string());
+                            extra += 1;
+                        }
                     }
                 }
                 // 模糊音仍放末尾：它是「发音相近」的补充，不该挤掉正常候选的位置。
