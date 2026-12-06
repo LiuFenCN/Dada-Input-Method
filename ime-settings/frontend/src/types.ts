@@ -131,6 +131,7 @@ export interface AppState {
   shortcut_punct: boolean;
   shortcut_page: boolean;
   remember_window_mode: boolean;
+  backspace_undo_commit: boolean;
   // 剪贴板
   clipboard_enabled: boolean;
   clipboard_port: number;

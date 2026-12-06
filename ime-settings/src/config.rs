@@ -163,6 +163,9 @@ pub struct AppState {
     /// 默认开：每个窗口各自保留上次的中/英状态（TSF 侧 MODE_BY_HWND）。
     /// 关掉后：切窗口不改中英文，全局一个状态，跟微软拼音一样。
     pub remember_window_mode: bool,
+    /// 退格回溯：已上屏的输入按退格退回候选重选。
+    /// 默认关——v348~v351 这条功能是「退格冒出旧拼音」的反复来源。
+    pub backspace_undo_commit: bool,
     // 剪贴板
     pub clipboard_enabled: bool,
     pub clipboard_port: i32,
@@ -1457,6 +1460,11 @@ pub fn remember_window_mode() -> bool {
     reg_read_dword("RememberWindowMode", 1) != 0
 }
 
+/// 退格回溯上一次输入（TSF 壳里的 `try_undo_commit`）。默认关。
+pub fn backspace_undo_commit() -> bool {
+    reg_read_dword("BackspaceUndoCommit", 0) != 0
+}
+
 pub fn clipboard_enabled() -> bool {
     reg_read_dword("ClipboardSyncEnabled", 1) != 0
 }
@@ -2145,6 +2153,7 @@ pub fn apply_shortcuts(
     punct: bool,
     page: bool,
     remember_window_mode: bool,
+    backspace_undo_commit: bool,
 ) -> bool {
     let ok = reg_write_dword("ShortcutCnEn", if cn_en { 1 } else { 0 })
         & reg_write_dword("ShortcutFullHalf", if full_half { 1 } else { 0 })
@@ -2153,6 +2162,10 @@ pub fn apply_shortcuts(
         & reg_write_dword(
             "RememberWindowMode",
             if remember_window_mode { 1 } else { 0 },
+        )
+        & reg_write_dword(
+            "BackspaceUndoCommit",
+            if backspace_undo_commit { 1 } else { 0 },
         );
     ok
 }
@@ -2709,6 +2722,7 @@ pub fn state() -> AppState {
         shortcut_punct: shortcut_punct(),
         shortcut_page: shortcut_page(),
         remember_window_mode: remember_window_mode(),
+        backspace_undo_commit: backspace_undo_commit(),
         clipboard_enabled: clipboard_enabled(),
         clipboard_port: clipboard_port(),
         clipboard_receive_dir: clipboard_receive_dir(),

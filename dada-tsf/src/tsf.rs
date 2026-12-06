@@ -2841,6 +2841,12 @@ impl DadaTsf {
     /// 残余拼音不用手动清：`SetPreedit` 会把引擎缓冲整体替换成整串，DLL 侧下面
     /// 的 `undo_commit_to_preedit` 直接重建组词，旧的残余组词会被新组词覆盖。
     fn try_undo_commit(&self) -> bool {
+        // 【v372】功能开关，默认关。用户 2026-12-06 再次报「退格时又出现了前边
+        // 已经输出的结果的拼音」——这条回溯能把整串拼音塞回候选区，对"只是想
+        // 删个字"的场景是纯干扰。保留实现，设置页「输入行为」里可打开。
+        if reg_dword("BackspaceUndoCommit", 0) == 0 {
+            return false;
+        }
         let snap = {
             let g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
             match g.as_ref() {
@@ -4355,7 +4361,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v371 2026-12-06 no-correction-sampling (停用 v365 纠错采样+提升: 采集把「退格后放弃的串」与「15s 内下次上屏」硬配成对, 实测 bushi→嗒嗒 / hai→差交互性 全是噪声, 会把不相干的词顶到候选首位); 含 v370 窗口中英记忆开关 + v369 语言栏守卫 + v368 伪换文档判定";
+pub const DLL_VERSION: &str = "v372 2026-12-06 no-backspace-undo (退格回溯上一次输入改为设置项 BackspaceUndoCommit, 默认关: 用户反复报「退格冒出已上屏内容的拼音」); 含 v371 停用纠错采样 + v370 窗口中英记忆开关 + v369 语言栏守卫 + v368 伪换文档判定";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

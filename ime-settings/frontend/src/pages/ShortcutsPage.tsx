@@ -74,6 +74,7 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
     punct: state.shortcut_punct,
     page: state.shortcut_page,
     remember_window_mode: state.remember_window_mode,
+    backspace_undo_commit: state.backspace_undo_commit,
   });
   const [saved, setSaved] = useState(false);
 
@@ -128,8 +129,8 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
       </CollapsibleCard>
 
       <CollapsibleCard
-        title="窗口输入状态"
-        desc="切换窗口时，每个窗口是否各自保留上次的中/英状态"
+        title="输入行为"
+        desc="切换窗口时的中/英状态，以及退格的作用方式"
       >
         <CardContent className="divide-y">
           <Row
@@ -138,6 +139,13 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
             switchable
             checked={vals.remember_window_mode}
             onChange={(v) => update("remember_window_mode", v)}
+          />
+          <Row
+            title="退格回溯上一次输入"
+            desc="开着：字已经上屏后按退格，把整串退回候选区重选（带拼音）。关掉：退格只删正文，不弹旧拼音 —— 跟微软拼音一致。默认关"
+            switchable
+            checked={vals.backspace_undo_commit}
+            onChange={(v) => update("backspace_undo_commit", v)}
           />
         </CardContent>
       </CollapsibleCard>

@@ -127,6 +127,7 @@ struct ShortcutsReq {
     punct: Option<bool>,
     page: Option<bool>,
     remember_window_mode: Option<bool>,
+    backspace_undo_commit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -550,6 +551,8 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         s.punct.unwrap_or(st.shortcut_punct),
                         s.page.unwrap_or(st.shortcut_page),
                         s.remember_window_mode.unwrap_or(st.remember_window_mode),
+                        s.backspace_undo_commit
+                            .unwrap_or(st.backspace_undo_commit),
                     ))
                 }
                 None => fail_resp(400, "JSON 解析失败"),

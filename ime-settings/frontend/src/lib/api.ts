@@ -128,6 +128,7 @@ export const api = {
     punct?: boolean;
     page?: boolean;
     remember_window_mode?: boolean;
+    backspace_undo_commit?: boolean;
   }) =>
     request<void>("/api/shortcuts", { method: "PUT", body: JSON.stringify(s) }),
 
