@@ -3765,7 +3765,8 @@ impl DadaTsf {
         // 【v106】快捷键全面对接设置：Ctrl+Space 中英 / Shift+Space 全角半角 /
         // Ctrl+. 中英标点 / +/- 翻页，均受对应 Shortcut* 开关门控。
         // 打字类按键收回单行；空格/数字是选词，必须保留 row_focus
-        let is_select_key = vkey == 0x20 || (0x31..=0x39).contains(&vkey);
+        // （【v378】Shift+数字 是符号，不算选词键）
+        let is_select_key = vkey == 0x20 || ((0x31..=0x39).contains(&vkey) && !shift);
         let is_nav_key = matches!(vkey, 0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22); // 方向/Tab/翻页
         if !is_select_key && !is_nav_key && vkey != 0xBD && vkey != 0xBB {
             self.cand_expanded.store(false, Ordering::SeqCst);
@@ -4092,6 +4093,10 @@ impl DadaTsf {
         if (0x31..=0x39).contains(&vkey)
             && !ctrl
             && !alt
+            // 【v378】Shift+数字 是打符号（!@#…），不是选候选。以前这里只看
+            // ctrl/alt，候选窗开着时 Shift+1 会被当成「选第 1 个」，符号根本
+            // 打不出来 —— 用户报「Shift 加数字键出现的符号不对」的另一半。
+            && !shift
             && !self.phrase.load(Ordering::SeqCst)
             && self.func_keys_active()
         {
@@ -4397,7 +4402,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v377 2026-12-07 defer-resume-offprocess (弹窗抢焦点时只 park 不写文档: 前台不是本进程就不 resume, 等点回输入框/下一次按键再恢复 —— 修 QQ/Electron 宿主被杀组词后进死状态导致「选中的字没进文档、只留裸拼音」); 含 v376 展开用缓存 + v373 退格快照判据 + v372 回溯开关";
+pub const DLL_VERSION: &str = "v378 2026-12-07 shift-digit-table (修 Shift+数字 整行错位一位: 表少了 0 键的 ')', 1 打出 @、5 打出 ^、9 打出 )、0 反打 ! —— 用户报「shift加数字符号不对」); 含 v377 弹窗失焦只 park 不写文档 + v376 展开用缓存 + v373 退格快照判据";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5634,7 +5639,10 @@ fn on_test_key_down_impl(
             .is_empty()
     } else if is_nav
         || matches!(vkey, 0x20 | 0x0D | 0x1B | 0xBD | 0xBB)
-        || (0x31..=0x39).contains(&vkey)
+        // 【v378】Shift+数字 是打符号（!@#…），不是选词键，不能在此认领：
+        // 未组词时 handle_key 会把符号放行给应用，认领了就等于把 ! 吞成空气
+        // （与 v210「中文态突然打不出符号」同一个坑）。
+        || ((0x31..=0x39).contains(&vkey) && !shift_held())
     {
         owner.this.func_keys_active()
     } else if vkey == 0x30 {
@@ -6334,7 +6342,12 @@ fn vkey_to_char(vkey: u32, shift: bool) -> char {
         0x20 => ' ',
         0x30..=0x39 => {
             if shift {
-                b"!@#$%^&*()"[vkey as usize - 0x30] as char
+                // 【v378】US 布局 Shift+数字 是 `)!@#$%^&*(`（**从 0 键起算**：
+                // 0→) 1→! 2→@ 3→# 4→$ 5→% 6→^ 7→& 8→* 9→( ）。
+                // 原写法 `b"!@#$%^&*()"[vkey - 0x30]` 少了 0 键那个 `)`，
+                // 整行错开一位：1 打出 @、2 打出 #、5 打出 ^、9 打出 )、
+                // 0 反而打出 !。用户报「Shift 加数字符号不对」就是这个。
+                b")!@#$%^&*("[vkey as usize - 0x30] as char
             } else {
                 (b'0' + (vkey - 0x30) as u8) as char
             }
@@ -6548,3 +6561,54 @@ mod v285_tests {
         assert_eq!(caret_fallback((0, 0), true), None);
     }
 }
+
+/// 【v378】`vkey_to_char` 是「按键 → 字符」的唯一来源，DLL 认领的标点、
+/// 组词中按符号一次性上屏「首选词+标点」全走它。Shift 行的表历史上整行
+/// 错开一位（1 出 @、0 出 !），用户只能在真机上撞见，所以在这里钉死全表。
+#[cfg(test)]
+mod v378_tests {
+    use super::vkey_to_char;
+
+    #[test]
+    fn shift_digit_row_matches_us_layout() {
+        // US 布局：1→! 2→@ 3→# 4→$ 5→% 6→^ 7→& 8→* 9→( ，0→)
+        let expect = ['!', '@', '#', '$', '%', '^', '&', '*', '('];
+        for (i, want) in expect.iter().enumerate() {
+            let vkey = 0x31 + i as u32; // 0x31='1' … 0x39='9'
+            assert_eq!(
+                vkey_to_char(vkey, true),
+                *want,
+                "Shift+{} 应为 {:?}",
+                i + 1,
+                want
+            );
+        }
+        assert_eq!(vkey_to_char(0x30, true), ')', "Shift+0 应为 )");
+        // 非 Shift 仍是数字本身
+        for vkey in 0x30..=0x39u32 {
+            assert_eq!(vkey_to_char(vkey, false), char::from(b'0' + (vkey - 0x30) as u8));
+        }
+    }
+
+    #[test]
+    fn shift_symbol_rows_match_us_layout() {
+        let cases = [
+            (0xBAu32, ':', ';'),
+            (0xBB, '+', '='),
+            (0xBC, '<', ','),
+            (0xBD, '_', '-'),
+            (0xBE, '>', '.'),
+            (0xBF, '?', '/'),
+            (0xC0, '~', '`'),
+            (0xDB, '{', '['),
+            (0xDC, '|', '\\'),
+            (0xDD, '}', ']'),
+            (0xDE, '"', '\''),
+        ];
+        for (vkey, shifted, plain) in cases {
+            assert_eq!(vkey_to_char(vkey, true), shifted, "vkey=0x{vkey:X} shift");
+            assert_eq!(vkey_to_char(vkey, false), plain, "vkey=0x{vkey:X}");
+        }
+    }
+}
+
