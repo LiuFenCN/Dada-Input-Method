@@ -252,9 +252,17 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 【v371】纠错采样总开关。关掉的原因见 tsf_proto::correction_boost_enabled：
+/// 采样把「退格后放弃的串」与「15 秒内下一次上屏」硬配成对，实测全是噪声
+/// （`bushi`→嗒嗒、`hai`→差交互性），继续写文件只会污染数据。
+const CORRECTION_SAMPLING: bool = false;
+
 /// 【v357】纠错采样：当前这串拼音被放弃（Esc / 全选删除 / 换窗口）时，如果
 /// 它中途退格过，就当作「打错的串」暂存，等下一次上屏配对成一条样本。
 fn note_correction_abandon() {
+    if !CORRECTION_SAMPLING {
+        return;
+    }
     let mut c = CORR.lock().unwrap_or_else(|e| e.into_inner());
     if c.typed.is_empty() {
         return;
@@ -281,6 +289,9 @@ fn note_correction_abandon() {
 /// 【v357】纠错采样：一串输入最终上屏时，把「之前的错误串 → 这次的词」写进
 /// `data/correction.jsonl`。只记录、不参与排序（先攒够真实样本）。
 fn record_correction(committed: &str) {
+    if !CORRECTION_SAMPLING {
+        return;
+    }
     if committed.is_empty() {
         return;
     }
@@ -4344,7 +4355,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v370 2026-12-06 winmode-setting (「记住每个窗口的中英文状态」搬进设置页: HKCU\\Software\\Dadashurufa\\DadaIME\\RememberWindowMode, 默认 1; 关掉后切窗口不改中英); 含 v369 语言栏守卫 + v368 伪换文档判定";
+pub const DLL_VERSION: &str = "v371 2026-12-06 no-correction-sampling (停用 v365 纠错采样+提升: 采集把「退格后放弃的串」与「15s 内下次上屏」硬配成对, 实测 bushi→嗒嗒 / hai→差交互性 全是噪声, 会把不相干的词顶到候选首位); 含 v370 窗口中英记忆开关 + v369 语言栏守卫 + v368 伪换文档判定";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

@@ -285,6 +285,12 @@ pub fn correction_lex_load(path: &std::path::Path) -> usize {
 }
 
 /// 某个拼音串的纠错提升词（次数降序，最多 3 个）。
+/// 【v371】纠错提升总开关。默认关，见 build_response_inner 里的说明：
+/// 采集端把「退格后放弃的串」和「15 秒内下一次上屏」配成对，噪声远高于收益。
+pub fn correction_boost_enabled() -> bool {
+    false
+}
+
 pub fn correction_boost(pinyin: &str) -> Vec<String> {
     if pinyin.is_empty() {
         return Vec::new();
@@ -1939,7 +1945,17 @@ impl DesktopSession {
         // 【v365】纠错词表：这一串以前被退格改过 → 把改好的词提到最前。
         // 只认「整串」匹配（不是前缀），避免打到一半就把不相关的词顶上来；
         // 新词插入只在第一页（page_offset==0），翻页时不打乱已有分页。
-        if !self.pinyin.is_empty() && preedit.chars().count() >= 2 && !self.phrase_active {
+        //
+        // 【v371】默认关闭。实测采集噪声极高：`bushi`→嗒嗒、`hai`→差交互性、
+        // `kanbudao`→全选、`t`→按 —— 这些串和词毫无关系。采集端把
+        // 「退格后放弃的串」与「15 秒内下一次上屏」硬配成对，而用户退格
+        // 多半只是在改拼音、或者切窗口被打断。错的配对一旦进了表，就会把
+        // 不相干的词顶到候选首位，用户完全无法理解。等采集重做再开。
+        if correction_boost_enabled()
+            && !self.pinyin.is_empty()
+            && preedit.chars().count() >= 2
+            && !self.phrase_active
+        {
             let key_full = preedit.replace(' ', "");
             let mut boosts = correction_boost(&key_full);
             if boosts.is_empty() && key_full != self.pinyin {
