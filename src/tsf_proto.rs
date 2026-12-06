@@ -464,7 +464,10 @@ fn halfwidth_trigger(s: &str) -> String {
 }
 
 /// 中文标点模式下的标点映射（英文标点模式原样返回）。
-fn map_punct(ch: char, punct_mode: bool) -> char {
+///
+/// 【v379】改 pub：DLL 侧的 OnTestKeyDown 要用它判断「这个键会不会被中文标点
+/// 映射改写」，从而决定认不认领。两边共用同一张表，避免第二份映射表漂移。
+pub fn map_punct(ch: char, punct_mode: bool) -> char {
     if !punct_mode {
         return ch;
     }
@@ -2318,6 +2321,33 @@ impl DesktopSession {
             } else {
                 // 符号：触发词 + 本键映射后的标点一起上屏（与「组词中按符号」同语义）
                 self.pending_commit = Some(format!("{trig}{}", map_punct(ch, self.punct_mode)));
+                self.last_handled = true;
+                return self.build_response_inner(d);
+            }
+        }
+        // 【v379】未组词时的中文标点。
+        //
+        // 以前 `map_punct` 只有两条路会跑：组词中按符号（下面 2392）和常用语
+        // 触发中按符号。**空状态**按 `,` `.` `?` `!` `(` `)` `:` `;` `~`
+        // 一律落到 vkey 分支的「未组词放行」，由应用按键盘布局插半角 ——
+        // 所以用户中文模式打出来的全是英文标点（用户 2026-12-07 报
+        // 「现在中文模式一直输出英文标点」）。
+        //
+        // 放在联想分支之前：联想态按标点应该「退出联想 + 出全角标点」一步做完，
+        // 若先走联想退出分支就会 early return 把标点漏给应用。
+        if !self.ascii_mode
+            && self.punct_mode
+            && !self.phrase_active
+            && self.pinyin.is_empty()
+            && ch.is_ascii_punctuation()
+        {
+            let mapped = map_punct(ch, true);
+            if mapped != ch {
+                self.association_active = false;
+                self.candidates.clear();
+                self.page_offset = 0;
+                self.highlight = 0;
+                self.pending_commit = Some(mapped.to_string());
                 self.last_handled = true;
                 return self.build_response_inner(d);
             }

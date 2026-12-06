@@ -1469,6 +1469,13 @@ static MODE_BY_HWND: Mutex<Option<(Vec<(isize, bool)>, isize)>> = Mutex::new(Non
 /// 最近一次「按窗口恢复模式」的时刻（ms）：这段时间内不许用引擎回的旧 ascii
 /// 反向覆盖（SetAsciiMode 走的是独立后台连接，和紧接着的首键存在竞态）。
 static LAST_MODE_RESTORE_MS: AtomicU64 = AtomicU64::new(0);
+/// 【v379】中文标点状态（引擎侧 `punct_mode` 的本地镜像，默认开）。
+///
+/// OnTestKeyDown 必须知道它：中文标点模式下一个 `,` 会被引擎改写成「，」，
+/// 那就得认领（否则键根本不进 OnKeyDown，引擎没机会上屏）；英文标点模式下
+/// 引擎原样放行，认领就是把键吞成空气。每次请求的响应都会把 daemon 真值
+/// 同步回来（见 `adopt ascii` 那段），Ctrl+. 另外本地翻转一次。
+static PUNCT_MODE: AtomicBool = AtomicBool::new(true);
 /// 当前所在窗口（顶层句柄）。组词现场按它存，所以在**焦点事件改变它之前**取值。
 static CURRENT_WIN: AtomicIsize = AtomicIsize::new(0);
 /// 进程内最多记多少个窗口（超出按最近最少使用淘汰）
@@ -3818,7 +3825,13 @@ impl DadaTsf {
         // Ctrl+. = 中英标点（设置 ShortcutPunct）
         if ctrl && !alt && vkey == 0xBE && cfg.shortcut_punct {
             let _ = self.request(TsfRequest::TogglePunctMode { sid: cur_sid() });
-            dlog("TogglePunctMode (Ctrl+.)");
+            // 【v379】本地镜像同步翻转：这条分支直接 return，走不到响应里的
+            // `adopt punct_mode`；不同步的话下一次 OnTestKeyDown 会按旧状态认领。
+            PUNCT_MODE.fetch_xor(true, Ordering::SeqCst);
+            dlog(&format!(
+                "TogglePunctMode (Ctrl+.) -> {}",
+                PUNCT_MODE.load(Ordering::SeqCst)
+            ));
             return true;
         }
         // 方向键/Tab/PgUp/PgDn：移动高亮（展开：上下行、左右列）
@@ -4216,6 +4229,11 @@ impl DadaTsf {
         // 钩子只能装在前台窗口所属的进程里，翻转的必然是父进程那份；
         // 只有把 daemon 当成跨进程的唯一真源，子进程下一键才会跟上。
         let daemon_ascii = resp.ascii_mode;
+        // 【v379】中文标点状态同样以 daemon 为真源（Ctrl+. 广播到所有会话）
+        if resp.punct_mode != PUNCT_MODE.load(Ordering::SeqCst) {
+            PUNCT_MODE.store(resp.punct_mode, Ordering::SeqCst);
+            dlog(&format!("adopt punct_mode {} from daemon", resp.punct_mode));
+        }
         // 【v334】刚按窗口恢复过模式：这 400ms 内引擎回来的还是旧值（SetAsciiMode
         // 走独立后台连接，和首键有竞态），不许反向覆盖，否则"切回英文窗口第一键
         // 又变中文"。
@@ -4402,7 +4420,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v378 2026-12-07 shift-digit-table (修 Shift+数字 整行错位一位: 表少了 0 键的 ')', 1 打出 @、5 打出 ^、9 打出 )、0 反打 ! —— 用户报「shift加数字符号不对」); 含 v377 弹窗失焦只 park 不写文档 + v376 展开用缓存 + v373 退格快照判据";
+pub const DLL_VERSION: &str = "v379 2026-12-07 cn-punct-when-idle (修「中文模式一直输出英文标点」: 以前 map_punct 只在组词中/常用语触发时跑, 空状态按 , . ? ! ( ) : ; ~ 一律放行给应用插半角; 现在引擎补「未组词也出全角」分支, DLL 按 PUNCT_MODE 镜像认领这批键, Ctrl+. 本地同步翻转); 含 v378 Shift+数字表修正 + v377 失焦只 park + v376 展开用缓存";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5645,6 +5663,19 @@ fn on_test_key_down_impl(
         || ((0x31..=0x39).contains(&vkey) && !shift_held())
     {
         owner.this.func_keys_active()
+    } else if !owner.this.ascii_mode.load(Ordering::SeqCst)
+        && PUNCT_MODE.load(Ordering::SeqCst)
+        && {
+            // 【v379】Shift 必须参与：`!` `(` `)` `?` `:` 全在 Shift 位上
+            // （v378 之前这里还用 shift=false 算 ch，Shift+1 会被当成 `1`）。
+            let c2 = vkey_to_char(vkey, shift_held());
+            c2 != '\0' && ime_core::tsf_proto::map_punct(c2, true) != c2
+        }
+    {
+        // 中文标点模式：这批符号会被引擎改写成全角并上屏（未组词 → 单独一个
+        // 「，」；组词中 → 「首选词+，」），所以必须认领，否则键根本不进
+        // OnKeyDown，引擎没机会上屏，用户看到的就是「中文模式还是半角标点」。
+        true
     } else if vkey == 0x30 {
         // 数字 0：daemon 明确「0 不选词、直通」——认领它只会把键变没
         false
