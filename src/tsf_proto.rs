@@ -974,10 +974,90 @@ impl DesktopSession {
         // 【纠错】精确候选不足时，尝试相邻字母交换(转置)纠错：打字快把 shuang 打成
         // shaung → 交换 a/u 还原。只取能解出词/句的变体，最多 3 个，避免干扰正常输入。
         let mut correct_tail: Vec<String> = Vec::new();
+        // 【v374】首键误触：第一个字母按成了隔壁键。
+        //
+        // 用户 2026-12-06：「有时候打字，第一个按键就按错了，然后导致后边按对的
+        // 也不匹配了，直接一堆拼音」。首字符一错，整串从根上就切不出音节，
+        // 后面的字母全对也没用 —— 只能靠替换首字符把它救回来。
+        //
+        // 只试 **QWERTY 邻键**，不试 26 个字母：
+        // · 真实误触几乎都是按到旁边的键（b/n、v/c、j/k 这类）；
+        // · 26 字母全枚举会把英文误伤成中文（"the" 的 t 换成 s 就成了 she→蛇），
+        //   邻键表天然把这种隔得远的替换挡在外面。
+        const KEY_NEIGHBORS: &[(u8, &[u8])] = &[
+            (b'q', b"wa"),
+            (b'w', b"qeasd"),
+            (b'e', b"wrsdf"),
+            (b'r', b"etdfg"),
+            (b't', b"ryfgh"),
+            (b'y', b"tughj"),
+            (b'u', b"yihjk"),
+            (b'i', b"uojkl"),
+            (b'o', b"ipkl"),
+            (b'p', b"ol"),
+            (b'a', b"qwsz"),
+            (b's', b"qweadzx"),
+            (b'd', b"wersfxc"),
+            (b'f', b"ertdgcv"),
+            (b'g', b"rtyfhvb"),
+            (b'h', b"tyugjbn"),
+            (b'j', b"yuihknm"),
+            (b'k', b"uiojlm"),
+            (b'l', b"iopk"),
+            (b'z', b"asx"),
+            (b'x', b"zsdc"),
+            (b'c', b"xdfv"),
+            (b'v', b"cfgb"),
+            (b'b', b"vghn"),
+            (b'n', b"bhjm"),
+            (b'm', b"njk"),
+        ];
+        // 【v374】纠错一律在「去空格的连写串」上做。
+        // `raw` 是带空格的音节串（`bi hao` / `sha ung`），拿它换字母会连空格一起
+        // 参与索引：`bihao` 的 b 换成 n 得到 `ni hao`（中间带空格），
+        // `split_syllable_count` / `sentence_candidates` 都当它非法 ——
+        // 首键纠错因此一次都没生效过（诊断 diag_firstkey 实测）。
+        let rb_compact: Vec<u8> = raw
+            .bytes()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        let rb = rb_compact.as_slice();
+        // 这一段**不挂在「候选不足」的条件上**：首键错的串往往还能凑出几个垃圾
+        // 主候选（`bihao` → 比好/比/好），`exact_dp.len() < 5` 直接把它挡在门外，
+        // 用户就永远看不到本来想打的「你好」。邻键变体绝大多数切不出合法音节，
+        // 廉价预筛（~40µs/个）把成本压住，所以可以每个按键都试一遍。
+        if rb.len() >= 3 && rb[0].is_ascii_alphabetic() {
+            let first = rb[0].to_ascii_lowercase();
+            if let Some((_, nbrs)) = KEY_NEIGHBORS.iter().find(|(k, _)| *k == first) {
+                // 首键纠错单独给 4ms：它排在最前面，输错首键时正是最需要它的时候，
+                // 不能被后面的交换变体把总预算吃光。
+                let budget = std::time::Instant::now();
+                for &nb in nbrs.iter() {
+                    if budget.elapsed().as_millis() >= 4 {
+                        break;
+                    }
+                    let mut v = rb.to_vec();
+                    v[0] = nb;
+                    let var = String::from_utf8_lossy(&v).into_owned();
+                    if crate::decoder::engine::split_syllable_count(&var, &d.dict).is_none() {
+                        continue;
+                    }
+                    let (e2, _) = crate::decoder::engine::sentence_candidates(&var, &d.dict);
+                    for w in e2 {
+                        if !exact_dp.contains(&w) && !correct_tail.contains(&w) {
+                            correct_tail.push(w);
+                            if correct_tail.len() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if correct_tail.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
         if exact_dp.len() < 5 {
-            let rb = raw.as_bytes();
-            // 【v279】按「交换位置距末尾的距离」排序：打错几乎都发生在刚按下的
-            // 那几个键上（`donghau` 的 `au`、`shaung` 的 `au`），从头开始试是浪费。
             let mut variants: Vec<(usize, String)> = Vec::new();
             for i in 0..rb.len().saturating_sub(1) {
                 if rb[i].is_ascii_alphabetic() && rb[i + 1].is_ascii_alphabetic() {
@@ -2044,24 +2124,38 @@ impl DesktopSession {
             // 手机号 + 主 + 着」这种莫名条目。
             if self.page_offset == 0 && !self.phrase_active {
                 let mut extra = 0;
+                // 【v374】纠错候选插到第 2 位起，不放末尾。
+                //
+                // 放末尾时用户根本看不见：`bihao` 有 12 个主候选，首键纠错出来的
+                // 「你好」排到第 13 位，得翻两页 —— 等于没做。首位不动（正常输入的
+                // 首选永远是它），从第 2 位开始插，一屏就能看到，且带「纠错」标记。
                 for c in &self.correct_tail {
-                    if extra >= 3 {
+                    if extra >= 2 {
                         break;
                     }
+                    // 只收多字词：单字纠错几乎没有价值（单字候选本来就一大把），
+                    // 噪声却很大 —— 实测 `jintina`（多打一个 a）会纠出一个孤零零的
+                    // 「音」挤在第 2 位，用户完全无法理解。
+                    if c.chars().count() < 2 {
+                        continue;
+                    }
                     if !resp.candidates.iter().any(|x| x == c) {
-                        resp.candidates.push(c.clone());
-                        resp.comments.push("纠错".to_string());
+                        let pos = (1 + extra).min(resp.candidates.len());
+                        resp.candidates.insert(pos, c.clone());
+                        resp.comments.insert(pos, "纠错".to_string());
                         extra += 1;
                     }
                 }
+                // 模糊音仍放末尾：它是「发音相近」的补充，不该挤掉正常候选的位置。
+                let mut fextra = 0;
                 for f in &self.fuzzy_tail {
-                    if extra >= 3 {
+                    if fextra >= 3 {
                         break;
                     }
                     if !resp.candidates.iter().any(|x| x == f) {
                         resp.candidates.push(f.clone());
                         resp.comments.push("模糊".to_string());
-                        extra += 1;
+                        fextra += 1;
                     }
                 }
             }
