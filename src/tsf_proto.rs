@@ -2936,6 +2936,15 @@ impl DesktopSession {
             let commit = word;
             self.pinyin.clear();
             self.preedit_cache.clear();
+            // 【v373】整串已经全部上屏 —— 立刻丢掉「提交前整串」。
+            //
+            // 这个字段原本只给 DLL 的退格回溯用（`TsfResponse::full_pinyin`），
+            // 但以前从不清理，于是**上一轮**的整串会挂到后面每一次响应上：
+            // 用户打完「输入法」全部上屏，再打新的一段、上屏一个词，DLL 拿到的
+            // full_pinyin 还是 "shurufa" ⇒ 建了一个指向旧整串的快照 ⇒ 退格把
+            // 早已输出完毕的结果又回溯出来（用户 2026-12-06 复报的正是这个）。
+            // 部分选词（remaining 非空）不清，那种情况**才**需要回溯整串。
+            self.last_full_pinyin.clear();
             d.reset();
             // 【句级学习】整词上屏 = 输入框里多了一个片段（显式选择）
             let _ = self.sentence_push(d, &commit, &full_input, true);

@@ -1460,9 +1460,9 @@ pub fn remember_window_mode() -> bool {
     reg_read_dword("RememberWindowMode", 1) != 0
 }
 
-/// 退格回溯上一次输入（TSF 壳里的 `try_undo_commit`）。默认关。
+/// 退格回溯上一次输入（TSF 壳里的 `try_undo_commit`）。默认开（v373 修好判据）。
 pub fn backspace_undo_commit() -> bool {
-    reg_read_dword("BackspaceUndoCommit", 0) != 0
+    reg_read_dword("BackspaceUndoCommit", 1) != 0
 }
 
 pub fn clipboard_enabled() -> bool {

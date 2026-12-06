@@ -142,7 +142,7 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
           />
           <Row
             title="退格回溯上一次输入"
-            desc="开着：字已经上屏后按退格，把整串退回候选区重选（带拼音）。关掉：退格只删正文，不弹旧拼音 —— 跟微软拼音一致。默认关"
+            desc="开着：字上屏后按退格，若这一段还有拼音没上完，把整串退回候选区重选。关掉：退格只删正文，不弹旧拼音。整段已经输出完了按退格不会回溯"
             switchable
             checked={vals.backspace_undo_commit}
             onChange={(v) => update("backspace_undo_commit", v)}

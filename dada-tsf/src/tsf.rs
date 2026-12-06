@@ -2841,10 +2841,11 @@ impl DadaTsf {
     /// 残余拼音不用手动清：`SetPreedit` 会把引擎缓冲整体替换成整串，DLL 侧下面
     /// 的 `undo_commit_to_preedit` 直接重建组词，旧的残余组词会被新组词覆盖。
     fn try_undo_commit(&self) -> bool {
-        // 【v372】功能开关，默认关。用户 2026-12-06 再次报「退格时又出现了前边
-        // 已经输出的结果的拼音」——这条回溯能把整串拼音塞回候选区，对"只是想
-        // 删个字"的场景是纯干扰。保留实现，设置页「输入行为」里可打开。
-        if reg_dword("BackspaceUndoCommit", 0) == 0 {
+        // 【v372】功能开关，默认开（v373 起判据修好了）。
+        // 用户 2026-12-06 报「前边的字已经上屏输出，退格仍然回溯已经输出完毕的结果」——
+        // 根因是快照里塞的是引擎上一轮遗留的整串，见 v373 的 `still_has_residual`。
+        // 想彻底不要这个行为，设置页「输入行为」里关掉即可。
+        if reg_dword("BackspaceUndoCommit", 1) == 0 {
             return false;
         }
         let snap = {
@@ -3270,7 +3271,20 @@ impl DadaTsf {
             };
             let now = now_ms();
             let fg = fg_hwnd_key();
+            // 【v373】只有「这一轮提交后还有残余拼音」才值得留回溯快照。
+            //
+            // 整串全部上屏时不留：用户要的是「打错了、字已经出去一半，退回重选」，
+            // 而不是「输出完了再按退格，把整句的拼音重新捞回候选区」。
+            // 旧实现只要 `full` 非空就建快照，而 `full_pinyin` 是引擎上一轮
+            // 遗留的整串，于是上屏完成后按退格会把已经输出完毕的结果回溯出来。
+            let still_has_residual = resp.composing || !resp.preedit.is_empty();
             let mut g = LAST_COMMIT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+            if !still_has_residual {
+                if g.is_some() {
+                    dlog("v373 commit snap dropped (whole run committed)");
+                }
+                *g = None;
+            } else {
             let same_run = match g.as_ref() {
                 Some(s) => {
                     now.saturating_sub(s.ts) <= 20_000
@@ -3298,6 +3312,7 @@ impl DadaTsf {
                     "v350 commit snap new text={:?} full={:?}",
                     resp.commit_text, resp.full_pinyin
                 ));
+            }
             }
         }
         if had_commit {
@@ -4361,7 +4376,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v372 2026-12-06 no-backspace-undo (退格回溯上一次输入改为设置项 BackspaceUndoCommit, 默认关: 用户反复报「退格冒出已上屏内容的拼音」); 含 v371 停用纠错采样 + v370 窗口中英记忆开关 + v369 语言栏守卫 + v368 伪换文档判定";
+pub const DLL_VERSION: &str = "v373 2026-12-06 undo-snap-residual-only (退格回溯快照只在这一轮仍有残余拼音时才留, 并清掉引擎遗留的 full_pinyin: 修「字已全部上屏, 退格仍回溯出已输出完毕的结果」); 含 v372 回溯开关(默认开) + v371 停用纠错采样";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
