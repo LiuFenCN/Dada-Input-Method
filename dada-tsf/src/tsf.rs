@@ -4397,7 +4397,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v376 2026-12-07 reshow-cache (候选窗收起后再按展开, 用上一次响应缓存重画而不是重新 GetState: 修「展开后候选变了、按位置选错」); 含 v373 退格快照判据 + v372 回溯开关 + v371 停用纠错采样";
+pub const DLL_VERSION: &str = "v377 2026-12-07 defer-resume-offprocess (弹窗抢焦点时只 park 不写文档: 前台不是本进程就不 resume, 等点回输入框/下一次按键再恢复 —— 修 QQ/Electron 宿主被杀组词后进死状态导致「选中的字没进文档、只留裸拼音」); 含 v376 展开用缓存 + v373 退格快照判据 + v372 回溯开关";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4941,14 +4941,44 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
                 // 旧行为是 clear_composition，拼音直接没了、用户得重打。
                 // 现在：存现场 → 本地清干净 → 立刻按现场重建（一个编辑会话，
                 // sync_composition 内部会先核实左侧那段拼音再整体替换，不会重复）。
+                //
+                // 【v377】但「立刻按现场重建」只在前台**还是本进程**时做。
+                //
+                // 用户 2026-12-07 在 QQ（NT / Electron-Chromium）打 renshou 被弹窗
+                // 抢焦点：旧逻辑 park 之后马上 try_resume → sync_composition 把
+                // "ren shou" 写回文档 → 宿主 OnCompositionTerminated 杀掉组词并把
+                // 拼音固化成普通文本 → 这个输入上下文进入「只回 S_OK、永不执行
+                // 编辑」的死状态。之后选「人」：引擎回了 commit="人"，日志里却
+                // 一次 DoEditSession 都没有 —— 字根本没进文档；再选「兽」才写进去
+                // ⇒ 正文留下 `ren shou兽`。
+                //
+                // 只要在**前台已经是别的进程**（弹窗/别的窗口）时不写文档，这条链
+                // 就断在第一步。现场已经存进 `resume`：用户点回输入框会走下面的
+                // else 分支恢复，直接按键则由 handle_key 入口的 v333 兜底恢复。
+                let fg_ours = {
+                    let h = unsafe { GetForegroundWindow() };
+                    if h.0.is_null() {
+                        true
+                    } else {
+                        let mut fgpid = 0u32;
+                        let _ = unsafe { GetWindowThreadProcessId(h, Some(&mut fgpid)) };
+                        fgpid == 0 || fgpid == std::process::id()
+                    }
+                };
                 if self.this.park_for_switch(new_id) {
-                    dlog("OnSetFocus real switch -> park + resume composition");
-                    self.this.try_resume(fg_hwnd_key());
+                    if fg_ours {
+                        dlog("OnSetFocus real switch -> park + resume composition");
+                        self.this.try_resume(fg_hwnd_key());
+                    } else {
+                        dlog("OnSetFocus real switch -> park only (foreground is another process, defer resume)");
+                    }
                 } else {
                     self.this.clear_composition();
                     dlog("OnSetFocus real switch -> clear composition");
                 }
-                self.this.resume_from_hint(fg_hwnd_key());
+                if fg_ours {
+                    self.this.resume_from_hint(fg_hwnd_key());
+                }
             } else if self.this.composing.load(Ordering::SeqCst) {
                 dlog(if same_doc && never_lost {
                     "OnSetFocus same doc (never lost) -> keep composition"
