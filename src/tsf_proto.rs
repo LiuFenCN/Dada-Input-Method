@@ -285,6 +285,51 @@ pub fn correction_lex_load(path: &std::path::Path) -> usize {
 }
 
 /// 某个拼音串的纠错提升词（次数降序，最多 3 个）。
+/// 【v375】全拼输入规范化。
+///
+/// 处理的是**硬规则**，不是模糊音、也不是纠错：
+/// * `jv/qv/xv/yv` → `ju/qu/xu/yu` —— j/q/x 后面的 u 本来就念 ü，用户按 v
+///   完全符合"v 代表 ü"的习惯，但音节表里没有 `jv` 这种拼法，于是一串
+///   字母全废（实测 `jv` 只有原样回显，一个候选都没有）。
+/// * `nue/lue` → `nve/lve` —— nüe/lüe 的规范写法是 nue/lue，但解码器会把
+///   它切成 `nu + e`（怒 + 呃）。`nve/lve` 才是词库里 üe 的键（虐/略）。
+///
+/// 长度一律不变（v→u、u→v 都是单字符替换），所以退格、光标位置不受影响。
+/// 只作用于全拼；双拼的 v 另有含义，不能动。
+fn normalize_full_pinyin(s: &str) -> String {
+    if !s.contains('v') && !s.contains('u') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i].to_ascii_lowercase();
+        // nue / lue → nve / lve
+        if (c == b'n' || c == b'l') && i + 2 < b.len() {
+            if b[i + 1].eq_ignore_ascii_case(&b'u') && b[i + 2].eq_ignore_ascii_case(&b'e') {
+                out.push(b[i]);
+                out.push(if b[i + 1].is_ascii_uppercase() { b'V' } else { b'v' });
+                out.push(b[i + 2]);
+                i += 3;
+                continue;
+            }
+        }
+        // jv / qv / xv / yv → ju / qu / xu / yu
+        if c == b'v' && i > 0 {
+            let p = b[i - 1].to_ascii_lowercase();
+            if matches!(p, b'j' | b'q' | b'x' | b'y') {
+                out.push(if b[i].is_ascii_uppercase() { b'U' } else { b'u' });
+                i += 1;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
 /// 【v371】纠错提升总开关。默认关，见 build_response_inner 里的说明：
 /// 采集端把「退格后放弃的串」和「15 秒内下一次上屏」配成对，噪声远高于收益。
 pub fn correction_boost_enabled() -> bool {
@@ -904,6 +949,14 @@ impl DesktopSession {
         }
         // 双拼：键码串（每 2 键一音节）按方案展开成全拼再组词；
         // 全拼：键序列本身就是拼音。两条路都落到 dec.last_pinyin。
+        if self.schema == 0 {
+            // 【v375】先按硬规则归一（jv→ju、nue→nve），长度不变
+            let fixed = normalize_full_pinyin(&self.pinyin);
+            if fixed != self.pinyin {
+                log::info!("[v375] pinyin normalize {:?} -> {:?}", self.pinyin, fixed);
+                self.pinyin = fixed;
+            }
+        }
         if self.schema == 1 {
             d.input_double_pinyin(&self.pinyin);
             self.preedit_cache = d.pinyin_preedit();
