@@ -3887,9 +3887,30 @@ impl DadaTsf {
             // 打完停手 2 秒窗口被收走 → 按 `=` 想找回候选 → 却进了网格 →
             // 数键选到单字「杰」→ 残余 lun 引发裸拼音。这里直接重画第一页。
             if !self.cand_window_visible() {
-                let r = self.request(TsfRequest::GetState { sid: cur_sid() });
-                self.update_candidate_window(&r);
-                dlog("page: window hidden -> just reshow first page");
+                // 【v376】窗口被收起后再按 `=`/`-`：用**上一次的响应缓存**重画，
+                // 不重新问引擎。
+                //
+                // 用户 2026-12-07：「按了展开候选后，候选会变化，影响我选择」。
+                // 根因就是这里发了一次 GetState —— 引擎会借这次请求重算候选
+                // （联想词重新内联、模糊/纠错尾部重新拼），于是重画出来的列表
+                // 跟收起前那份不是同一份，用户按记忆中的位置去选就会选错。
+                // 候选窗里那份就是"用户看到过的那一屏"，重画它才是一致的。
+                let cached = self
+                    .last_resp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match cached {
+                    Some(r) if !r.candidates.is_empty() => {
+                        self.update_candidate_window(&r);
+                        dlog("page: window hidden -> reshow from cached resp");
+                    }
+                    _ => {
+                        let r = self.request(TsfRequest::GetState { sid: cur_sid() });
+                        self.update_candidate_window(&r);
+                        dlog("page: window hidden -> just reshow first page (no cache)");
+                    }
+                }
                 return true;
             }
             if !self.cand_expanded.load(Ordering::SeqCst) {
@@ -4376,7 +4397,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v373 2026-12-06 undo-snap-residual-only (退格回溯快照只在这一轮仍有残余拼音时才留, 并清掉引擎遗留的 full_pinyin: 修「字已全部上屏, 退格仍回溯出已输出完毕的结果」); 含 v372 回溯开关(默认开) + v371 停用纠错采样";
+pub const DLL_VERSION: &str = "v376 2026-12-07 reshow-cache (候选窗收起后再按展开, 用上一次响应缓存重画而不是重新 GetState: 修「展开后候选变了、按位置选错」); 含 v373 退格快照判据 + v372 回溯开关 + v371 停用纠错采样";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
