@@ -1996,21 +1996,8 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             || (sylls_pinyin.len() >= 2 && dict.word_by_pinyin.get(&full).is_none()));
     if en_hit {
         log::info!("[EnWord] {} -> 原文置顶", full);
-        if parsed_end == 0 {
-            // 【v380】整串**一个音节都切不出**（star / start / style / string…）
-            // 又命中常用英文词 ⇒ 后面那些中文候选全是简拼/容错硬凑出来的
-            // （实测 star → 「算他人 / 算他日 / 上他人 / 刷他人…」，是 s-ta-r
-            // 三字母简拼拼出来的）。这时用户要的就是这个英文词，只留原文，
-            // 不给一串同名简拼垃圾去干扰他按数字选词。
-            //
-            // 与 1779 的 `english_literal` 分支同一个语义，只是这里改用"命中
-            // 常用英文词表"判定：`looks_like_english_word` 要求 ≥2 个元音，
-            // 而 `star` 只有 1 个元音（a），形态判据放它过去，才漏出简拼候选。
-            candidates = vec![(full.clone(), u64::MAX)];
-        } else {
-            candidates.retain(|(w, _)| w != &full);
-            candidates.insert(0, (full.clone(), u64::MAX));
-        }
+        candidates.retain(|(w, _)| w != &full);
+        candidates.insert(0, (full.clone(), u64::MAX));
     }
 
     // 【v240】打错拼音 → 最接近的合法解释（见 `fuzzy_edit_correct`）。

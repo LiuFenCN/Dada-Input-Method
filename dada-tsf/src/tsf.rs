@@ -4428,7 +4428,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v380 2026-12-07 enter-claim-while-composing (修 TokenBuddy/WebView2 里中文态打英文按回车直接发送: 旧判据只看 last_preedit, 组字串在但该字段为空时回车被放行给网页; 补 composing/composition 判据, 联想态仍放行; 加 ENTER 链路日志); 含 v379 未组词全角标点 + v378 Shift+数字表 + v377 失焦只 park";
+pub const DLL_VERSION: &str = "v381 2026-12-07 cand-round-selfheal (候选条四角变直角: SetWindowRgn 的窗口区域在宿主 SetWindowPos/跨 DPI 后被清成整块矩形, 旧版只在 show 时设一次; 现在绘制入口检查一次, 区域没了就按当前尺寸重建 —— 修「候选 UI 怎么变成方的了」); 含 v380 组词中回车认领(last_preedit 漏判) + v379 未组词全角标点";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

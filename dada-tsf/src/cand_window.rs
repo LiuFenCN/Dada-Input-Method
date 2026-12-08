@@ -772,6 +772,38 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            // 【v381】圆角自愈：`SetWindowRgn` 设的窗口区域会在宿主/系统对窗口
+            // 做 SetWindowPos（改尺寸、跨 DPI、被 Chromium 这类多层窗口宿主重排）
+            // 之后被**清回整块矩形** —— 表现就是候选条四角变直角（"怎么变成方的了"），
+            // v313 那次只在每次 show 时设一遍，窗口一直挂着不重新 show 就再也没补。
+            // 这里在绘制入口检查一次：区域没了就按当前客户区边长重建。
+            // 成本是一次 GetWindowRgn，绘制本来就低频。
+            {
+                let mut cr0 = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr0);
+                let (cw, chh) = (cr0.right, cr0.bottom);
+                if cw > 0 && chh > 0 {
+                    // GetWindowRgn 要一个"接收区域"的 HRGN 作参数（不是 HDC），
+                    // 返回 RGN_ERROR(0) 就表示窗口当前没有被裁成任何形状 = 整块矩形。
+                    let probe = CreateRectRgn(0, 0, 0, 0);
+                    if !probe.is_invalid() {
+                        let kind = GetWindowRgn(hwnd, probe);
+                        let _ = DeleteObject(HGDIOBJ(probe.0));
+                        if kind.0 == 0 {
+                            let rgn = CreateRoundRectRgn(0, 0, cw + 1, chh + 1, 14, 14);
+                            if !rgn.is_invalid() {
+                                if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                                } else {
+                                    crate::tsf::dlog(&format!(
+                                        "cand paint: round region restored {cw}x{chh}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
