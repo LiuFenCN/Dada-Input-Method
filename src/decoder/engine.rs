@@ -1996,8 +1996,21 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             || (sylls_pinyin.len() >= 2 && dict.word_by_pinyin.get(&full).is_none()));
     if en_hit {
         log::info!("[EnWord] {} -> 原文置顶", full);
-        candidates.retain(|(w, _)| w != &full);
-        candidates.insert(0, (full.clone(), u64::MAX));
+        if parsed_end == 0 {
+            // 【v380】整串**一个音节都切不出**（star / start / style / string…）
+            // 又命中常用英文词 ⇒ 后面那些中文候选全是简拼/容错硬凑出来的
+            // （实测 star → 「算他人 / 算他日 / 上他人 / 刷他人…」，是 s-ta-r
+            // 三字母简拼拼出来的）。这时用户要的就是这个英文词，只留原文，
+            // 不给一串同名简拼垃圾去干扰他按数字选词。
+            //
+            // 与 1779 的 `english_literal` 分支同一个语义，只是这里改用"命中
+            // 常用英文词表"判定：`looks_like_english_word` 要求 ≥2 个元音，
+            // 而 `star` 只有 1 个元音（a），形态判据放它过去，才漏出简拼候选。
+            candidates = vec![(full.clone(), u64::MAX)];
+        } else {
+            candidates.retain(|(w, _)| w != &full);
+            candidates.insert(0, (full.clone(), u64::MAX));
+        }
     }
 
     // 【v240】打错拼音 → 最接近的合法解释（见 `fuzzy_edit_correct`）。
@@ -2500,11 +2513,11 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
     // 【v278】自学习权重档位（与 `user_dict::USER_TIER` 同值）。
     // 用途见下方 `word_by_pinyin` 补取分支的过滤条件。
     const USER_LEARN_TIER: u64 = 1_000_000_000;
-    let mut direct: Vec<(String, u64)> = Vec::new();
-    let mut fuzzy: Vec<(String, u64)> = Vec::new();
+    let mut direct: Vec<(&str, u64)> = Vec::new();
+    let mut fuzzy: Vec<(&str, u64)> = Vec::new();
     for (k, chars) in dict.char_by_syll.iter() {
         if k.starts_with(prefix) {
-            direct.extend(chars.iter().cloned());
+            direct.extend(chars.iter().map(|(c, w)| (c.as_str(), *w)));
             // 【单键自学习修复】用户词库的学习项写在 `word_by_pinyin` 而非
             // `char_by_syll`，而本函数此前只读后者 → 单个字母的输入永远吃不到
             // 学习权重（用户打 81 次 d→的，首位仍是静态最高频的 都）。
@@ -2520,7 +2533,7 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             if let Some(ws) = dict.word_by_pinyin.get(k) {
                 for (wi, w) in ws.iter() {
                     if *w >= USER_LEARN_TIER {
-                        direct.push(dict.word_at(*wi, *w));
+                        direct.push((dict.word_pool[*wi as usize].as_str(), *w));
                     }
                 }
             }
@@ -2528,7 +2541,7 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             // 模糊拼音：k 的等价音节若以 prefix 开头，也把 k 的汉字加入候选。
             if let Some(alts) = dict.fuzzy_syll_map.get(k) {
                 if alts.iter().any(|a| a.starts_with(prefix)) {
-                    fuzzy.extend(chars.iter().cloned());
+                    fuzzy.extend(chars.iter().map(|(c, w)| (c.as_str(), *w)));
                 }
             }
         }
@@ -2536,12 +2549,18 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
     // 【非确定性修复】char_by_syll 是 HashMap，迭代序每进程随机；等权汉字
     // （连/老 这类同静态词频）的相对顺序=迭代序 ⇒ 单键候选第 7/8 位跨进程跳。
     // 等权按字定序，完全确定。
-    direct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    direct = unique_chars(direct);
-    fuzzy.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    fuzzy = unique_chars(fuzzy);
-    direct.extend(fuzzy);
-    direct
+    let mut out = Vec::with_capacity(direct.len() + fuzzy.len());
+    for mut group in [direct, fuzzy] {
+        group.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        // 分组去重，不能把模糊组里与直接组同字的项吞掉。仅返回时复制文本。
+        let mut seen = std::collections::HashSet::with_capacity(group.len());
+        for (word, weight) in group {
+            if seen.insert(word) {
+                out.push((word.to_owned(), weight));
+            }
+        }
+    }
+    out
 }
 
 /// 首字母简拼兜底：输入是纯首字母序列（如 "wh"、"nh"），普通前缀/音节匹配打不出
@@ -4705,6 +4724,85 @@ mod tests {
     fn load_dict() -> Dict {
         let dir = Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
         Dict::from_rime_dict_dir(dir)
+    }
+
+    // 保留优化前的复制、排序、去重路径，仅供同词库逐项对照和计时。
+    fn prefix_owned_reference(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let (mut direct, mut fuzzy) = (Vec::new(), Vec::new());
+        for (k, chars) in &dict.char_by_syll {
+            if k.starts_with(prefix) {
+                direct.extend(chars.iter().cloned());
+                if let Some(ws) = dict.word_by_pinyin.get(k) {
+                    for &(wi, w) in ws {
+                        if w >= 1_000_000_000 {
+                            direct.push(dict.word_at(wi, w));
+                        }
+                    }
+                }
+            } else if !dict.fuzzy_syll_map.is_empty()
+                && dict.fuzzy_syll_map.get(k).is_some_and(|alts| alts.iter().any(|a| a.starts_with(prefix)))
+            {
+                fuzzy.extend(chars.iter().cloned());
+            }
+        }
+        let cmp = |a: &(String, u64), b: &(String, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        direct.sort_by(cmp);
+        let mut out = unique_chars(direct);
+        fuzzy.sort_by(cmp);
+        out.extend(unique_chars(fuzzy));
+        out
+    }
+
+    #[test]
+    fn prefix_group_order_and_weights() {
+        let mut d = Dict::default();
+        for (syll, c, w) in [("na", "那", 2), ("nan", "那", 3), ("na", "拿", 3), ("la", "那", 8)] {
+            d.char_by_syll.entry(syll.into()).or_default().push((c.into(), w));
+        }
+        d.fuzzy_syll_map.insert("la".into(), vec!["na".into()]);
+        d.word_pool = vec!["拿".into(), "过滤".into()];
+        d.word_by_pinyin.insert("na".into(), vec![(0, 1_000_000_000), (1, 999_999_999)]);
+        for prefix in ["", "n", "na", "nan", "l", "z"] {
+            assert_eq!(prefix_syll_candidates(prefix, &d), prefix_owned_reference(prefix, &d), "{prefix}");
+        }
+        assert_eq!(prefix_syll_candidates("n", &d), [("拿".into(), 1_000_000_000), ("那".into(), 3), ("那".into(), 8)]);
+    }
+
+    #[test]
+    #[ignore = "只读仓库词库的 release 微基准"]
+    fn bench_prefix_candidates() {
+        use std::{collections::BTreeSet, hint::black_box, time::Instant};
+        let mut d = load_dict();
+        let prefixes: BTreeSet<String> = d.char_by_syll.keys().flat_map(|s| {
+            s.char_indices().map(move |(i, ch)| s[..i + ch.len_utf8()].to_owned())
+        }).collect();
+        let keys = ["h", "zh", "sh", "n", "l", "xia", "zho", "q", "ha", "ni"];
+        assert!(!d.char_by_syll.is_empty());
+        for fuzzy in [false, true] {
+            if fuzzy { d.apply_fuzzy(&FuzzyConfig::all()); }
+            for p in &prefixes {
+                assert_eq!(prefix_syll_candidates(p, &d), prefix_owned_reference(p, &d), "{p}");
+            }
+            let time = |f: fn(&str, &Dict) -> Vec<(String, u64)>| {
+                let start = Instant::now();
+                for _ in 0..50 {
+                    for p in keys { black_box(f(black_box(p), &d)); }
+                }
+                start.elapsed().as_secs_f64() * 1e6 / (50 * keys.len()) as f64
+            };
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for round in 0..9 {
+                if round % 2 == 0 { old.push(time(prefix_owned_reference)); }
+                new.push(time(prefix_syll_candidates));
+                if round % 2 == 1 { old.push(time(prefix_owned_reference)); }
+            }
+            old.sort_by(f64::total_cmp);
+            new.sort_by(f64::total_cmp);
+            eprintln!("fuzzy={fuzzy} prefixes={} us/query old={:.2} new={:.2}", prefixes.len(), old[4], new[4]);
+        }
     }
 
     /// 自定义短语：`custom_phrases.dict.yaml` 中 `hz -> 好的` 必须随引擎加载，

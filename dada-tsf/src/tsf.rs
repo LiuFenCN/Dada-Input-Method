@@ -4229,6 +4229,14 @@ impl DadaTsf {
         // 钩子只能装在前台窗口所属的进程里，翻转的必然是父进程那份；
         // 只有把 daemon 当成跨进程的唯一真源，子进程下一键才会跟上。
         let daemon_ascii = resp.ascii_mode;
+        // 【v380】回车链诊断：这一行 + OnTestKeyDown 的 ENTER 行能拼出完整链路
+        // （认领了没送 OnKeyDown / 引擎没上屏 / 上屏了又漏给宿主）。
+        if vkey == 0x0D {
+            dlog(&format!(
+                "ENTER: key handled={} commit={:?} preedit={:?} composing={} ascii={}",
+                resp.handled, resp.commit_text, resp.preedit, resp.composing, resp.ascii_mode
+            ));
+        }
         // 【v379】中文标点状态同样以 daemon 为真源（Ctrl+. 广播到所有会话）
         if resp.punct_mode != PUNCT_MODE.load(Ordering::SeqCst) {
             PUNCT_MODE.store(resp.punct_mode, Ordering::SeqCst);
@@ -4420,7 +4428,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v379 2026-12-07 cn-punct-when-idle (修「中文模式一直输出英文标点」: 以前 map_punct 只在组词中/常用语触发时跑, 空状态按 , . ? ! ( ) : ; ~ 一律放行给应用插半角; 现在引擎补「未组词也出全角」分支, DLL 按 PUNCT_MODE 镜像认领这批键, Ctrl+. 本地同步翻转); 含 v378 Shift+数字表修正 + v377 失焦只 park + v376 展开用缓存";
+pub const DLL_VERSION: &str = "v380 2026-12-07 enter-claim-while-composing (修 TokenBuddy/WebView2 里中文态打英文按回车直接发送: 旧判据只看 last_preedit, 组字串在但该字段为空时回车被放行给网页; 补 composing/composition 判据, 联想态仍放行; 加 ENTER 链路日志); 含 v379 未组词全角标点 + v378 Shift+数字表 + v377 失焦只 park";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5533,7 +5541,23 @@ fn on_test_key_down_impl(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if live.is_empty() {
+        // 【v380】判据补上「真在组词」。只看 `last_preedit`（v281 的做法）在
+        // Chromium 宿主里会漏：TokenBuddy（Tauri + Edge WebView2）实测打
+        // `star` 时候选窗明明挂着、组字串也在，但 `last_preedit` 是空的，
+        // 于是回车被放行给网页 —— TokenBuddy 的输入框把 Enter 当「发送」，
+        // 用户还没选词整串就发出去了。
+        //
+        // v281 真正要挡的是**联想态**（打完字联想窗还挂着，此时回车必须发送，
+        // 否则要按两次）。联想态 `composing` 恒为 false，所以把 `composing` /
+        // `composition` 加进判据不会退回到 v281 那个问题。
+        let composing_now = owner.this.composing.load(Ordering::SeqCst)
+            || owner
+                .this
+                .composition
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+        if live.is_empty() && !composing_now {
             if let Some(c) = owner
                 .this
                 .cand
@@ -5544,9 +5568,16 @@ fn on_test_key_down_impl(
                 c.hide_now();
             }
             let _ = owner.this.request(TsfRequest::Reset { sid: cur_sid() });
-            dlog("Enter: testkdown no live preedit -> do NOT claim (v281 pass straight to host)");
+            dlog(&format!(
+                "ENTER: test no live preedit & not composing -> PASS (v281) cand_vis={}",
+                owner.this.cand_window_visible()
+            ));
             return Ok(BOOL::from(false));
         }
+        dlog(&format!(
+            "ENTER: test CLAIM live={live:?} composing={composing_now} cand_vis={}",
+            owner.this.cand_window_visible()
+        ));
     }
     // 【v210 键盘开合门控】OPENCLOSE=0（系统认为键盘关闭）时，msctf 会把
     // OnTestKeyDown 认领的键**直接吞掉且不再调 OnKeyDown** —— 我方任何认领
