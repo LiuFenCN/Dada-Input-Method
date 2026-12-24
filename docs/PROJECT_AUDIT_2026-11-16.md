@@ -200,7 +200,7 @@ pub extern "C" fn dada_input_pinyin(s: *const c_char) -> *mut c_char {
 ## 五、回归验证（建议按序执行）
 
 ```powershell
-$env:PATH = "D:\Users\<user>\.cargo\bin;$env:PATH"   # 本机 cargo 不在 PATH
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # 本机 cargo 不在 PATH
 
 # 1) 全量类型检查（含所有诊断 bin 与测试）
 cargo check --workspace --all-targets               # 期望 EXIT 0

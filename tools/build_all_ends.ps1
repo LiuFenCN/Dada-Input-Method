@@ -25,7 +25,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repo = "F:\work\vswin\dadashurufa"
-$env:PATH = "D:\Users\<user>\.cargo\bin;$env:PATH"
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 function Build-Windows {
     Write-Host "=== [1/3] Windows 三件套 ==="

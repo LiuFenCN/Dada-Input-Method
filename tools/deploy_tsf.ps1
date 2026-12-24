@@ -32,7 +32,7 @@ $clsid = "F9A5D8C2-E8B3-4D71-9F2A-1C6B5E4D3F2A"
 
 if (-not $SkipBuild) {
     Push-Location $repo
-    $env:PATH = "D:\Users\<user>\.cargo\bin;$env:PATH"
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
     cargo build --release -p dada-tsf
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
     if (-not $DllOnly) {

@@ -1,14 +1,15 @@
 [build]
 target = "aarch64-linux-android"
 
+# 下面的 linker/ar 用裸名，依赖 PATH 里的 NDK bin 目录（ime-android/build_android.ps1 会自动注入）
 [target.aarch64-linux-android]
-linker = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
-ar = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+linker = "aarch64-linux-android24-clang.cmd"
+ar = "llvm-ar.exe"
 
 [target.armv7-linux-androideabi]
-linker = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/armv7a-linux-androideabi24-clang.cmd"
-ar = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+linker = "armv7a-linux-androideabi24-clang.cmd"
+ar = "llvm-ar.exe"
 
 [target.x86_64-linux-android]
-linker = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/x86_64-linux-android24-clang.cmd"
-ar = "D:/Users/<user>/AppData/Local/Android/Sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+linker = "x86_64-linux-android24-clang.cmd"
+ar = "llvm-ar.exe"

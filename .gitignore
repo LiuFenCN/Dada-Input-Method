@@ -210,3 +210,20 @@ packaging-win/staging/
 /publish/*
 !/publish/DadaSetup.exe
 !/publish/dadashurufa-ime_12180700_release.apk
+
+# ===== 本地开发期临时脚本 / 杂项（已从仓库移出，仅留本机）=====
+/ui3.xml
+/key_tick.wav
+/default.yaml
+/installation.yaml
+/fix_*.py
+/debug_*.py
+/restart_*.bat
+/kill_*.bat
+/track_*.ps1
+/sample_px.ps1
+/ascii_cap.ps1
+/refresh_input.ps1
+/cap_settings_win.ps1
+/check_setting_win.ps1
+/enum_windows.ps1/build_weasel_*.bat

@@ -1,4 +1,4 @@
-﻿Unicode true
+Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinMessages.nsh"
@@ -275,7 +275,7 @@ ctf_tip_done:
   ; 兜底：直接写 CTF\Assemblies 启用列表键（与 InstallLayoutOrTip 完全等价），
   ; 确保即便 API 在提权安装上下文里失败，DadaIME 也一定进“已启用输入法”列表。
   ; ⚠️ 必须遍历 HKEY_USERS 真实用户 hive：提权安装时 HKCU 指向管理员，写 HKCU
-  ; 不会出现在登录用户 <user> 的启用列表 → “已禁用输入法”、TSF 永不激活。
+  ; 不会出现在登录用户的启用列表 → “已禁用输入法”、TSF 永不激活。
   StrCpy $R1 0
 ctf_assm_loop:
   EnumRegKey $R2 HKEY_USERS "" $R1

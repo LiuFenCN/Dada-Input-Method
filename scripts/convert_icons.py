@@ -2,7 +2,7 @@ from PIL import Image, ImageDraw, ImageFont
 import os
 import sys
 
-SRC = r"D:\Users\<user>\Downloads\dadashuruicon.png"
+SRC = os.environ.get("DADA_ICON_SRC", os.path.join(os.path.expanduser("~"), "Downloads", "dadashuruicon.png"))
 if not os.path.exists(SRC):
     print("ERROR: 找不到源图标文件:", SRC)
     sys.exit(1)

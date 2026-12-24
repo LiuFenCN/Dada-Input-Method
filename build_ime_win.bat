@@ -15,7 +15,7 @@ REM =====================================================================
 
 REM --- 定位 cargo：优先用 PATH 里的，否则回退到已知 managed 安装 ---
 set CARGO=cargo
-where cargo >nul 2>nul || set "CARGO=D:\Users\<user>\.cargo\bin\cargo.exe"
+where cargo >nul 2>nul || set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
 
 echo [1/3] 编译 ime-win (ime_core.dll) ...
 %CARGO% build -p ime-win --release
