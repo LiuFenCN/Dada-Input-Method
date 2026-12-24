@@ -4880,7 +4880,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v389 2026-12-22 blackout-fix (修复经常彻底打不出字+切回哒哒打不出中文: ①ActivateEx 内联 AdviseKeyEventSink 失败立刻投递消息窗自愈 Unadvise+重注册(不再等焦点回调, 空窗可达36s) ②重放批次预算随帧数放宽 500+40*(n-1)ms(旧固定500ms让 Reset+24键 长重放注定超时→pending 卡死永不落地) ③重放过期丢弃后下一键强制带 Reset 防引擎残缓冲幽灵字母; 另含 v388 cand-menu-pick-fix, v387 resume-reclaim + cn-en-space-opt-in, v386 session-pipe + single-ui-hw)";
+pub const DLL_VERSION: &str = "v390 2026-12-24 game-compat (①组词中 Ctrl+Space 切英文并上屏当前拼音；选词后残余拼音按退格只删最后一个字母，不回溯整串 ②游戏内中文输入兼容：Enter/鼠标点击输入框进入输入通道、候选方向键/Tab/鼠标导航、内联拼音、发送后软恢复、布防 8s→15s、反作弊游戏自动识别 ③游戏候选窗共用注册表主题随设置实时生效; 另含 v389 blackout-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

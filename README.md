@@ -8,15 +8,15 @@
 
 ## 📦 下载
 
-三端安装包统一发布在同一个 [GitHub Release · v389](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v389)：
+三端安装包统一发布在同一个 [GitHub Release · v390](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v390)：
 
 | 平台 | 安装包 | 版本 |
 |---|---|---|
-| Windows 10 / 11 | [`DadaSetup.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/DadaSetup.exe) | v389 |
-| Android | [`dadashurufa-ime_12180700_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-ime_12180700_release.apk) | 12180700 |
-| Linux（Fedora 44 x86_64 · KDE Wayland / IBus） | [`dadashurufa-0.1.3-1.fc44.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-0.1.3-1.fc44.x86_64.rpm) | 0.1.3 |
+| Windows 10 / 11 | [`DadaSetup.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/DadaSetup.exe) | v390 |
+| Android | [`dadashurufa-ime_12180700_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/dadashurufa-ime_12180700_release.apk) | 12180700 |
+| Linux（Fedora 45 x86_64 · KDE Wayland / IBus） | [`dadashurufa-0.1.4-1.fc45.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/dadashurufa-0.1.4-1.fc45.x86_64.rpm) | 0.1.4 |
 
-Linux 安装：`sudo dnf install ./dadashurufa-0.1.3-1.fc44.x86_64.rpm`（或 `sudo rpm -Uvh …`），装完重启 IBus 或注销重登生效。
+Linux 安装：`sudo dnf install ./dadashurufa-0.1.4-1.fc45.x86_64.rpm`（或 `sudo rpm -Uvh …`），装完重启 IBus 或注销重登生效。
 
 > 全离线运行：输入内容不采集、不上传云端，只为输入而存在。**统计只落本机**
 > （`data/input_stats.json`），可在设置里一键关闭或清空，不参与多设备同步。
@@ -146,7 +146,7 @@ Linux 安装：`sudo dnf install ./dadashurufa-0.1.3-1.fc44.x86_64.rpm`（或 `s
 ## 🐧 Linux 端
 
 - **架构**：面向 KDE Plasma Wayland + IBus 的原生组件 —— `dada-ibus`（IBus 引擎，Rust）、`dada-panel`（自绘候选窗）、`dada-keyviz`（按键可视化）
-- **发行包**：Fedora 44 x86_64 RPM（`ime-linux/packaging/dadashurufa.spec` + `build_rpm.sh`）；`%post` 自动把哒哒登记进 KWin 虚拟键盘与 IBus 切换列表
+- **发行包**：Fedora 45 x86_64 RPM（`ime-linux/packaging/dadashurufa.spec` + `build_rpm.sh`）；`%post` 自动把哒哒登记进 KWin 虚拟键盘与 IBus 切换列表
 - **输入方案**：全拼 / 双拼 / 五笔 86，`Shift` 循环切换；英文直输支持 CapsLock 强制大写，`Ctrl+Space` 任意模式循环切换
 - **词库**：核心词库 + 生僻字库 + 网络热词（`net`）+ 五笔 86（`wubi86`）+ 自学习个人词库（`~/user_dict.txt`，与 Windows / Android 同格式）
 - **候选与外观**：单行候选窗、空格 / 数字选词、`-` / `=` / 方向键翻页；右键候选可「固定到首位 / 删除」；误选降权；标点智能（配对 / 包裹 / 半角）
@@ -158,7 +158,7 @@ Linux 安装：`sudo dnf install ./dadashurufa-0.1.3-1.fc44.x86_64.rpm`（或 `s
 # 需要 rustup / cargo、rpm-build、binutils 与桌面 IBus 运行库
 cd ime-linux
 bash packaging/build_rpm.sh
-# 产物：~/rpmbuild/RPMS/x86_64/dadashurufa-<version>-1.fc44.x86_64.rpm
+# 产物：~/rpmbuild/RPMS/x86_64/dadashurufa-<version>-1.fc45.x86_64.rpm
 ```
 
 > 公共仓库已内置构建所需资源（`models/hw_ascii.bin` 与 `third_party/vault-core`），clone 后即可独立构建，不依赖仓库外的私有目录。

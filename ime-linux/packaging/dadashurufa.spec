@@ -17,7 +17,7 @@
 Name:           dadashurufa
 # ⚠️ 必须与 ime-linux/Cargo.toml 的 version 同步：build_rpm.sh 用后者拼源码 tar 名，
 # 对不上 rpmbuild 会找不到 Source0。
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        哒哒输入法 —— KDE Plasma Wayland 下的 IBus 中文输入法（全拼/双拼/英文）
 
@@ -188,6 +188,15 @@ echo "dadashurufa: 已关闭 IBus 自带托盘图标（只保留哒哒面板托�
 %{_datadir}/applications/dadashurufa-wayland.desktop
 
 %changelog
+* Thu Dec 24 2026 LiuFenCN <792818521@qq.com> - 0.1.4-1
+- 修复 KDE Wayland + IBus 下的按键重复风暴：注入 ibus-ui-gtk3 的按键重复守卫，
+  w 不再一次多打、长按退格可连续删除（覆盖 X11 与 Wayland 两条输入路径）
+- 修复托盘出现两个输入法图标：隐藏 IBus 自带托盘指示器，dada-panel 占名失败时
+  不再残留两个图标，并按 WAYLAND_DISPLAY 解析 IBus 地址
+- 中英切换与输入行为对齐 Windows：英文为独立直通态（直接键入、不进候选联想），
+  Ctrl+Space 仅切换中英、Ctrl+` 切方案、Ctrl+. 切标点、Shift+Space 全角、
+  Shift+字母临时英文、CapsLock 直通大写、中文标点智能配对/包裹
+- 设置窗拆分「输入语言」与「输入方案」，托盘徽章与实际输入态一致
 * Thu Dec 24 2026 LiuFenCN <792818521@qq.com> - 0.1.3-1
 - 同步 v382-v389 共享引擎：五笔 86（Shift 循环 全拼→双拼→五笔→英文）、
   网络热词词库、标点智能（配对/包裹/半角）、候选固定首位、误选降权
