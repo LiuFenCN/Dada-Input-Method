@@ -4,9 +4,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "[1/6] cargo 构建 dada_tsf / dada_engine / dada_ui ..."
+echo "[1/6] cargo 构建 dada_tsf / dada_ui / dada_engine / dada_sync / dada_keyviz ..."
 cargo build --release -p dada-tsf
-cargo build --release -p ime-core --bin dada_engine --bin dada_ui
+cargo build --release -p ime-core --bin dada_ui
+cargo build --release --bin dada_engine --features daa
+cargo build --release --bin dada_sync --features daa
+( cd keyviz-rust && cargo build --release )
 echo "[2/6] cargo 构建 ime_settings ..."
 ( cd ime-settings && cargo build --release )
 
@@ -17,7 +20,9 @@ mkdir -p "$STAGING/data/decoder"
 cargo run --release -p dictgen -- --out "$STAGING/data/decoder"
 
 echo "[4/6] 组装暂存区 ..."
-cp target/release/dada_tsf.dll target/release/dada_engine.exe target/release/dada_ui.exe "$STAGING/"
+cp target/release/dada_tsf.dll target/release/dada_engine.exe target/release/dada_sync.exe \
+   target/release/dada_ui.exe "$STAGING/"
+cp keyviz-rust/target/release/dada_keyviz.exe "$STAGING/"
 cp ime-settings/target/release/ime-settings.exe "$STAGING/ime_settings.exe"
 cp assets/dada_zh.ico assets/dada_zh_dark.ico assets/dada_zh_light.ico \
    assets/dada_en.ico assets/dada_en_dark.ico assets/dada_en_light.ico \
