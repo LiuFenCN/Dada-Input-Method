@@ -232,3 +232,7 @@ packaging-win/staging/
 
 # 手写 ASCII 模板：ime-core 的 hw_ascii.rs include_bytes 编译期必需，体积 1.6MB，允许入库
 !/models/hw_ascii.bin
+
+# ===== 宣发视频 / 宣发网页本机产物（不入库，只留本机）=====
+/promo/
+/dadashurufa-promo-1080p60.mp4
