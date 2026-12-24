@@ -45,7 +45,7 @@ use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::{
@@ -132,9 +132,285 @@ const GATE_IDLE_MS: u32 = 60_000;
 /// 框的通用键，我们**不吞**它（游戏行为不变），只是借这个时机判断"接下来可能
 /// 要输入"。窗口不能太长 —— 在菜单里按 Enter 确认后再回去操作，如果这个窗口
 /// 还开着、第一个 W 就被当成拼音吃掉，那才是真的"影响操作"。
-const ARM_WINDOW_MS: u32 = 8_000;
+///
+/// 【v390】8s → 15s：UE/Unity/Godot 的聊天框打开后玩家常常先看消息/挪手再打字，
+/// 8 秒一到布防就失效，字母直接当移动键漏进游戏（用户实测就有「按了 Enter 没反应」）。
+/// 同时布防期内的修饰键（Shift/Ctrl/Alt）、退格、空格等不再撤销布防，只有 Esc 或超时才撤销。
+const ARM_WINDOW_MS: u32 = 15_000;
 /// 最近一次 Enter 布防时间（ms，0 = 未布防；用 `wrapping_sub` 比较，不受 u32 回绕影响）
 static ARM_MS: AtomicU32 = AtomicU32::new(0);
+/// 本次布防是不是鼠标点击输入框（I-beam 光标）触发的：
+/// 点击游戏画面别处时要撤销这种布防，避免点完菜单按钮后下一个字母被当拼音吃掉。
+static ARMED_BY_CLICK: AtomicBool = AtomicBool::new(false);
+/// 【v391】发完消息（Enter/Esc 关闸）后的“软恢复”时间戳（ms，0 = 无）：
+/// 堡垒之夜按 Enter 发送后聊天框可能还开着；此时用户直接接着打字，不该被丢给游戏成生拼音。
+/// 软恢复不直接开闸，而是在下一个字母到来时看**系统光标是否可见**：
+/// 光标可见（聊天界面仍开着）→ 进入输入态；光标隐藏（已回到游戏操作）→ 取消软恢复并透传，
+/// 这样既不会出现“发完消息再打字失效”，也不会在回到游戏后把 WASD 当拼音吃掉。
+static RESUME_MS: AtomicU32 = AtomicU32::new(0);
+/// 已经以“内联拼音”形式写进游戏输入框的内容（与引擎 preedit 保持同步）：
+/// 游戏通道是进程外接管，不能像 TSF 那样直接把组字串塞进输入框，
+/// 所以把拼音实时打进输入框、提交时先退格删掉再上屏中文 —— 观感与普通窗口一致（拼音在输入框）。
+static INLINE_PREEDIT: Mutex<String> = Mutex::new(String::new());
+
+/// 【v393】游戏端候选导航状态（与桌面 TSF 候选窗 DLL 的 cand_expanded / cand_row / cand_col 对齐）。
+/// 引擎一次响应最多给 `page_size × 5`（默认 45）个候选；桌面候选窗：
+///   · 普通态单行显示前 `page_size` 个；
+///   · 按 `=`/`-` 首次**展开成 5 行网格**（最多 45 个），之后 `=`/`-` 上下移动“当前行”，
+///     越过首/末行才请引擎翻到上一块/下一块 45 条；
+///   · 展开态方向键在 5×N 网格里移动高亮；数字键选“当前行”的第 N 个；空格选高亮项；
+///   · 敲字母/退格/选词后收回单行，行/列归零。
+/// 之前游戏端自行做成“单行每页 9 个翻页”，与桌面展开列表不一致；现在完整对齐桌面行为与画法。
+#[derive(Default)]
+struct CandNav {
+    /// 当前这一块候选（引擎 resp.candidates，最多 45 条）
+    words: Vec<String>,
+    /// 与 words 对齐的注释（只透传 "译"）
+    comments: Vec<String>,
+    cand_gen: u64,
+    page_size: usize,
+    /// 展开态当前行 0..4（cand_row）
+    row: usize,
+    /// 当前列 0..cols-1（cand_col，单行态下就是高亮项）
+    col: usize,
+    /// 是否展开为 5 行网格（cand_expanded）
+    expanded: bool,
+    /// 联想态（上屏后的联想词）
+    assoc: bool,
+    /// 常用语触发态：数字可能是在续打触发词，数字交给引擎处理
+    phrase: bool,
+}
+
+static CAND_NAV: Mutex<CandNav> = Mutex::new(CandNav {
+    words: Vec::new(),
+    comments: Vec::new(),
+    cand_gen: 0,
+    page_size: 9,
+    row: 0,
+    col: 0,
+    expanded: false,
+    assoc: false,
+    phrase: false,
+});
+
+/// 本地候选层对一次按键的处理结果
+enum LocalCand {
+    /// 没接管，走引擎 KeyDown
+    None,
+    /// 只在本地展开/移动高亮（不打扰引擎），已重绘候选窗
+    Repainted,
+    /// 向引擎发了 SelectCandidate / PageUp / PageDown 并拿到新响应（nav 已同步）
+    FromEngine(TsfResponse),
+}
+
+fn nav_clear() {
+    if let Ok(mut n) = CAND_NAV.lock() {
+        n.words.clear();
+        n.comments.clear();
+        n.expanded = false;
+        n.row = 0;
+        n.col = 0;
+        n.assoc = false;
+        n.phrase = false;
+    }
+}
+
+/// 引擎给了新候选（打字/退格/选词后）：收回单行网格、行列归零（与桌面 DLL 一致）
+fn nav_adopt(resp: &TsfResponse) {
+    nav_update_words(resp);
+    if let Ok(mut n) = CAND_NAV.lock() {
+        n.expanded = false;
+        n.row = 0;
+        n.col = 0;
+    }
+}
+
+/// 仅刷新候选块内容，保留展开态与行列（给翻块 PageUp/PageDown 用）
+fn nav_update_words(resp: &TsfResponse) {
+    let ps = crate::game_theme::Tokens::load().page_size.max(1);
+    let mut n = CAND_NAV.lock().unwrap_or_else(|e| e.into_inner());
+    n.words = resp.candidates.clone();
+    let n_words = n.words.len();
+    n.comments = resp.comments.clone();
+    n.comments.resize(n_words, String::new());
+    n.cand_gen = resp.cand_gen;
+    n.page_size = ps;
+    n.assoc = resp.assoc;
+    n.phrase = resp.phrase;
+}
+
+/// 把当前要显示的候选（单行前 N 个 / 展开态整个 5 行块）与高亮下标交给候选窗
+fn nav_show(ui: &GameUi) {
+    let (words, comments, hl, expanded, cols) = {
+        let n = CAND_NAV.lock().unwrap_or_else(|e| e.into_inner());
+        let cols = n.page_size.clamp(3, 9);
+        let vis_len = if n.expanded {
+            n.words.len()
+        } else {
+            n.words.len().min(cols)
+        };
+        let words = n.words[..vis_len].to_vec();
+        let comments = if n.comments.len() >= vis_len {
+            n.comments[..vis_len].to_vec()
+        } else {
+            let mut c = n.comments.clone();
+            c.resize(vis_len, String::new());
+            c
+        };
+        let hl = if vis_len == 0 {
+            0
+        } else if n.expanded {
+            (n.row * cols + n.col).min(vis_len - 1)
+        } else {
+            n.col.min(vis_len - 1)
+        };
+        (words, comments, hl, n.expanded, cols)
+    };
+    ui.show(&words, &comments, hl, expanded, cols);
+}
+
+/// 本地候选导航/选择：完全对齐桌面 TSF 候选窗的按键语义
+///   · `=`/`-`：首次展开 5 行网格；展开后逐行上下移动，越界向引擎翻上/下一块；
+///   · 方向键 / Tab：普通态左右移高亮，展开态在 5×N 网格移动；PgUp/PgDn 展开态上下移行；
+///   · 数字 1–9：普通态选第 N 个，展开态选“当前行”第 N 个；Shift+数字是符号不选词；
+///   · 空格：选当前高亮项。
+fn local_candidate_key<F>(
+    vkey: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    handler: &mut F,
+) -> LocalCand
+where
+    F: FnMut(TsfRequest) -> TsfResponse,
+{
+    if ctrl || alt {
+        return LocalCand::None;
+    }
+    let mut n = CAND_NAV.lock().unwrap_or_else(|e| e.into_inner());
+    if n.words.is_empty() {
+        return LocalCand::None;
+    }
+    let cols = n.page_size.clamp(3, 9);
+    let total = n.words.len();
+    match vkey {
+        // +/-：首次展开 5 行；之后上下移动当前行，越过 0/4 行才向引擎翻块
+        0xBD | 0xBB => {
+            if !n.expanded {
+                n.expanded = true;
+                n.row = 0;
+                n.col = n.col.min(cols - 1);
+                return LocalCand::Repainted;
+            }
+            let forward = vkey == 0xBB;
+            let col = n.col.min(cols - 1);
+            if forward {
+                if n.row < 4 {
+                    n.row += 1;
+                    return LocalCand::Repainted;
+                }
+                drop(n);
+                let resp = handler(TsfRequest::PageDown { sid: 0 });
+                nav_update_words(&resp);
+                if let Ok(mut n) = CAND_NAV.lock() {
+                    if !n.words.is_empty() {
+                        n.expanded = true;
+                        n.row = 0;
+                        n.col = col;
+                    }
+                }
+                LocalCand::FromEngine(resp)
+            } else {
+                if n.row > 0 {
+                    n.row -= 1;
+                    return LocalCand::Repainted;
+                }
+                drop(n);
+                let resp = handler(TsfRequest::PageUp { sid: 0 });
+                nav_update_words(&resp);
+                if let Ok(mut n) = CAND_NAV.lock() {
+                    if !n.words.is_empty() {
+                        n.expanded = true;
+                        n.row = 4;
+                        n.col = col;
+                    }
+                }
+                LocalCand::FromEngine(resp)
+            }
+        }
+        // 方向键 / Tab / PgUp / PgDn：与桌面一致（普通态只有左右生效；展开态 5×N 网格移动）
+        0x25 | 0x26 | 0x27 | 0x28 | 0x09 | 0x21 | 0x22 => {
+            if !n.expanded {
+                match vkey {
+                    0x25 => n.col = n.col.saturating_sub(1),
+                    0x27 | 0x09 => n.col = (n.col + 1).min(cols - 1).min(total - 1),
+                    _ => {}
+                }
+            } else {
+                match vkey {
+                    0x25 => n.col = n.col.saturating_sub(1),
+                    0x27 | 0x09 => n.col = (n.col + 1).min(cols - 1),
+                    0x26 | 0x21 => n.row = n.row.saturating_sub(1),
+                    0x28 | 0x22 => n.row = (n.row + 1).min(4),
+                    _ => {}
+                }
+            }
+            LocalCand::Repainted
+        }
+        // 数字 1..9：选词（Shift+数字是符号、常用语触发态交给引擎续打触发词）
+        0x31..=0x39 if !shift && !n.phrase => {
+            let d = (vkey - 0x30) as usize; // 1..=9
+            let pos = if n.expanded {
+                n.row * cols + (d - 1)
+            } else {
+                d - 1
+            };
+            let avail = if n.expanded {
+                total
+            } else {
+                total.min(cols)
+            };
+            if !n.expanded && d > avail {
+                return LocalCand::None; // 超出本屏候选：按普通数字交给引擎
+            }
+            if pos >= total {
+                return LocalCand::None;
+            }
+            n.col = d - 1;
+            let word = n.words[pos].clone();
+            let gen = n.cand_gen;
+            drop(n);
+            let resp = handler(TsfRequest::SelectCandidate {
+                sid: 0,
+                index: pos as u32,
+                cand_gen: gen,
+                expect: word,
+            });
+            nav_adopt(&resp);
+            LocalCand::FromEngine(resp)
+        }
+        // 空格：选当前高亮项（与桌面 v284 一致：联想词也按空格选高亮项）
+        0x20 if !shift => {
+            let hl = if n.expanded {
+                (n.row * cols + n.col).min(total - 1)
+            } else {
+                n.col.min(total.min(cols) - 1)
+            };
+            let word = n.words[hl].clone();
+            let gen = n.cand_gen;
+            drop(n);
+            let resp = handler(TsfRequest::SelectCandidate {
+                sid: 0,
+                index: hl as u32,
+                cand_gen: gen,
+                expect: word,
+            });
+            nav_adopt(&resp);
+            LocalCand::FromEngine(resp)
+        }
+        _ => LocalCand::None,
+    }
+}
 /// 自己发出的按键标记（写进 `KEYBDINPUT.dwExtraInfo`，钩子据此跳过自身输入）
 const DADA_INJECT_TAG: usize = 0x4441_4441; // "DADA"
 /// 补发通道是否已记录过（只在第一次 passthrough 时写一条 info，之后走 debug，
@@ -399,6 +675,80 @@ unsafe extern "system" fn ll_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// 全局鼠标钩子（只有“点击文本输入框”一种情况会做事，其余一律直通）：
+/// 用户不按 Enter、直接**用鼠标点游戏聊天框**时，点击瞬间系统光标是 I-beam（“工”字），
+/// 借此判断“接下来可能要打字”，给游戏通道布防；之后敲字母就能出中文。
+/// 没点文本框（游戏里射击/转视角/点按钮）光标不是 I-beam，完全不动。
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && wparam.0 == WM_LBUTTONDOWN as usize && ENABLED.load(Ordering::SeqCst) {
+        stage(1);
+        let _ = catch_unwind(AssertUnwindSafe(|| on_global_lbutton_down()));
+        stage_done();
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 系统光标当前是否可见（游戏正常游玩时鼠标被捕获/隐藏 → false；聊天界面打开 → true）
+fn cursor_visible() -> bool {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: core::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+    }
+}
+
+/// 左键按下：光标是标准 I-beam 且前台是游戏/非 TSF 进程 → 布防（15s 内字母进入输入态）；
+/// 点到了别处（非 I-beam）→ 撤销“点击布防”，免得点完菜单按钮后的下一个字母被吃。
+/// 注意：只在低层鼠标钩子里执行，必须足够快，所以这里不读 `game_procs.txt` 以外的东西
+///（`needs_game_channel` 内部最多读一次小文件/注册表，毫秒级）。
+unsafe fn on_global_lbutton_down() {
+    if GATE.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut ci = CURSORINFO {
+        cbSize: core::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetCursorInfo(&mut ci).is_err() {
+        return;
+    }
+    if (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+        return;
+    }
+    let ibeam = LoadCursorW(HINSTANCE::default(), IDC_IBEAM).unwrap_or_default();
+    if ci.hCursor != ibeam || ibeam.is_invalid() {
+        RESUME_MS.store(0, Ordering::SeqCst);
+        if ARMED_BY_CLICK.swap(false, Ordering::SeqCst) {
+            ARM_MS.store(0, Ordering::SeqCst);
+            log::info!("[GameIME] click-armed cancelled (clicked non-text area)");
+        }
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() {
+        return;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    if pid == 0 {
+        return;
+    }
+    let (pid, name) = foreground_proc().unwrap_or((pid, String::new()));
+    let has_tsf = foreground_has_our_tsf(pid);
+    if !needs_game_channel(pid, &name, has_tsf) {
+        return;
+    }
+    ARM_MS.store(now_ms().max(1), Ordering::SeqCst);
+    ARMED_BY_CLICK.store(true, Ordering::SeqCst);
+    RESUME_MS.store(0, Ordering::SeqCst);
+    log::info!(
+        "[GameIME] armed by click(I-beam) proc={name} pid={pid} has_tsf={has_tsf} ({}ms 内的字母进入输入态)",
+        ARM_WINDOW_MS
+    );
+}
+
 /// 钩子内的同步决策：true = 吞键（已入队），false = 放行
 unsafe fn predecide(vkey: u32) -> bool {
     if !ENABLED.load(Ordering::SeqCst) {
@@ -430,6 +780,13 @@ unsafe fn predecide(vkey: u32) -> bool {
         && now_ms().saturating_sub(LAST_KEY_MS.load(Ordering::SeqCst)) > GATE_IDLE_MS;
     if !same_proc || idle_out {
         GATE.store(false, Ordering::SeqCst);
+        ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+        // 空闲关闸（还在同一游戏里）留一个软恢复：聊天框可能还开着，用户回来接着打字能自动接管
+        if idle_out && same_proc {
+            RESUME_MS.store(now_ms().max(1), Ordering::SeqCst);
+        } else {
+            RESUME_MS.store(0, Ordering::SeqCst);
+        }
         if let Ok(mut g) = GATE_PROC.lock() {
             *g = None;
         }
@@ -448,13 +805,30 @@ unsafe fn predecide(vkey: u32) -> bool {
     if ctrl_down() || alt_down() {
         return false;
     }
-    if !is_input_key(vkey) {
+    // 组词中接管候选导航键（方向键/Tab/PgUp/PgDn）：TSF 侧导航是 DLL 自己处理的，
+    // 游戏通道走引擎 `KeyDown` 时引擎也支持这些 vkey（见 tsf_proto.rs），
+    // 但旧白名单只放行字母/数字/标点，导致游戏里候选高亮动不了。
+    // 只在正在组词时接管，避免平时吃掉游戏里的方向键。
+    let nav = COMPOSING.load(Ordering::SeqCst) && is_nav_key(vkey);
+    if !is_input_key(vkey) && !nav {
         return false;
     }
     LAST_KEY_MS.store(now_ms(), Ordering::SeqCst);
     queue_key(vkey);
     wake();
     true
+}
+
+/// 候选导航键：方向键 / Tab / PgUp / PgDn（只在组词中接管）
+fn is_nav_key(vkey: u32) -> bool {
+    matches!(vkey, 0x21 | 0x22 | 0x25 | 0x26 | 0x27 | 0x28 | 0x09)
+}
+
+/// 修饰键（Shift/Ctrl/Alt/Win/CapsLock）：布防期内按到它们不算"放弃打字"，
+/// 不能撤销布防 —— 用户打开聊天框后常先按 Shift 切中英/打大写，旧实现会在这里
+/// 把布防悄悄清掉，接着的字母就全部漏进游戏当移动键。
+fn is_modifier_key(vkey: u32) -> bool {
+    matches!(vkey, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0x5D | 0xA0..=0xA5)
 }
 
 /// 可输入键：字母 / 数字 / 编辑与标点键。闸门内外共用同一套判定，
@@ -500,7 +874,9 @@ unsafe fn engage(name: &str, pid: u32) {
         *g = Some(name.to_string());
     }
     ARM_MS.store(0, Ordering::SeqCst);
-    log::info!("[GameIME] auto-engage (typing after Enter) proc={name} pid={pid}");
+    ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+    RESUME_MS.store(0, Ordering::SeqCst);
+    log::info!("[GameIME] auto-engage (typing after Enter/click) proc={name} pid={pid}");
     wake();
 }
 
@@ -516,8 +892,25 @@ unsafe fn try_arm_or_engage(vkey: u32) -> bool {
     // 绝大多数情况只是两次原子读就返回，不能在这里调 GetAsyncKeyState /
     // OpenProcess —— 那会让桌面上每一次敲键都变慢。
     let is_enter = vkey == VK_RETURN.0 as u32;
+    let is_esc = vkey == VK_ESCAPE.0 as u32;
+    let letter_or_digit = (0x41..=0x5A).contains(&vkey) || (0x30..=0x39).contains(&vkey);
+    // 软恢复：发完消息后聊天框可能还开着。只有“字母/数字 + 系统光标可见（聊天界面还在）”
+    // 才继续进入输入态；否则（游戏里光标隐藏）取消软恢复并放行，避免吃掉 WASD。
+    let mut via_resume = false;
     if !is_enter && !armed() {
-        return false;
+        let rt = RESUME_MS.load(Ordering::SeqCst);
+        if rt == 0 || now_ms().wrapping_sub(rt) > ARM_WINDOW_MS {
+            if rt != 0 {
+                RESUME_MS.store(0, Ordering::SeqCst);
+            }
+            return false;
+        }
+        if !letter_or_digit || !cursor_visible() {
+            RESUME_MS.store(0, Ordering::SeqCst);
+            log::info!("[GameIME] soft-resume dropped (key not typing or cursor hidden)");
+            return false;
+        }
+        via_resume = true;
     }
 
     // Ctrl / Alt 组合永远留给游戏（Ctrl+Space 也走这条，完全透传）
@@ -530,33 +923,55 @@ unsafe fn try_arm_or_engage(vkey: u32) -> bool {
         let has_tsf = pid != 0 && foreground_has_our_tsf(pid);
         if needs_game_channel(pid, &name, has_tsf) {
             ARM_MS.store(now_ms().max(1), Ordering::SeqCst);
+            ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+            RESUME_MS.store(0, Ordering::SeqCst);
+            let listed = game_procs().iter().any(|p| p == &name);
             log::info!(
-                "[GameIME] armed by Enter proc={name} pid={pid} ({}ms 内的字母进入输入态)",
+                "[GameIME] armed by Enter proc={name} pid={pid} has_tsf={has_tsf} listed={listed} ({}ms 内的字母进入输入态)",
                 ARM_WINDOW_MS
             );
         } else {
             ARM_MS.store(0, Ordering::SeqCst);
+            ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+            RESUME_MS.store(0, Ordering::SeqCst);
         }
         // Enter 一律透传：游戏该开聊天框就开，我们只借这个时机布防
         return false;
     }
 
-    if !armed() {
-        return false;
-    }
+    if !via_resume {
+        if !armed() {
+            return false;
+        }
+        // 修饰键不撤销布防；只有 Esc 撤销，其它非字母键（空格/标点/方向键/退格）
+        // 原样透传给游戏、保留布防 —— 用户在聊天框里先按退格/空格/切换中英都很常见。
+        if is_modifier_key(vkey) {
+            return false;
+        }
 
-    // 第一个键必须是字母/数字才算"开始打字"；其它键撤销布防
-    let plain_letter = (0x41..=0x5A).contains(&vkey) || (0x30..=0x39).contains(&vkey);
-    if !plain_letter {
-        ARM_MS.store(0, Ordering::SeqCst);
-        return false;
+        // 第一个可输入键必须是字母/数字才算"开始打字"；Esc 撤销布防
+        if !letter_or_digit {
+            if is_esc {
+                ARM_MS.store(0, Ordering::SeqCst);
+                ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+            }
+            return false;
+        }
     }
 
     let (pid, name) = foreground_proc().unwrap_or((0, String::new()));
     let has_tsf = pid != 0 && foreground_has_our_tsf(pid);
     if !needs_game_channel(pid, &name, has_tsf) {
         ARM_MS.store(0, Ordering::SeqCst);
+        ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+        RESUME_MS.store(0, Ordering::SeqCst);
+        log::info!(
+            "[GameIME] armed letter released: proc={name} pid={pid} has_tsf={has_tsf}（该进程已由 TSF 承载，不抢键）"
+        );
         return false;
+    }
+    if via_resume {
+        log::info!("[GameIME] soft-resume engage proc={name} pid={pid}");
     }
     engage(&name, pid);
     LAST_KEY_MS.store(now_ms(), Ordering::SeqCst);
@@ -585,6 +1000,7 @@ where
 
         let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
         let mut hook: Option<HHOOK> = None;
+        let mut mouse_hook: Option<HHOOK> = None;
 
         // 首次按配置装钩子
         ENABLED.store(reg_dword("GameMode").unwrap_or(0) != 0, Ordering::SeqCst);
@@ -607,6 +1023,14 @@ where
                 }
                 Err(e) => log::error!("[GameIME] SetWindowsHookEx FAILED: {e:?}"),
             }
+            // 鼠标低级钩子：鼠标点击聊天框（I-beam 光标）时布防（见 ll_mouse_proc）
+            match SetWindowsHookExW(WINDOWS_HOOK_ID(14), Some(ll_mouse_proc), hinst, 0) {
+                Ok(h) => {
+                    mouse_hook = Some(h);
+                    log::info!("[GameIME] WH_MOUSE_LL installed");
+                }
+                Err(e) => log::error!("[GameIME] WH_MOUSE_LL SetWindowsHookEx FAILED: {e:?}"),
+            }
         } else {
             log::info!("[GameIME] GameMode=0, 钩子未安装");
         }
@@ -623,7 +1047,7 @@ where
 
             // 定时器消息在 GameUi 的 wnd_proc 里只负责唤醒；配置检查放这里，
             // 避免在 wnd_proc 里装/卸钩子（同线程允许，但集中一处更好排查）
-            if msg.message == WM_TIMER && msg.hwnd == ui.hwnd {
+            if msg.message == WM_TIMER && msg.hwnd == ui.hwnd && msg.wParam.0 != ANIM_TIMER {
                 // 【v343】残留候选窗治理（用户截图：切回游戏/桌面后，两排候选还压在
                 // 画面上，不点不消失）。这个窗是 WS_EX_TOPMOST + 不激活的，一旦亮着
                 // 就永远是最上层，唯一的收拾机会就在这里（1.5s 一跳的定时器）：
@@ -653,18 +1077,40 @@ where
                     let now_on = reg_dword("GameMode").unwrap_or(0) != 0;
                     if now_on != ENABLED.load(Ordering::SeqCst) {
                         ENABLED.store(now_on, Ordering::SeqCst);
-                        if now_on && hook.is_none() {
-                            if let Ok(h) =
-                                SetWindowsHookExW(WINDOWS_HOOK_ID(13), Some(ll_key_proc), hinst, 0)
-                            {
-                                hook = Some(h);
-                                log::info!("[GameIME] 钩子已安装（GameMode 开启）");
+                        if now_on {
+                            if hook.is_none() {
+                                if let Ok(h) = SetWindowsHookExW(
+                                    WINDOWS_HOOK_ID(13),
+                                    Some(ll_key_proc),
+                                    hinst,
+                                    0,
+                                ) {
+                                    hook = Some(h);
+                                    log::info!("[GameIME] 钩子已安装（GameMode 开启）");
+                                }
+                            }
+                            if mouse_hook.is_none() {
+                                if let Ok(h) = SetWindowsHookExW(
+                                    WINDOWS_HOOK_ID(14),
+                                    Some(ll_mouse_proc),
+                                    hinst,
+                                    0,
+                                ) {
+                                    mouse_hook = Some(h);
+                                    log::info!("[GameIME] WH_MOUSE_LL 已安装（GameMode 开启）");
+                                }
                             }
                         } else if !now_on {
                             if let Some(h) = hook.take() {
                                 let _ = UnhookWindowsHookEx(h);
                             }
+                            if let Some(h) = mouse_hook.take() {
+                                let _ = UnhookWindowsHookEx(h);
+                            }
                             GATE.store(false, Ordering::SeqCst);
+                            ARM_MS.store(0, Ordering::SeqCst);
+                            ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+                            RESUME_MS.store(0, Ordering::SeqCst);
                             ui.hide();
                             log::info!("[GameIME] 钩子已卸载（GameMode 关闭）");
                         }
@@ -682,6 +1128,10 @@ where
                     let _ = handler(TsfRequest::Reset { sid: 0 });
                     ENGINE_ASCII.store(false, Ordering::SeqCst);
                     COMPOSING.store(false, Ordering::SeqCst);
+                    if let Ok(mut p) = INLINE_PREEDIT.lock() {
+                        p.clear();
+                    }
+                    nav_clear();
                     stage_done();
                     log::info!("[GameIME] gate init: ascii=false, composition cleared");
                 }
@@ -704,48 +1154,161 @@ where
         if let Some(h) = hook.take() {
             let _ = UnhookWindowsHookEx(h);
         }
+        if let Some(h) = mouse_hook.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
     });
+}
+
+// ---------------------------------------------------------------- 内联拼音（拼音显示在游戏输入框）
+
+/// 把游戏输入框里的拼音同步到引擎 preedit：只退格删掉变化的后缀，再补打新增的字符
+/// （逐字符算公共前缀，避免整段删了重打导致闪烁/丢字）。
+fn sync_inline(cur: &mut String, desired: &str) {
+    if cur == desired {
+        return;
+    }
+    let old: Vec<char> = cur.chars().collect();
+    let new: Vec<char> = desired.chars().collect();
+    let mut common = 0;
+    while common < old.len() && common < new.len() && old[common] == new[common] {
+        common += 1;
+    }
+    let del = old.len() - common;
+    for _ in 0..del {
+        send_vk(0x08); // Backspace
+    }
+    if common < new.len() {
+        let ins: String = new[common..].iter().collect();
+        send_unicode(&ins);
+    }
+    *cur = desired.to_string();
+}
+
+/// 处理一次引擎响应：先完成“提交”（必要时撤销内联拼音再上屏提交文本），
+/// 再同步新的内联拼音（resp.preedit）。`resp.preedit` 为空 → 输入框里的拼音被删干净。
+fn apply_inline(commit_text: &str, new_preedit: &str) {
+    let mut cur = INLINE_PREEDIT
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if !commit_text.is_empty() {
+        if !cur.is_empty() && cur == commit_text {
+            // 回车吐原文 / 常用语字面：输入框里已经就是这串字，直接认领，不再退格重打
+            cur.clear();
+        } else {
+            let n = cur.chars().count();
+            for _ in 0..n {
+                send_vk(0x08);
+            }
+            cur.clear();
+            send_unicode(commit_text);
+        }
+    }
+    sync_inline(&mut cur, new_preedit);
+    if let Ok(mut g) = INLINE_PREEDIT.lock() {
+        *g = cur;
+    }
+}
+
+/// 关闸（Enter 发送 / Esc 关闭聊天框之后）：清空内联拼音状态，并留下“软恢复”
+/// —— 聊天框若还开着，用户直接接着打字时由光标可见性判定自动重新进入输入态。
+fn close_gate_with_resume() {
+    ui_close_gate_cleanup();
+    RESUME_MS.store(now_ms().max(1), Ordering::SeqCst);
+}
+
+fn ui_close_gate_cleanup() {
+    GATE.store(false, Ordering::SeqCst);
+    ARM_MS.store(0, Ordering::SeqCst);
+    ARMED_BY_CLICK.store(false, Ordering::SeqCst);
+    COMPOSING.store(false, Ordering::SeqCst);
+    if let Ok(mut p) = INLINE_PREEDIT.lock() {
+        p.clear();
+    }
+    nav_clear();
+    if let Ok(mut g) = GATE_PROC.lock() {
+        *g = None;
+    }
 }
 
 fn handle_key<F>(vkey: u32, handler: &mut F, ui: &mut GameUi)
 where
     F: FnMut(TsfRequest) -> TsfResponse,
 {
-    let ch = vkey_to_char(vkey, shift_down());
-    stage(3);
-    let resp = handler(TsfRequest::KeyDown {
-        sid: 0,
-        vkey,
-        ch,
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    stage_done();
+    let shift = shift_down();
+    let ctrl = ctrl_down();
+    let alt = alt_down();
+    let was_composing = COMPOSING.load(Ordering::SeqCst);
+    // 【v392】先走游戏端本地候选层（页内翻页/高亮/数字与空格选词），没接管才走引擎 KeyDown
+    let mut from_local = false;
+    let resp = match local_candidate_key(vkey, shift, ctrl, alt, handler) {
+        LocalCand::Repainted => {
+            stage(5);
+            nav_show(ui);
+            stage_done();
+            if let Ok(n) = CAND_NAV.lock() {
+                log::info!(
+                    "[GameIME] cand view expanded={} row={} col={} chunk={} assoc={}",
+                    n.expanded,
+                    n.row,
+                    n.col,
+                    n.words.len(),
+                    n.assoc
+                );
+            }
+            return;
+        }
+        LocalCand::FromEngine(r) => {
+            from_local = true;
+            r
+        }
+        LocalCand::None => {
+            let ch = vkey_to_char(vkey, shift);
+            stage(3);
+            let r = handler(TsfRequest::KeyDown {
+                sid: 0,
+                vkey,
+                ch,
+                ctrl,
+                shift,
+                alt,
+            });
+            stage_done();
+            r
+        }
+    };
     ENGINE_ASCII.store(resp.ascii_mode, Ordering::SeqCst);
     COMPOSING.store(resp.composing, Ordering::SeqCst);
-    if !resp.commit_text.is_empty() {
-        stage(4);
-        send_unicode(&resp.commit_text);
-        stage_done();
+    stage(4);
+    apply_inline(&resp.commit_text, &resp.preedit);
+    stage_done();
+    if !from_local {
+        nav_adopt(&resp);
     }
     stage(5);
-    ui.update(&resp);
+    nav_show(ui);
     stage_done();
 
-    if vkey == VK_RETURN.0 as u32 || vkey == VK_ESCAPE.0 as u32 {
-        // 【v224】Enter / Esc 必须**永远**透传给游戏。
-        // 旧实现只在「本次有上屏文本」时才补发一个回车 ⇒ 聊天框里按 Enter 发不出去
-        // （消息卡在输入框里，用户以为输入法坏了）；Esc 被吞掉 ⇒ 聊天框关不掉。
-        // 上屏文本已经由 send_unicode 送过了，这里补的只是「回车/取消」这个动作。
+    if vkey == VK_RETURN.0 as u32 {
+        // Enter 永远透传给游戏（发送消息）。上屏文本已由 apply_inline 处理（内联拼音也先撤掉了）。
         send_vk(vkey);
         ui.hide();
-        GATE.store(false, Ordering::SeqCst);
-        COMPOSING.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = GATE_PROC.lock() {
-            *g = None;
+        close_gate_with_resume();
+        log::info!("[GameIME] gate closed by Enter (sent), key forwarded; soft-resume armed");
+        return;
+    }
+    if vkey == VK_ESCAPE.0 as u32 {
+        if was_composing && resp.commit_text.is_empty() {
+            // 组词中按 Esc：只取消组词（内联拼音已由 apply_inline 删掉），聊天框和闸门保持不动
+            log::info!("[GameIME] Esc cancelled composition, chat stays open");
+            return;
         }
-        log::info!("[GameIME] gate closed by enter/esc, key forwarded");
+        // 非组词态 Esc：原样交给游戏关闭聊天框
+        send_vk(vkey);
+        ui.hide();
+        close_gate_with_resume();
+        log::info!("[GameIME] gate closed by Esc, key forwarded; soft-resume armed");
         return;
     }
 
@@ -762,7 +1325,7 @@ where
     // 用原始 vk 而不是字符补发：shift 状态、键盘布局、游戏的 keydown 逻辑都跟
     // 用户亲手按的那一下完全一致；注入键带 DADA_INJECT_TAG，钩子会认出来并放行，
     // 不会自己吞自己造成死循环。
-    if !resp.handled && resp.commit_text.is_empty() {
+    if !from_local && !resp.handled && resp.commit_text.is_empty() {
         if !PASSTHROUGH_LOGGED.swap(true, Ordering::SeqCst) {
             log::info!(
                 "[GameIME] passthrough active: engine left vk=0x{vkey:02X} to the app, replaying it to the game"
@@ -819,6 +1382,45 @@ fn vkey_to_char(vkey: u32, shift: bool) -> char {
     '\0'
 }
 
+/// 前台窗口的焦点 HWND（优先 GUI 焦点子窗口；取不到退回前台顶层窗口）
+fn foreground_focus_hwnd() -> HWND {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return fg;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
+            gti.hwndFocus
+        } else {
+            fg
+        }
+    }
+}
+
+/// SendInput 被 UIPI / 反作弊挡住时的兜底：把 UTF-16 字符以 WM_CHAR 直接投递到
+/// 前台焦点窗口。UE Slate、Unity InputField、Godot 的文本输入最终都落到 WM_CHAR，
+/// 所以这条兜底对三类主流引擎都有效，且不走系统输入注入。
+fn post_unicode_chars(units: &[u16]) -> usize {
+    unsafe {
+        let target = foreground_focus_hwnd();
+        if target.0.is_null() {
+            return 0;
+        }
+        let mut ok = 0usize;
+        for &u in units {
+            if PostMessageW(target, WM_CHAR, WPARAM(u as usize), LPARAM(1)).is_ok() {
+                ok += 1;
+            }
+        }
+        ok
+    }
+}
+
 /// 以 Unicode 按键注入整段文本（不依赖键盘布局，中文/emoji 均可）
 fn send_unicode(text: &str) {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -826,7 +1428,7 @@ fn send_unicode(text: &str) {
         return;
     }
     let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
-    for u in units {
+    for &u in &units {
         for up in [false, true] {
             inputs.push(INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -849,8 +1451,11 @@ fn send_unicode(text: &str) {
         // 【v224】SendInput 被 UIPI / 反作弊挡住时返回 0，上屏就"没反应"。
         // 旧实现丢返回值 ⇒ 用户说"候选出来了但字打不进去"，日志里啥也没有。
         if n != inputs.len() as u32 {
+            // 【v390】兜底：反作弊（EAC）可能屏蔽 SendInput 注入，但 WM_CHAR 走的是
+            // 窗口消息队列；UE / Unity / Godot 的文本框最终都从 WM_CHAR 收字符。
+            let posted = post_unicode_chars(&units);
             log::error!(
-                "[GameIME] SendInput(unicode) blocked: sent={n}/{} chars={}",
+                "[GameIME] SendInput(unicode) blocked: sent={n}/{} chars={} -> WM_CHAR fallback posted={posted}",
                 inputs.len(),
                 text.chars().count()
             );
@@ -875,7 +1480,16 @@ fn send_vk(vk: u32) {
         });
     }
     unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let n = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if n != inputs.len() as u32 {
+            // 兜底：直接向焦点窗口投递 keydown/keyup
+            let target = foreground_focus_hwnd();
+            if !target.0.is_null() {
+                let _ = PostMessageW(target, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+                let _ = PostMessageW(target, WM_KEYUP, WPARAM(vk as usize), LPARAM(0));
+            }
+            log::warn!("[GameIME] SendInput(vk=0x{vk:02X}) blocked: sent={n}/{} -> posted key msgs", inputs.len());
+        }
     }
 }
 
@@ -892,12 +1506,18 @@ struct GameUi {
 
 #[derive(Clone, Default)]
 struct UiState {
-    preedit: String,
     candidates: Vec<String>,
+    comments: Vec<String>,
     highlight: usize,
+    /// 是否 5 行网格展开态
+    expanded: bool,
+    /// 展开态每行列数（page_size）
+    cols: usize,
 }
 
 const UI_CLASS: &str = "DadaGameCandWnd";
+/// 流光/星点背景动画的刷新定时器（仅可见且 BgStyle=2/3 时运行）
+const ANIM_TIMER: usize = 0x9A12;
 
 impl GameUi {
     fn new() -> Self {
@@ -917,8 +1537,9 @@ impl GameUi {
                 };
                 let _ = RegisterClassExW(&wc);
             });
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            let h = CreateWindowExW(
+                // WS_EX_LAYERED：与 TSF 候选窗一样支持 GlassAlpha 整窗透明度
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -931,7 +1552,12 @@ impl GameUi {
                 hinst,
                 Some(Box::into_raw(Box::new(state2)) as *const _),
             )
-            .unwrap_or_default()
+            .unwrap_or_default();
+            if !h.is_invalid() {
+                // Win11 圆角，与 TSF 候选窗一致
+                crate::game_theme::apply_round_corners(h);
+            }
+            h
         };
         Self { hwnd, state }
     }
@@ -939,44 +1565,60 @@ impl GameUi {
     fn hide(&self) {
         unsafe {
             if !self.hwnd.is_invalid() {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
     }
 
-    fn update(&self, resp: &TsfResponse) {
-        if resp.preedit.is_empty() && resp.candidates.is_empty() {
+    /// 【v393】显示候选：`visible` 为本次要画的候选（普通态前 N 个 / 展开态整个 5 行块），
+/// `hl` 为可见列表内高亮下标，`expanded/cols` 决定单行还是 5 行网格。
+    /// 组字串（拼音）已内联在游戏输入框里，候选窗只负责候选；空列表就藏窗。
+    fn show(&self, visible: &[String], comments: &[String], hl: usize, expanded: bool, cols: usize) {
+        if visible.is_empty() {
             self.hide();
             return;
         }
         if let Ok(mut s) = self.state.lock() {
-            s.preedit = resp.preedit.clone();
-            s.candidates = resp.candidates.clone();
-            s.highlight = resp.highlight.min(resp.candidates.len().saturating_sub(1));
+            s.candidates = visible.to_vec();
+            s.comments = comments.to_vec();
+            s.comments.resize(visible.len(), String::new());
+            s.highlight = hl.min(visible.len().saturating_sub(1));
+            s.expanded = expanded;
+            s.cols = cols.clamp(3, 9);
         }
         if self.hwnd.is_invalid() {
             return;
         }
         unsafe {
-            self.place();
+            let t = crate::game_theme::Tokens::load();
+            self.place(&t);
             let _ = InvalidateRect(self.hwnd, None, true);
+            // 与 TSF 候选窗一样：毛玻璃样式用 GlassAlpha 控制整窗不透明度，其它样式不透明
+            let alpha = if t.bg_style == 1 { t.glass_alpha } else { 255 };
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if t.bg_style == 2 || t.bg_style == 3 {
+                let _ = SetTimer(self.hwnd, ANIM_TIMER, 60, None);
+            } else {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER);
+            }
         }
     }
 
     /// 位置：前台窗口客户区底部居中（聊天框一般在那附近），并抬回屏内
-    unsafe fn place(&self) {
+    unsafe fn place(&self, t: &crate::game_theme::Tokens) {
+        let st = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+        let (w, h) = measure(&st, t);
         let mut rc = RECT::default();
-        let (w, h) = (640, 78);
         let fg = GetForegroundWindow();
         if !fg.is_invalid() && GetClientRect(fg, &mut rc).is_ok() {
-            let mut tl = windows::Win32::Foundation::POINT {
+            let mut tl = POINT {
                 x: (rc.right - rc.left) / 2,
                 y: rc.bottom,
             };
             let _ = ClientToScreen(fg, &mut tl);
-            let x = (tl.x - w / 2).max(0);
-            let y = (tl.y - h - 120).max(0);
+            let (x, y) = crate::game_theme::clamp_to_workarea(tl.x - w / 2, tl.y - h - 120, w, h, 8);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -1037,7 +1679,12 @@ unsafe fn ui_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
-            // 只回传给主循环做配置检查（见 spawn 里的 msg.message == WM_TIMER 分支）
+            if wparam.0 == ANIM_TIMER {
+                // 流光/星点背景：60ms 重绘一帧
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            // 其余定时器回传给主循环做配置检查（见 spawn 里的 WM_TIMER 分支）
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
@@ -1048,107 +1695,156 @@ unsafe fn ui_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     }
 }
 
-/// DrawTextW / GetTextExtentPoint32W 的安全包装：**空串一律不调**。
-///
-/// 【为什么必须跳过（v224 崩溃根因）】windows-rs 对这两个 API 的封装是
-/// `f(hdc, text.as_ptr(), text.len(), ...)`。空 `Vec<u16>` 的 `as_ptr()`
-/// **不是空指针**，而是 `NonNull::dangling()` —— u16 的对齐值 **0x2**。
-/// 而 user32 的 DrawText 即使 `cchText == 0` 也会解引用 `lpchtext`
-/// （读它判断有没有内容），于是变成「访问违例 reading 0x2」，
-/// 异常发生在 user32 内部（本次定位：`user32 + 0x24702`，正好在 `DrawTextW`
-/// 里），再被 Windows 包装成 `0xC000041d`，整个引擎进程**直接消失**。
-///
-/// 触发条件在游戏通道里非常常见：`GameUi::update()` 只在「组字串和候选都为空」
-/// 时才隐藏窗口，所以「候选还在、组字串已被清空」的响应（选字/上屏后的重绘）
-/// 会拿着空 preedit 去画 —— 玩家打得越多崩得越密，表现为"游戏里动不动就打不了字"，
-/// 而且引擎一死，桌面输入法也一起没了。
-///
-/// 内存 DC 上同样的参数复现不出来，就是因为那里每次传的都是真缓冲区
-/// （见 `_repro_dangling.py`：`cch=0 + ptr=0x2` 立即 AV，`cch=0 + NULL` 反而没事）。
-unsafe fn draw_text(hdc: HDC, text: &mut [u16], rc: &mut RECT, flags: DRAW_TEXT_FORMAT) -> i32 {
-    if text.is_empty() {
-        return 0;
+/// 候选标签：与 `dada-tsf/src/cand_window.rs::item_label` 一致
+/// （列号循环 1..9；译文候选显示成 `N.译:xxx`）
+fn item_label(word: &str, comment: &str, col_idx: usize) -> String {
+    let n = (col_idx % 9) + 1;
+    if comment == "译" {
+        format!("{n}.译:{word}")
+    } else {
+        format!("{n}.{word}")
     }
-    DrawTextW(hdc, text, rc, flags)
 }
 
-/// 同上：空串直接返回 (0, 0)，不碰 GDI。
-unsafe fn text_extent(hdc: HDC, text: &[u16]) -> SIZE {
-    if text.is_empty() {
-        return SIZE::default();
+/// 展开态 5 行网格列几何：与 `cand_window::make_layout` 的 expanded 分支一致
+/// （每列宽取该列最宽标签、最小 24；列间距 12）。返回 (每列左边界, 内容总宽)。
+unsafe fn grid_geometry(hdc: HDC, st: &UiState, cols: usize, rows: usize) -> (Vec<i32>, i32) {
+    let mut col_w = vec![0i32; cols];
+    for i in 0..st.candidates.len().min(cols * rows) {
+        let col = i % cols;
+        let comment = st.comments.get(i).map(|s| s.as_str()).unwrap_or("");
+        let label = item_label(&st.candidates[i], comment, col);
+        let w = crate::game_theme::text_width(hdc, &label);
+        if w > col_w[col] {
+            col_w[col] = w;
+        }
     }
-    let mut sz = SIZE::default();
-    let _ = GetTextExtentPoint32W(hdc, text, &mut sz);
-    sz
+    for w in col_w.iter_mut() {
+        *w = (*w).max(24);
+    }
+    let mut col_x = Vec::with_capacity(cols);
+    let mut x = 0i32;
+    for ci in 0..cols {
+        if ci > 0 {
+            x += 12;
+        }
+        col_x.push(x);
+        x += col_w[ci];
+    }
+    (col_x, x)
 }
 
-unsafe fn paint(hdc: HDC, rc: &RECT, st: &UiState) {
-    // 与 PC 候选窗夜间配色一致（用户当前配色 dada_endfield）
-    let bg = COLORREF(0x002F2623);
-    let fg = COLORREF(0x00D4CCC8);
-    let hl = COLORREF(0x00288CF2);
-    let comment = COLORREF(0x0090827A);
-    stage(61); // CreateSolidBrush + FillRect
-    let b = CreateSolidBrush(bg);
-    let _ = FillRect(hdc, rc, b);
-    let _ = DeleteObject(HGDIOBJ(b.0));
-    let _ = SetBkMode(hdc, TRANSPARENT);
-
-    let face: Vec<u16> = "Microsoft YaHei UI"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let font = CreateFontW(
-        -18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32,
-        (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
-        PCWSTR(face.as_ptr()),
-    );
-    let bold = CreateFontW(
-        -20, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32,
-        (FF_DONTCARE.0 as u32) | (DEFAULT_PITCH.0 as u32),
-        PCWSTR(face.as_ptr()),
-    );
-    stage(62); // CreateFontW + SelectObject
+/// 按当前候选（单行前 N 个 / 展开 5 行网格）与主题字号算候选窗尺寸；
+/// 边距、间距、列宽算法与 `dada-tsf/src/cand_window.rs::make_layout` 一致。
+unsafe fn measure(st: &UiState, t: &crate::game_theme::Tokens) -> (i32, i32) {
+    let hdc = CreateCompatibleDC(None);
+    if hdc.0.is_null() {
+        return (180, 40);
+    }
+    let font = t.make_font(400);
     let old = SelectObject(hdc, HGDIOBJ(font.0));
-
-    let _ = SetTextColor(hdc, comment);
-    let mut pre: Vec<u16> = st.preedit.encode_utf16().collect();
-    let mut r1 = RECT { left: 14, top: 6, right: rc.right - 230, bottom: 34 };
-    stage(63); // DrawTextW preedit
-    let _ = draw_text(hdc, &mut pre, &mut r1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    let mut tip: Vec<u16> = "游戏输入 · Enter 发送 / Esc 关闭".encode_utf16().collect();
-    let mut r1b = RECT { left: rc.right - 240, top: 6, right: rc.right - 12, bottom: 34 };
-    stage(64); // DrawTextW tip
-    let _ = draw_text(hdc, &mut tip, &mut r1b, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
-
-    let _ = SelectObject(hdc, HGDIOBJ(bold.0));
-    let mut x = 14;
-    for (i, c) in st.candidates.iter().take(9).enumerate() {
-        let label = format!("{}.{}", (i + 1) % 10, c);
-        let wide: Vec<u16> = label.encode_utf16().collect();
-        stage(65); // GetTextExtentPoint32W
-        let sz = text_extent(hdc, &wide);
-        if x + sz.cx > rc.right - 14 {
-            break;
+    let lh = crate::game_theme::line_h(hdc, t.font_px);
+    let (pad_x, pad_y) = (12i32, 7i32);
+    let cols = st.cols.clamp(3, 9).max(1);
+    let n = st.candidates.len();
+    let (w, h) = if st.expanded {
+        let rows = ((n + cols - 1) / cols).clamp(1, 5);
+        let (_, content_w) = grid_geometry(hdc, st, cols, rows);
+        (
+            pad_x * 2 + content_w.max(80),
+            pad_y * 2 + lh * rows as i32,
+        )
+    } else {
+        let mut content_w = 0i32;
+        for i in 0..n.min(cols) {
+            let comment = st.comments.get(i).map(|s| s.as_str()).unwrap_or("");
+            let label = item_label(&st.candidates[i], comment, i);
+            if i > 0 {
+                content_w += 12;
+            }
+            content_w += crate::game_theme::text_width(hdc, &label);
         }
-        if i == st.highlight {
-            let br = CreateSolidBrush(hl);
-            let pill = RECT { left: x - 4, top: 38, right: x + sz.cx + 4, bottom: 70 };
-            let _ = FillRect(hdc, &pill, br);
-            let _ = DeleteObject(HGDIOBJ(br.0));
-            let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-        } else {
-            let _ = SetTextColor(hdc, fg);
+        (pad_x * 2 + content_w.max(80), pad_y * 2 + lh)
+    };
+    let _ = SelectObject(hdc, old);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteDC(hdc);
+    (w, h)
+}
+
+/// 画候选窗：与 `dada-tsf/src/cand_window.rs::paint` 同一套视觉语言与布局 ——
+/// `game_theme::paint_surface` 画主题背景 + 描边；普通态单行候选，展开态 5 行 × page_size 网格
+/// （每行重复 1..N 序号，数键选“当前行”的第 N 个），高亮用圆角胶囊 pill。
+/// 组字串（拼音）已内联显示在游戏输入框里，这里不再画拼音行。
+unsafe fn paint(hdc: HDC, rc: &RECT, st: &UiState) {
+    let t = crate::game_theme::Tokens::load();
+    stage(61);
+    crate::game_theme::paint_surface(hdc, rc, &t);
+    let font = t.make_font(400);
+    if font.is_invalid() {
+        return;
+    }
+    let old = SelectObject(hdc, HGDIOBJ(font.0));
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let mut tm = TEXTMETRICW::default();
+    let th = if GetTextMetricsW(hdc, &mut tm).as_bool() { tm.tmHeight } else { t.font_px };
+    let lh = th + 6;
+    let (pad_x, pad_y) = (12i32, 7i32);
+    let cols = st.cols.clamp(3, 9).max(1);
+    let n = st.candidates.len();
+
+    if st.expanded {
+        let rows = ((n + cols - 1) / cols).clamp(1, 5);
+        let (col_x, _) = grid_geometry(hdc, st, cols, rows);
+        let max_n = cols * 5;
+        stage(62);
+        for row in 0..rows {
+            let row_y = rc.top + pad_y + row as i32 * lh;
+            for col in 0..cols {
+                let i = row * cols + col;
+                if i >= max_n || i >= n {
+                    break;
+                }
+                let comment = st.comments.get(i).map(|s| s.as_str()).unwrap_or("");
+                let label = item_label(&st.candidates[i], comment, col);
+                let tw = crate::game_theme::text_width(hdc, &label);
+                let x = rc.left + pad_x + col_x.get(col).copied().unwrap_or(0);
+                let y = row_y + ((lh - th) / 2).max(0);
+                let hl = i == st.highlight;
+                if hl {
+                    stage(63);
+                    crate::game_theme::pill(hdc, x - 4, row_y + 2, x + tw + 10, row_y + lh - 2, 8, t.hl_bg);
+                }
+                stage(64);
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let _ = SetTextColor(hdc, COLORREF(if hl { t.hl_fg } else { t.fg }));
+                let _ = TextOutW(hdc, x, y, &wide);
+            }
         }
-        let mut txt: Vec<u16> = label.encode_utf16().collect();
-        let mut rr = RECT { left: x, top: 40, right: x + sz.cx + 4, bottom: 68 };
-        stage(66); // DrawTextW candidate
-        let _ = draw_text(hdc, &mut txt, &mut rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        x += sz.cx + 14;
+    } else {
+        let row_y = rc.top + pad_y;
+        let y = row_y + ((lh - th) / 2).max(0);
+        stage(62);
+        let mut x = rc.left + pad_x;
+        for i in 0..n.min(cols) {
+            let comment = st.comments.get(i).map(|s| s.as_str()).unwrap_or("");
+            let label = item_label(&st.candidates[i], comment, i);
+            let tw = crate::game_theme::text_width(hdc, &label);
+            if x + tw > rc.right - pad_x {
+                break;
+            }
+            let hl = i == st.highlight;
+            if hl {
+                stage(63);
+                crate::game_theme::pill(hdc, x - 5, row_y + 1, x + tw + 8, row_y + lh - 1, 10, t.hl_bg);
+            }
+            stage(64);
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            let _ = SetTextColor(hdc, COLORREF(if hl { t.hl_fg } else { t.fg }));
+            let _ = TextOutW(hdc, x, y, &wide);
+            x += tw + 12;
+        }
     }
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
-    let _ = DeleteObject(HGDIOBJ(bold.0));
 }

@@ -39,6 +39,9 @@ pub mod tsf_proto;
 /// （踩过：安卓 .so 构建 130 个 E0425「cannot find GetForegroundWindow」）。
 #[cfg(windows)]
 pub mod game_ime;
+/// 游戏通道候选窗的主题层（与 dada-tsf/src/theme.rs 共用同一份注册表配色/字体/背景）
+#[cfg(windows)]
+pub mod game_theme;
 /// 任务栏明暗状态的跨进程事实来源（引擎写、各宿进程的 DLL 读）。
 ///
 /// 🔴 同样**必须 gate**：内部用了 `RegGetValueW` / `GetPixel` / `FindWindowW`，

@@ -754,9 +754,9 @@ export default function AppearancePage({
           </Row>
         </CardContent>
       </CollapsibleCard>
-      <CollapsibleCard title={'游戏模式'} desc={'游戏不走 TSF 输入法框架，这里用全局键盘钩子接管：游戏中按 Ctrl+空格 打开中文输入，自带候选窗，选词后直接把文字打进游戏'}>
+      <CollapsibleCard title={'游戏模式'} desc={'UE / Unity / Godot 等游戏不加载哒哒的 TSF 输入法时，用全局键盘钩子接管：在游戏里按 Enter 打开聊天框后直接打拼音，自带候选窗，选词后把文字送进游戏'}>
         <CardContent className="divide-y">
-          <Row title="启用游戏兼容输入" desc="游戏内 Ctrl+空格 打开/关闭中文输入通道（默认关闭，不影响 WASD 移动）">
+          <Row title="启用游戏兼容输入" desc="游戏中按 Enter 打开聊天框后自动接管中文输入（未进入输入态时所有按键原样透传，不影响 WASD 移动）">
             <Switch
               checked={gameOn}
               onCheckedChange={(v) => {
@@ -778,9 +778,9 @@ export default function AppearancePage({
             />
           </Row>
           <div className="py-3 text-xs text-muted-foreground">
-            用法：进入游戏 → 按 <b>Ctrl+空格</b> 打开输入通道（屏幕下方出现候选窗）→ 正常打拼音、数字键选词 →
-            按 <b>Enter</b> 或 <b>Esc</b> 结束（约 20 秒无输入也会自动关闭）。通道关闭时所有按键原样交给游戏，
-            WASD 移动不受影响。全屏/无边框全屏窗口会自动识别，窗口化游戏可把进程名加到上面。
+            用法：进入游戏 → 按 <b>Enter</b> 打开聊天框 → 在 15 秒内直接打拼音、数字键选词、方向键/Tab 翻候选 →
+            按 <b>Enter</b> 发送或 <b>Esc</b> 关闭（约 60 秒无输入也会自动关闭）。未激活时所有按键原样交给游戏，
+            WASD 移动不受影响；游戏用反作弊保护时也能自动识别（无需手填进程名）。
           </div>
         </CardContent>
       </CollapsibleCard>
