@@ -1,8 +1,20 @@
 # 哒哒输入法（DadaIME）
 
-一款**自研解码核**的跨平台中文输入法，覆盖 **Windows** 与 **Android** 双端。
+一款**自研解码核**的跨平台中文输入法，覆盖 **Windows**、**Android** 与 **Linux** 三端。
 
-哒哒输入法为 **Windows TSF + 自研 Rust 解码核**（`ime-core` / `dada_tsf` / `dada_engine`）实现的离线拼音输入法。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
+哒哒输入法由**自研 Rust 解码核**（`ime-core`）驱动：Windows 走自研 TSF 壳（`dada_tsf` / `dada_engine`），Android 走 JNI + YuyanIME 框架，Linux 走 IBus（`ime-linux/`：`dada-ibus` / `dada-panel` / `dada-keyviz`）。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
+
+## 📦 下载
+
+三端安装包统一发布在同一个 [GitHub Release · v389](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v389)：
+
+| 平台 | 安装包 | 版本 |
+|---|---|---|
+| Windows 10 / 11 | [`DadaSetup.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/DadaSetup.exe) | v389 |
+| Android | [`dadashurufa-ime_12180700_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-ime_12180700_release.apk) | 12180700 |
+| Linux（Fedora 44 x86_64 · KDE Wayland / IBus） | [`dadashurufa-0.1.3-1.fc44.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-0.1.3-1.fc44.x86_64.rpm) | 0.1.3 |
+
+Linux 安装：`sudo dnf install ./dadashurufa-0.1.3-1.fc44.x86_64.rpm`（或 `sudo rpm -Uvh …`），装完重启 IBus 或注销重登生效。
 
 > 全离线运行：输入内容不采集、不上传云端，只为输入而存在。**统计只落本机**
 > （`data/input_stats.json`），可在设置里一键关闭或清空，不参与多设备同步。
@@ -36,7 +48,7 @@
 - **只在本机**：`data/input_stats.json`，设置页可关闭 / 清空，不进同步通道
 - **只读接口**：引擎在 `127.0.0.1:5558` 暴露 `/stats`（全量）与 `/stats/live`（轻量），
   供外部挂件（如 BongoCat 的「哒哒输入统计」插件）联动，接口不含任何上屏内容
-  （插件源码：`F:\work\vswin\BongoCat\plugins\dada-stats`）
+  （插件源码见 BongoCat 项目的 `plugins/dada-stats`）
 
 ### 🎨 配色方案 · 整体换肤
 配色是一个**整体主题**，同步作用于**候选窗、组字区、设置界面**等全部界面：
@@ -95,6 +107,32 @@
 - **设置程序**：现代化 Web 界面（WebView2），涵盖外观配色、常用语、剪贴板、快捷键、词库、输入方案等
 - **隐藏窗口**：后端服务以隐藏窗口运行，打开设置不再弹出 cmd 黑框
 
+### 🎮 游戏与引擎兼容
+
+| 引擎 | 文本输入通路 | 哒哒的支持方式 |
+|---|---|---|
+| Unreal Engine（含堡垒之夜） | Slate 走 TSF，加载当前输入法的 TIP DLL | 正常环境走自研 TSF 壳；反作弊拦截第三方 TIP 加载时自动切到游戏通道 |
+| Unity（Windows 独立版） | 传统 IMM32（`ImmGetContext` / `WM_IME_*`） | 不依赖引擎 IME：游戏通道（全局键盘钩子 + 进程外候选窗 + 字符上屏） |
+| Godot（Windows 独立版） | IMM32（`ImmGetContext` / `WM_IME_*`） | 同上，游戏通道 |
+
+**游戏通道工作方式**（设置 → 外观 → 游戏模式开启，默认开启）：
+
+1. 未进入输入态时**一个键都不拦**，WASD/技能键原样交给游戏；
+2. 在游戏里按 **Enter**（开聊天框），或**直接用鼠标点击聊天输入框**（系统光标变成“工”字形 I-beam 时），布防 15 秒，期间第一个字母/数字开始接管；布防期内按 Shift/退格/空格等不会撤销布防（只有 Esc、超时，或点击非文本框区域撤销）；
+3. 候选与桌面候选窗完全一致：默认单行显示 `PageSize` 个候选（当前 9 个），**按 `-` 或 `=` 首次展开成 5 行 × 9 列网格**（展开后每行序号重新从 1 到 9）；展开态里 `=` / `-` 上下移行（移出第 5 行/第 1 行时向引擎翻下一块/上一块 45 条候选并跳到首行/末行），方向键 / Tab / PgUp / PgDn 在网格里移动高亮并自动跨块翻页，**数字键 1–9 选当前行第 N 个，空格选当前高亮**；未展开时方向键左右移动高亮，选词后自动收回单行；联想词按数字选、空格正常打空格；常用语触发态数字交给引擎继续拼触发词；
+4. **内联拼音**：游戏通道是进程外接管，无法像 TSF 那样直接把组字串塞进输入框；因此在组词过程中把拼音实时打进游戏输入框（只对变化的后缀退格/补字），选词时先退格删掉拼音再上屏中文，取消时删掉拼音 —— 观感与普通窗口一致（拼音在输入框，候选窗只显示候选）；
+5. 选词后优先 `SendInput(KEYEVENTF_UNICODE)` 上屏；被反作弊或权限挡住时自动退回 `WM_CHAR` 投递到前台焦点窗口（UE / Unity / Godot 的文本框都从 WM_CHAR 收字符）；
+6. 按 **Enter** 发送（先上屏文本再补发 Enter）或 **Esc** 取消组词（聊天框保持打开；非组词态 Esc 才关闭聊天框）；**发送后聊天框若还开着，直接继续打字即可自动接管**（按系统光标是否可见区分聊天界面与正常游玩，不会吃掉游戏里的 WASD）；切出游戏或 60 秒无输入自动关闸；
+7. 游戏候选窗与桌面候选窗共用同一套主题：配色（ColorData）、字体字号（FontFace / FontPoint）、背景样式（BgStyle：纯色 / 毛玻璃 / 流光 / 星点 / 渐变）、每页候选数（PageSize）、圆角与胶囊高亮都跟随设置实时变化；候选窗默认单行，`=`/`-` 可展开为与桌面一致的 5 行网格列表（译文候选显示 `N.译:xxx`），不再显示拼音行/提示行。
+
+**进程识别**：能读取模块快照的进程，只要加载了 `dada_tsf.dll` 就交给 TSF；加载不到（Unity / Godot 不初始化 TSF、画面走 RawInput、或 EAC 等反作弊保护进程挡住模块枚举）一律判定为需要游戏通道。因此**不需要**为每款游戏维护进程名单，`data/game_procs.txt` 仅用于强制指定个别窗口化游戏。
+
+**已知边界**：
+
+- 独占全屏模式下第三方置顶候选窗可能被游戏画面盖住（文字仍会照常上屏），建议用无边框全屏/窗口化；
+- 反作弊若拦截系统级 `SendInput` 注入，会自动改走 `WM_CHAR`，仍不行时日志会记录 `SendInput(unicode) blocked`；
+- 堡垒之夜（EAC）不会把未签名的第三方 TSF DLL 加载进游戏进程（`dada_tsf.log` 中没有该游戏 PID），这是 EAC 侧的加载拦截，由游戏通道兜底。
+
 ## 📱 Android 端
 
 - **架构**：自研 Rust 解码核（JNI）+ YuyanIME 框架
@@ -103,6 +141,26 @@
 
 ---
 
+## 🐧 Linux 端
+
+- **架构**：面向 KDE Plasma Wayland + IBus 的原生组件 —— `dada-ibus`（IBus 引擎，Rust）、`dada-panel`（自绘候选窗）、`dada-keyviz`（按键可视化）
+- **发行包**：Fedora 44 x86_64 RPM（`ime-linux/packaging/dadashurufa.spec` + `build_rpm.sh`）；`%post` 自动把哒哒登记进 KWin 虚拟键盘与 IBus 切换列表
+- **输入方案**：全拼 / 双拼 / 五笔 86，`Shift` 循环切换；英文直输支持 CapsLock 强制大写，`Ctrl+Space` 任意模式循环切换
+- **词库**：核心词库 + 生僻字库 + 网络热词（`net`）+ 五笔 86（`wubi86`）+ 自学习个人词库（`~/user_dict.txt`，与 Windows / Android 同格式）
+- **候选与外观**：单行候选窗、空格 / 数字选词、`-` / `=` / 方向键翻页；右键候选可「固定到首位 / 删除」；误选降权；标点智能（配对 / 包裹 / 半角）
+- **按键显示**：`dada-keyviz` 实时悬浮显示按键，长按只算一次按下，不会反复闪烁
+
+### 构建（Fedora）
+
+```bash
+# 需要 rustup / cargo、rpm-build、binutils 与桌面 IBus 运行库
+cd ime-linux
+bash packaging/build_rpm.sh
+# 产物：~/rpmbuild/RPMS/x86_64/dadashurufa-<version>-1.fc44.x86_64.rpm
+```
+
+> 公共仓库已内置构建所需资源（`models/hw_ascii.bin` 与 `third_party/vault-core`），clone 后即可独立构建，不依赖仓库外的私有目录。
+
 ## 🧱 项目结构
 
 ```
@@ -110,6 +168,9 @@ dadashurufa/
 ├── src/                  # ime-core：双端共用 Rust 解码核（候选/常用语/剪贴板/统计服务）
 ├── ime-win/              # Windows DLL 导出（JNI/FFI 双端共用入口）
 ├── ime-android/          # Android JNI 解码器
+├── ime-linux/            # Linux 端：IBus 引擎 / 候选面板 / 按键显示 + RPM 打包
+├── keyviz-rust/          # 跨端按键可视化（Windows 全局钩子 / Linux 键帽悬浮窗）
+├── third_party/vault-core/ # DAA 加密库内置副本（MIT，Windows 密码保险箱联动）
 ├── ime-settings/         # Windows 设置程序（Rust + tao/wry WebView2 + 内嵌前端）
 │   └── frontend/         # 设置程序前端（React + Vite）
 ├── dada-tsf/             # 自研 Windows TSF 壳（发行组件）
@@ -145,12 +206,19 @@ REM 然后 Gradle 构建 APK
 gradlew assembleRelease
 ```
 
+### Linux
+
+```bash
+cd ime-linux
+bash packaging/build_rpm.sh   # 在 Fedora 目标机上执行，产物在 ~/rpmbuild/RPMS/x86_64/
+```
+
 ---
 
 ## 📄 协议与致谢
 
 - **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（**GNU AGPL-3.0**；允许商用，但衍生作品与**网络服务**须同样以 AGPL-3.0 开源，见许可证第 13 条）。
 - **发行组件**（`dada-tsf` / `dada_engine` / `ime_core` 解码核 / 自建词库）适用上述许可证。
-- 词库生成数据源：THUOCL（MIT）、jieba（MIT）、pinyin-data / phrase-pinyin-data（MIT）等，详见 `docs/THIRD_PARTY.md`。
+- 词库生成数据源：THUOCL（MIT）、jieba（MIT）、pinyin-data / phrase-pinyin-data（MIT）等，详见 `docs/THIRD_PARTY.md`。`third_party/vault-core` 为作者自有 DAA 项目的 MIT 源码副本。
 - Android 参考 [YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause）。
 - 仓库内 `weasel/`、`rime-ice/`、`_keyviz_ref*/` 等为**开发对照用 GPL 资料，不得随产品分发**；打包请用 `scripts/package_exclude_gpl.ps1`。
