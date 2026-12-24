@@ -165,12 +165,12 @@ echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登�
 - Shift+字母/Shift+数字只在「中文且无组词」时切模式，英文模式大写输入不再被吞
 - 英文直输补 CapsLock 强制大写；Ctrl+Space 任意模式循环切换
 - 词库随包新增 wubi86.dict.yaml、net.dict.yaml（GPL 黑名单照旧排除）
-* Tue Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.2-1
+* Wed Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.2-1
 - 引擎接入自学习：选词即记进个人词库（DADA_USER_DICT），3 秒合并后台写盘，
   键统一用展开后的全拼 —— 与 Windows / 安卓共用同一份词库文件
 - 移植 Windows 的「误选降权」：同一串 30 秒内改选别的词，撤掉前一条
 - 载入个人词库改成无条件（原先"文件存在才 load"会让首次选词落不了盘）
-* Tue Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.1-1
+* Wed Oct 14 2026 LiuFenCN <792818521@qq.com> - 0.1.1-1
 - 候选面板样式对齐 Windows（一行 9 项 + 圆角胶囊 + 主题令牌 conf）
 - 托盘自绘设置窗：写共享 conf，引擎与面板改配置不重启即生效
 - 状态图标按 SNI 规格全量声明，重启后不再隐形
