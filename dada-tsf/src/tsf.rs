@@ -3060,6 +3060,31 @@ impl DadaTsf {
             dlog("v351 undo skipped: whole run already committed (no residual)");
             return false;
         }
+        // 【v390】还有残余拼音在组词里（例：打 biruwo 选「比如」后剩 `wo`）：
+        // 退格应当删残余拼音的最后一个字母（`wo`→`w`），**绝不能**把已经上屏的
+        // 「比如」撤回、把整串 `biruwo` 重新拽回候选区（用户 2026-12-24 明确否定）。
+        // 这里只把本地 preedit/组词状态补齐（宿主可能在选词后清过 composing），
+        // 返回 false 让下面的常规退格路径把这一键送给引擎删字母。
+        if !st.preedit.is_empty() {
+            if self
+                .last_preedit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = st.preedit.clone();
+                self.preedit_len
+                    .store(st.preedit.chars().count() as i32, Ordering::SeqCst);
+                LAST_PREEDIT_MS.store(now_ms(), Ordering::SeqCst);
+            }
+            self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            dlog(&format!(
+                "v390 undo skipped: residual preedit={:?} -> delete last letter",
+                st.preedit
+            ));
+            return false;
+        }
         let resp = self.request(TsfRequest::SetPreedit {
             sid: cur_sid(),
             pinyin: snap.preedit.clone(),
@@ -4760,6 +4785,56 @@ pub(crate) fn heal_key_sink_posted() {
         }
         None => dlog("v389 heal_key_sink_posted: current_tsf is None, skip"),
     }
+}
+
+/// 【v390】由消息窗口 wndproc 在 TSF 线程调用：处理「组词中按 Ctrl+Space」。
+///
+/// 钩子线程（caps_hook_proc）只负责发现按键并投递；真正的动作必须在 TSF 线程：
+/// 组词中切英文要把当前拼音上屏（与 TSF 键路径 `Ctrl+Space -> EN, committed
+/// pinyin` 同语义），再通知引擎 SetAsciiMode(true)、收起候选窗。
+pub(crate) fn cspace_toggle_from_hook_posted() {
+    let new_ascii = !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
+    let Some(tsf) = current_tsf() else {
+        crate::lang_bar::SHARED_ASCII.store(new_ascii, Ordering::SeqCst);
+        send_ascii_fire_and_forget(new_ascii);
+        LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+        dlog(&format!(
+            "v390 hook cspace (posted): no current_tsf -> ascii={new_ascii}"
+        ));
+        return;
+    };
+    let this = &tsf.this;
+    let composing = this.composing.load(Ordering::SeqCst)
+        || !this
+            .last_preedit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+    let mut committed: Option<String> = None;
+    if composing && new_ascii {
+        // 与 TSF 键路径一致：组词中切英文 = 当前拼音直接上屏（组词作废）
+        let r = this.request(TsfRequest::Commit { sid: cur_sid() });
+        if !r.commit_text.is_empty() {
+            committed = Some(r.commit_text.clone());
+            this.commit_text(r.commit_text, false);
+        } else {
+            this.clear_composition();
+        }
+    }
+    let _ = this.request(TsfRequest::SetAsciiMode {
+        sid: cur_sid(),
+        ascii: new_ascii,
+    });
+    this.set_ascii(new_ascii);
+    // 与 TSF 键路径（OnTestKeyDown 的 Ctrl+Space 分支）保持一致：切完即清组词态
+    this.composing.store(false, Ordering::SeqCst);
+    ANY_COMPOSING.store(false, Ordering::SeqCst);
+    this.game_forced_ascii.store(false, Ordering::SeqCst);
+    LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
+    dlog(&format!(
+        "v390 hook cspace (posted) -> ascii={new_ascii} composing={composing} committed={committed:?}"
+    ));
+    crate::lang_bar::refresh_text();
 }
 
 /// 当前焦点 DocumentMgr 的身份（裸指针值，仅作身份比对，不调用）。
@@ -6492,7 +6567,19 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 let fg_ok = foreground_is_ime_host();
                 let enabled = crate::config::current().shortcut_cn_en;
                 let composing = is_any_composing();
-                if active && fg_ok && enabled && !composing {
+                // 【v390】组词中也要能切英文（用户 2026-12-24：「只打了拼音还没上屏，
+                // 按 Ctrl+Space 切英文无效」）。旧闸门 `!composing` 直接跳过。
+                // 组词中切英文不能只翻原子标志：得先把当前拼音上屏/清掉 + 通知引擎
+                // SetAsciiMode，这些只能在 TSF 线程做 —— 投递到 TSF 消息窗处理。
+                if active && fg_ok && enabled {
+                    if composing {
+                        if crate::box_translate::post_cspace_toggle() {
+                            // 吞键：别让宿主/PSReadLine 同时收到这发 Ctrl+Space。
+                            return LRESULT(1);
+                        }
+                        // 消息窗不在（未 Activate）→ 退化为旧的纯标志翻转
+                        dlog("v390 hook composing Ctrl+Space: msg window absent, fallback toggle");
+                    }
                     toggle_ascii_from_hook();
                     // 吞键：应用/PSReadLine 收不到（PSReadLine 默认把 Ctrl+Space 绑到
                     // MenuComplete，不吞的话会边切中英边弹补全菜单）。

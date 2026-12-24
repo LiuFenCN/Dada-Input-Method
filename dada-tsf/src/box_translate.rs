@@ -52,6 +52,10 @@ const WM_DADA_LANGBAR_REFRESH: u32 = WM_APP + 0x301;
 /// 残留的旧注册占坑会让内联 Advise 撞 CONNECT_E_ADVISELIMIT (0x80040201)，
 /// 旧代码只打日志不自愈 → 切回哒哒后按键永远进不了 TSF（中文模式打不出中文）。
 const WM_DADA_HEAL_KEYSINK: u32 = WM_APP + 0x302;
+/// 【v390】低级键盘钩子线程 → TSF 线程：组词中按 Ctrl+Space 切英文。
+/// 组词要上屏/清掉、引擎要 SetAsciiMode，这些只能在 TSF 线程做（钩子线程只
+/// 有一个纯原子标志，直接翻会留下"看着切了、组词还在"的半截状态）。
+const WM_DADA_CSPACE_TOGGLE: u32 = WM_APP + 0x303;
 /// 三连空格时间窗（ms）。weasel 同值。
 const TRIPLE_WINDOW_MS: u64 = 300;
 /// 同一次按键的重复 Test 调用去重窗口（ms）。Word 类宿主会对同一次按键多次
@@ -521,6 +525,11 @@ unsafe extern "system" fn translate_wnd_proc(
         crate::tsf::heal_key_sink_posted();
         return LRESULT(0);
     }
+    // 【v390】钩子线程按下的组词中 Ctrl+Space：在 TSF 线程上提交残余拼音 + 切英文。
+    if msg == WM_DADA_CSPACE_TOGGLE {
+        crate::tsf::cspace_toggle_from_hook_posted();
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -608,6 +617,24 @@ pub(crate) fn post_heal_key_sink() -> bool {
         PostMessageW(
             Some(HWND(raw as *mut core::ffi::c_void)),
             WM_DADA_HEAL_KEYSINK,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// 【v390】钩子线程：请求 TSF 线程处理「组词中按 Ctrl+Space」。
+/// 返回 false = 消息窗不存在（未 Activate），调用方自行兜底。
+pub(crate) fn post_cspace_toggle() -> bool {
+    let raw = MSG_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_DADA_CSPACE_TOGGLE,
             WPARAM(0),
             LPARAM(0),
         )
