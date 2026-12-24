@@ -1182,15 +1182,16 @@ fn dict_dir() -> std::path::PathBuf {
 /// libpinyin 能打字正是因为它的 C 库走的是这个私有地址。
 /// 所以必须按 IBus 官方库的方式：先查 `IBUS_ADDRESS` / 地址文件，回退 session bus。
 ///
-/// 返回 `None` 表示没找到（调用方回退 session bus）。
 /// 读取 IBus daemon 的私有 D-Bus 地址。
 ///
-/// Wayland 会话下，IBus 把真实地址写在 `~/.config/ibus/bus/<host>-unix-wayland-0`
-/// （当前 daemon 的 PID 写在那里）；而 `<host>-unix-0` 是 **X11 模式**遗留的过期文件，
-/// 里面记录的 PID 早已退出的 daemon、其 socket 已无人监听（连上去会 Connection refused）。
-/// 因此**必须优先匹配 `-unix-wayland-0`**，找不到才回退 `-unix-0`（纯 X11 会话）。
+/// 地址文件名是 `<machine-id>-unix-<display>`：Wayland 下 `<display>` 是 `WAYLAND_DISPLAY`
+/// （`wayland-0` / `wayland-1` / …），X11 下是 `0`。旧地址文件 IBus 不会清理，硬编码
+/// `-unix-wayland-0` 在 `wayland-1` 会话里会读到早已退出的 daemon 地址（Connection refused），
+/// 引擎因此起不来（日志停在“连接 IBus 私有地址”后进程退出）。
 ///
-/// 返回 `None` 表示没找到（调用方回退 session bus）。
+/// 顺序：`IBUS_ADDRESS` → 当前 `WAYLAND_DISPLAY` 对应文件（socket 存活）→ 所有文件中
+/// socket 存活、mtime 最新者（Wayland 优先）→ `None`（调用方回退 session bus）。
+/// 返回 `None` 表示没找到。
 fn ibus_address() -> Option<String> {
     // 1. 环境变量（daemon 拉起引擎时最常设）
     if let Ok(a) = std::env::var("IBUS_ADDRESS") {
@@ -1199,38 +1200,56 @@ fn ibus_address() -> Option<String> {
             return Some(a.to_string());
         }
     }
-    // 2. 地址文件：Wayland 优先 `-unix-wayland-0`，回退 X11 `-unix-0`
-    if let Ok(home) = std::env::var("HOME") {
-        let bus_dir = std::path::Path::new(&home)
-            .join(".config")
-            .join("ibus")
-            .join("bus");
-        if let Ok(entries) = std::fs::read_dir(&bus_dir) {
-            let mut x11_fallback: Option<String> = None;
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let is_wayland = name.ends_with("-unix-wayland-0");
-                let is_x11 = name.ends_with("-unix-0");
-                if !is_wayland && !is_x11 {
-                    continue;
-                }
-                if let Some(addr) = parse_ibus_address(&entry.path()) {
-                    if is_wayland {
-                        // Wayland 是当前会话的真实地址，直接返回
-                        return Some(addr);
-                    } else {
-                        x11_fallback = Some(addr);
+    let home = std::env::var("HOME").ok()?;
+    let bus_dir = std::path::Path::new(&home)
+        .join(".config")
+        .join("ibus")
+        .join("bus");
+
+    // 2. 当前 WAYLAND_DISPLAY 对应的精确地址文件
+    if let Ok(disp) = std::env::var("WAYLAND_DISPLAY") {
+        let disp = disp.trim();
+        if !disp.is_empty() {
+            let disp = disp.rsplit('/').next().unwrap_or(disp);
+            let suffix = format!("-unix-{}", disp);
+            if let Ok(entries) = std::fs::read_dir(&bus_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.ends_with(&suffix) {
+                        if let Some(addr) = parse_ibus_address(&entry.path()) {
+                            if bus_socket_alive(&addr) {
+                                return Some(addr);
+                            }
+                        }
                     }
                 }
             }
-            if let Some(addr) = x11_fallback {
-                return Some(addr);
-            }
         }
     }
-    // 3. 回退：session bus
-    None
+
+    // 3. 扫描全部地址文件：只留 socket 仍存活的，按 mtime 最新优先（Wayland 优先于 X11）
+    let mut cands: Vec<(std::time::SystemTime, u8, String)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&bus_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_wayland = name.contains("-unix-wayland-");
+            let is_x11 = name.ends_with("-unix-0") || name.contains("-unix-:");
+            if !is_wayland && !is_x11 {
+                continue;
+            }
+            let Some(addr) = parse_ibus_address(&entry.path()) else { continue };
+            if !bus_socket_alive(&addr) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            cands.push((mtime, if is_wayland { 1 } else { 0 }, addr));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    cands.into_iter().next().map(|c| c.2)
 }
 
 /// 从 IBus 地址文件内容里提取 `IBUS_ADDRESS=` 行的值。
@@ -1246,6 +1265,17 @@ fn parse_ibus_address(path: &std::path::Path) -> Option<String> {
         }
     }
     None
+}
+
+/// `unix:path=/...` 形式的地址检查 socket 文件是否还在（过期地址文件指向的 socket 已删）。
+fn bus_socket_alive(addr: &str) -> bool {
+    match addr.strip_prefix("unix:path=") {
+        Some(rest) => {
+            let p = rest.split(',').next().unwrap_or(rest);
+            std::path::Path::new(p).exists()
+        }
+        None => true,
+    }
 }
 
 /// 双拼方案名 → 枚举。接受名字或数字 0..6（数字与安卓 JNI 的

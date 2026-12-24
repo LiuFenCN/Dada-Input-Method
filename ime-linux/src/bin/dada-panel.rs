@@ -102,9 +102,17 @@ fn log_to_file(line: &str) {
 
 // ---------------------------------------------------------------- IBus 地址
 
-/// 解析 IBus daemon 的私有 D-Bus 地址（与引擎同款：env → wayland 文件 → x11 文件）。
+/// 解析 IBus daemon 的私有 D-Bus 地址（与引擎同款：env → 地址文件 → session bus）。
 ///
-/// daemon 重启会换地址文件，主循环每 2s 重读一次，变了就重连。
+/// 地址文件名是 `<machine-id>-unix-<display>`，`<display>` 就是会话的显示名：
+/// Wayland 下是 `WAYLAND_DISPLAY`（`wayland-0` / `wayland-1` / …），X11 下是 `DISPLAY` 归一化后的 `0`。
+/// **不能硬编码 `-unix-wayland-0`**：旧地址文件不会被 IBus 删除，会话跑在 `wayland-1` 时
+/// 读 `wayland-0` 会拿到早已退出的 daemon 的过期地址（Connection refused / No such file）。
+///
+/// 顺序：
+/// 1. `IBUS_ADDRESS` 环境变量（ibus-daemon 亲手拉起面板/引擎时会带）；
+/// 2. 当前 `WAYLAND_DISPLAY` 对应的地址文件，且其 socket 仍存在；
+/// 3. 扫描 `*-unix-wayland-*` / `*-unix-*`：只留 socket 仍存在的，按 mtime 取最新（Wayland 优先）。
 fn ibus_address() -> Option<String> {
     if let Ok(a) = std::env::var("IBUS_ADDRESS") {
         let a = a.trim();
@@ -114,30 +122,73 @@ fn ibus_address() -> Option<String> {
     }
     let home = std::env::var("HOME").ok()?;
     let bus_dir = std::path::Path::new(&home).join(".config").join("ibus").join("bus");
-    let entries = std::fs::read_dir(&bus_dir).ok()?;
-    let mut x11_fallback = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_wayland = name.ends_with("-unix-wayland-0");
-        let is_x11 = name.ends_with("-unix-0");
-        if !is_wayland && !is_x11 {
-            continue;
-        }
-        let content = std::fs::read_to_string(entry.path()).ok()?;
-        let addr = content.lines().find_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("IBUS_ADDRESS=")
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-        });
-        if let Some(addr) = addr {
-            if is_wayland {
-                return Some(addr);
+
+    // 当前显示名对应的精确文件
+    if let Ok(disp) = std::env::var("WAYLAND_DISPLAY") {
+        let disp = disp.trim();
+        if !disp.is_empty() {
+            let disp = disp.rsplit('/').next().unwrap_or(disp);
+            let suffix = format!("-unix-{}", disp);
+            if let Ok(entries) = std::fs::read_dir(&bus_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.ends_with(&suffix) {
+                        if let Some(addr) = read_bus_file(&entry.path()) {
+                            if bus_socket_alive(&addr) {
+                                return Some(addr);
+                            }
+                        }
+                    }
+                }
             }
-            x11_fallback = Some(addr);
         }
     }
-    x11_fallback
+
+    // 回退：所有现存地址文件里取 socket 仍存活、mtime 最新的
+    let mut cands: Vec<(std::time::SystemTime, u8, String)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&bus_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_wayland = name.contains("-unix-wayland-");
+            let is_x11 = name.ends_with("-unix-0") || name.contains("-unix-:");
+            if !is_wayland && !is_x11 {
+                continue;
+            }
+            let Some(addr) = read_bus_file(&entry.path()) else { continue };
+            if !bus_socket_alive(&addr) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            cands.push((mtime, if is_wayland { 1 } else { 0 }, addr));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    cands.into_iter().next().map(|c| c.2)
+}
+
+/// 读取 IBus 地址文件里的 `IBUS_ADDRESS=` 行。
+fn read_bus_file(path: &std::path::Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    content.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("IBUS_ADDRESS=")
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+    })
+}
+
+/// `unix:path=/...` 形式的地址检查 socket 文件是否还在（过期地址文件指向的 socket 已删）。
+fn bus_socket_alive(addr: &str) -> bool {
+    match addr.strip_prefix("unix:path=") {
+        Some(rest) => {
+            let p = rest.split(',').next().unwrap_or(rest);
+            std::path::Path::new(p).exists()
+        }
+        None => true,
+    }
 }
 
 // ---------------------------------------------------------------- 消息
@@ -1787,7 +1838,10 @@ async fn main() {
     }
     // 托盘挂在**会话总线**上，和 IBus 私有总线那条连接互不相干：
     // IBus daemon 重启时图标不能跟着消失。
-    tokio::spawn(serve_tray(tx.clone(), font));
+    // 🔴 不在启动时无条件注册：只有真正拿到 `org.freedesktop.IBus.Panel` 名的主面板
+    // 才显示托盘图标。否则（旧安装残留、第二个实例、连错总线）每个进程都会往托盘
+    // 塞一个图标 —— 用户看到两个一模一样的「哒」，而且点到的可能是没连上 IBus 的那个。
+    let mut tray_started = false;
 
     loop {
         let Some(addr) = ibus_address() else {
@@ -1826,6 +1880,10 @@ async fn main() {
             }
         };
         log::info!("[dada-panel] Panel 名已就位，等 daemon 调用");
+        if !tray_started {
+            tray_started = true;
+            tokio::spawn(serve_tray(tx.clone(), font.clone()));
+        }
 
         // 守护循环：
         // 1. IBus 地址文件一变（daemon 重启）→ 重连新总线；
