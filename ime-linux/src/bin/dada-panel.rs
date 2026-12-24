@@ -1861,6 +1861,14 @@ async fn main() {
                     Ok(b) => match b.build().await {
                         Ok(c) => c,
                         Err(e) => {
+                            if tray_started {
+                                // 本进程之前已经拿到过 Panel 名并挂出了托盘图标：现在占名失败
+                                // 说明同一 IBus daemon 上已有新的主面板（daemon 重启后 KWin
+                                // 拉起了新 panel，或旧 panel 残留）。必须直接退出让 SNI 连接
+                                // 断开，否则旧托盘图标会一直留在系统托盘里形成多个「哒」。
+                                log::warn!("[dada-panel] 占名失败：{e}；本进程已非主面板，退出以撤下旧托盘图标");
+                                std::process::exit(0);
+                            }
                             log::warn!("[dada-panel] 占名失败：{e}（stock 面板还在？3s 后重试）");
                             tokio::time::sleep(Duration::from_secs(3)).await;
                             continue;
