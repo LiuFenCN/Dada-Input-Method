@@ -36,6 +36,7 @@ Requires:       ibus-panel
 Requires:       kwin
 # dada-panel 光栅化候选字（实测这台机器只有这份 CJK 字体可用，dada-panel.rs load_font）
 Requires:       google-noto-sans-mono-cjk-vf-fonts
+BuildRequires:  binutils
 
 %description
 哒哒输入法（Dadashurufa）：自研解码核的中文输入法，支持全拼、双拼（小鹤方案）
@@ -51,6 +52,10 @@ IBus 按组件描述按需拉起引擎。解码逻辑与词库随包分发（词
 %build
 # 依赖在构建机上已有 cargo 缓存；--offline 防止 rpmbuild 环境里悄悄联网。
 # 根包是 ime-core（workspace 根），必须 -p 指到 ime-linux，否则报 no bin target。
+# 路径重映射：不把构建机的 /home/<user>/.cargo/... 绝对路径带进发布二进制
+# （ring 的 C 源码注释里会带 CFLAGS 绝对路径，Rust 诊断也带路径）。
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/build -ffile-prefix-map=$(pwd)=/build/dadashurufa"
 cargo build --release --offline -p ime-linux --bin dada-ibus --bin dada-panel --bin dada-keyviz
 
 %install
@@ -65,6 +70,12 @@ install -m 755 target/release/dada-ibus      %{buildroot}%{_bindir}/dada-ibus
 install -m 755 target/release/dada-panel     %{buildroot}%{_bindir}/dada-panel
 # 按键显示：Windows 端一直有 dada_keyviz.exe，Linux 端 0.1.2 才补上
 install -m 755 target/release/dada-keyviz    %{buildroot}%{_bindir}/dada-keyviz
+
+# 清掉 annobin 构建注释节：fedora 的 annobin 插件会在 ELF 里记下 C 源文件的
+# 构建机绝对路径（/home/<user>/.cargo/...），上面的 -ffile-prefix-map 管不到它。
+for b in dada-ibus dada-panel dada-keyviz; do
+  objcopy --remove-section=.annobin.notes %{buildroot}%{_bindir}/$b
+done
 
 # 引擎包装：<exec> 拉起的就是它，负责给用户词库等环境变量固化默认值
 cat > %{buildroot}%{_bindir}/dada-ibus-launch.sh <<'EOF'

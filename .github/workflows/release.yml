@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - 'linux-v*'
 
 permissions:
   contents: write
@@ -21,13 +22,28 @@ jobs:
           set -e
           TAG="${GITHUB_REF_NAME}"
           NOTES=".github/release-notes/${TAG}.md"
+          case "$TAG" in
+            linux-*)
+              TITLE="哒哒输入法 Linux ${TAG#linux-v}"
+              ;;
+            *)
+              TITLE="哒哒输入法 ${TAG}"
+              ;;
+          esac
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"
           else
             if [ -f "$NOTES" ]; then
-              gh release create "$TAG" --title "哒哒输入法 ${TAG}" --notes-file "$NOTES"
+              gh release create "$TAG" --title "$TITLE" --notes-file "$NOTES"
             else
-              gh release create "$TAG" --title "哒哒输入法 ${TAG}" --generate-notes
+              gh release create "$TAG" --title "$TITLE" --generate-notes
             fi
           fi
-          gh release upload "$TAG" publish/DadaSetup.exe publish/dadashurufa-ime_12180700_release.apk --clobber
+          case "$TAG" in
+            linux-*)
+              gh release upload "$TAG" publish/dadashurufa-*.rpm --clobber
+              ;;
+            *)
+              gh release upload "$TAG" publish/DadaSetup.exe publish/dadashurufa-ime_12180700_release.apk --clobber
+              ;;
+          esac

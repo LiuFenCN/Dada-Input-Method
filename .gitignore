@@ -226,4 +226,5 @@ packaging-win/staging/
 /refresh_input.ps1
 /cap_settings_win.ps1
 /check_setting_win.ps1
-/enum_windows.ps1/build_weasel_*.bat
+/enum_windows.ps1
+/build_weasel_*.bat
