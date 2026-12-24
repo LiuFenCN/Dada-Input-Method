@@ -407,7 +407,7 @@ impl PanelService {
 // **StatusNotifierItem**，而 SNI 就是一个挂在会话总线上的 D-Bus 对象 —— 不需要
 // GTK，用面板已有的 zbus 直接实现。
 //
-// 图标用 `IconPixmap` 自己画（中/双/英 三档），因为：
+// 图标用 `IconPixmap` 自己画（中/双/五/英 四档），因为：
 // - `IconName` 要走主题，我们没随包发图标；
 // - 档位必须一眼分得出来，否则用户以为"英文档=输入法坏了"。
 //
@@ -1319,6 +1319,7 @@ const SET_FONT_PX: i32 = 15;
 enum Act {
     Mode(&'static str),
     Scheme(&'static str),
+    Ascii(bool),
     Fuzzy(&'static str),
     Bg(u32),
     Dark(bool),
@@ -1369,12 +1370,18 @@ fn settings_rows(t: &ui_config::Tokens) -> Vec<Row> {
 
     vec![
         (
+            "输入语言",
+            vec![
+                ("中文".into(), Act::Ascii(false), !ec.ascii),
+                ("英文".into(), Act::Ascii(true), ec.ascii),
+            ],
+        ),
+        (
             "输入方案",
             vec![
                 ("全拼".into(), Act::Mode("pinyin"), mode == "pinyin"),
                 ("双拼".into(), Act::Mode("double"), mode == "double"),
                 ("五笔".into(), Act::Mode("wubi"), mode == "wubi"),
-                ("英文".into(), Act::Mode("english"), mode == "english"),
             ],
         ),
         (
@@ -1435,6 +1442,7 @@ fn apply(act: Act, t: &ui_config::Tokens) {
     let (key, value) = match act {
         Act::Mode(v) => ("mode", v.to_string()),
         Act::Scheme(v) => ("dp_scheme", v.to_string()),
+        Act::Ascii(on) => ("ascii", if on { "1" } else { "0" }.to_string()),
         Act::Bg(n) => ("bg_style", n.to_string()),
         Act::Dark(b) => ("dark", if b { "1" } else { "0" }.to_string()),
         Act::Font(d) => {
@@ -1466,12 +1474,11 @@ fn apply(act: Act, t: &ui_config::Tokens) {
         return;
     }
     log::info!("[dada-panel] 设置窗：{key} = {value}");
-    if matches!(act, Act::Mode(_)) {
-        // 托盘徽章（中/双/英）读的是**运行态**文件，引擎要等下一次按键才回写；
+    if matches!(act, Act::Mode(_) | Act::Ascii(_)) {
+        // 托盘徽章（中/双/五/英）读的是**运行态**文件，引擎要等下一次按键才回写；
         // 这里按刚写进 conf 的意图先补一份，点完图标立刻变色。引擎随后
-        // `apply_conf_if_changed` 也会把模式对齐 conf，两边不会互相踩。
-        let mut ec = ui_config::engine_conf();
-        ec.mode = value.clone();
+        // `apply_conf_if_changed` 也会把模式/英文态对齐 conf，两边不会互相踩。
+        let ec = ui_config::engine_conf();
         ui_config::write_state(&ec.to_state());
     }
 }

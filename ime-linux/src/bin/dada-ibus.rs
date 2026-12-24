@@ -90,6 +90,10 @@ mod keysym {
     pub const KP_SPACE: u32 = 0xff80;
     pub const MINUS: u32 = 0x002d;
     pub const EQUALS: u32 = 0x003d;
+    pub const PERIOD: u32 = 0x002e;
+    pub const GRAVE: u32 = 0x0060;
+    pub const PAGE_UP: u32 = 0xff55;
+    pub const PAGE_DOWN: u32 = 0xff56;
 
     /// 字母 A-Z 的 keysym 恒等于其ASCII 码（X11 规范），按区间判断即可。
     pub fn is_ascii_letter(v: u32) -> bool {
@@ -127,7 +131,11 @@ mod modmask {
     pub const MODIFIER_MASK: u32 = (1 << 28) - 1;
 }
 
-/// 输入子模式。
+/// 输入方案（中文下）。
+///
+/// 🔴 英文不再是一种“方案”：它和 Windows 的 `ascii_mode` 一样是独立的
+/// 中/英直通态（`EngineState::ascii`）。旧版把英文塞进方案环，导致
+/// `Ctrl+Space` 一次在 全拼/双拼/五笔/英文 四档里循环，英文还要走候选联想。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     /// 全拼。
@@ -136,31 +144,25 @@ enum Mode {
     DoublePinyin,
     /// 五笔 86（v382 起 Linux 端也有；码表 `wubi86.dict.yaml`，四码上限）。
     Wubi,
-    /// 英文直输。
-    English,
 }
 
 impl Mode {
-    /// 名称（用于日志）。
+    /// 名称（用于日志/运行态）。
     fn name(self) -> &'static str {
         match self {
             Mode::Pinyin => "全拼",
             Mode::DoublePinyin => "双拼",
             Mode::Wubi => "五笔",
-            Mode::English => "英文",
         }
     }
 
-    /// Shift 切换顺序：全拼 → 双拼 → 五笔 → 英文 → 全拼。
-    ///
-    /// 全拼与双拼相邻，方便习惯双拼的用户少按一次 Shift；五笔排在双拼后，
-    /// 与 Windows 端设置页的方案顺序一致（全拼/双拼/五笔）。
+    /// 方案环（Ctrl+`）：全拼 → 双拼 → 五笔 → 全拼，与 Windows `CycleSchema`
+    /// 的 v382 顺序一致。
     fn next(self) -> Mode {
         match self {
             Mode::Pinyin => Mode::DoublePinyin,
             Mode::DoublePinyin => Mode::Wubi,
-            Mode::Wubi => Mode::English,
-            Mode::English => Mode::Pinyin,
+            Mode::Wubi => Mode::Pinyin,
         }
     }
 }
@@ -190,7 +192,20 @@ struct EngineState {
     cursor: usize,
     /// 当前页首项在完整候选表里的下标。由 [`Self::turn_page`] **唯一**写入。
     page_start: usize,
+    /// 中文方案（全拼/双拼/五笔）。
     mode: Mode,
+    /// 中/英直通态：true = 英文，按键原样交给应用（无 preedit、无候选）。
+    ascii: bool,
+    /// 中文标点模式（默认开；Ctrl+. 切换）。关闭时标点原样交给应用。
+    punct_mode: bool,
+    /// 全角/半角（Shift+Space；与 Windows 一致，作用于英文直通态的字母/数字/空格）。
+    full_shape: bool,
+    /// 中文引号开合态（smart_punct 配对用；句末标点后复位）。
+    cn_quote_open: bool,
+    cn_quote_single_open: bool,
+    /// 最近一次引擎上屏是否以 ASCII 数字结尾 + 时间戳（数字后 `.` / `:` 保持半角）。
+    last_emit_ends_digit: bool,
+    last_emit_ms: u64,
 }
 
 impl Default for EngineState {
@@ -203,6 +218,13 @@ impl Default for EngineState {
             cursor: 0,
             page_start: 0,
             mode: Mode::Pinyin,
+            ascii: false,
+            punct_mode: true,
+            full_shape: false,
+            cn_quote_open: false,
+            cn_quote_single_open: false,
+            last_emit_ends_digit: false,
+            last_emit_ms: 0,
         }
     }
 }
@@ -295,6 +317,74 @@ impl EngineState {
         self.cursor = 0;
         true
     }
+
+    /// 记一笔刚上屏的文本（smart_punct 判断“数字后的 . / : 保持半角”用）。
+    fn note_emit(&mut self, text: &str) {
+        if let Some(last) = text.chars().last() {
+            self.last_emit_ends_digit = last.is_ascii_digit();
+            self.last_emit_ms = ui_config::now_ms();
+        }
+    }
+
+    fn tail_ends_with_digit(&self) -> bool {
+        self.last_emit_ends_digit
+            && ui_config::now_ms().saturating_sub(self.last_emit_ms) <= 15_000
+    }
+
+    /// 中文标点智能（对齐 Windows `tsf_proto.rs::smart_punct`）：
+    /// 全角映射 + 引号/单引号配对 + 数字后的 `.`/`:` 保持半角。
+    /// 返回 `None` 表示该键不归标点映射管（照旧交给应用）。
+    fn smart_punct(&mut self, ch: char) -> Option<String> {
+        let tail_digit = self.tail_ends_with_digit();
+        let out: &str = match ch {
+            ',' => "，",
+            '?' => "？",
+            '!' => "！",
+            ';' => "；",
+            '~' => "…",
+            '(' => "（",
+            ')' => "）",
+            '[' => "【",
+            ']' => "】",
+            '.' => {
+                if tail_digit {
+                    "."
+                } else {
+                    "。"
+                }
+            }
+            ':' => {
+                if tail_digit {
+                    ":"
+                } else {
+                    "："
+                }
+            }
+            '"' => {
+                self.cn_quote_open = !self.cn_quote_open;
+                if self.cn_quote_open {
+                    "“"
+                } else {
+                    "”"
+                }
+            }
+            '\'' => {
+                self.cn_quote_single_open = !self.cn_quote_single_open;
+                if self.cn_quote_single_open {
+                    "‘"
+                } else {
+                    "’"
+                }
+            }
+            _ => return None,
+        };
+        // 句末标点关闭引号态：下一句的第一个引号应重新从左引号开始。
+        if matches!(out, "。" | "！" | "？") {
+            self.cn_quote_open = false;
+            self.cn_quote_single_open = false;
+        }
+        Some(out.to_string())
+    }
 }
 
 /// 共享解码会话（持有词库）。
@@ -383,14 +473,15 @@ impl DadaEngine {
 
     /// 配置热应用：conf 的 mtime 变了才重读并生效。
     ///
-    /// 🔴 **模式每次都对齐 conf**，不按"快照变没变"去重：设置窗点「全拼」时，
+    /// 🔴 **方案每次都对齐 conf**，不按"快照变没变"去重：设置窗点「全拼」时，
     /// conf 里写的值可能和引擎快照本来就一样（默认就是全拼），只有**运行态**是
-    /// 双拼（用户 Shift 切的）—— 按快照去重会让这一点击了没反应。
-    /// 而 Shift 循环本身不写 conf，所以两次改文件之间不会互相踩。
+    /// 双拼（Ctrl+` 切的）—— 按快照去重会让这一点击了没反应。
+    /// 英文直通态（`ascii`）同样在设置窗 / Ctrl+Space 之间以 conf 为持久化真源：
+    /// Ctrl+Space 切换时引擎会把 `ascii=` 写回 conf，见 `toggle_ascii`。
     ///
     /// 方案/模糊音是**贵**的（`set_scheme` / `set_fuzzy_config` 会重建音节索引、
     /// 重叠加个人词库），只在值真的变了时做。
-    fn apply_conf_if_changed(&mut self) {
+    async fn apply_conf_if_changed(&mut self) {
         let now = ui_config::conf_mtime();
         if now == self.conf_mtime {
             return;
@@ -411,21 +502,40 @@ impl DadaEngine {
             log::info!("[dada-ibus] 配置热应用：模糊音 -> {:?}", conf.fuzzy);
         }
 
-        let want = parse_mode(&conf.mode);
-        let switched = self.with_state(|st| {
-            if st.mode == want {
-                return false;
-            }
-            // 切模式必须清空组字区：`abc` 在全拼和双拼下是两种键码，
-            // 留着旧缓冲区换模式会解出莫名其妙的词（同 Shift 循环的处理）。
-            st.mode = want;
-            st.reset();
-            true
-        });
-        if switched {
-            log::info!("[dada-ibus] 配置热应用：模式 -> {}", want.name());
+        let want_mode = parse_mode(&conf.mode);
+        let want_ascii = conf.ascii;
+
+        // 切英文时若正在组词：先提交高亮候选（与 Ctrl+Space 一致）。
+        let (cur_ascii, composing) = self.with_state(|st| (st.ascii, st.composing()));
+        if !cur_ascii && want_ascii && composing {
+            let _ = self.commit_highlighted().await;
         }
-        publish_state(want, &self.conf);
+
+        let (mode_changed, ascii_changed) = self.with_state(|st| {
+            let mc = st.mode != want_mode;
+            let ac = st.ascii != want_ascii;
+            if mc {
+                st.mode = want_mode;
+            }
+            if ac {
+                st.ascii = want_ascii;
+            }
+            if mc || ac {
+                // 切模式/切语言必须清空组字区：`abc` 在全拼和双拼下是两种键码，
+                // 英文直通态也不应留着中文半截缓冲。
+                st.reset();
+            }
+            (mc, ac)
+        });
+        if mode_changed || ascii_changed {
+            self.with_decode(|s| s.reset());
+            log::info!(
+                "[dada-ibus] 配置热应用：模式 -> {}，{}",
+                want_mode.name(),
+                if want_ascii { "英文(直通)" } else { "中文" }
+            );
+        }
+        publish_state(want_mode, want_ascii, &self.conf);
     }
 
     /// 把当前状态同步到 IBus：组字区 + 候选表。
@@ -474,7 +584,10 @@ impl DadaEngine {
         self.emit("CommitText", &(ibus_text(text),))
             .await?;
         self.with_decode(|s| s.reset());
-        self.with_state(|st| st.reset());
+        self.with_state(|st| {
+            st.reset();
+            st.note_emit(text);
+        });
         self.sync_ui().await
     }
 
@@ -502,7 +615,7 @@ impl DadaEngine {
     ///
     /// 🔴 key 必须是**展开后的全拼**：三端共用同一份 user_dict 文件格式，
     /// 双拼若记成键码 `nihc`，这份词库到安卓/Windows 上就查不到（反之亦然）。
-    /// 英文模式没有拼音 key，不记（英文自学习是 mode=3，Linux 端还没有那套候选语义）。
+    /// 英文直通态没有拼音 key，不记（英文直输不计入自学习）。
     fn record_choice(&mut self, word: &str) {
         let (mode, key, spaced) = self.with_state(|st| match st.mode {
             Mode::Pinyin => {
@@ -513,12 +626,11 @@ impl DadaEngine {
                 let disp = st.double_pinyin_display.clone().unwrap_or_default();
                 (Mode::DoublePinyin, disp.replace('\'', ""), disp.replace('\'', " "))
             }
-            Mode::English => (Mode::English, String::new(), String::new()),
             // 【v382】五笔不进自学习：字根码不是拼音 key，记进 user_dict 会串到
             // 全拼/九键那边（PC 端同口径）。
             Mode::Wubi => (Mode::Wubi, String::new(), String::new()),
         });
-        if mode == Mode::English || mode == Mode::Wubi || word.is_empty() || key.is_empty() {
+        if mode == Mode::Wubi || word.is_empty() || key.is_empty() {
             return;
         }
         let now = ui_config::now_ms();
@@ -559,23 +671,44 @@ impl DadaEngine {
     // ---- 按键处理 ----
 
     /// 处理一个按键，返回是否"已消费"。**唯一的状态机驱动入口。**
+    ///
+    /// 快捷键与输入表现对齐 Windows（`dada-tsf/src/tsf.rs::handle_key`）：
+    /// - `Ctrl+Space`：只切换中/英（`ascii`），不再循环全拼/双拼/五笔/英文；
+    /// - `Ctrl+``：切换输入方案（全拼 → 双拼 → 五笔 → 全拼），英文态也生效；
+    /// - `Ctrl+.`：中/英标点切换（仅中文态）；
+    /// - `Shift+Space`：全角/半角（中/英态都生效）；
+    /// - `Shift+字母`：临时英文，直接输出小写字母（不再切模式）；
+    /// - CapsLock：字母直通大写英文并清掉组词；
+    /// - 英文态：其余按键原样交给应用，无 preedit、无候选联想。
     async fn handle_key(&mut self, keyval: u32, state: u32) -> bool {
         // 设置窗改完 conf 不重启引擎就生效：一次 `stat`，变了才读。
-        self.apply_conf_if_changed();
+        self.apply_conf_if_changed().await;
 
         let shift = state & modmask::SHIFT != 0;
         let lock = state & modmask::LOCK != 0;
         let ctrl = state & modmask::CONTROL != 0;
         let alt = state & modmask::MOD1 != 0;
 
-        // Ctrl+Space：循环切换输入模式（标准中英切换热键，任何模式都可用）。
-        // 英文模式下 Shift+字母必须用来打大写，所以不能只靠 Shift+字母切模式，
-        // 否则英文模式里打不出大写、也从英文切不回中文（只能去点托盘或改 conf）。
-        if ctrl && !alt && keyval == keysym::SPACE {
-            if self.is_composing() {
-                let _ = self.commit_highlighted().await;
+        // Ctrl+Space：只切中/英（对齐 Windows）。
+        // 必须在英文直通分支之前处理，否则英文态永远切不回中文。
+        if ctrl && !alt && !shift && keyval == keysym::SPACE {
+            self.toggle_ascii().await;
+            return true;
+        }
+
+        // Ctrl+`：切换中文方案（全拼 → 双拼 → 五笔 → 全拼）。
+        // 与 Windows 一样在英文态也生效，否则英文态按了没反应。
+        if ctrl && !alt && keyval == keysym::GRAVE {
+            self.cycle_schema();
+            return true;
+        }
+
+        // Ctrl+.：中/英标点切换（英文直通态放行给应用，与 Windows 同语义）。
+        if ctrl && !alt && keyval == keysym::PERIOD {
+            if self.with_state(|st| st.ascii) {
+                return false;
             }
-            self.cycle_mode();
+            self.toggle_punct();
             return true;
         }
 
@@ -584,17 +717,61 @@ impl DadaEngine {
             return false;
         }
 
-        // Shift+字母切模式：**仅中文模式且无组词时**。
-        // - 英文模式绝不切模式：Shift+字母要正常输入大写（此前英文空闲时按 Shift+H
-        //   会直接切走模式并吞掉字母，英文大写永远打不出来）；
-        // - Shift+数字也不再切模式（Shift+1 应输出 `!`，此前被吞成一次模式切换）；
-        // - 组词中保留原行为：大写输入会打断拼音，Shift+字母按普通字母进缓冲区。
-        if shift && keysym::is_ascii_letter(keyval) {
-            let (composing, mode) = self.with_state(|st| (st.composing(), st.mode));
-            if !composing && mode != Mode::English {
-                self.cycle_mode();
-                return true;
+        // Shift+Space：全角/半角切换（系统级热键，中/英态都生效——否则英文全角下
+        // 没法用同一个键切回半角）。
+        if shift && keyval == keysym::SPACE {
+            self.toggle_full_shape();
+            return true;
+        }
+
+        // 英文直通：所有按键原样交给应用（不组字、不出候选、不做联想）。
+        // 唯一例外是全角模式：字母/数字/空格由这里转成全角上屏（同 Windows）。
+        if self.with_state(|st| st.ascii) {
+            if self.with_state(|st| st.full_shape) {
+                let kv = if lock && (0x61..=0x7a).contains(&keyval) {
+                    keyval - 0x20
+                } else {
+                    keyval
+                };
+                let ch = if keyval == keysym::KP_SPACE {
+                    Some(' ')
+                } else {
+                    char::from_u32(kv)
+                };
+                if let Some(wide) = ch.and_then(fullwidth_ascii) {
+                    let _ = self.commit_and_reset(&wide.to_string()).await;
+                    return true;
+                }
             }
+            return false;
+        }
+
+        // CapsLock 锁定：字母直通应用输出大写英文，并清掉正在组的词（同 Windows）。
+        if lock && keysym::is_ascii_letter(keyval) {
+            if self.is_composing() {
+                self.with_decode(|s| s.reset());
+                self.with_state(|st| st.reset());
+                let _ = self.sync_ui().await;
+            }
+            return false;
+        }
+
+        // 按住 Shift + 字母 = 临时英文：提交当前组词后直接输出小写字母。
+        // （旧版在空闲中文态用 Shift+字母循环切模式，已改为与 Windows 一致，
+        // 方案切换走 Ctrl+`。）
+        if shift && keysym::is_ascii_letter(keyval) {
+            if self.is_composing() {
+                let _ = self.commit_highlighted().await;
+            }
+            let lower = if (0x41..=0x5a).contains(&keyval) {
+                keyval + 0x20
+            } else {
+                keyval
+            };
+            if let Some(c) = char::from_u32(lower) {
+                let _ = self.commit_and_reset(&c.to_string()).await;
+            }
+            return true;
         }
 
         match keyval {
@@ -616,12 +793,26 @@ impl DadaEngine {
             keysym::SPACE | keysym::KP_SPACE => return self.on_space().await,
             keysym::MINUS => {
                 if self.is_composing() {
-                    return self.on_page(-1).await;
+                    let _ = self.on_page(-1).await;
+                    return true;
                 }
             }
             keysym::EQUALS => {
                 if self.is_composing() {
-                    return self.on_page(1).await;
+                    let _ = self.on_page(1).await;
+                    return true;
+                }
+            }
+            keysym::PAGE_UP => {
+                if self.is_composing() {
+                    let _ = self.on_page(-1).await;
+                    return true;
+                }
+            }
+            keysym::PAGE_DOWN => {
+                if self.is_composing() {
+                    let _ = self.on_page(1).await;
+                    return true;
                 }
             }
             _ => {}
@@ -634,14 +825,7 @@ impl DadaEngine {
 
         // 可见 ASCII 字符。
         if (0x20..0x7f).contains(&keyval) {
-            // CapsLock 兜底：部分键盘布局/输入栈在锁定态下仍发小写 keysym，
-            // 英文直输要按锁定态出大写（X11 通常已直接给大写，这里幂等）。
-            let kv = if lock && (0x61..=0x7a).contains(&keyval) {
-                keyval - 0x20
-            } else {
-                keyval
-            };
-            if let Some(c) = char::from_u32(kv) {
+            if let Some(c) = char::from_u32(keyval) {
                 return self.on_char(c).await;
             }
         }
@@ -652,106 +836,175 @@ impl DadaEngine {
         self.with_state(|st| st.composing())
     }
 
-    /// 切到模式环的下一档并清空组字区，返回新模式。
+    /// Ctrl+Space：中/英直通态互切，并把 `ascii=` 持久化到 conf（设置窗/托盘同步）。
     ///
-    /// 唯一的状态机模式切换入口（Shift+字母、Ctrl+Space 共用）—— 托盘运行态
-    /// 只写这里，不回写 conf（见 `apply_conf_if_changed` 的双写入点说明）。
-    fn cycle_mode(&mut self) -> Mode {
-        let next = self.with_state(|st| {
-            st.mode = st.mode.next();
-            // 切模式必须清空组字区：不同输入法的缓冲区语义不同，
-            // 留着会串（例如从英文切到双拼，`abc` 既可能是英文也可能是键码）。
+    /// 中文组词中切英文：先提交当前高亮候选（与 Windows 一致），再进直通态。
+    /// 英文→中文：清掉任何残留状态，候选/组字区一律收起。
+    async fn toggle_ascii(&mut self) {
+        let new_ascii = !self.with_state(|st| st.ascii);
+        if new_ascii && self.is_composing() {
+            let _ = self.commit_highlighted().await;
+        }
+        self.with_decode(|s| s.reset());
+        let mode = self.with_state(|st| {
+            st.ascii = new_ascii;
             st.reset();
             st.mode
         });
-        log::info!("[dada-ibus] 切换模式 -> {}", next.name());
-        publish_state(next, &self.conf);
+        // 写回 conf，让面板设置窗与托盘状态一致；写失败不影响本次切换。
+        let val = if new_ascii { "1" } else { "0" };
+        if let Err(e) = ui_config::set_value("ascii", val) {
+            log::warn!("[dada-ibus] 写 conf ascii={val} 失败：{e}");
+        }
+        self.conf.ascii = new_ascii;
+        self.conf_mtime = ui_config::conf_mtime();
+        publish_state(mode, new_ascii, &self.conf);
+        let _ = self.sync_ui().await;
+        log::info!(
+            "[dada-ibus] Ctrl+Space 中英切换 -> {}",
+            if new_ascii { "英文(直通)" } else { mode.name() }
+        );
+    }
+
+    /// Ctrl+`：在中文方案环里切下一档并清空组字区（不改变中/英直通态）。
+    fn cycle_schema(&mut self) -> Mode {
+        let (next, ascii) = self.with_state(|st| {
+            st.mode = st.mode.next();
+            // 切方案必须清空组字区：`abc` 在全拼和双拼下是两种键码。
+            st.reset();
+            (st.mode, st.ascii)
+        });
+        self.with_decode(|s| s.reset());
+        // 持久化到 conf：否则设置窗之后改任何一项（字号/主题）触发
+        // apply_conf_if_changed 时，会用旧 conf.mode 把运行态方案盖回去。
+        // 同时补写 ascii：兼容旧 conf `mode=english` 没有 ascii 键的情况——
+        // 只写 mode 会让 legacy 判定失效，把英文直通态误降回中文。
+        let val = mode_conf_str(next);
+        if let Err(e) = ui_config::set_value("mode", val) {
+            log::warn!("[dada-ibus] 写 conf mode={val} 失败：{e}");
+        }
+        let ascii_val = if ascii { "1" } else { "0" };
+        if let Err(e) = ui_config::set_value("ascii", ascii_val) {
+            log::warn!("[dada-ibus] 写 conf ascii={ascii_val} 失败：{e}");
+        }
+        self.conf.mode = val.to_string();
+        self.conf.ascii = ascii;
+        self.conf_mtime = ui_config::conf_mtime();
+        log::info!("[dada-ibus] 切换方案 -> {}", next.name());
+        publish_state(next, ascii, &self.conf);
         next
     }
 
-    /// 可见字符输入。
+    /// Ctrl+.：切换中/英标点模式（默认中文标点）。
+    fn toggle_punct(&mut self) {
+        let on = self.with_state(|st| {
+            st.punct_mode = !st.punct_mode;
+            st.punct_mode
+        });
+        log::info!(
+            "[dada-ibus] 中英标点切换 -> {}",
+            if on { "中文标点" } else { "英文标点" }
+        );
+    }
+
+    /// Shift+Space：切换全角/半角（英文直通态下由 `handle_key` 消费）。
+    fn toggle_full_shape(&mut self) {
+        let on = self.with_state(|st| {
+            st.full_shape = !st.full_shape;
+            st.full_shape
+        });
+        log::info!(
+            "[dada-ibus] 全角/半角切换 -> {}",
+            if on { "全角" } else { "半角" }
+        );
+    }
+
+    /// 可见字符输入（中文方案）。
     ///
-    /// 🔴 只有**当前模式认得的编码字符**才能进缓冲区：
-    /// - 全拼/双拼：`a-z`（双拼额外允许 `;` 作 ing 键），其余标点/符号不能塞进拼音串
-    ///   （`decode_pinyin("ni,")` 会切不出音节、把组字区卡在无候选状态，**中文下打不出标点**）；
-    /// - 英文：字母保留大小写（Shift+字母 / CapsLock 必须输出大写），其余符号先提交当前
-    ///   英文串再放行；
-    /// - 五笔：只有 `a-y` 字根码进缓冲区。
+    /// 🔴 只有**当前方案认得的编码字符**才能进缓冲区：
+    /// - 全拼/双拼：`a-z`（双拼额外允许 `;` 作 ing 键）；
+    /// - 五笔：只有 `a-y` 字根码进缓冲区（z 吞掉）。
     ///
-    /// 非编码字符若正在组词：先把当前高亮候选上屏（与五笔、PC 端一致），再
-    /// `return false` 把字符交给应用。空闲时直接放行。
+    /// 其余标点/符号走 [`Self::on_symbol`]：中文标点模式下按 Windows 的
+    /// `smart_punct` 映射（组词中一次性上屏「高亮候选 + 标点」，空闲直接上屏标点）；
+    /// 英文标点模式下原样交给应用。
     async fn on_char(&mut self, c: char) -> bool {
         let mode = self.with_state(|st| st.mode);
 
-        // 【v382】五笔：字根码只收 a–y，最多 4 码；z 是万能键（码表已排除），不接。
-        // 打满 4 码后再按字母一并吞掉（不产生字符、也不追加）。
-        if mode == Mode::Wubi {
-            let ch = c.to_ascii_lowercase();
-            if !('a'..='y').contains(&ch) {
-                // z（万能键）与大写残留：吞掉，不产生字符。
-                if ch.is_ascii_lowercase() {
+        if c.is_ascii_alphabetic() {
+            // 【v382】五笔：字根码只收 a–y，最多 4 码；z 是万能键（码表已排除），不接。
+            // 打满 4 码后再按字母一并吞掉（不产生字符、也不追加）。
+            if mode == Mode::Wubi {
+                let ch = c.to_ascii_lowercase();
+                if !('a'..='y').contains(&ch) {
                     return true;
                 }
-                // 🔴 非字根键（标点 / 数字）**不能吞**：组词中先把高亮候选上屏，
-                // 再把字符放行给应用。之前一律 `return true` 会让五笔下打不出逗号句号。
-                if self.is_composing() {
-                    let _ = self.commit_highlighted().await;
+                let len = self.with_state(|st| st.other.chars().count());
+                if len >= 4 {
+                    return true;
                 }
-                return false;
+                return self.on_wubi_char(ch).await;
             }
-            let len = self.with_state(|st| st.other.chars().count());
-            if len >= 4 {
-                return true;
-            }
-            return self.on_wubi_char(ch).await;
+            let ch = c.to_ascii_lowercase();
+            let buf = self.with_state(|st| {
+                st.pinyin.push(ch);
+                st.pinyin.clone()
+            });
+            let (cands, display) = self.decode_buffer(mode, &buf);
+            self.with_state(|st| st.set_candidates(
+                cands,
+                if mode == Mode::DoublePinyin { Some(display) } else { None },
+            ));
+            let _ = self.sync_ui().await;
+            return true;
         }
 
-        match mode {
-            Mode::English => {
-                if !c.is_ascii_alphabetic() {
-                    // 英文组字中按逗号/句号等：先提交当前英文串，再让符号进应用
-                    if self.is_composing() {
-                        let _ = self.commit_highlighted().await;
-                    }
-                    return false;
-                }
-                // 保留大小写：on_char 收到的是按键产生的字符（Shift / CapsLock 已体现为
-                // 大写形式）；不能像拼音那样 lowercase 掉，否则英文模式永远打不出大写。
-                let buf = self.with_state(|st| {
-                    st.other.push(c);
-                    st.other.clone()
-                });
-                let (cands, _) = self.decode_buffer(Mode::English, &buf);
-                self.with_state(|st| st.set_candidates(cands, None));
-                let _ = self.sync_ui().await;
-                true
-            }
-            Mode::Pinyin | Mode::DoublePinyin => {
-                let ch = c.to_ascii_lowercase();
-                let valid = ch.is_ascii_lowercase()
-                    || (mode == Mode::DoublePinyin && ch == ';');
-                if !valid {
-                    // 非拼音字母（标点/符号）：组词中先上屏高亮候选，再放行给应用；
-                    // 空闲时直接放行（此前会被塞进 pinyin 缓冲区导致卡在空候选）。
-                    if self.is_composing() {
-                        let _ = self.commit_highlighted().await;
-                    }
-                    return false;
-                }
-                let buf = self.with_state(|st| {
-                    st.pinyin.push(ch);
-                    st.pinyin.clone()
-                });
-                let (cands, display) = self.decode_buffer(mode, &buf);
-                self.with_state(|st| st.set_candidates(
-                    cands,
-                    if mode == Mode::DoublePinyin { Some(display) } else { None },
-                ));
-                let _ = self.sync_ui().await;
-                true
-            }
-            Mode::Wubi => unreachable!("五笔分支已在前面处理"),
+        // 双拼的 ing 键 `;` 属于编码字符，不进标点映射。
+        if c == ';' && mode == Mode::DoublePinyin {
+            let buf = self.with_state(|st| {
+                st.pinyin.push(';');
+                st.pinyin.clone()
+            });
+            let (cands, display) = self.decode_buffer(mode, &buf);
+            self.with_state(|st| st.set_candidates(cands, Some(display)));
+            let _ = self.sync_ui().await;
+            return true;
         }
+
+        self.on_symbol(c).await
+    }
+
+    /// 非字母符号（标点/运算符）。
+    ///
+    /// - 组词中：一次性提交「高亮候选/当前组字 + 映射后的标点」，吞掉按键。
+    ///   不然符号由应用插入，会和异步的组词提交抢光标（Windows 同款语义）。
+    /// - 空闲：中文标点模式且映射命中 → CommitText 全角标点并消费；
+    ///   否则放行给应用（英文标点 / 未映射的 `@ # $ - = +` 等）。
+    async fn on_symbol(&mut self, c: char) -> bool {
+        let (composing, punct_mode) = self.with_state(|st| (st.composing(), st.punct_mode));
+        if composing {
+            let from_candidates = self.with_state(|st| !st.candidates.is_empty());
+            let word = self.take_commit_text().unwrap_or_default();
+            let mapped = if punct_mode {
+                self.with_state(|st| st.smart_punct(c))
+                    .unwrap_or_else(|| c.to_string())
+            } else {
+                c.to_string()
+            };
+            let combined = format!("{word}{mapped}");
+            if from_candidates && !word.is_empty() {
+                self.record_choice(&word);
+            }
+            let _ = self.commit_and_reset(&combined).await;
+            return true;
+        }
+        if punct_mode {
+            if let Some(mapped) = self.with_state(|st| st.smart_punct(c)) {
+                let _ = self.commit_and_reset(&mapped).await;
+                return true;
+            }
+        }
+        false
     }
 
     /// 五笔单个字根码：追加 → 查表 → 四码唯一自动上屏。
@@ -777,7 +1030,7 @@ impl DadaEngine {
     /// 解码一个缓冲区，返回 `(候选, 组字区展示文本)`。
     ///
     /// on_char 与退格共用（🔴 避免两处各写一遍 —— 双拼就是漏改过的那个）。
-    /// 全拼/英文的展示就是原始缓冲；双拼要展开成 `ni'hao` 这种可读形式。
+    /// 全拼的展示就是原始缓冲；双拼要展开成 `ni'hao` 这种可读形式。
     fn decode_buffer(&self, mode: Mode, buf: &str) -> (Vec<String>, String) {
         self.with_decode(|s| match mode {
             Mode::Pinyin => {
@@ -788,7 +1041,6 @@ impl DadaEngine {
                 s.input_double_pinyin(buf);
                 (s.pinyin_candidates(), s.double_pinyin_expand(buf))
             }
-            Mode::English => (s.input_english(buf), buf.to_string()),
             Mode::Wubi => {
                 // 五笔是纯查表：不存在"打不准"的中间态，码串到 4 码即终态。
                 let words = s.input_wubi(buf);
@@ -934,6 +1186,11 @@ impl DadaEngine {
     #[zbus(name = "FocusOut")]
     async fn focus_out(&mut self) {
         if debug_keys() { log::info!("[dada-ibus] FocusOut path={}", self.path.as_str()); }
+        // 换窗口后引号配对从新句开始（同 Windows 焦点切换复位）。
+        self.with_state(|st| {
+            st.cn_quote_open = false;
+            st.cn_quote_single_open = false;
+        });
         self.reset().await;
     }
 
@@ -1018,6 +1275,7 @@ impl DadaFactory {
         // 新开的应用窗口就该用新模式，而已在跑的 context 走热应用。
         let conf = ui_config::engine_conf();
         st.mode = parse_mode(&conf.mode);
+        st.ascii = conf.ascii;
         let engine = DadaEngine::new(
             Arc::clone(&self.session),
             self.conn.clone(),
@@ -1340,24 +1598,48 @@ fn parse_fuzzy(spec: &str) -> (FuzzyConfig, bool) {
     )
 }
 
-/// 输入模式（`pinyin` / `double`|`dp` / `english`|`en`），未知值按全拼。
+/// 中文输入方案（`pinyin` / `double`|`dp` / `wubi`），未知值按全拼。
+/// 旧版 `english` 由 `ui_config::engine_conf` 归一成 `pinyin` + `ascii=true`。
 fn parse_mode(spec: &str) -> Mode {
     match spec.trim().to_ascii_lowercase().as_str() {
         "double" | "dp" | "双拼" => Mode::DoublePinyin,
         "wubi" | "wb" | "五笔" | "五笔86" => Mode::Wubi,
-        "english" | "en" | "英文" => Mode::English,
         _ => Mode::Pinyin,
     }
 }
 
-/// 把运行态原子写进 `~/.cache/dada/state`，候选面板靠它画托盘图标（中/双/英）。
+/// 中文方案 → conf `mode=` 的规范串（与设置窗胶囊写入值一致）。
+fn mode_conf_str(m: Mode) -> &'static str {
+    match m {
+        Mode::Pinyin => "pinyin",
+        Mode::DoublePinyin => "double",
+        Mode::Wubi => "wubi",
+    }
+}
+
+/// 全角映射（Shift+Space 全角态下英文直通只转字母/数字/空格，同 Windows）。
+fn fullwidth_ascii(c: char) -> Option<char> {
+    match c {
+        'a'..='z' => char::from_u32(c as u32 - 'a' as u32 + 0xFF41),
+        'A'..='Z' => char::from_u32(c as u32 - 'A' as u32 + 0xFF21),
+        '0'..='9' => char::from_u32(c as u32 - '0' as u32 + 0xFF10),
+        ' ' => Some('　'),
+        _ => None,
+    }
+}
+
+/// 把运行态原子写进 `~/.cache/dada/state`，候选面板靠它画托盘图标（中/双/五/英）。
 ///
 /// ⚠️ 每个 InputContext 一份引擎实例，它们都会写同一个文件 —— 托盘显示的是
 /// **最后按键的那个 context** 的模式。这和 Windows 语言栏的行为一致（状态图标
 /// 本来就只有一枚），不做额外合并。
-fn publish_state(mode: Mode, conf: &ui_config::EngineConf) {
+fn publish_state(mode: Mode, ascii: bool, conf: &ui_config::EngineConf) {
     ui_config::write_state(&ui_config::State {
-        mode: mode.name().to_string(),
+        mode: if ascii {
+            "英文".to_string()
+        } else {
+            mode.name().to_string()
+        },
         dp_scheme: conf.dp_scheme.clone(),
         fuzzy: conf.fuzzy.clone(),
     });
@@ -1420,7 +1702,7 @@ async fn main() -> zbus::Result<()> {
         if fuzzy_on { "（已开模糊拼音）" } else { "" }
     );
     // 面板的托盘图标开机就要有正确的字，不等第一次按键。
-    publish_state(mode, &conf);
+    publish_state(mode, conf.ascii, &conf);
 
     // 会话在被 Factory 与各 engine 实例间共享（词库只有一份，见 `DadaFactory`）。
     let session = Arc::new(Mutex::new(session));

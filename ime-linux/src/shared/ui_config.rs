@@ -100,7 +100,7 @@ pub fn state_path() -> PathBuf {
 /// 引擎写、面板读的运行态。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
-    /// 全拼 / 双拼 / 英文（与 `Mode::name()` 同串）
+    /// 全拼 / 双拼 / 五笔 / 英文（英文=直通态，与具体中文方案解耦）
     pub mode: String,
     /// 双拼方案名（flypy 等），仅 mode=双拼 时有意义
     pub dp_scheme: String,
@@ -211,12 +211,14 @@ pub fn set_value(key: &str, value: &str) -> std::io::Result<()> {
 /// 所以先不摆一个改了没用的假开关 —— 见任务 #28。
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineConf {
-    /// pinyin / double / english
+    /// pinyin / double / wubi（英文直通由 `ascii` 单独表达，不再混进方案）
     pub mode: String,
     /// flypy / natural / abc / mspy / sogou / ziguang / ls17
     pub dp_scheme: String,
     /// 逗号分隔的模糊音位：zh,ch,sh,ng,hf
     pub fuzzy: String,
+    /// 中/英：true = 英文直通（字母原样交给应用，不走候选/联想）
+    pub ascii: bool,
 }
 
 impl Default for EngineConf {
@@ -225,11 +227,12 @@ impl Default for EngineConf {
             mode: "pinyin".into(),
             dp_scheme: "flypy".into(),
             fuzzy: String::new(),
+            ascii: false,
         }
     }
 }
 
-/// conf 里的档位（`pinyin`/`double`/`wubi`/`english`）→ 运行态与界面用的中文名。
+/// 中文方案名（`pinyin`/`double`/`wubi`）→ 运行态与界面用的中文名；`english` 仅兼容旧 conf。
 /// 与 `dada-ibus.rs::Mode::name()` 逐串一致 —— 托盘按这个名字取"中/双/五/英"。
 pub fn mode_display(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
@@ -244,11 +247,19 @@ impl EngineConf {
     /// 设置窗改完方案后直接按 conf 补一份运行态（不等引擎下一次按键回写）。
     pub fn to_state(&self) -> State {
         State {
-            mode: mode_display(&self.mode).to_string(),
+            mode: if self.ascii {
+                "英文".to_string()
+            } else {
+                mode_display(&self.mode).to_string()
+            },
             dp_scheme: self.dp_scheme.clone(),
             fuzzy: self.fuzzy.clone(),
         }
     }
+}
+
+fn parse_bool(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// 读引擎配置。环境变量优先（开发/打包入口用），其次 conf，最后默认值。
@@ -267,10 +278,27 @@ pub fn engine_conf() -> EngineConf {
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| def.to_string())
     };
+    let raw_mode = get("DADA_MODE", "mode", "pinyin");
+    let legacy_en = matches!(
+        raw_mode.trim().to_ascii_lowercase().as_str(),
+        "english" | "en" | "英文"
+    );
+    // 兼容旧 conf：`mode=english` 是老版本把“英文”当成第四种方案的写法。
+    // 现在英文是独立的中/英直通态，方案回落全拼；显式写过的 `ascii=` 优先。
+    let explicit_ascii = if let Ok(v) = std::env::var("DADA_ASCII") {
+        let v = v.trim().to_string();
+        if v.is_empty() { None } else { Some(parse_bool(&v)) }
+    } else {
+        kv.iter()
+            .rev()
+            .find(|(k, _)| k == "ascii")
+            .map(|(_, v)| parse_bool(v))
+    };
     EngineConf {
-        mode: get("DADA_MODE", "mode", "pinyin"),
+        mode: if legacy_en { "pinyin".to_string() } else { raw_mode },
         dp_scheme: get("DADA_DP_SCHEME", "dp_scheme", "flypy"),
         fuzzy: get("DADA_FUZZY", "fuzzy", ""),
+        ascii: explicit_ascii.unwrap_or(legacy_en),
     }
 }
 
