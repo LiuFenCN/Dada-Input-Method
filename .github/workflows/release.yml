@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-      - 'linux-v*'
 
 permissions:
   contents: write
@@ -22,14 +21,7 @@ jobs:
           set -e
           TAG="${GITHUB_REF_NAME}"
           NOTES=".github/release-notes/${TAG}.md"
-          case "$TAG" in
-            linux-*)
-              TITLE="哒哒输入法 Linux ${TAG#linux-v}"
-              ;;
-            *)
-              TITLE="哒哒输入法 ${TAG}"
-              ;;
-          esac
+          TITLE="哒哒输入法 ${TAG}"
           # 先找同 tag 的 release（含 draft）：tag 被删过再推时旧 release 会变成 draft，
           # 直接 gh release create 会报 tag 已存在，这里把它重新发布。
           RID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
@@ -44,11 +36,9 @@ jobs:
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RID}" \
               -f draft=false -f name="$TITLE" >/dev/null
           fi
-          case "$TAG" in
-            linux-*)
-              gh release upload "$TAG" publish/dadashurufa-*.rpm --clobber
-              ;;
-            *)
-              gh release upload "$TAG" publish/DadaSetup.exe publish/dadashurufa-ime_12180700_release.apk --clobber
-              ;;
-          esac
+          # 一次发布带上全部平台安装包（存在哪个传哪个）：Windows exe / Android apk / Linux rpm
+          assets=()
+          for f in publish/DadaSetup.exe publish/dadashurufa-ime_*_release.apk publish/dadashurufa-*.rpm; do
+            [ -f "$f" ] && assets+=("$f")
+          done
+          [ "${#assets[@]}" -gt 0 ] && gh release upload "$TAG" "${assets[@]}" --clobber
