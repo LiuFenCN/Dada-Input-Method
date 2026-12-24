@@ -1,0 +1,15 @@
+#!/bin/sh
+# 哒哒输入法 · Wayland IM 启动包装
+#
+# KWin 的 InputMethod 指向 dadashurufa-wayland.desktop，本脚本负责：
+#   1. 原样转发参数给系统自带的 /usr/libexec/ibus-ui-gtk3（Wayland IM 服务端）；
+#   2. 注入 dada-ibus-repeat-guard.so，规避 IBus 1.5.35 在 KWin wl_seat v10+
+#      下把 repeat_info(rate=0) 当成 0ms 无限重复的 bug（单键变几十个字符）。
+# 面板仍由参数里的 --panel /usr/bin/dada-panel 提供，不改变进程分工。
+
+REAL_UI=/usr/libexec/ibus-ui-gtk3
+GUARD=/usr/libexec/dada-ibus-repeat-guard.so
+if [ -r "$GUARD" ] && [ -x "$REAL_UI" ]; then
+    LD_PRELOAD="$GUARD${LD_PRELOAD:+:$LD_PRELOAD}" exec "$REAL_UI" "$@"
+fi
+exec "$REAL_UI" "$@"

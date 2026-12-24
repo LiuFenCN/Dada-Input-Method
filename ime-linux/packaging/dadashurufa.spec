@@ -37,6 +37,8 @@ Requires:       kwin
 # dada-panel 光栅化候选字（实测这台机器只有这份 CJK 字体可用，dada-panel.rs load_font）
 Requires:       google-noto-sans-mono-cjk-vf-fonts
 BuildRequires:  binutils
+# 编译 dada-ibus-repeat-guard.so（IBus Wayland IM 按键重复风暴守卫）
+BuildRequires:  gcc
 
 %description
 哒哒输入法（Dadashurufa）：自研解码核的中文输入法，支持全拼、双拼（小鹤方案）
@@ -57,10 +59,14 @@ IBus 按组件描述按需拉起引擎。解码逻辑与词库随包分发（词
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/build -ffile-prefix-map=$(pwd)=/build/dadashurufa"
 cargo build --release --offline -p ime-linux --bin dada-ibus --bin dada-panel --bin dada-keyviz
+# Wayland IM 重复风暴守卫：注入 ibus-ui-gtk3，把 g_timeout_source_new(0) 拉长到 1 小时
+gcc -shared -fPIC -O2 -o target/release/dada-ibus-repeat-guard.so \
+    ime-linux/packaging/dada-ibus-repeat-guard.c -ldl
 
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}%{_bindir} \
+         %{buildroot}%{_libexecdir} \
          %{buildroot}%{_datadir}/dadashurufa/decoder \
          %{buildroot}%{_datadir}/ibus/component \
          %{buildroot}%{_datadir}/applications \
@@ -70,6 +76,11 @@ install -m 755 target/release/dada-ibus      %{buildroot}%{_bindir}/dada-ibus
 install -m 755 target/release/dada-panel     %{buildroot}%{_bindir}/dada-panel
 # 按键显示：Windows 端一直有 dada_keyviz.exe，Linux 端 0.1.2 才补上
 install -m 755 target/release/dada-keyviz    %{buildroot}%{_bindir}/dada-keyviz
+# Wayland IM 包装与重复守卫（desktop 的 Exec 指向 dada-ibus-ui）
+install -m 755 ime-linux/packaging/dada-ibus-ui \
+               %{buildroot}%{_libexecdir}/dada-ibus-ui
+install -m 755 target/release/dada-ibus-repeat-guard.so \
+               %{buildroot}%{_libexecdir}/dada-ibus-repeat-guard.so
 
 # 清掉 annobin 构建注释节：fedora 的 annobin 插件会在 ELF 里记下 C 源文件的
 # 构建机绝对路径（/home/<user>/.cargo/...），上面的 -ffile-prefix-map 管不到它。
@@ -158,12 +169,20 @@ case "$CUR" in
 esac
 echo "dadashurufa: 已登记进 IBus 切换列表（重启 IBus / 注销重登生效）"
 
+# 3) 隐藏 stock IBus 自带托盘指示器：ibus-ui-gtk3 作为 Wayland IM 启动时仍会注册
+#    一个 Ayatana/SNI 指示器（显示 EN/中），与 dada-panel 的「中」形成两个图标且状态
+#    不一致。show-icon-on-systray=false 让它保持 Passive，不进顶栏。
+$GS set org.freedesktop.ibus.panel show-icon-on-systray false 2>/dev/null || true
+echo "dadashurufa: 已关闭 IBus 自带托盘图标（只保留哒哒面板托盘）"
+
 %files
 %license LICENSE.txt THIRD_PARTY.txt
 %{_bindir}/dada-ibus
 %{_bindir}/dada-panel
 %{_bindir}/dada-keyviz
 %{_bindir}/dada-ibus-launch.sh
+%{_libexecdir}/dada-ibus-ui
+%{_libexecdir}/dada-ibus-repeat-guard.so
 %{_datadir}/dadashurufa/decoder/
 %{_datadir}/ibus/component/dada.xml
 %{_datadir}/applications/dadashurufa-wayland.desktop

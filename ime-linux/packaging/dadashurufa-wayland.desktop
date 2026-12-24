@@ -32,7 +32,11 @@ Comment=哒哒输入法 —— Wayland 输入法（组词由自研解码核完�
 #   stock 面板渲染我们的候选表必崩（SIGSEGV，Fedora bugzilla 2437635）。
 #
 #   ⚠️ 引擎**不能**写进这个 Exec：ibus-ui-gtk3 不认识我们的可执行文件。
-Exec=/usr/libexec/ibus-ui-gtk3 --enable-wayland-im --exec-daemon --daemon-args "--xim --panel @PREFIX@/bin/dada-panel"
+#
+#   dada-ibus-ui（2026-12-24 起）：不是另一个 IM 实现，只是 stock ibus-ui-gtk3 的
+#   启动包装，注入 dada-ibus-repeat-guard.so 修 IBus 1.5.35 在 KWin wl_seat v10+
+#   下 repeat_info(rate=0) 被当 0ms 无限重复（轻点一个键变几十个字符）的问题。
+Exec=@PREFIX@/libexec/dada-ibus-ui --enable-wayland-im --exec-daemon --daemon-args "--xim --panel @PREFIX@/bin/dada-panel"
 
 # 标记为 KWin 的「虚拟键盘」候选（KCM 靠这个 key 列出输入法）
 X-KDE-Wayland-VirtualKeyboard=true
