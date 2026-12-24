@@ -77,7 +77,8 @@ exec /usr/bin/dada-ibus "$@"
 EOF
 chmod 755 %{buildroot}%{_bindir}/dada-ibus-launch.sh
 
-# 词库：GPL 黑名单（wubi86/base/en_ext）与来源不明的 stroke 绝不进包，
+# 词库：GPL 黑名单（base/en/en_ext）与来源不明的 stroke 不进包，
+# wubi86 例外（v382 三端五笔：现用极点五笔 86 表，授权 Freely redistributable）。
 # 判据与 verify.py 的 SC 组、install_dev.sh、Windows 安装器一致。
 # 源码树里词库在安卓资产目录下（三端共用的唯一词库源）。
 for f in yuyanime/yuyansdk/src/main/assets/decoder/*.dict \
@@ -85,8 +86,7 @@ for f in yuyanime/yuyansdk/src/main/assets/decoder/*.dict \
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in
-    wubi86.dict|wubi86.dict.yaml|base.dict|base.dict.yaml|\
-    en_ext.dict|en_ext.dict.yaml|stroke.dict.yaml)
+    base.dict|base.dict.yaml|en.dict.yaml|en_ext.dict|en_ext.dict.yaml|stroke.dict.yaml)
       continue ;;
   esac
   install -m 644 "$f" %{buildroot}%{_datadir}/dadashurufa/decoder/"$base"

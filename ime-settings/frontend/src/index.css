@@ -3,77 +3,73 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --background: 0 0% 100%;
-  --foreground: 224 71% 4%;
+  /* 【v388 Apple 设计语言】macOS / iOS 风格中性底色 + 系统蓝强调色 */
+  --background: 240 11% 96%; /* #f5f5f7 */
+  --foreground: 240 6% 10%; /* #1d1d1f */
   --card: 0 0% 100%;
-  --card-foreground: 224 71% 4%;
+  --card-foreground: 240 6% 10%;
   --popover: 0 0% 100%;
-  --popover-foreground: 224 71% 4%;
-  --primary: 175 78% 44%;
+  --popover-foreground: 240 6% 10%;
+  --primary: 211 100% 45%; /* Apple #0071e3 */
   --primary-foreground: 0 0% 100%;
-  --secondary: 220 14% 96%;
-  --secondary-foreground: 220 9% 22%;
-  --muted: 220 14% 96%;
-  --muted-foreground: 220 9% 42%;
-  --accent: 175 78% 94%;
-  --accent-foreground: 175 60% 26%;
-  --destructive: 0 72% 51%;
+  --secondary: 240 5% 92%;
+  --secondary-foreground: 240 6% 16%;
+  --muted: 240 5% 93%;
+  --muted-foreground: 240 4% 43%;
+  --accent: 211 100% 95%;
+  --accent-foreground: 211 100% 36%;
+  --destructive: 3 100% 59%;
   --destructive-foreground: 0 0% 100%;
-  --border: 220 13% 91%;
-  --input: 220 13% 91%;
-  --ring: 175 78% 44%;
-  --radius: 1rem;
+  --border: 240 6% 88%;
+  --input: 240 6% 86%;
+  --ring: 211 100% 45%;
+  --radius: 0.75rem;
 
   /* ============ 液态玻璃（Liquid Glass）令牌 ============
-   * 【为什么需要】玻璃要「透出背后的东西」才有质感。设置窗背后没有真实内容，
-   * 所以在 App 里铺了一层装饰光斑（.glass-bg），玻璃卡片用 backdrop-filter 模糊它
-   * —— 这是 web 上还原 Apple 液态玻璃的标准做法。
-   * 令牌分浅/深两套：深色下若沿用浅色参数，会「白玻璃发灰、字看不清」。
-   * 基色写成「空格分隔的 RGB 三元组」，便于 rgb(var(--x) / <alpha>) 调透明度。
+   * 苹果设置页的「窗口材质」：中性半透明卡片 + 细描边 + 克制阴影。
+   * 基色写成空格分隔 RGB 三元组，方便 rgb(var(--x) / <alpha>) 调透明度。
    */
   --glass-tint: 255 255 255;
-  --glass-a-top: 0.74;
-  --glass-a-bot: 0.52;
-  --glass-edge: 255 255 255;
-  --glass-edge-a: 0.6;
-  --glass-hi: 0.95; /* 顶部内高光 = 玻璃的「厚度」 */
-  --glass-shadow: 0.16;
-  --glass-blur: 26px;
-  --glass-blob-a: 0.5; /* 装饰光斑强度 */
+  --glass-a-top: 0.84;
+  --glass-a-bot: 0.72;
+  --glass-edge: 18 18 24;
+  --glass-edge-a: 0.08;
+  --glass-hi: 0.9;
+  --glass-shadow: 0.12;
+  --glass-blur: 24px;
+  --glass-blob-a: 0.26;
 }
 
 .dark {
-  /* 【2026-10-13 用户要求】深色下整套令牌原先是 224 色相（藏青）—— 背景/卡片/描边
-   * 全都泛蓝，和"不要蓝紫色"直接冲突。这里把中性色统一改成近黑的青灰（180 低饱和），
-   * 只调色相不动明度/饱和度结构，对比度和层次保持不变。 */
-  --background: 180 8% 5%;
-  --foreground: 180 14% 91%;
-  --card: 180 7% 9%;
-  --card-foreground: 180 14% 91%;
-  --popover: 180 7% 9%;
-  --popover-foreground: 180 14% 91%;
-  --primary: 175 78% 46%;
-  --primary-foreground: 180 8% 5%;
-  --secondary: 180 7% 15%;
-  --secondary-foreground: 180 14% 91%;
-  --muted: 180 7% 15%;
-  --muted-foreground: 180 8% 62%;
-  --accent: 175 30% 16%;
-  --accent-foreground: 175 78% 60%;
-  --destructive: 0 63% 45%;
+  /* 深色中性石墨：避免泛蓝，同时保持苹果深色模式的层次 */
+  --background: 240 3% 11%; /* #1c1c1e */
+  --foreground: 240 5% 96%; /* #f5f5f7 */
+  --card: 240 2% 17%; /* #2c2c2e */
+  --card-foreground: 240 5% 96%;
+  --popover: 240 2% 17%;
+  --popover-foreground: 240 5% 96%;
+  --primary: 210 100% 52%; /* Apple Dark #0a84ff */
+  --primary-foreground: 0 0% 100%;
+  --secondary: 240 2% 22%;
+  --secondary-foreground: 240 5% 96%;
+  --muted: 240 2% 20%;
+  --muted-foreground: 240 4% 65%;
+  --accent: 211 100% 22%;
+  --accent-foreground: 211 100% 74%;
+  --destructive: 4 100% 62%;
   --destructive-foreground: 0 0% 100%;
-  --border: 180 7% 19%;
-  --input: 180 7% 19%;
-  --ring: 175 78% 46%;
+  --border: 240 2% 24%;
+  --input: 240 2% 28%;
+  --ring: 210 100% 52%;
 
-  --glass-tint: 36 44 44;
-  --glass-a-top: 0.68;
-  --glass-a-bot: 0.46;
+  --glass-tint: 44 44 46;
+  --glass-a-top: 0.86;
+  --glass-a-bot: 0.74;
   --glass-edge: 255 255 255;
-  --glass-edge-a: 0.14;
-  --glass-hi: 0.12;
-  --glass-shadow: 0.6;
-  --glass-blob-a: 0.45;
+  --glass-edge-a: 0.1;
+  --glass-hi: 0.08;
+  --glass-shadow: 0.5;
+  --glass-blob-a: 0.3;
 }
 
 @theme inline {
@@ -96,11 +92,10 @@
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  /* 液态玻璃用更大圆角；比 base 半径多 8px */
-  --radius-xl: calc(var(--radius) + 8px);
+  --radius-sm: 0.5rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
 }
 
 @layer base {
@@ -117,183 +112,173 @@
     background-color: hsl(var(--background));
     color: hsl(var(--foreground));
     font-family:
+      "SF Pro Text",
+      "SF Pro Display",
+      "Segoe UI Variable Text",
+      "Segoe UI Variable Display",
+      "Segoe UI",
       "Microsoft YaHei UI",
       "Microsoft YaHei",
       system-ui,
       -apple-system,
-      "Segoe UI",
       sans-serif;
+    font-feature-settings: "cv11", "ss01";
     -webkit-font-smoothing: antialiased;
-    /* 玻璃需要一点基础色温，纯黑/纯白上玻璃会显得「脏」 */
-    background-image:
-      radial-gradient(120% 90% at 50% -10%, hsl(var(--primary) / 0.05), transparent 70%);
-    background-attachment: fixed;
+    text-rendering: optimizeLegibility;
+  }
+  main h2 {
+    font-size: 1.625rem;
+    line-height: 1.16;
+    font-weight: 700;
+    letter-spacing: -0.032em;
   }
 }
 
 /* ============================================================
- * 液态玻璃组件层
+ * 苹果风液态玻璃组件层
  * ============================================================ */
 @layer components {
-  /* ---------- 装饰背景：给 backdrop-filter 提供可模糊的素材 ---------- */
+  /* ---------- 装饰背景：低饱和蓝紫冷光，给玻璃提供柔和材质感 ---------- */
   .glass-bg {
     position: absolute;
     inset: 0;
-    overflow: hidden;
     pointer-events: none;
-  }
-  .glass-bg span {
-    position: absolute;
-    border-radius: 9999px;
-    filter: blur(72px);
-    opacity: var(--glass-blob-a);
-  }
-  .glass-bg .blob-1 {
-    width: 42rem;
-    height: 42rem;
-    top: -15rem;
-    left: -12rem;
-    background: radial-gradient(circle, hsl(var(--primary)), transparent 68%);
-  }
-  /* 【2026-10-13 用户要求】背景光斑不要蓝紫色：原先 blob-2 是紫(268)、blob-3 是
-   * 蓝青(199)，整套读起来像"蓝紫玻璃"。改成品牌青绿同族 + 一枚暖沙做对比，
-   * blob-1 继续用 --primary（青绿，本来就对）。 */
-  .glass-bg .blob-2 {
-    width: 38rem;
-    height: 38rem;
-    top: 22%;
-    right: -14rem;
-    background: radial-gradient(circle, hsl(155 62% 50%), transparent 68%);
-  }
-  .glass-bg .blob-3 {
-    width: 40rem;
-    height: 40rem;
-    bottom: -18rem;
-    left: 24%;
-    background: radial-gradient(circle, hsl(42 66% 76%), transparent 68%);
+    background:
+      radial-gradient(
+        ellipse 38rem 24rem at 6% -8%,
+        hsl(211 100% 52% / calc(var(--glass-blob-a) * 0.55)),
+        transparent 70%
+      ),
+      radial-gradient(
+        ellipse 30rem 28rem at 102% 14%,
+        hsl(252 72% 62% / calc(var(--glass-blob-a) * 0.3)),
+        transparent 72%
+      ),
+      radial-gradient(
+        ellipse 32rem 20rem at 54% 110%,
+        hsl(190 82% 56% / calc(var(--glass-blob-a) * 0.34)),
+        transparent 74%
+      );
   }
 
   /* ---------- 玻璃卡片 ---------- */
   .glass-card {
     position: relative;
-    /* 【v303】圆角与安卓设置页的分组卡统一成 16px。
-       之前是 radius-xl（24px），一屏四五张卡时圆角过圆，
-       和设置页/候选窗不是同一套语言。 */
-    border-radius: var(--radius-lg);
+    border-radius: 16px;
     background: linear-gradient(
       180deg,
       rgb(var(--glass-tint) / var(--glass-a-top)) 0%,
       rgb(var(--glass-tint) / var(--glass-a-bot)) 100%
     );
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%);
-    backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+    backdrop-filter: blur(var(--glass-blur)) saturate(150%);
     border: 1px solid rgb(var(--glass-edge) / var(--glass-edge-a));
-    /* 三层阴影：内顶高光（厚度）+ 内侧暗边（折射）+ 外部悬浮投影 */
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / var(--glass-hi)),
-      inset 0 -1px 0 rgb(0 0 0 / 0.05),
-      0 14px 36px -16px rgb(0 0 0 / var(--glass-shadow)),
-      0 2px 8px -4px rgb(0 0 0 / calc(var(--glass-shadow) * 0.55));
-    transition:
-      box-shadow 0.28s ease,
-      border-color 0.28s ease,
-      transform 0.28s ease;
+      0 1px 2px rgb(0 0 0 / 0.04),
+      0 10px 28px -18px rgb(0 0 0 / var(--glass-shadow));
   }
 
-  /* ---------- 侧边栏 / 大面积面板 ---------- */
+  /* ---------- 侧边栏（macOS 设置侧栏质感） ---------- */
   .glass-panel {
     background: linear-gradient(
       180deg,
       rgb(var(--glass-tint) / calc(var(--glass-a-top) + 0.04)) 0%,
-      rgb(var(--glass-tint) / calc(var(--glass-a-bot) - 0.04)) 100%
+      rgb(var(--glass-tint) / calc(var(--glass-a-bot) + 0.02)) 100%
     );
-    -webkit-backdrop-filter: blur(30px) saturate(180%);
-    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+    backdrop-filter: blur(var(--glass-blur)) saturate(150%);
     border-right: 1px solid rgb(var(--glass-edge) / var(--glass-edge-a));
-    box-shadow: inset -1px 0 0 rgb(0 0 0 / 0.04);
   }
 
-  /* ---------- 玻璃按钮基座（所有 variant 共用） ---------- */
+  /* ---------- 按钮基座 ---------- */
   .btn-glass {
-    -webkit-backdrop-filter: blur(12px) saturate(170%);
-    backdrop-filter: blur(12px) saturate(170%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.85)),
-      0 1px 2px rgb(0 0 0 / 0.06);
     transition:
-      background-color 0.18s ease,
-      color 0.18s ease,
-      box-shadow 0.18s ease,
-      transform 0.1s ease,
-      border-color 0.18s ease;
+      background-color 0.16s ease,
+      color 0.16s ease,
+      box-shadow 0.16s ease,
+      border-color 0.16s ease,
+      transform 0.1s ease;
   }
   .btn-glass:active:not(:disabled) {
-    transform: translateY(0.5px) scale(0.985);
-    box-shadow:
-      inset 0 2px 4px rgb(0 0 0 / 0.12),
-      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.4));
+    transform: scale(0.97);
   }
 
   /* ---------- 玻璃输入框 / 下拉 ---------- */
   .glass-field {
-    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.78));
-    -webkit-backdrop-filter: blur(14px) saturate(160%);
-    backdrop-filter: blur(14px) saturate(160%);
-    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 0.9));
-    box-shadow:
-      inset 0 1px 2px rgb(0 0 0 / 0.07),
-      inset 0 -1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.5));
+    background: rgb(var(--glass-tint) / 0.72);
+    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 1.15));
+    box-shadow: inset 0 1px 1px rgb(0 0 0 / 0.03);
     transition:
-      border-color 0.18s ease,
-      box-shadow 0.18s ease,
-      background-color 0.18s ease;
+      border-color 0.16s ease,
+      box-shadow 0.16s ease,
+      background-color 0.16s ease;
+  }
+  .dark .glass-field {
+    background: rgb(255 255 255 / 0.055);
   }
   .glass-field:focus-visible,
   .glass-field:focus-within {
-    border-color: hsl(var(--ring) / 0.7);
-    box-shadow:
-      inset 0 1px 2px rgb(0 0 0 / 0.07),
-      0 0 0 3px hsl(var(--ring) / 0.18);
+    border-color: hsl(var(--ring) / 0.85);
+    box-shadow: 0 0 0 3px hsl(var(--ring) / 0.2);
   }
 
   /* ---------- 列表项（不用 backdrop-filter：几十上百项会明显掉帧） ---------- */
   .glass-row {
-    border-radius: var(--radius);
-    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 0.7));
+    border-radius: 10px;
+    border: 1px solid rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 0.75));
     background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.42));
     transition:
-      background-color 0.18s ease,
-      border-color 0.18s ease,
-      transform 0.18s ease,
-      box-shadow 0.18s ease;
+      background-color 0.16s ease,
+      border-color 0.16s ease,
+      box-shadow 0.16s ease;
   }
   .glass-row:hover {
-    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.72));
-    border-color: rgb(var(--glass-edge) / var(--glass-edge-a));
-    box-shadow: 0 6px 18px -10px rgb(0 0 0 / calc(var(--glass-shadow) * 0.8));
+    background: rgb(var(--glass-tint) / calc(var(--glass-a-bot) * 0.78));
+    border-color: rgb(var(--glass-edge) / calc(var(--glass-edge-a) * 1.15));
+  }
+  .dark .glass-row {
+    background: rgb(255 255 255 / 0.04);
+  }
+  .dark .glass-row:hover {
+    background: rgb(255 255 255 / 0.07);
   }
   .glass-row[data-selected="true"] {
-    border-color: hsl(var(--primary) / 0.65);
-    background: hsl(var(--primary) / 0.12);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-hi) * 0.5)),
-      0 6px 20px -12px hsl(var(--primary) / 0.6);
+    border-color: hsl(var(--primary) / 0.45);
+    background: hsl(var(--primary) / 0.1);
   }
 }
 
-/* 自定义滚动条（玻璃风） */
+@layer utilities {
+  .page-enter {
+    animation: page-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 自定义滚动条（macOS 细滚动条） */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgb(var(--glass-edge) / 0.28);
-  border-radius: 6px;
+  background: hsl(var(--foreground) / 0.18);
+  border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--glass-edge) / 0.45);
+  background: hsl(var(--foreground) / 0.32);
   background-clip: content-box;
   border: 2px solid transparent;
 }
@@ -301,14 +286,13 @@
   background: transparent;
 }
 
-/* range 滑块：玻璃风 */
+/* range 滑块：苹果风细轨道 + 白色圆钮 */
 input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
-  height: 6px;
-  border-radius: 3px;
-  background: rgb(var(--glass-tint) / 0.5);
-  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.14);
+  height: 4px;
+  border-radius: 999px;
+  background: hsl(var(--foreground) / 0.14);
   outline: none;
 }
 input[type="range"]::-webkit-slider-thumb {
@@ -317,17 +301,29 @@ input[type="range"]::-webkit-slider-thumb {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: hsl(var(--primary));
-  border: 1px solid rgb(255 255 255 / 0.4);
+  background: #fff;
+  border: 1px solid rgb(0 0 0 / 0.08);
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.5),
-    0 2px 6px rgb(0 0 0 / 0.3);
+    0 1px 3px rgb(0 0 0 / 0.22),
+    0 0 0 0.5px rgb(0 0 0 / 0.04);
   cursor: pointer;
   transition: transform 0.12s ease;
 }
 input[type="range"]::-webkit-slider-thumb:hover {
-  transform: scale(1.08);
+  transform: scale(1.06);
+}
+input[type="range"]::-webkit-slider-thumb:active {
+  transform: scale(0.96);
 }
 input[type="range"]:disabled {
   opacity: 0.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter {
+    animation: none;
+  }
+  * {
+    scroll-behavior: auto !important;
+  }
 }

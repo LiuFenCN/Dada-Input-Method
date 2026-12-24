@@ -103,6 +103,8 @@ mod keysym {
 /// 修饰键掩码（IBus `state` 位图，与 X11 相同）。
 mod modmask {
     pub const SHIFT: u32 = 1 << 0;
+    /// CapsLock（X11 `LockMask`）。英文直输下 keyval 可能未随锁定态转大写，用它兜底。
+    pub const LOCK: u32 = 1 << 1;
     pub const CONTROL: u32 = 1 << 2;
     pub const MOD1: u32 = 1 << 3; // Alt
 
@@ -132,6 +134,8 @@ enum Mode {
     Pinyin,
     /// 双拼（方案由 `DADA_DP_SCHEME` 决定，默认 flypy小鹤）。
     DoublePinyin,
+    /// 五笔 86（v382 起 Linux 端也有；码表 `wubi86.dict.yaml`，四码上限）。
+    Wubi,
     /// 英文直输。
     English,
 }
@@ -142,20 +146,20 @@ impl Mode {
         match self {
             Mode::Pinyin => "全拼",
             Mode::DoublePinyin => "双拼",
+            Mode::Wubi => "五笔",
             Mode::English => "英文",
         }
     }
 
-    /// Shift 切换顺序：全拼 → 双拼 → 英文 → 全拼。
+    /// Shift 切换顺序：全拼 → 双拼 → 五笔 → 英文 → 全拼。
     ///
-    /// 全拼与双拼相邻，方便习惯双拼的用户少按一次 Shift。
-    ///
-    /// 🔴 没有五笔档位：桌面端不做五笔（2026-10-12 决定，PC 端也不做笔画/九键）。
-    /// 曾经这一档在无码表时是个死档——切进去打不出字，只能再 Shift 一次走开。
+    /// 全拼与双拼相邻，方便习惯双拼的用户少按一次 Shift；五笔排在双拼后，
+    /// 与 Windows 端设置页的方案顺序一致（全拼/双拼/五笔）。
     fn next(self) -> Mode {
         match self {
             Mode::Pinyin => Mode::DoublePinyin,
-            Mode::DoublePinyin => Mode::English,
+            Mode::DoublePinyin => Mode::Wubi,
+            Mode::Wubi => Mode::English,
             Mode::English => Mode::Pinyin,
         }
     }
@@ -211,6 +215,8 @@ impl EngineState {
 
     /// 组字区文本。**双拼下用展开后的全拼**（`ni'hao`），否则用户看到的是
     /// 原始键码 `nihc`，难以判断按了什么。
+    ///
+    /// 五笔显示大写字根码（`KHLG`）—— 与 Windows / 安卓候选窗一致。
     fn preedit(&self) -> String {
         if !self.pinyin.is_empty() {
             return if self.mode == Mode::DoublePinyin {
@@ -220,7 +226,11 @@ impl EngineState {
             };
         }
         if !self.other.is_empty() {
-            return self.other.clone();
+            return if self.mode == Mode::Wubi {
+                self.other.to_uppercase()
+            } else {
+                self.other.clone()
+            };
         }
         self.candidates.get(self.cursor).cloned().unwrap_or_default()
     }
@@ -504,8 +514,11 @@ impl DadaEngine {
                 (Mode::DoublePinyin, disp.replace('\'', ""), disp.replace('\'', " "))
             }
             Mode::English => (Mode::English, String::new(), String::new()),
+            // 【v382】五笔不进自学习：字根码不是拼音 key，记进 user_dict 会串到
+            // 全拼/九键那边（PC 端同口径）。
+            Mode::Wubi => (Mode::Wubi, String::new(), String::new()),
         });
-        if mode == Mode::English || word.is_empty() || key.is_empty() {
+        if mode == Mode::English || mode == Mode::Wubi || word.is_empty() || key.is_empty() {
             return;
         }
         let now = ui_config::now_ms();
@@ -551,29 +564,35 @@ impl DadaEngine {
         self.apply_conf_if_changed();
 
         let shift = state & modmask::SHIFT != 0;
+        let lock = state & modmask::LOCK != 0;
         let ctrl = state & modmask::CONTROL != 0;
         let alt = state & modmask::MOD1 != 0;
+
+        // Ctrl+Space：循环切换输入模式（标准中英切换热键，任何模式都可用）。
+        // 英文模式下 Shift+字母必须用来打大写，所以不能只靠 Shift+字母切模式，
+        // 否则英文模式里打不出大写、也从英文切不回中文（只能去点托盘或改 conf）。
+        if ctrl && !alt && keyval == keysym::SPACE {
+            if self.is_composing() {
+                let _ = self.commit_highlighted().await;
+            }
+            self.cycle_mode();
+            return true;
+        }
 
         // Ctrl/Alt 组合一律放行（Ctrl+C/V 等归应用）。
         if ctrl || alt {
             return false;
         }
 
-        // Shift 切模式：**仅在无组词时**，否则大写输入会打断拼音。
-        if shift && (keysym::is_ascii_letter(keyval) || keysym::is_digit(keyval)) {
-            let composing = self.with_state(|st| st.composing());
-            if !composing {
-                let next = self.with_state(|st| {
-                    st.mode = st.mode.next();
-                    // 切模式必须清空组字区：不同输入法的缓冲区语义不同，
-                    // 留着会串（例如从英文切到双拼，`abc` 既可能是英文也可能是键码）。
-                    st.reset();
-                    st.mode
-                });
-                log::info!("[dada-ibus] 切换模式 -> {}", next.name());
-                // 托盘图标（中/双/英）要跟着变；注意这只写**运行态**，
-                // 不回写 conf —— 见 `apply_conf_if_changed` 的双写入点说明。
-                publish_state(next, &self.conf);
+        // Shift+字母切模式：**仅中文模式且无组词时**。
+        // - 英文模式绝不切模式：Shift+字母要正常输入大写（此前英文空闲时按 Shift+H
+        //   会直接切走模式并吞掉字母，英文大写永远打不出来）；
+        // - Shift+数字也不再切模式（Shift+1 应输出 `!`，此前被吞成一次模式切换）；
+        // - 组词中保留原行为：大写输入会打断拼音，Shift+字母按普通字母进缓冲区。
+        if shift && keysym::is_ascii_letter(keyval) {
+            let (composing, mode) = self.with_state(|st| (st.composing(), st.mode));
+            if !composing && mode != Mode::English {
+                self.cycle_mode();
                 return true;
             }
         }
@@ -615,7 +634,14 @@ impl DadaEngine {
 
         // 可见 ASCII 字符。
         if (0x20..0x7f).contains(&keyval) {
-            if let Some(c) = char::from_u32(keyval) {
+            // CapsLock 兜底：部分键盘布局/输入栈在锁定态下仍发小写 keysym，
+            // 英文直输要按锁定态出大写（X11 通常已直接给大写，这里幂等）。
+            let kv = if lock && (0x61..=0x7a).contains(&keyval) {
+                keyval - 0x20
+            } else {
+                keyval
+            };
+            if let Some(c) = char::from_u32(kv) {
                 return self.on_char(c).await;
             }
         }
@@ -626,27 +652,124 @@ impl DadaEngine {
         self.with_state(|st| st.composing())
     }
 
+    /// 切到模式环的下一档并清空组字区，返回新模式。
+    ///
+    /// 唯一的状态机模式切换入口（Shift+字母、Ctrl+Space 共用）—— 托盘运行态
+    /// 只写这里，不回写 conf（见 `apply_conf_if_changed` 的双写入点说明）。
+    fn cycle_mode(&mut self) -> Mode {
+        let next = self.with_state(|st| {
+            st.mode = st.mode.next();
+            // 切模式必须清空组字区：不同输入法的缓冲区语义不同，
+            // 留着会串（例如从英文切到双拼，`abc` 既可能是英文也可能是键码）。
+            st.reset();
+            st.mode
+        });
+        log::info!("[dada-ibus] 切换模式 -> {}", next.name());
+        publish_state(next, &self.conf);
+        next
+    }
+
     /// 可见字符输入。
+    ///
+    /// 🔴 只有**当前模式认得的编码字符**才能进缓冲区：
+    /// - 全拼/双拼：`a-z`（双拼额外允许 `;` 作 ing 键），其余标点/符号不能塞进拼音串
+    ///   （`decode_pinyin("ni,")` 会切不出音节、把组字区卡在无候选状态，**中文下打不出标点**）；
+    /// - 英文：字母保留大小写（Shift+字母 / CapsLock 必须输出大写），其余符号先提交当前
+    ///   英文串再放行；
+    /// - 五笔：只有 `a-y` 字根码进缓冲区。
+    ///
+    /// 非编码字符若正在组词：先把当前高亮候选上屏（与五笔、PC 端一致），再
+    /// `return false` 把字符交给应用。空闲时直接放行。
     async fn on_char(&mut self, c: char) -> bool {
-        let ch = c.to_ascii_lowercase();
         let mode = self.with_state(|st| st.mode);
 
-        let buf = self.with_state(|st| {
-            match mode {
-                Mode::Pinyin | Mode::DoublePinyin => st.pinyin.push(ch),
-                _ => st.other.push(ch),
+        // 【v382】五笔：字根码只收 a–y，最多 4 码；z 是万能键（码表已排除），不接。
+        // 打满 4 码后再按字母一并吞掉（不产生字符、也不追加）。
+        if mode == Mode::Wubi {
+            let ch = c.to_ascii_lowercase();
+            if !('a'..='y').contains(&ch) {
+                // z（万能键）与大写残留：吞掉，不产生字符。
+                if ch.is_ascii_lowercase() {
+                    return true;
+                }
+                // 🔴 非字根键（标点 / 数字）**不能吞**：组词中先把高亮候选上屏，
+                // 再把字符放行给应用。之前一律 `return true` 会让五笔下打不出逗号句号。
+                if self.is_composing() {
+                    let _ = self.commit_highlighted().await;
+                }
+                return false;
             }
-            match mode {
-                Mode::Pinyin | Mode::DoublePinyin => st.pinyin.clone(),
-                _ => st.other.clone(),
+            let len = self.with_state(|st| st.other.chars().count());
+            if len >= 4 {
+                return true;
             }
-        });
+            return self.on_wubi_char(ch).await;
+        }
 
-        let (cands, display) = self.decode_buffer(mode, &buf);
-        self.with_state(|st| st.set_candidates(
-            cands,
-            if mode == Mode::DoublePinyin { Some(display) } else { None },
-        ));
+        match mode {
+            Mode::English => {
+                if !c.is_ascii_alphabetic() {
+                    // 英文组字中按逗号/句号等：先提交当前英文串，再让符号进应用
+                    if self.is_composing() {
+                        let _ = self.commit_highlighted().await;
+                    }
+                    return false;
+                }
+                // 保留大小写：on_char 收到的是按键产生的字符（Shift / CapsLock 已体现为
+                // 大写形式）；不能像拼音那样 lowercase 掉，否则英文模式永远打不出大写。
+                let buf = self.with_state(|st| {
+                    st.other.push(c);
+                    st.other.clone()
+                });
+                let (cands, _) = self.decode_buffer(Mode::English, &buf);
+                self.with_state(|st| st.set_candidates(cands, None));
+                let _ = self.sync_ui().await;
+                true
+            }
+            Mode::Pinyin | Mode::DoublePinyin => {
+                let ch = c.to_ascii_lowercase();
+                let valid = ch.is_ascii_lowercase()
+                    || (mode == Mode::DoublePinyin && ch == ';');
+                if !valid {
+                    // 非拼音字母（标点/符号）：组词中先上屏高亮候选，再放行给应用；
+                    // 空闲时直接放行（此前会被塞进 pinyin 缓冲区导致卡在空候选）。
+                    if self.is_composing() {
+                        let _ = self.commit_highlighted().await;
+                    }
+                    return false;
+                }
+                let buf = self.with_state(|st| {
+                    st.pinyin.push(ch);
+                    st.pinyin.clone()
+                });
+                let (cands, display) = self.decode_buffer(mode, &buf);
+                self.with_state(|st| st.set_candidates(
+                    cands,
+                    if mode == Mode::DoublePinyin { Some(display) } else { None },
+                ));
+                let _ = self.sync_ui().await;
+                true
+            }
+            Mode::Wubi => unreachable!("五笔分支已在前面处理"),
+        }
+    }
+
+    /// 五笔单个字根码：追加 → 查表 → 四码唯一自动上屏。
+    async fn on_wubi_char(&mut self, ch: char) -> bool {
+        let buf = self.with_state(|st| {
+            st.other.push(ch);
+            st.other.clone()
+        });
+        let (cands, _) = self.decode_buffer(Mode::Wubi, &buf);
+        // 86 版惯例：四码全码且该码位只有一条候选 → 直接上屏（与 PC/安卓同规则，
+        // 码表实测 76.6% 的四码码位无重码）。有重码照旧列候选等用户选。
+        if buf.chars().count() == 4 && cands.len() == 1 {
+            let w = cands[0].clone();
+            log::info!("[dada-ibus] 五笔自动上屏：{}", w);
+            let _ = self.commit_and_reset(&w).await;
+            return true;
+        }
+        self.with_state(|st| st.set_candidates(cands, None));
         let _ = self.sync_ui().await;
         true
     }
@@ -666,6 +789,11 @@ impl DadaEngine {
                 (s.pinyin_candidates(), s.double_pinyin_expand(buf))
             }
             Mode::English => (s.input_english(buf), buf.to_string()),
+            Mode::Wubi => {
+                // 五笔是纯查表：不存在"打不准"的中间态，码串到 4 码即终态。
+                let words = s.input_wubi(buf);
+                (words, buf.to_uppercase())
+            }
         })
     }
 
@@ -1186,6 +1314,7 @@ fn parse_fuzzy(spec: &str) -> (FuzzyConfig, bool) {
 fn parse_mode(spec: &str) -> Mode {
     match spec.trim().to_ascii_lowercase().as_str() {
         "double" | "dp" | "双拼" => Mode::DoublePinyin,
+        "wubi" | "wb" | "五笔" | "五笔86" => Mode::Wubi,
         "english" | "en" | "英文" => Mode::English,
         _ => Mode::Pinyin,
     }

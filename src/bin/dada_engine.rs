@@ -20,7 +20,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-const LISTEN_ADDR: &str = "127.0.0.1:5557";
+// 【v385】原固定 TCP 地址 127.0.0.1:5557 已废弃，IPC 改走按登录会话命名的命名管道，
+// 名字由 ime_core::pipe_io::engine_pipe_name() 统一生成（DLL / 引擎 / 设置程序共用）。
 
 /// 输入统计的只读 HTTP 接口（设置页 / BongoCat 挂件共用）。
 ///
@@ -160,6 +161,8 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
     let trad = reg_dword("TradMode", 0) != 0;
     let quick = reg_dword("QuickTranslate", 1) != 0;
     let sent = reg_dword("SentenceLearn", 1) != 0;
+    // 【v387】中英之间自动补空格，默认关（用户报「中文后打英文凭空多空格」）
+    let cn_en_space = reg_dword("CnEnSpace", 0) != 0;
     let lang = reg_str("TranslateTargetLang");
     // 输入方案：Schema 0=全拼 1=双拼；DoublePinyinScheme 0-6 选哪套双拼键位
     let schema = reg_dword("Schema", 0);
@@ -183,11 +186,17 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
     s.trad_mode = trad;
     s.quick_translate = quick;
     s.sentence_enabled = sent;
+    s.cn_en_space = cn_en_space;
     if let Some(l) = lang {
         s.translate_lang = l;
     }
     // 输入方案 + 多语言（ime-core 侧早已实现，此处补上注册表→会话的接线）
-    s.schema = if schema == 1 { 1 } else { 0 };
+    // 【v382】0 全拼 / 1 双拼 / 2 五笔（PC 端恢复）；3 及未知值回落全拼
+    s.schema = match schema {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    };
     s.dp_scheme = (dp as i32).clamp(0, 6);
     s.d().set_scheme(DoublePinyinScheme::from_i32(s.dp_scheme));
     if let Some(l) = input_lang {
@@ -552,6 +561,58 @@ impl Engine {
                     None => TsfResponse::default(),
                 }
             }
+            // 【v385】候选右键「固定到首位」
+            TsfRequest::PinCandidate { sid, word } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        let key = s.pinyin.clone();
+                        if key.is_empty() || word.is_empty() {
+                            let mut r = TsfResponse::default();
+                            r.ok = false;
+                            return r;
+                        }
+                        {
+                            let dec_arc = s.dec.clone();
+                            let mut g = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            g.user_dict.pin(&key, &word);
+                            s.user_dict_dirty = true;
+                            g.save_user_dict();
+                        }
+                        log::info!("[v385] pin candidate key={key:?} word={word:?}");
+                        let mut r = s.build_response();
+                        r.ok = true;
+                        r
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
+            // 【v385】候选右键「删除该候选」
+            TsfRequest::BlockCandidate { sid, word } => {
+                let s = self.sessions.get_mut(&sid);
+                match s {
+                    Some(s) => {
+                        let key = s.pinyin.clone();
+                        if key.is_empty() || word.is_empty() {
+                            let mut r = TsfResponse::default();
+                            r.ok = false;
+                            return r;
+                        }
+                        {
+                            let dec_arc = s.dec.clone();
+                            let mut g = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            g.user_dict.block(&key, &word);
+                            s.user_dict_dirty = true;
+                            g.save_user_dict();
+                        }
+                        log::info!("[v385] block candidate key={key:?} word={word:?}");
+                        let mut r = s.build_response();
+                        r.ok = true;
+                        r
+                    }
+                    None => TsfResponse::default(),
+                }
+            }
             TsfRequest::PageUp { sid } => {
                 let s = self.sessions.get_mut(&sid);
                 match s {
@@ -591,6 +652,12 @@ impl Engine {
                         s.page_offset = 0;
                         s.pending_commit = None;
                         s.association_active = false;
+                        // 【v385】失焦复位：引号开合与尾部上下文一并清空（换窗口后
+                        // 光标前是什么字符已不可知，不能沿用上一个窗口的尾部）
+                        s.cn_quote_open = false;
+                        s.cn_quote_single_open = false;
+                        s.raw_tail.clear();
+                        s.raw_tail_ms = 0;
                         // 【v53】失焦复位前落盘自学习（限频 3s 内未写的脏数据不丢）
                         s.flush_user_dict();
                         s.last_handled = true;
@@ -641,11 +708,16 @@ impl Engine {
                 })
             }
             TsfRequest::CycleSchema => {
-                // 方案环：全拼 ⇄ 双拼（五笔/笔画档位已退役，2026-10-12）
+                // 【v382】方案环：全拼 → 双拼 → 五笔 → 全拼
+                // （笔画仍退役；五笔 2026-12-09 在 PC 端恢复）
                 let base = self
                     .sessions
                     .get(&0)
-                    .map(|s| if s.schema == 1 { 0 } else { 1 })
+                    .map(|s| match s.schema {
+                        0 => 1,
+                        1 => 2,
+                        _ => 0,
+                    })
                     .unwrap_or(1);
                 self.broadcast(|s| {
                     s.schema = base;
@@ -660,8 +732,12 @@ impl Engine {
                 })
             }
             TsfRequest::SetSchema { schema, .. } => {
-                // 只认 1（双拼），其余一律全拼——2/3 已退役，序号不复用
-                let target = if schema == 1 { 1 } else { 0 };
+                // 只认 0（全拼）/1（双拼）/2（五笔）；3 及未知值一律全拼（笔画仍退役）
+                let target = match schema {
+                    1 => 1,
+                    2 => 2,
+                    _ => 0,
+                };
                 self.broadcast(|s| {
                     s.schema = target;
                     // 同步解码器方案（dp_scheme 由注册表/设置页决定，不随此请求变）
@@ -758,6 +834,22 @@ impl Engine {
                 let mut r = TsfResponse::default();
                 r.handled = true;
                 r.ok = true;
+                r
+            }
+            // 【v388】跨端词库同步：在引擎内存态合并并落盘（带 journal 完整性），再回传完整快照。
+            // 不能让 dada_sync 直接改文件：引擎内存态会在下次落盘时把外部合并结果覆盖掉。
+            TsfRequest::MergeUserDict { entries } => {
+                let mut r = TsfResponse::default();
+                r.handled = true;
+                if let Some(s) = self.sessions.get_mut(&0) {
+                    let changed = s.d().merge_user_dict_entries(&entries);
+                    if changed > 0 {
+                        log::info!("[SYNC] 引擎合并对端词库: {} 条目变更", changed);
+                    }
+                    s.user_dict_dirty = false;
+                    r.ok = true;
+                    r.user_dict_snapshot = s.d().user_dict_snapshot();
+                }
                 r
             }
             TsfRequest::GetState { sid } => {
@@ -927,10 +1019,7 @@ fn dlog_engine(msg: &str) {
     );
 }
 
-fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
-    stream
-        .set_nodelay(true)
-        .unwrap_or_default();
+fn handle_client<S: Read + Write>(mut stream: S, engine: Arc<Mutex<Engine>>) {
     // 新连接：仅在「空闲 >5s」时复位共享会话。
     // 旧逻辑每次连接都复位 → 其它进程（explorer/steam/searchhost）连上来
     // 会把正在输入的候选清掉（约几秒后候选窗自己消失）。
@@ -977,7 +1066,14 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<Engine>>) {
                         Some((req, consumed)) => {
                             buf.drain(..consumed);
                             let resp = {
+                                let t_w = std::time::Instant::now();
                                 let mut eng = engine_lock(&engine);
+                                // 【v389 诊断】锁外排队时间：若这里慢而 [SLOW] req 不慢，
+                                // 说明是别的线程（tick/落盘/...）长时间占着引擎大锁。
+                                let wait = t_w.elapsed().as_millis();
+                                if wait >= 30 {
+                                    dlog_engine(&format!("[SLOW-LOCK] req={} wait={}ms", req_name(&req), wait));
+                                }
                                 eng.handle(req.clone())
                             };
                             let frame = encode_response(&resp);
@@ -1146,7 +1242,10 @@ fn spawn_rare_loader(engine: std::sync::Arc<std::sync::Mutex<Engine>>) {
 /// 重连的新请求与旧连接上尚未处理完的请求抢同一会话，落库顺序由抢锁决定
 /// （日志实测 `z,h,e,z,h,o,n,g` 变成 `z h e h z o n g`，两键间隔仅 15ms）。
 /// 合并窗口只是减频，真正的护栏是下面的 IDLE 门槛。
-const USER_DICT_SAVE_MERGE_MS: u64 = 15_000;
+/// 【v384】15s → 60s。词库已长到 900KB，15 秒一落盘意味着只要用户停手 1.5 秒就
+/// 全量重写一遍（实测一天约 1900 次、每次几百 ms 的 TSV 拼接）。退出/换文档仍走
+/// 立即落盘，最坏只丢最近 60 秒的自学习。
+const USER_DICT_SAVE_MERGE_MS: u64 = 60_000;
 
 /// 距最后一次按键/请求不足这个时长就**不落盘**：序列化大词库会占用引擎锁，
 /// 绝不能发生在用户正在打字的时候。用户停手 1.5s 后才会真正写盘，
@@ -1162,7 +1261,7 @@ fn now_ms() -> u64 {
 
 /// 取一份到期该落盘的个人词库：判脏 + 序列化 + 清脏都在引擎锁内（构造文本约几毫秒），
 /// **写文件由调用方在锁外做**。返回 (会话 id, 路径, 内容)；没有到期项返回 None。
-fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, String)> {
+fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, String, u64)> {
     // ① 快路径：全局锁内只做判断 + 克隆一份 dec 的 Arc 指针（微秒级）。
     //    【v234】旧实现在这一步就把 433KB 词库序列化完（持全局锁），
     //    直接阻塞所有会话的按键请求；现在把序列化挪到锁外。
@@ -1191,13 +1290,25 @@ fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, S
         }
         first?
     };
-    // ② 序列化在全局锁外进行，只持该会话自己的解码器锁。
-    //    ⚠️ 作用域必须收在块里：`flush_all_user_dict` 是「先持引擎锁再锁 dec」，
-    //    这里若持 dec 去拿引擎锁就是反向顺序 ⇒ 死锁。序列化完立刻放 dec。
-    let (path, out) = {
+    // ② 【v384】锁内只克隆快照（1~2ms），序列化 900KB 的 TSV 放到完全不持锁。
+    //    原来这里持 dec 锁跑 serialize，实测 100~300ms，按键线程排队等锁 ⇒
+    //    日志里的 `[SLOW] req=KeyDown 100~500ms` 就出在这。
+    //    【v385】返回值多带一个 journal 字节长度：全量落盘成功后只截掉这段前缀。
+    let (path, snap, jlen) = {
+        let t_c = std::time::Instant::now();
         let mut d = dec.lock().unwrap_or_else(|e| e.into_inner());
-        d.serialize_user_dict()?
+        let waited = t_c.elapsed().as_millis();
+        if waited >= 20 {
+            log::info!("[SLOW-SNAP] dec lock wait={}ms", waited);
+        }
+        let r = d.snapshot_user_dict_for_save()?;
+        let clone_ms = t_c.elapsed().as_millis() - waited;
+        if clone_ms >= 20 {
+            log::info!("[SLOW-SNAP] snapshot clone={}ms", clone_ms);
+        }
+        r
     };
+    let out = snap.serialize();
     // ③ 【v277】内容与上次落盘完全一致 ⇒ 不写。
     //    实测 69% 的写入都属于这一类（用户没打字，只是脏标记被反复置起）。
     let stamp = (out.len(), fast_hash(&out));
@@ -1212,7 +1323,7 @@ fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, S
         }
         eng.user_dict_stamp = stamp;
     }
-    Some((sid, path, out))
+    Some((sid, path, out, jlen))
 }
 
 /// 同步冲刷所有会话的未落盘自学习（进程退出前的最后机会，量小、不在按键路径上）。
@@ -1243,17 +1354,61 @@ fn flush_all_user_dict(engine: &Arc<Mutex<Engine>>) {
 /// `user_dict_dirty`，要等到下一次失焦/换文档/新连接空闲 >5s 才落盘。期间引擎被
 /// 升级替换、进程被回收或注销，尾部词条就永远丢了（Linux 用同一口径的后台线程
 /// 解决，见 ime-linux 的 `schedule_user_dict_save`）。
+/// 【v386 / #41】单例 UI 进程看护：拉起同目录 dada_ui.exe（全局热键 Ctrl+Alt+H +
+/// 手写悬浮窗）。UI 进程自己用命名互斥体保证按登录会话单例；这里负责
+/// 「引擎在 → UI 就在」：UI 退出或被结束后 800ms 重拉。
+/// 找不到 dada_ui.exe（老安装 / 只跑了引擎的开发目录）就安静循环等待。
+#[cfg(windows)]
+fn spawn_ui_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("dada-ui-watchdog".into())
+        .spawn(|| {
+            let exe = match std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("dada_ui.exe")))
+            {
+                Some(p) => p,
+                None => return,
+            };
+            loop {
+                if exe.is_file() {
+                    match std::process::Command::new(&exe).spawn() {
+                        Ok(mut child) => {
+                            let _ = child.wait();
+                        }
+                        Err(e) => {
+                            log::warn!("[UI] spawn dada_ui failed: {e}");
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        });
+}
+
 fn spawn_user_dict_saver(engine: Arc<Mutex<Engine>>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         // 句级学习空闲结算：用户打完点鼠标发送/切窗，没有 Enter/Reset 也能
         // 在空闲 10s 后学到（1s tick，最坏 11s 延迟）
-        tick_sentence_learners(&engine);
-        let Some((sid, path, out)) = take_pending_user_dict(&engine) else {
+        {
+            let t_tick = std::time::Instant::now();
+            tick_sentence_learners(&engine);
+            let el = t_tick.elapsed().as_millis();
+            if el >= 30 {
+                dlog_engine(&format!("[SLOW-TICK] tick_sentence_learners={}ms", el));
+            }
+        }
+        let Some((sid, path, out, jlen)) = take_pending_user_dict(&engine) else {
             continue;
         };
         match std::fs::write(&path, out.as_bytes()) {
-            Ok(_) => dlog_engine(&format!("user_dict saved: {} ({}B)", path, out.len())),
+            Ok(_) => {
+                // 【v385】全量落盘已覆盖快照前缀 ⇒ 截掉这段 journal，保留其后新学到的
+                let jp = ime_core::decoder::user_dict::journal_path(std::path::Path::new(&path));
+                ime_core::decoder::user_dict::trim_journal_prefix(&jp, jlen);
+                dlog_engine(&format!("user_dict saved: {} ({}B)", path, out.len()))
+            }
             Err(e) => {
                 // 落盘失败要把脏标记还回去，否则这批学到下次 Reset 才会再写
                 if let Ok(mut eng) = engine.lock() {
@@ -1389,12 +1544,17 @@ fn main() {
     // 直到后面 `bind` 失败才 exit(0)。加这道守卫可直接省掉这些无用功。
     //
     // 【为何放最前】要在 `Dict::from_rime_dict_dir` 之前判断，否则省不掉加载。
-    if let Ok(addr) = LISTEN_ADDR.parse::<std::net::SocketAddr>() {
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
-        {
-            eprintln!("[DadaEngine] another instance already listening, exit early");
-            return;
-        }
+    // 【v385】单实例守卫：本登录会话的命名管道已有实例在监听 = 已有引擎在跑。
+    // 为什么不能再用 TCP 5557 探测：IPC 已迁到按会话命名的命名管道，不再监听端口。
+    // 【v386 修复】自更新交接：旧引擎 watchdog 拉起新 exe 后旧进程还在做退出收尾，
+    // 它的管道句柄可能还活着几百毫秒；此时新 exe 若做单实例 probe 会误判
+    // 「已有实例在跑」而立刻退出，结果新旧都退场、引擎彻底消失。
+    // watchdog 拉起新 exe 时带 `--handoff` / `DADA_ENGINE_HANDOFF=1`，交接进程跳过探测。
+    let handoff = std::env::var_os("DADA_ENGINE_HANDOFF").is_some()
+        || std::env::args().any(|a| a == "--handoff");
+    if !handoff && ime_core::pipe_io::PipeStream::probe() {
+        eprintln!("[DadaEngine] another instance already listening on pipe, exit early");
+        return;
     }
 
     // 简易日志到文件
@@ -1414,6 +1574,8 @@ fn main() {
 
     // 词库分层部署自检：缺 core_rare.dict 时显式报错，避免生僻词全丢的静默故障
     check_dict_layering();
+    // 【v385】安装资源清单校验（md5）+ 安装版本标记进日志
+    verify_asset_manifest();
     // 词库启用列表（注册表 EnabledDicts/CustomDicts）须在 load 之前
     apply_dict_enables();
     start_keyviz_if_enabled();
@@ -1447,19 +1609,30 @@ fn main() {
     #[cfg(windows)]
     // 托盘图标不再需要
     // tray::spawn(engine.clone());
-    let listener = match TcpListener::bind(LISTEN_ADDR) {
-        Ok(l) => l,
+    // 【v385】IPC 换成本登录会话的命名管道（`\\.\pipe\dada_ime_engine_s<sid>`）：
+    // 不再占固定 TCP 5557，多登录会话互不抢端口，也只有同会话/同用户能连。
+    #[cfg(windows)]
+    let pipe_name = ime_core::pipe_io::engine_pipe_name();
+    #[cfg(windows)]
+    let mut pending: Option<ime_core::pipe_io::PipeStream> = match ime_core::pipe_io::PipeStream::create_instance(&pipe_name) {
+        Ok(p) => Some(p),
         Err(e) => {
-            eprintln!("[DadaEngine] bind {} failed: {}", LISTEN_ADDR, e);
-            // 已有一个 daemon 在跑：直接退出（TSF 连已存在的即可）
-            std::process::exit(0);
+            eprintln!("[DadaEngine] create pipe {} failed: {}", pipe_name, e);
+            return;
         }
     };
-    println!("[DadaEngine] listening on {}", LISTEN_ADDR);
+    #[cfg(windows)]
+    {
+        println!("[DadaEngine] listening on {}", pipe_name);
+        log::info!("[Startup] IPC pipe {pipe_name}");
+    }
     // 【启动优化】常用库已就绪、开始对外服务；偏僻库在后台分块追加（不阻塞按键）
     spawn_rare_loader(engine.clone());
     // 自学习词库的写盘全部交给这条线程（按键路径只标脏），见其文档注释
     spawn_user_dict_saver(engine.clone());
+    // 【v386 / #41】单例 UI 进程（Ctrl+Alt+H 热键 + 手写窗）
+    #[cfg(windows)]
+    spawn_ui_watchdog();
 
     // 【v218】游戏兼容输入通道：游戏不走 TSF（注入不进去），只能由引擎自己装
     // WH_KEYBOARD_LL 钩子 + 自带候选窗 + SendInput 上屏。GameMode=0 时不装钩子，
@@ -1474,13 +1647,64 @@ fn main() {
         });
     }
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let eng = engine.clone();
-                std::thread::spawn(move || handle_client(s, eng));
-            }
-            Err(_) => break,
+    // 【v385】命名管道接入循环：
+    //   · 始终预留一个空闲监听实例（`pending`）：accept 到客户端后先建好下一个实例，
+    //     再交接给工作线程，把客户端拿到 PIPE_BUSY 的窗口压到最小；
+    //   · accept 失败（坏实例）就丢弃重建，不让一个坏实例卡死整个接受循环。
+    #[cfg(windows)]
+    loop {
+        let cur = match pending.take() {
+            Some(p) => p,
+            None => match ime_core::pipe_io::PipeStream::create_instance(&pipe_name) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("[Pipe] create instance failed: {e}");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+            },
+        };
+        if let Err(e) = cur.accept() {
+            log::warn!("[Pipe] accept failed: {e}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        match ime_core::pipe_io::PipeStream::create_instance(&pipe_name) {
+            Ok(next) => pending = Some(next),
+            Err(e) => log::warn!("[Pipe] pre-create next instance failed: {e}"),
+        }
+        let eng = engine.clone();
+        std::thread::spawn(move || handle_client(cur, eng));
+    }
+}
+
+/// 【v385】安装资源清单校验 + 安装版本标记。
+///
+/// 安装包在 `data/manifest.txt` 里登记了词库/模型的 md5，`data/install_version.txt`
+/// 记录打包时间戳。启动时验一遍并写日志：
+///   · 全部通过 → 一行 info（含安装版本）；
+///   · 有缺失/损坏 → warn 里带上具体文件，方便排查「候选变少/手写失灵」；
+///   · 清单不存在（开发目录/旧包）→ 只记一行，不报错。
+fn verify_asset_manifest() {
+    use ime_core::asset_manifest;
+    let root = install_dir();
+    if let Some(ver) = asset_manifest::read_install_version(&root) {
+        log::info!("[Asset] install_version={ver}");
+    }
+    match asset_manifest::verify_dir(&root, asset_manifest::MANIFEST_NAME) {
+        Some(rep) if rep.is_clean() => {
+            log::info!("[Asset] {}", rep.summary());
+        }
+        Some(rep) => {
+            log::warn!(
+                "[Asset] {} missing={:?} mismatch={:?}",
+                rep.summary(),
+                rep.missing,
+                rep.mismatch
+            );
+        }
+        None => {
+            log::info!("[Asset] manifest 缺失（开发目录/旧安装包），跳过校验");
         }
     }
 }
@@ -1532,7 +1756,11 @@ fn self_update_watchdog(exe: std::path::PathBuf, engine: Arc<Mutex<Engine>>) {
             let old = exe.with_extension("old.exe");
             let _ = std::fs::rename(&exe, &old);
             if std::fs::rename(&new_exe, &exe).is_ok() {
-                let _ = std::process::Command::new(&exe).creation_flags(0x08000000).spawn();
+                let _ = std::process::Command::new(&exe)
+                    .arg("--handoff")
+                    .env("DADA_ENGINE_HANDOFF", "1")
+                    .creation_flags(0x08000000)
+                    .spawn();
             } else {
                 // 新文件移入失败：尝试恢复旧 exe
                 let _ = std::fs::rename(&old, &exe);
@@ -1609,27 +1837,49 @@ mod tray {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect,
+        GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
+        SetTextColor, SetWindowRgn, TextOutW, UpdateWindow, HDC, HGDIOBJ, HFONT, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
         NIM_MODIFY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-        SetTimer, TrackPopupMenu, TranslateMessage, WNDCLASSEXW, CS_HREDRAW, CS_VREDRAW,
-        DestroyIcon, GetCursorPos, LoadImageW, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_BOTTOMALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-        WM_TIMER, WM_USER, IMAGE_ICON, LR_LOADFROMFILE, HICON, MSG, WS_OVERLAPPED,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetCursorPos, GetMessageW, GetSystemMetrics, IsWindow, LoadCursorW,
+        LoadImageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
+        SetTimer, ShowWindow, TranslateMessage, CS_DROPSHADOW,
+        CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, LWA_ALPHA,
+        SW_SHOW, WM_ACTIVATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+        WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
     };
 
     const WM_TRAYICON: u32 = WM_USER + 1;
     const TRAY_ID: u32 = 1;
-    const ID_TOGGLE: usize = 1;
-    const ID_SETTINGS: usize = 2;
-    const ID_EXIT: usize = 3;
     const TIMER_REFRESH: usize = 1;
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+    // ---- Apple 风托盘菜单（自绘无边框圆角浮层） ----
+    const MENU_CLASS: &str = "DadaTrayMenuWnd";
+    const MENU_W: i32 = 220; // 逻辑像素
+    const MENU_PAD: i32 = 7;
+    const MENU_ITEM_H: i32 = 34;
+    const MENU_SEP_H: i32 = 9;
+    const MENU_RADIUS: i32 = 12;
+    const MENU_H: i32 = MENU_PAD * 2 + MENU_ITEM_H * 3 + MENU_SEP_H;
+    const MENU_NONE: usize = usize::MAX;
+    static MENU_HWND: AtomicUsize = AtomicUsize::new(0);
+    static MENU_HOVER: AtomicUsize = AtomicUsize::new(MENU_NONE);
+    static MENU_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     static ENGINE: Mutex<Option<Arc<Mutex<Engine>>>> = Mutex::new(None);
     static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -1738,45 +1988,392 @@ mod tray {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    unsafe fn show_menu() {
-        let hwnd = HWND(TRAY_HWND.load(Ordering::SeqCst) as *mut _);
-        let menu = match CreatePopupMenu() {
-            Ok(m) => m,
-            Err(_) => return,
+    unsafe fn round_rect_fill(
+        hdc: HDC,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        radius: i32,
+        fill: COLORREF,
+        border: COLORREF,
+        pen_w: i32,
+    ) {
+        let br = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, pen_w.max(1), border);
+        let ob = SelectObject(hdc, HGDIOBJ(br.0));
+        let op = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = windows::Win32::Graphics::Gdi::RoundRect(hdc, l, t, r, b, radius * 2, radius * 2);
+        let _ = SelectObject(hdc, op);
+        let _ = SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(br.0));
+    }
+
+    fn menu_scale() -> f32 {
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 }
+    }
+
+    fn menu_sc(v: i32, s: f32) -> i32 {
+        (v as f32 * s).round() as i32
+    }
+
+    /// 菜单项纵坐标区间（0=切换中英，1=设置，2=退出；分隔线在 0 和 1 之间）
+    fn menu_item_rect(idx: usize, s: f32) -> (i32, i32) {
+        let top0 = menu_sc(MENU_PAD, s);
+        let h = menu_sc(MENU_ITEM_H, s);
+        let sep = menu_sc(MENU_SEP_H, s);
+        let top = match idx {
+            0 => top0,
+            1 => top0 + h + sep,
+            _ => top0 + h + sep + h,
         };
-        let zh = wide("切换中/英");
-        let st = wide("设置哒哒输入法...");
-        let ex = wide("退出哒哒输入法");
-        let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, PCWSTR(zh.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(st.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(ex.as_ptr()));
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // 经典技巧：先置前台，否则菜单不随点击外部消失
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
+        (top, top + h)
+    }
+
+    fn menu_hit(x: i32, y: i32, w: i32, h: i32, s: f32) -> usize {
+        let pad_x = menu_sc(6, s);
+        if x < pad_x || x >= w - pad_x {
+            return MENU_NONE;
+        }
+        for idx in 0..3 {
+            let (t, b) = menu_item_rect(idx, s);
+            if y >= t && y < b {
+                return idx;
+            }
+        }
+        let _ = h;
+        MENU_NONE
+    }
+
+    unsafe fn paint_menu(hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let w = rc.right.max(1);
+        let h = rc.bottom.max(1);
+        let s = menu_scale();
+        let dark = MENU_DARK.load(Ordering::SeqCst);
+        // COLORREF = 0x00BBGGRR
+        let (bg, border, fg, hover_bg, hover_fg, sep) = if dark {
+            (
+                COLORREF(0x002E2C2C), // #2C2C2E
+                COLORREF(0x00585454),
+                COLORREF(0x00F7F5F5),
+                COLORREF(0x00FF840A), // #0A84FF
+                COLORREF(0x00FFFFFF),
+                COLORREF(0x00484444),
+            )
+        } else {
+            (
+                COLORREF(0x00FBF9F9), // #F9F9FB
+                COLORREF(0x00D6D1D1),
+                COLORREF(0x001E1C1C), // #1C1C1E
+                COLORREF(0x00E37100), // #0071E3
+                COLORREF(0x00FFFFFF),
+                COLORREF(0x00EAE5E5),
+            )
+        };
+
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        let bg_br = CreateSolidBrush(bg);
+        FillRect(mem, &full, bg_br);
+        let _ = DeleteObject(HGDIOBJ(bg_br.0));
+        // 圆角描边（窗口区域本身已被 SetWindowRgn 裁圆）
+        let rad = menu_sc(MENU_RADIUS, s);
+        round_rect_fill(mem, 0, 0, w, h, rad, bg, border, 1);
+
+        let hover = MENU_HOVER.load(Ordering::SeqCst);
+        let pad_x = menu_sc(6, s);
+        if hover < 3 {
+            let (t, b) = menu_item_rect(hover, s);
+            round_rect_fill(
+                mem,
+                pad_x,
+                t,
+                w - pad_x,
+                b,
+                menu_sc(7, s),
+                hover_bg,
+                hover_bg,
+                1,
+            );
+        }
+
+        // 分隔线
+        {
+            let sep_y = {
+                let (_, b0) = menu_item_rect(0, s);
+                let (t1, _) = menu_item_rect(1, s);
+                (b0 + t1) / 2
+            };
+            let sep_br = CreateSolidBrush(sep);
+            let line = RECT {
+                left: menu_sc(14, s),
+                top: sep_y,
+                right: w - menu_sc(14, s),
+                bottom: sep_y + 1,
+            };
+            FillRect(mem, &line, sep_br);
+            let _ = DeleteObject(HGDIOBJ(sep_br.0));
+        }
+
+        // 文字（Segoe UI Variable / 微软雅黑回退，中英文都清晰）
+        let face: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
+        let font: HFONT = CreateFontW(
+            -menu_sc(13, s),
             0,
-            hwnd,
-            None,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            134u32,
+            0u32,
+            0u32,
+            5u32,
+            0,
+            PCWSTR(face.as_ptr()),
         );
-        let _ = DestroyMenu(menu);
-        match cmd.0 as usize {
-            ID_TOGGLE => {
+        let old_font = if !font.is_invalid() {
+            SelectObject(mem, HGDIOBJ(font.0))
+        } else {
+            HGDIOBJ::default()
+        };
+        let _ = SetBkMode(mem, TRANSPARENT);
+        let ascii = cur_ascii();
+        let labels = [
+            if ascii { "切换为中文" } else { "切换为英文" },
+            "设置哒哒输入法…",
+            "退出哒哒输入法",
+        ];
+        let text_x = menu_sc(20, s);
+        for idx in 0..3 {
+            let (t, b) = menu_item_rect(idx, s);
+            let color = if hover == idx { hover_fg } else { fg };
+            let _ = SetTextColor(mem, color);
+            let tw: Vec<u16> = labels[idx].encode_utf16().collect();
+            let mut sz = windows::Win32::Foundation::SIZE::default();
+            let th = if GetTextExtentPoint32W(mem, &tw, &mut sz).as_bool() {
+                sz.cy
+            } else {
+                menu_sc(16, s)
+            };
+            let ty = t + ((b - t) - th) / 2;
+            let _ = TextOutW(mem, text_x, ty, &tw);
+        }
+        if !old_font.is_invalid() && !font.is_invalid() {
+            let _ = SelectObject(mem, old_font);
+        }
+        if !font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+
+        let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        let _ = SelectObject(mem, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn menu_pick(idx: usize) {
+        match idx {
+            0 => {
                 set_ascii(!cur_ascii());
                 apply_icon(cur_ascii());
             }
-            ID_SETTINGS => launch_settings(),
-            ID_EXIT => {
+            1 => launch_settings(),
+            2 => {
                 tlog("tray exit requested");
                 PostQuitMessage(0);
             }
             _ => {}
         }
+    }
+
+    unsafe extern "system" fn menu_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                paint_menu(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (l.0 & 0xffff) as i16 as i32;
+                let y = ((l.0 >> 16) & 0xffff) as i16 as i32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let s = menu_scale();
+                let hit = menu_hit(x, y, rc.right, rc.bottom, s);
+                if MENU_HOVER.load(Ordering::SeqCst) != hit {
+                    MENU_HOVER.store(hit, Ordering::SeqCst);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                // 鼠标移出窗口时清掉悬停态
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_MSG => {
+                if MENU_HOVER.load(Ordering::SeqCst) != MENU_NONE {
+                    MENU_HOVER.store(MENU_NONE, Ordering::SeqCst);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let x = (l.0 & 0xffff) as i16 as i32;
+                let y = ((l.0 >> 16) & 0xffff) as i16 as i32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let idx = menu_hit(x, y, rc.right, rc.bottom, menu_scale());
+                let _ = DestroyWindow(hwnd);
+                if idx != MENU_NONE {
+                    menu_pick(idx);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if w.0 == 0x1B {
+                    // Esc 关闭
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                // 点击菜单外部 / 切走焦点 → 自动收起
+                if (w.0 & 0xffff) == 0 {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                if MENU_HWND.load(Ordering::SeqCst) == hwnd.0 as usize {
+                    MENU_HWND.store(0, Ordering::SeqCst);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
+    unsafe fn show_menu() {
+        let owner = HWND(TRAY_HWND.load(Ordering::SeqCst) as *mut _);
+        // 已有菜单开着时先关掉，避免叠窗
+        let old = HWND(MENU_HWND.load(Ordering::SeqCst) as *mut _);
+        if !old.0.is_null() && IsWindow(old).as_bool() {
+            let _ = DestroyWindow(old);
+        }
+        let dark = !super::TASK_LIGHT.load(Ordering::SeqCst);
+        MENU_DARK.store(dark, Ordering::SeqCst);
+        MENU_HOVER.store(MENU_NONE, Ordering::SeqCst);
+
+        let hinst = match GetModuleHandleW(None) {
+            Ok(h) => HINSTANCE(h.0),
+            Err(_) => return,
+        };
+        let cls = wide(MENU_CLASS);
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(menu_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        // 类可能已注册过，重复注册失败忽略
+        let _ = RegisterClassExW(&wc);
+
+        let s = menu_scale();
+        let w = menu_sc(MENU_W, s);
+        let h = menu_sc(MENU_H, s);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // 以光标为锚：菜单出现在光标左上方（托盘右键常见位置），并夹在工作区内
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
+        if !mon.0.is_null() && GetMonitorInfoW(mon, &mut mi).as_bool() {
+            left = mi.rcWork.left;
+            top = mi.rcWork.top;
+            right = mi.rcWork.right;
+            bottom = mi.rcWork.bottom;
+        } else {
+            right = GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN);
+            bottom = GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN);
+        }
+        let margin = menu_sc(8, s);
+        let mut x = pt.x - w + menu_sc(10, s);
+        let mut y = pt.y - h - menu_sc(8, s);
+        if x + w > right - margin {
+            x = right - margin - w;
+        }
+        if x < left + margin {
+            x = left + margin;
+        }
+        if y + h > bottom - margin {
+            y = bottom - margin - h;
+        }
+        if y < top + margin {
+            y = top + margin;
+        }
+
+        let title = wide("哒哒输入法菜单");
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            None,
+            hinst,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                tlog(&format!("tray menu CreateWindowExW FAIL {e:?}"));
+                return;
+            }
+        };
+        MENU_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
+
+        // 圆角裁剪 + 轻微通透（Apple 菜单质感）
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, menu_sc(MENU_RADIUS, s) * 2, menu_sc(MENU_RADIUS, s) * 2);
+        if !rgn.is_invalid() {
+            let _ = SetWindowRgn(hwnd, rgn, true);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 250, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = UpdateWindow(hwnd);
     }
 
 
@@ -1931,6 +2528,9 @@ fn req_name(req: &TsfRequest) -> &'static str {
         TsfRequest::ClearUserDict => "ClearUserDict",
         TsfRequest::GetState { .. } => "GetState",
         TsfRequest::SetPreedit { .. } => "SetPreedit",
+        TsfRequest::PinCandidate { .. } => "PinCandidate",
+        TsfRequest::BlockCandidate { .. } => "BlockCandidate",
+        TsfRequest::MergeUserDict { .. } => "MergeUserDict",
     }
 }
 fn chrono_lite() -> String {
@@ -2017,7 +2617,7 @@ mod user_dict_save_tests {
         assert!(!ud.exists(), "标脏阶段按键路径不得写盘");
 
         // 这就是 spawn_user_dict_saver 每 tick 做的那一次（不 sleep：全新引擎即时到期）
-        let (sid, path, out) = take_pending_user_dict(&engine).expect("到期脏数据必须能取出");
+        let (sid, path, out, _jlen) = take_pending_user_dict(&engine).expect("到期脏数据必须能取出");
         assert_eq!(sid, 0);
         assert!(out.contains(&picked), "序列化内容应含 {picked}，实际={out}");
         std::fs::write(&path, out.as_bytes()).unwrap();
@@ -2130,7 +2730,7 @@ mod user_dict_save_tests {
             e.handle(TsfRequest::SelectCandidate { sid: 0, index: 0, cand_gen: 0, expect: String::new() });
             word
         };
-        if let Some((_, path, out)) = take_pending_user_dict(&engine) {
+        if let Some((_, path, out, _jlen)) = take_pending_user_dict(&engine) {
             std::fs::write(&path, out.as_bytes()).unwrap();
         }
         assert!(std::fs::read_to_string(&ud).unwrap().contains(&picked));

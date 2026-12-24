@@ -161,7 +161,7 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 
 卡口（不是只写文档）：
 - Linux：`install_dev.sh` 缺任一文本就 **exit 1**；`verify.py` 新增 **SC** 组四项断言
-  —— 两份文本存在且含标记字串、`decoder/` 无 `wubi86/base/en_ext/stroke` 残留、
+  —— 两份文本存在且含标记字串、`decoder/` 无 `base/en_ext/en` 残留、
   脚本与文档里不得出现"包管理器 + GPL 引擎"同一行。
   2026-10-13 在 fedora66 实跑：`--build` 全绿（SC 4/4），并做过**反向验证**
   （藏掉 `LICENSE.txt`、塞进一个 `wubi86.dict` ⇒ 三项如实 FAIL，还原后回到 PASS）。
@@ -190,7 +190,7 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 | 1 | 移除 `libyuyanime.so`（librime，死代码） | ✅ **已完成** 2026-10-07，移至 `yuyansdk/libs-removed/`，重建验证不在 APK 内 |
 | 2 | 搜狗手写（4 so + `assets/hw` ≈11.3 MB + 伪装包名） | ✅ **已完成** 2026-10-08：自研手写替代（`handwriting.rs` + `hw_nn.rs`），4 个 `.so` 与 `assets/hw` 已移至 `yuyanime/third-party-removed/sogou-handwriting/`；复现脚本 `scripts/gpl/remove_sogou_handwriting.py` |
 | 4 | 英文联想候选（移除 rime-ice `en`/`en_ext` 的代价） | ⏳ **待做**：英文模式仍可输入（字母直通）但**无英文候选词**。补回要用宽松许可词表（SCOWL / dwyl-english-words 之类）生成同格式 `en.dict.yaml` 放回 `assets/decoder/` |
-| 5 | 五笔码表 | ⏹ **2026-10-12 决定：PC 端不做**（用户判断：五笔只是小部分需求）。同一决定覆盖 PC 端的**笔画**与**九键**。Windows 安装器（`DadaIME_setup.nsi`）本就在 Delete `stroke.dict.yaml` + t9/stroke 两个 schema；Linux `install_dev.sh` 同日对齐，并**摘掉了模式环里的五笔档**（`dada-ibus.rs` 的环改为 全拼→双拼→英文，`verify.py` 的 S8 也从"五笔端到端"改成"环长=3 且 journal 无五笔"的回归卡口）。五笔/笔画能力**只保留在安卓**。⚠️ 未办：Windows 后端 `src/bin/dada_engine.rs` 的 `Ctrl+\`` 环仍是四档 `(schema+1)%4`（Pinyin→Double→Wubi→English），且设置菜单/持久化配置引用 schema 序号——**不是一行能改完的**，要先定 schema id 的兼容策略 |
+| 5 | 五笔码表 | ✅ **2026-12-09（v382）：三端都有五笔 86，码表换非 rime 源**。原 rime-wubi 是 LGPL-3.0 → 弃用；改用 `definite/ibus-table-chinese` 的 `tables/wubi-jidian/wubi-jidian86.txt`（极点五笔 86 · 极爽词库 6.0，头部 `LICENSE = Freely redistributable without restriction`），生成 `lib/dicts/wubi86.dict.yaml`（`词\t码\t词频`，带真实 Google 词频）随包分发。与旧表逐条比对：**131,916 共有词中 131,914 编码完全一致**（仅 `Χ` `zzxx→zzdx`、`㣺` `nhty→nyi` 两处生僻字差异）。Windows/Linux/安卓三端均已落地：Win `tsf_proto.rs` schema 2（含四码唯一自动上屏）、Linux `dada-ibus.rs` `Mode::Wubi`、安卓 `DecoderEngine.Mode.WUBI`。`verify_apk_v4.py` 的 GPL 名单**已摘掉 wubi86**，改为 `[H]`「五笔码表必须存在」断言；Linux `verify.py` SC 组同样改为"必须有 wubi86"。**九键仍仅安卓、笔画仍仅安卓**（桌面端这两项维持不做） |
 | 3 | `pinyin4j`（GPL-2）替换 | ✅ **已完成** 2026-10-07，`ime-core/src/decoder/pinyin_text.rs` + 2 个 JNI；源码与数据移至 `yuyanime/third-party-removed/` |
 | 6 | `mapull` 词表来源（`core.dict`/`core_rare.dict` 的补充词输入） | ⚠️ **已缓解，留一条存疑**：`tools/dictgen/scripts/fetch_raw.py` 只取该库的**词表**（`word` 字段），拼音由 MIT 的 pypinyin 重生成，库自带的释义/带调拼音从未使用。仓库自称 MIT；有第三方文章称其源自 CC-CEDICT（CC BY-SA），**分歧未证实**。触发条件：若将来要用它的释义或带调拼音，先解决此分歧 |
 | 7 | `stroke.dict.yaml`（3.5 MB） | ⏸ **2026-10-12：暂保留 + 文档留证；且桌面端不装**。Windows 安装器早已 Delete 它，Linux `install_dev.sh` 同日对齐（跳过 + 清理旧安装残留）⇒ 该文件**现在只随安卓包发行**，故许可落定的必要性只针对**安卓对外发行**。主码表（CNS11643 全字库）为台湾政府开放数据可用（**署名已进随包 `third_party_license.txt` 第 4 条**）；附码表 / Rime stroke 方案整理 / Ext J 扩充三部分无许可声明，来源与**原文头部已照抄留档**在 `THIRD_PARTY.md`。**无替代品前不能删**（安卓笔画输入依赖） |
@@ -201,9 +201,10 @@ rpm -q --queryformat "%{NAME} | %{LICENSE}\n" ibus ibus-libs ibus-gtk3 ibus-libp
 移出物存放位置（**只 `os.rename`，未删除，可随时挪回**；三处均已 `.gitignore`）：
 - `yuyanime/yuyansdk/libs-removed/{arm64-v8a,armeabi-v7a,x86,x86_64}/libyuyanime.so`
 - `yuyanime/third-party-removed/pinyin4j-src/`、`yuyanime/third-party-removed/pinyindb-assets/`
-- `yuyanime/reference-dicts-NOT-SHIPPED/`（含 `wubi86.dict.yaml`；安卓本就
-  `set_skip_wubi(true)` 不加载五笔，故移出零功能影响。该目录内 `README.md` 记着每个文件的
-  来源与许可，**这份记录的价值高于文件本身**，需要时抄进本文件，别把 GPL 数据带回仓库）
+- `yuyanime/reference-dicts-NOT-SHIPPED/`（含 rime 版 `wubi86.dict.yaml`；该目录 v382 已整体删除）
+  —— 注意：**五笔在 v382 重新进包**，但不再用 rime 版：现用 `definite/ibus-table-chinese`
+  的极点五笔 86 表（授权 `Freely redistributable without restriction`）转成
+  `assets/decoder/wubi86.dict.yaml`，见 `docs/dict-gpl-replacement.md`。
 - 复现脚本：`scripts/gpl/remove_librime_so.py`、`remove_pinyin4j.py`、`remove_sogou_handwriting.py`
 
 Fedora 笔电上那份安卓镜像（手工同步、比仓库旧）同样清过：2026-10-12 把

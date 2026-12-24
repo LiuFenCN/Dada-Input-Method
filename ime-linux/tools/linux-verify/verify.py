@@ -87,7 +87,7 @@ ENGINE_LOG = Path(os.environ.get(
                             str(Path.home() / ".cache"))) / "dada-ibus.log")))
 
 # 引擎的模式循环顺序，必须与 dada-ibus.rs 的 Mode::next() 一致。
-MODE_ORDER = ["全拼", "双拼", "英文"]
+MODE_ORDER = ["全拼", "双拼", "五笔", "英文"]
 
 # 引擎写的运行态文件（候选面板画托盘图标读它）。路径规则见 shared/ui_config.rs。
 STATE_PATH = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "dada" / "state"
@@ -116,10 +116,11 @@ PANEL_LOG = Path(os.environ.get("DADA_PANEL_LOG",
                                                         str(Path.home() / ".cache")))
                                      / "dada-panel.log")))
 
-# 切模式用的键：**Shift+字母**才切（`handle_key` 判的是
-# `shift && is_ascii_letter(keyval)`），单按 Shift 无效。选 `N` 是因为
-# 引擎切模式后直接 `return true` 把这一键消费掉，不会往应用里插字符。
-MODE_KEY = "N"
+# 切模式用的键：**Ctrl+Space**（`handle_key` 无条件认，任何模式都切到 `Mode::next()`）。
+# 旧版用 Shift+字母（`N`）切，但英文模式里 Shift+字母要留给大写输入 —— 否则英文打不出
+# 大写、空闲时按 Shift+H 还会切走模式，所以现在只有在**非英文模式且未组词**时
+# Shift+字母才切模式；自动化统一用 Ctrl+Space（uinject 记法 `"^ "`）。
+MODE_KEY = "^ "
 
 PASS, FAIL, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
 RESULTS = []
@@ -513,7 +514,7 @@ def user_dict_rows(key=None, mode="P"):
 
 
 def switch_mode(want, cur):
-    """按 Shift+字母把引擎切到 `want` 模式。
+    """按 Ctrl+Space 把引擎切到 `want` 模式（任何模式下都有效，见 MODE_KEY 注释）。
 
     切没切成不靠猜：看 journal 里有没有对应的「切换模式 ->」。
     """
@@ -687,12 +688,18 @@ def step_release_contents():
     if not dic.is_dir():
         record(WARN, "SC GPL 残留", f"{dic} 不存在，没法查")
     else:
+        # v382：wubi86 已换成极点五笔 86 表（授权 Freely redistributable），
+        # Linux 也要五笔 ⇒ 不再算残留，改为断言它**必须存在**。
         hit = sorted(f.name for f in dic.iterdir()
-                     if re.match(r"^(wubi86|base|en_ext)\.dict(\.yaml)?$", f.name)
+                     if re.match(r"^(base|en|en_ext)\.dict(\.yaml)?$", f.name)
                      or f.name.startswith("stroke."))
-        record(FAIL if hit else PASS, "SC GPL 残留",
-               f"发行目录里还有：{hit}" if hit else
-               f"无 wubi86/base/en_ext/stroke（{len(list(dic.iterdir()))} 个词库文件）")
+        has_wubi = any(f.name.startswith("wubi86.dict") for f in dic.iterdir())
+        problems = list(hit)
+        if not has_wubi:
+            problems.append("<缺 wubi86.dict.yaml>")
+        record(FAIL if problems else PASS, "SC GPL 残留",
+               f"发行目录问题：{problems}" if problems else
+               f"无 base/en/en_ext/stroke，且 wubi86 在包内（{len(list(dic.iterdir()))} 个词库文件）")
 
     # 依赖口径：只盯"包管理器命令 + GPL 引擎名"同一行，机制说明里提
     # libpinyin 是合法的（dada-ibus.rs 的注释就在解释私有地址）。
@@ -1443,7 +1450,7 @@ def main():
                     help="先 cargo build --release + install_dev.sh 再验证")
     ap.add_argument("--no-restart", action="store_true",
                     help="不重启引擎服务（保留现场排查时用）")
-    ap.add_argument("--case", choices=["pinyin", "dp", "ring", "conf", "learn"],
+    ap.add_argument("--case", choices=["pinyin", "dp", "wubi", "ring", "conf", "learn"],
                     help="只跑指定用例")
     args = ap.parse_args()
 
@@ -1499,11 +1506,28 @@ def main():
             record(SKIP, "S7 双拼", "没切进双拼")
         inject("<esc>")
 
+    if args.case in (None, "wubi"):
+        # v382 起 Linux 也有五笔（三端都做）。词表是非 rime 源极点五笔 86。
+        if switch_mode_focused("五笔", cur):
+            cur = "五笔"
+            committed |= check_case("S7b 五笔端到端", "wubi", "khlg", "中国",
+                                    note="（四码整词，码表来自极点五笔 86）")
+            # 四码唯一 → 第 4 码按下即上屏（不需要空格/Ctrl+S 认领）。
+            # 换一个**只有一条**候选的码位：dhfd = 在。
+            committed |= check_case("S7c 五笔四码自动上屏", "wubi-auto", "dhfd", "在",
+                                    note="（该码位唯一候选，应直接上屏）")
+            # 有重码的四码不能被抢：aaaa 首候选是「工」，但仍有其它候选
+            inject("<esc>")
+            switch_mode_focused("全拼", cur)
+            cur = "全拼"
+        else:
+            record(SKIP, "S7b 五笔", "没切进五笔")
+        inject("<esc>")
+
     if args.case in (None, "ring"):
-        # 五笔档位已摘掉（2026-10-12：PC 端不做五笔/笔画/九键）。
-        # 判据：环长必须等于 len(MODE_ORDER) —— 从当前模式顺着按 n 次 Shift
-        # 回到原点，且 journal 里不得出现「五笔」。
-        # 旧 4 档环在 n=3 时会落在「英文」，所以这条能真正卡住回归。
+        # v382：环里重新有「五笔」档（三端都做五笔，2026-12-09）。
+        # 判据：从当前模式顺着按 n 次切换键（Ctrl+Space）必须回到原点，且 journal 轨迹
+        # 与 MODE_ORDER 完全对得上。少一档（旧 3 档环）或顺序错都会掉在这条上。
         start = cur
         i0 = MODE_ORDER.index(start)
         order = MODE_ORDER[i0:] + MODE_ORDER[:i0]      # 从当前模式起的环形顺序
@@ -1514,13 +1538,12 @@ def main():
                 break
             cur = want
         hits = re.findall(r"切换模式 -> (\S+)", J.text())
-        if ok and "五笔" not in hits:
+        if ok and hits[-len(MODE_ORDER):] == order:
             record(PASS, "S8 模式环",
-                   f"环长 {len(MODE_ORDER)}：{' → '.join(order)}（无五笔档）")
+                   f"环长 {len(MODE_ORDER)}：{' → '.join(order)}")
         else:
             record(FAIL, "S8 模式环",
-                   f"期望轨迹 {order}，实际 journal 尾段 {hits[-len(MODE_ORDER):]}；"
-                   "环里可能还留着五笔档")
+                   f"期望轨迹 {order}，实际 journal 尾段 {hits[-len(MODE_ORDER):]}")
         inject("<esc>")
 
     if args.case in (None, "conf"):

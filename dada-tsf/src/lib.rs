@@ -15,6 +15,7 @@ pub mod register;
 pub mod theme;
 pub mod cand_window;
 pub mod menu_window;
+// hw_window（v386）：手写窗已搬到单例 UI 进程 dada_ui.exe，见 ime_core::hw_window
 pub mod bg_threads;
 pub mod lang_bar;
 pub mod config;

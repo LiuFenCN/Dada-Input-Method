@@ -74,6 +74,8 @@ struct GlassAlphaReq {
 #[derive(Deserialize)]
 struct SchemaReq {
     double_pinyin_scheme: Option<i32>,
+    /// 【v382】0 全拼 / 1 双拼 / 2 五笔86（只切大类，不动双拼方案号）
+    schema: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +90,8 @@ struct ExtraReq {
     fuzzy_bits: Option<u32>,
     trad_mode: Option<bool>,
     quick_translate: Option<bool>,
+    /// 【v387】中英之间自动补空格（默认关）
+    cn_en_space: Option<bool>,
     custom_background: Option<String>,
     corner_image: Option<String>,
     corner_position: Option<i32>,
@@ -450,9 +454,12 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                 Some(x) => {
                     // 写注册表后必须重启引擎：Schema/DoublePinyinScheme 是引擎
                     // 启动时读入的（apply_registry_config），不重启不生效
-                    write_and_apply(config::apply_double_pinyin_scheme(
-                        x.double_pinyin_scheme.unwrap_or(0),
-                    ))
+                    let r = if let Some(m) = x.schema {
+                        config::apply_schema_mode(m)
+                    } else {
+                        config::apply_double_pinyin_scheme(x.double_pinyin_scheme.unwrap_or(0))
+                    };
+                    write_and_apply(r)
                 }
                 None => fail_resp(400, "JSON 解析失败"),
             }
@@ -475,6 +482,7 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         x.fuzzy_bits.unwrap_or(st.fuzzy_bits),
                         x.trad_mode.unwrap_or(st.trad_mode),
                         x.quick_translate.unwrap_or(st.quick_translate),
+                        x.cn_en_space.unwrap_or(st.cn_en_space),
                         x.custom_background
                             .as_deref()
                             .unwrap_or(&st.custom_background),
@@ -706,11 +714,11 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             let port = config::clipboard_port() as u16;
             let resp = config::core_http(port, "GET", "/sync/status", "");
             if resp.is_empty() {
-                return fail_resp(200, "无法连接 ime-core，请确认输入法已启动");
+                return fail_resp(200, "无法连接同步服务，请确认 dada_sync 正在运行");
             }
             match serde_json::from_str::<serde_json::Value>(&resp) {
                 Ok(v) => ok_resp(v),
-                Err(_) => fail_resp(200, "ime-core 返回异常"),
+                Err(_) => fail_resp(200, "同步服务返回异常"),
             }
         }
         (Method::Post, "/api/pair/action") => {
@@ -791,11 +799,11 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                 _ => String::new(),
             };
             if resp.is_empty() {
-                return fail_resp(200, "无法连接 ime-core，请确认输入法已启动");
+                return fail_resp(200, "无法连接同步服务，请确认 dada_sync 正在运行");
             }
             match serde_json::from_str::<serde_json::Value>(&resp) {
                 Ok(v) => ok_resp(v),
-                Err(_) => fail_resp(200, "ime-core 返回异常"),
+                Err(_) => fail_resp(200, "同步服务返回异常"),
             }
         }
         // ---- 密码保险箱（代理 ime-core /vault/*）----

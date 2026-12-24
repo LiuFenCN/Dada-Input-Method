@@ -43,6 +43,8 @@ object DecoderEngine {
             Mode.ENGLISH -> enBuffer.toString()
             Mode.T9 -> showComposition
             Mode.STROKE -> strokeBuffer.toString()
+            // 【v382】五笔不做常用语前缀匹配（字根码不是拼音/英文关键词）
+            Mode.WUBI -> ""
         }.lowercase()
 
     /** 联想候选最多显示个数：过多会挤掉用户真正想看的下一屏。 */
@@ -162,6 +164,8 @@ object DecoderEngine {
             if (isVaultActive()) return showCandidates
             // 【常用语=联想】内容上屏后的联想候选（此时输入缓冲已清空），整体取代解码候选
             if (association.isNotEmpty()) return association
+            // 【v382】五笔：候选只来自码表，不掺 emoji / 常用语 / 拼音单字
+            if (mode == Mode.WUBI) return showCandidates
             if (mode == Mode.T9) {
                 // T9 无输入（数字串清空/重置后 raw 已置空）时返回空，防 stale raw 泄漏旧候选
                 if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyList()
@@ -268,8 +272,10 @@ object DecoderEngine {
     private val dpBuffer = StringBuilder()      // 小鹤双拼（字母）
     private val strokeBuffer = StringBuilder()   // 笔画（H/S/P/N/Z 或 1~5）
     private val enBuffer = StringBuilder()       // 英文（字母）
+    /** 【v382】五笔：字根码缓冲（a–y，最多 4 码，z 为万能键不收） */
+    private val wubiBuffer = StringBuilder()
 
-    enum class Mode { T9, QUANPIN, DOUBLE_PINYIN, STROKE, ENGLISH }
+    enum class Mode { T9, QUANPIN, DOUBLE_PINYIN, STROKE, ENGLISH, WUBI }
     var mode: Mode = Mode.QUANPIN
         private set
 
@@ -294,6 +300,7 @@ object DecoderEngine {
             dpId >= 0 -> Mode.DOUBLE_PINYIN
             schema == CustomConstant.SCHEMA_ZH_T9 -> Mode.T9
             schema == CustomConstant.SCHEMA_ZH_STROKE -> Mode.STROKE
+            schema == CustomConstant.SCHEMA_ZH_WUBI -> Mode.WUBI
             schema == CustomConstant.SCHEMA_EN -> Mode.ENGLISH
             else -> Mode.QUANPIN
         }
@@ -344,6 +351,7 @@ object DecoderEngine {
     fun isFinish(): Boolean =
         pendingDigits.isEmpty() && pinyinBuffer.isEmpty()
         && dpBuffer.isEmpty() && strokeBuffer.isEmpty() && enBuffer.isEmpty()
+        && wubiBuffer.isEmpty()
         && !vaultActive
 
     // =====================================================================
@@ -489,6 +497,7 @@ object DecoderEngine {
                     Mode.DOUBLE_PINYIN -> onDoublePinyin(event)
                     Mode.STROKE -> onStroke(event)
                     Mode.ENGLISH -> onEnglish(event)
+                    Mode.WUBI -> onWubi(event)
                     else -> {}
                 }
             }
@@ -516,6 +525,7 @@ object DecoderEngine {
             Mode.DOUBLE_PINYIN -> onDoublePinyin(event)
             Mode.STROKE -> onStroke(event)
             Mode.ENGLISH -> onEnglish(event)
+            Mode.WUBI -> onWubi(event)
         }
         android.util.Log.d("DecoderVal", "onNormalKey mode=$mode keyCode=${event.keyCode} comp='$showComposition' cand=${showCandidates.size} first=${showCandidates.firstOrNull()?.text}")
     }
@@ -534,6 +544,7 @@ object DecoderEngine {
             Mode.DOUBLE_PINYIN -> deleteDoublePinyin()
             Mode.STROKE -> deleteStroke()
             Mode.ENGLISH -> deleteEnglish()
+            Mode.WUBI -> deleteWubi()
         }
         android.util.Log.d("DecoderVal", "onDeleteKey mode=$mode comp='$showComposition' cand=${showCandidates.size}")
     }
@@ -905,7 +916,7 @@ object DecoderEngine {
             pendingDigits = ""
             t9SyllableAlts = emptyList(); t9Forced = emptyArray(); showSyllables = emptyArray()
             prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""
-            pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
+            pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear(); wubiBuffer.clear()
             t9WordSessionText.clear(); t9WordSessionDigits = ""
             // 继续联想要基于**完整词**（人民 + 代表大会 = 人民代表大会），不是刚补的后缀。
             refreshAssociation(full)
@@ -992,7 +1003,7 @@ object DecoderEngine {
         prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""
         // 关键：Kotlin 侧各模式输入缓冲也必须清空，否则 commit 后残留字符会拼到下一次输入，
         // 表现为笔画 3434、双拼 nn 等"重复输入"（onUpdateSelection 联想分支不会触发 reset）。
-        pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
+        pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear(); wubiBuffer.clear()
         t9WordSessionText.clear(); t9WordSessionDigits = ""
         // 【常用语=联想】整段上屏 ⇒ 计算"接下来可能要打的东西"。
         // 只在**输入缓冲被清空**的这条分支触发：前面那些分支（T9 保留剩余续打、
@@ -1178,9 +1189,15 @@ object DecoderEngine {
 
     // ---------- 英文（直通 + 词表前缀）----------
     private fun onEnglish(event: KeyEvent) {
-        val ch = letterOf(event) ?: return
-        if (ch !in 'a'..'z' && ch !in 'A'..'Z') return
-        enBuffer.append(ch.lowercaseChar())
+        val raw = letterOf(event) ?: return
+        if (raw !in 'a'..'z' && raw !in 'A'..'Z') return
+        // 大小写进入缓冲：Shift（一次性）或 CapsLock 时本字母记为大写，后续字母仍小写
+        // （如 H + ello = "Hello"）。Rust decode_english 的 display_case 依赖输入串的大小写
+        // 模式来给词表候选变换大小写；此前一律 lowercase 写入 + 仅靠 applyCase 整段大写，
+        // 会导致单击 Shift 打不出首字母大写（下一键 resetCharCase 先把 charCase 清掉了）。
+        val upper = event.isShiftPressed || event.isCapsLockOn
+        val ch = if (upper) raw.uppercaseChar() else raw.lowercaseChar()
+        enBuffer.append(ch)
         showCandidates = DecoderNative.englishCandidates(enBuffer.toString())
             .map { CandidateListItem("", it) }
         showComposition = enBuffer.toString()
@@ -1203,13 +1220,57 @@ object DecoderEngine {
         applyCase()
     }
 
+    // ---------- 五笔86（字根码，最多 4 码，与 PC 端同规则）----------
+    //
+    // 与拼音管线彻底隔离：只有字母键进缓冲，最多 4 码；候选全部来自 wubi86 码表。
+    // 四码全码且该码位只有一条候选时由 native 判定「自动上屏词」，本键直接交给
+    // InputView 上屏（86 版惯例，省一次空格）；有重码则照常列候选等用户选。
+    private fun onWubi(event: KeyEvent) {
+        val ch = letterOf(event) ?: return
+        if (ch !in 'a'..'z') return
+        // z 是五笔的万能键（码表已排除），这里不接；打满 4 码不再追加
+        if (ch == 'z' || wubiBuffer.length >= 4) return
+        wubiBuffer.append(ch)
+        val (comp, cands, auto) = DecoderNative.wubiSyncSafe(wubiBuffer.toString())
+        showComposition = comp
+        prefixsArr = emptyArray()
+        if (auto.isNotEmpty()) {
+            preCommitText = auto
+            wubiBuffer.clear()
+            showComposition = ""
+            showCandidates = emptyList()
+            DecoderNative.resetSafe()
+            clearAssociation()
+            applyCase()
+            return
+        }
+        showCandidates = cands.map { CandidateListItem("", it) }
+        preCommitText = ""
+        applyCase()
+    }
+
+    private fun deleteWubi() {
+        if (wubiBuffer.isNotEmpty()) {
+            wubiBuffer.deleteCharAt(wubiBuffer.length - 1)
+            if (wubiBuffer.isEmpty()) {
+                showCandidates = emptyList(); showComposition = ""
+                DecoderNative.resetSafe()
+            } else {
+                val (comp, cands, _) = DecoderNative.wubiSyncSafe(wubiBuffer.toString())
+                showComposition = comp
+                showCandidates = cands.map { CandidateListItem("", it) }
+            }
+        }
+        applyCase()
+    }
+
     // ---------- 通用 ----------
     fun reset() {
         DecoderNative.resetSafe()
         pendingDigits = ""
         t9SyllableAlts = emptyList(); t9Forced = emptyArray(); showSyllables = emptyArray(); t9SegExtraList = emptyList()
         pinyinBuffer.clear()
-        dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear()
+        dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear(); wubiBuffer.clear()
         prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""; preCommitText = ""
         t9WordSessionText.clear(); t9WordSessionDigits = ""
         t9RawWords = emptyList(); t9RawChars = emptyList(); t9RawAll = emptyList()
@@ -1267,19 +1328,19 @@ object DecoderEngine {
             KeyEvent.META_SHIFT_ON -> {
                 for (it in showCandidates) it.text = it.text.lowercase()
                     .replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.getDefault()) else c.toString() }
-                if (mode != Mode.T9) showComposition = showComposition.lowercase()
+                if (mode != Mode.T9 && mode != Mode.WUBI) showComposition = showComposition.lowercase()
                     .replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.getDefault()) else c.toString() }
                 preCommitText = preCommitText.lowercase()
                     .replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.getDefault()) else c.toString() }
             }
             KeyEvent.META_CAPS_LOCK_ON -> {
                 for (it in showCandidates) it.text = it.text.uppercase()
-                if (mode != Mode.T9) showComposition = showComposition.uppercase()
+                if (mode != Mode.T9 && mode != Mode.WUBI) showComposition = showComposition.uppercase()
                 preCommitText = preCommitText.uppercase()
             }
             else -> {
                 for (it in showCandidates) it.text = it.text.lowercase()
-                if (mode != Mode.T9) showComposition = showComposition.lowercase()
+                if (mode != Mode.T9 && mode != Mode.WUBI) showComposition = showComposition.lowercase()
                 preCommitText = preCommitText.lowercase()
             }
         }

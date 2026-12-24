@@ -64,7 +64,7 @@ export default function ClipboardPage({ state }: { state: AppState }) {
     <div className="mx-auto w-full max-w-3xl space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">剪贴板</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">剪贴板</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             同一局域网内 Win 端与安卓端自动同步剪贴板内容
           </p>

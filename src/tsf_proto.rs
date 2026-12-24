@@ -91,6 +91,15 @@ pub enum TsfRequest {
     ///   · 重放会触发 `note_commit` 之类的学习副作用，把错误选择记进词库。
     /// 直接设缓冲只有一次往返，且不产生学习记录。
     SetPreedit { sid: u64, pinyin: String },
+    /// 【v385】候选右键「固定到首位」：把当前拼音下的候选 `word` 固定到第一位。
+    PinCandidate { sid: u64, word: String },
+    /// 【v385】候选右键「删除」：把当前拼音下的候选 `word` 从候选列表隐藏。
+    BlockCandidate { sid: u64, word: String },
+    /// 【v388】跨端词库同步：把对端词条合并进引擎内存态个人词库并落盘，
+    /// 响应携带合并后的完整快照（供 dada_sync 广播）。空 entries 可用于只取快照。
+    MergeUserDict {
+        entries: Vec<crate::decoder::user_dict::UserDictEntry>,
+    },
 }
 
 impl TsfRequest {
@@ -105,7 +114,7 @@ impl TsfRequest {
         use TsfRequest::*;
         match self {
             Ping | CreateSession | ReloadConfig | ClearUserDict | CycleSchema => None,
-            DeleteUserEntry { .. } => None,
+            DeleteUserEntry { .. } | MergeUserDict { .. } => None,
             KeyDown { sid, .. }
             | KeyUp { sid, .. }
             | SelectCandidate { sid, .. }
@@ -120,6 +129,8 @@ impl TsfRequest {
             | ToggleTradMode { sid }
             | GetState { sid }
             | SetPreedit { sid, .. }
+            | PinCandidate { sid, .. }
+            | BlockCandidate { sid, .. }
             | DestroySession { sid } => Some(*sid),
         }
     }
@@ -186,6 +197,9 @@ pub struct TsfResponse {
     /// 【v363】本次 SelectCandidate 因版本不一致被拒绝（前端不应上屏任何字）。
     #[serde(default)]
     pub stale: bool,
+    /// 【v388】MergeUserDict 响应：合并后的个人词库完整快照（空时不序列化，保持按键响应体体积不变）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_dict_snapshot: Vec<crate::decoder::user_dict::UserDictEntry>,
 }
 
 impl Default for TsfResponse {
@@ -212,6 +226,7 @@ impl Default for TsfResponse {
             assoc: false,
             cand_gen: 0,
             stale: false,
+            user_dict_snapshot: Vec::new(),
         }
     }
 }
@@ -422,12 +437,12 @@ pub fn decode_request(buf: &[u8]) -> Option<(TsfRequest, usize)> {
 }
 
 
-/// 方案名。0 全拼 / 1 双拼。
-/// 2（五笔）/ 3（笔画）已退役（2026-10-12：PC 端不做）——**序号保留空档不复用**，
-/// 老会话里若残留 2/3 直接落到全拼，不会串到别的方案。
+/// 方案名。0 全拼 / 1 双拼 / 2 五笔（2026-12-09 在 PC 端恢复）。
+/// 3（笔画）仍退役、序号保留不复用；老会话里若残留 3 直接落到全拼。
 fn schema_name(id: u8) -> &'static str {
     match id {
         1 => "双拼",
+        2 => "五笔",
         _ => "全拼",
     }
 }
@@ -499,6 +514,8 @@ pub struct UiSnapshot {
     pub input_lang: String,
     pub full_shape: bool,
     pub punct_mode: bool,
+    /// 【v387】中英之间自动补空格（默认关，注册表 `CnEnSpace`）
+    pub cn_en_space: bool,
     pub ascii_mode: bool,
 }
 
@@ -591,6 +608,17 @@ pub struct DesktopSession {
     /// 搭配信息，用户自己怎么连着打是唯一能让联想给出「我 → 知道」的来源。
     pub last_commit_text: String,
     pub last_commit_ms: u64,
+    /// 【v385】标点智能：中文双引号 `“`/`”` 当前是否处于「已开未合」状态。
+    /// 每按一次 `"` 交替输出左右引号；句末标点（。！？）或 Reset 自动合上。
+    pub cn_quote_open: bool,
+    /// 【v385】同上，单引号 `‘`/`’` 的开合状态。
+    pub cn_quote_single_open: bool,
+    /// 【v385】离光标最近的正文末尾字符（最多留 16 个），来源 = 本会话上屏的
+    /// 文本 + 放行给宿主插入的数字/符号。只用于少量上下文判断（例如数字后的
+    /// `.` / `:` 保持半角、时间冒号不该变成全角）。
+    pub raw_tail: String,
+    /// 【v385】`raw_tail` 最近一次更新的时刻（ms）；过期后不再当上下文用。
+    pub raw_tail_ms: u64,
     /// 【v285】内联联想的缓存：上一段上屏文本 -> 它的联想词。
     /// 每敲一个键都重算 `associate()` 是一次全词库扫描，缓存在上屏那一刻算好的结果，
     /// 键入期间直接取，避免热路径变慢。
@@ -600,6 +628,11 @@ pub struct DesktopSession {
     pub full_shape: bool,
     /// 中文标点（默认开；Ctrl+. 切换）
     pub punct_mode: bool,
+    /// 【v387】中英之间自动补空格（注册表 `CnEnSpace`，**默认关**）。
+    /// 打开后中文后接英文/数字（或反向）会在交界处补一个半角空格；
+    /// 用户 2026-12-18 反馈「打完中文接着打英文会凭空多一个空格」，
+    /// 所以默认关闭，需要排版习惯的用户自己去设置页开。
+    pub cn_en_space: bool,
     /// 繁体输出
     pub trad_mode: bool,
     /// 每页候选数（设置 PageSize，默认 5，3..=9）
@@ -704,6 +737,7 @@ impl DesktopSession {
             input_lang: self.input_lang.clone(),
             full_shape: self.full_shape,
             punct_mode: self.punct_mode,
+            cn_en_space: self.cn_en_space,
             ascii_mode: self.ascii_mode,
         }
     }
@@ -726,6 +760,7 @@ impl DesktopSession {
         self.input_lang = u.input_lang.clone();
         self.full_shape = u.full_shape;
         self.punct_mode = u.punct_mode;
+        self.cn_en_space = u.cn_en_space;
         self.ascii_mode = u.ascii_mode;
     }
 
@@ -794,10 +829,15 @@ impl DesktopSession {
             last_choice_ms: 0,
             last_commit_text: String::new(),
             last_commit_ms: 0,
+            cn_quote_open: false,
+            cn_quote_single_open: false,
+            raw_tail: String::new(),
+            raw_tail_ms: 0,
             inline_assoc_for: String::new(),
             inline_assoc_list: Vec::new(),
             full_shape: false,
             punct_mode: true,
+            cn_en_space: false,
             trad_mode: false,
             page_size: 5,
             enter_selects: false,
@@ -873,6 +913,52 @@ impl DesktopSession {
         }
     }
 
+    /// 【v382】五笔（schema 2）解码：`self.pinyin` 是字根码串，候选直接来自码表。
+    ///
+    /// 与拼音管线彻底隔离：不走 DP、不走整句、不走模糊音、不走英文直输、不进自学习
+    /// （五笔候选没有拼音 key 可归位）。候选顺序由 `decode_wubi` 决定：
+    /// 精确码最前 → 其余前缀按码长升序 → 同长按词频。
+    fn redecode_wubi(&mut self, d: &mut crate::decoder::session::DecoderSession) {
+        self.pending_translate = None;
+        self.fuzzy_tail.clear();
+        self.correct_tail.clear();
+        self.phrase_active = false;
+        self.phrase_trigger.clear();
+        self.last_edit_fix = false;
+        self.last_edit_words.clear();
+        self.last_en_lit = None;
+        self.last_sylls.clear();
+        self.last_rem.clear();
+        if self.pinyin.is_empty() {
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            self.preedit_cache.clear();
+            d.reset();
+            return;
+        }
+        let words = d.input_wubi(&self.pinyin);
+        self.candidates = words.into_iter().map(|w| (w, String::new())).collect();
+        // 组字区显示字根码（大写更接近五笔输入习惯）
+        self.preedit_cache = self.pinyin.to_uppercase();
+        self.page_offset = 0;
+        self.highlight = 0;
+        // 【v382】86 版惯例：四码全码且该码位只有一条候选 → 直接上屏，省一次空格。
+        // 码表实测 93032 个四码码位里 71244 个（76.6%）只有一条；有重码的码位
+        // （khlg 的中国/跨国/跑车）照旧留给用户选，不抢。
+        if self.pinyin.chars().count() >= 4 && self.candidates.len() == 1 {
+            let w = self.candidates[0].0.clone();
+            log::info!("[Wubi] auto commit: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            d.reset();
+            self.pending_commit = Some(w);
+        }
+    }
+
     /// 当前有效拼音串：双拼模式 = 键码展开后的全拼（nihc→nihao），全拼 = 原始缓冲。
     /// DP 分词/整句排序/拼音长度过滤等所有"按拼音长度语义"的路径都必须用它——
     /// 双拼下 self.pinyin 是键码，长度语义全错（nihc 只有 4 键却是 2 音节）。
@@ -933,6 +1019,11 @@ impl DesktopSession {
 
     /// 重新解码当前拼音缓冲，刷新候选缓存
     fn redecode(&mut self, d: &mut crate::decoder::session::DecoderSession) {
+        // 【v382】五笔（schema 2）：字母串就是字根码，直接查码表，不经过任何拼音管线。
+        if self.schema == 2 {
+            self.redecode_wubi(d);
+            return;
+        }
         self.pending_translate = None;
         if self.pinyin.is_empty() {
             self.candidates.clear();
@@ -1846,16 +1937,20 @@ impl DesktopSession {
         // **选中端**（下面 select_candidate 的 cmt=="译" 分支），注入端从未实现
         // → 用户 2026-10-19 报「候选快捷翻译功能好像失效了」。
         //
-        // 【v248】位置从「第 2 位」改到「第 1 页末位」。
-        // 用户 2026-11-01 原话：「首位候选只能是和输入高度匹配的项，联想的必须放后边啊」——
-        // 打 `da` 时第 2 位是 `到` 的英文 `reach`，把真正的 大/打 挤得更靠后，
-        // 观感就是"首位给了一堆不该给的东西"。译文属于**联想**，必须排在所有
-        // 按读音匹配出来的候选之后；但仍留在首页（拼音候选常达几十上百条，
-        // 追加到全表末尾会被推到第 N 页，用户根本看不见）。
+        // 【v382】位置回到**第 2 位**（用户 2026-12-09 明确要求）。
+        //
+        // 历史：v248 曾按 2026-11-01 那句「联想的必须放后边」把它挪到第 1 页末位
+        // （`min(len, page*5-1)` ≈ 第 44 位）。但候选窗一屏只有 `page_size`(9) 个，
+        // 44 位等于**永远看不见** —— 用户 2026-12-09 报「译文第二位还是没看到」。
+        //
+        // 语义澄清（同一句原话）：用户要的译文只是「**当前首位候选**的翻译」，
+        // 组词态下跟着首位走；上屏之后候选清空，本来就不会再插，整段翻译交给
+        // 三连空格（`box_translate`，Windows/安卓同语义）。所以这不是"联想"，
+        // 而是"对首位的注释"，放第 2 位不会污染排序 —— 它只挤掉一个次优候选。
         //
         // 走本地词典（translate_local，HashMap 查找，无网络）：目标语言取注册表
         // TranslateTargetLang（默认 en，也支持 ja/ko/ru/ug/bo/fr/de/es）。
-        if self.quick_translate && !self.candidates.is_empty() {
+        if self.quick_translate && self.schema != 2 && !self.candidates.is_empty() {
             let src = self.candidates[0].0.clone();
             if !src.is_empty() {
                 if let Some(tr) =
@@ -1867,8 +1962,7 @@ impl DesktopSession {
                         if let Some(pos) = self.candidates.iter().position(|(_, c)| c == "译") {
                             self.candidates.remove(pos);
                         }
-                        let page = self.page_size.max(1) * 5;
-                        let at = self.candidates.len().min(page.saturating_sub(1)).max(1);
+                        let at = self.candidates.len().min(1);
                         self.candidates.insert(at, (tr, "译".to_string()));
                     }
                 }
@@ -1961,6 +2055,34 @@ impl DesktopSession {
             let mut seen: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(self.candidates.len());
             self.candidates.retain(|(w, _)| seen.insert(w.clone()));
+        }
+
+        // 【v385】候选右键「固定到首位 / 删除」：按当前原始输入串（self.pinyin）查表。
+        //   · blocked：该输入串下被删除的词直接从候选里剔除（本次及以后同串输入都不再出现）；
+        //   · pinned：被固定的词按置顶顺序提到最前面（翻译/联想等插入在后面的步骤里
+        //     仍按各自规则工作，不影响「译文固定第 2 位」的既有约定）。
+        if !self.pinyin.is_empty() && !self.phrase_active && !self.association_active {
+            let blocked = d.user_dict.blocked.get(&self.pinyin).cloned();
+            if let Some(bl) = blocked {
+                if !bl.is_empty() {
+                    self.candidates.retain(|(w, _)| !bl.contains(w));
+                }
+            }
+            let pins = d.user_dict.pinned.get(&self.pinyin).cloned();
+            if let Some(pins) = pins {
+                if !pins.is_empty() && self.candidates.len() > 1 {
+                    let mut front: Vec<(String, String)> = Vec::new();
+                    for pw in &pins {
+                        if let Some(pos) = self.candidates.iter().position(|(w, _)| w == pw) {
+                            front.push(self.candidates.remove(pos));
+                        }
+                    }
+                    if !front.is_empty() {
+                        front.extend(self.candidates.drain(..));
+                        self.candidates = front;
+                    }
+                }
+            }
         }
 
         // 【v327·末刀】简拼态最终收敛：首字声母对不上输入首字母的候选一律后移。
@@ -2111,6 +2233,18 @@ impl DesktopSession {
                 log::debug!("[v365] correction boost {:?} -> {:?}", key_full, boosts);
             }
         }
+        // 【v382】译文落位：必须放在**所有**候选重排之后。
+        //
+        // 上面那段落位在 index 1，但后续还有两处会往首位后面插东西 ——
+        // 音节序归一（多字词置前）、v357「第一页没有单字就按音节插单字」
+        // （`zhi dao` 实测把 之/到 插到 1、2 位，把 guide 顶到第 4）。
+        // 这里在出屏前再拉一次：只要列表里有「译」，就钉在 index 1。
+        if let Some(pos) = self.candidates.iter().position(|(_, c)| c == "译") {
+            if pos != 1 && self.candidates.len() > 1 {
+                let item = self.candidates.remove(pos);
+                self.candidates.insert(1, item);
+            }
+        }
         // 【v363】候选版本号：内容变了才 +1（不是每次响应都加）。
         // 前端选词时原样带回，引擎据此判断「他按的那一屏」还是不是「现在这一屏」。
         if self.candidates != self.last_cand_snapshot {
@@ -2228,13 +2362,22 @@ impl DesktopSession {
             }
         }
         // 带上待上屏文本（选词/提交结果）；繁体模式做 s2t
-        let commit = self.take_pending_commit();
+        let mut commit = self.take_pending_commit();
         if !commit.is_empty() {
+            // 【v387】中英自动空格改为**可选**（注册表 `CnEnSpace`，默认关）。
+            // 用户实测：「打完中文接着打英文，输入法自己往中间塞了一个空格」。
+            // 绝大多数场景下这个空格是干扰，只有中英混排排版时才想要，故默认关。
+            if !self.ascii_mode && self.cn_en_space {
+                commit = self.apply_cn_en_space(&commit);
+            }
             resp.commit_text = if self.trad_mode {
                 crate::decoder::s2t::s2t(&commit)
             } else {
-                commit
+                commit.clone()
             };
+            // 记录尾部（下次标点/空格判断的上下文）；选词路径后面 note_commit 还会
+            // 再写一次 last_commit_text，这里只维护 raw_tail，不覆盖联想上下文。
+            self.note_raw_text(&commit);
             resp.handled = true;
         }
         resp
@@ -2243,7 +2386,13 @@ impl DesktopSession {
     /// 处理按键
     pub fn handle_key(&mut self, vkey: u32, ch: char, ctrl: bool, _shift: bool, alt: bool) -> TsfResponse {
         let dec_arc = self.dec.clone();
+        // 【v389 诊断】等解码器锁的时间（落盘线程快照克隆/句级学习 tick 时会占着它）。
+        let t_lock = std::time::Instant::now();
         let mut dec_guard = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait = t_lock.elapsed().as_millis();
+        if lock_wait >= 30 {
+            log::info!("[SLOW-DEC] KeyDown vk=0x{vkey:02X} dec lock wait={lock_wait}ms");
+        }
         let d = &mut *dec_guard;
         self.last_handled = false;
         // 【v249】联想态**超时失效**。
@@ -2341,13 +2490,17 @@ impl DesktopSession {
             && self.pinyin.is_empty()
             && ch.is_ascii_punctuation()
         {
-            let mapped = map_punct(ch, true);
-            if mapped != ch {
+            // 【v385】改走 smart_punct：除原有全角映射外，还接管引号/方头括号配对、
+            // 数字后 . / : 保持半角。返回 None（如 '-' '=' '@'）时照旧放行。
+            if let Some(mapped) = self.smart_punct(ch) {
                 self.association_active = false;
                 self.candidates.clear();
                 self.page_offset = 0;
                 self.highlight = 0;
-                self.pending_commit = Some(mapped.to_string());
+                // 标点成为最近一段文本：下一段若跨语言不该和标点补空格
+                self.last_commit_text = mapped.clone();
+                self.last_commit_ms = Self::now_ms_u64();
+                self.pending_commit = Some(mapped);
                 self.last_handled = true;
                 return self.build_response_inner(d);
             }
@@ -2381,9 +2534,18 @@ impl DesktopSession {
                 self.last_handled = true;
                 return self.build_response_inner(d);
             }
+            // 【v382】五笔：字根码最多 4 码，打满后再按字母不再追加（等同忽略，
+            // 免得第 5 个字母把已完整的码串改坏）。
+            if self.schema == 2 {
+                if self.pinyin.chars().count() < 4 {
+                    self.pinyin.push(ch.to_ascii_lowercase());
+                }
+                self.redecode(d);
+                self.last_handled = true;
+                return self.build_response_inner(d);
+            }
             self.pinyin.push(ch.to_ascii_lowercase());
             // 全拼与双拼共用同一条 decode 路径（双拼在引擎内部按 scheme 展开）。
-            // 五笔（原 schema 2）/笔画（原 schema 3）档位已退役，落到这里即全拼。
             self.redecode(d);
             self.last_handled = true;
             return self.build_response_inner(d);
@@ -2420,8 +2582,12 @@ impl DesktopSession {
         // 插错位；且拼音缓冲残留导致后续状态错乱（乱码累积根因之一）。
         // '-'/'=' 是翻页键，交给下面 vkey 分支。
         if !self.pinyin.is_empty() && ch.is_ascii_punctuation() && ch != '-' && ch != '=' {
-            // 中文标点模式才映射全角；英文标点原样
-            let mapped = map_punct(ch, self.punct_mode);
+            // 中文标点模式走 smart_punct（全角映射 + 引号配对 + 数字后半角）；英文标点原样
+            let mapped: String = if self.punct_mode {
+                self.smart_punct(ch).unwrap_or_else(|| ch.to_string())
+            } else {
+                ch.to_string()
+            };
             let word = if !self.candidates.is_empty() {
                 self.candidates[0].0.clone()
             } else if self.pinyin.chars().count() >= 5 && !looks_like_english(&self.pinyin) {
@@ -2441,6 +2607,9 @@ impl DesktopSession {
             self.highlight = 0;
             self.pending_commit = Some(commit_text.clone());
             let _ = self.sentence_push(d, &commit_text, &py, false);
+            // 标点成为最近一段文本（联想不再接在标点后；引号开合已在 smart_punct 里更新）
+            self.last_commit_text = mapped;
+            self.last_commit_ms = Self::now_ms_u64();
             self.last_handled = true;
             return self.build_response_inner(d);
         }
@@ -2463,11 +2632,13 @@ impl DesktopSession {
                     self.page_offset = 0;
                     self.highlight = 0;
                     // handled 保持 false ⇒ DLL 侧放行空格，宿主插入真正的空格
+                    self.note_raw_char(' ');
                     return self.build_response_inner(d);
                 }
                 // 【v228】游戏通道（联想恒关）仍保留"空格吃联想首选"的兜底语义，
                 // 那里空格被钩子吞掉，没人接手就会卡住候选窗。
                 if self.pinyin.is_empty() && !self.phrase_active && !self.association_active {
+                    self.note_raw_char(' ');
                     return self.build_response_inner(d);
                 }
                 // 【v222】触发词只打了前缀（未精确命中，候选为空）时按空格：
@@ -2758,7 +2929,8 @@ impl DesktopSession {
                     if let Some(resp) = self.phrase_step_digit(d, digit) {
                         return resp;
                     }
-                    // 不是触发词前缀 → 放行给应用（数字原样输入）
+                    // 不是触发词前缀 → 放行给应用（数字原样输入）；记进尾部上下文
+                    self.note_raw_char(digit);
                     return self.build_response_inner(d);
                 }
                 let idx = (vkey - 0x30) as usize;
@@ -2826,7 +2998,14 @@ impl DesktopSession {
                 self.last_handled = true;
                 self.build_response_inner(d)
             }
-            _ => self.build_response_inner(d),
+            _ => {
+                // 【v385】放行给宿主的可打印 ASCII（数字/符号等）：记进尾部上下文，
+                // 让下一次标点判断知道光标前是什么字符（如时间冒号半角）。
+                if ch.is_ascii() && !ch.is_ascii_control() {
+                    self.note_raw_char(ch);
+                }
+                self.build_response_inner(d)
+            }
         }
     }
 
@@ -2968,6 +3147,20 @@ impl DesktopSession {
             log::info!("[Multilang] commit transliteration: {w}");
             self.pinyin.clear();
             self.preedit_cache.clear();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            self.pending_commit = Some(w);
+            self.last_handled = true;
+            return;
+        }
+        // 【v382】五笔候选：整词直接上屏，清空码串；不进自学习（没有拼音 key 可归位）
+        if self.schema == 2 {
+            let w = word.clone();
+            log::info!("[Wubi] commit: {w}");
+            self.pinyin.clear();
+            self.preedit_cache.clear();
+            d.reset();
             self.candidates.clear();
             self.page_offset = 0;
             self.highlight = 0;
@@ -3174,6 +3367,149 @@ impl DesktopSession {
             self.last_handled = true;
             self.pending_commit = Some(word);
         }
+    }
+
+    // ── 【v385】标点智能 ────────────────────────────────────────────────
+    //
+    // 引擎看不到宿主编辑框里的原文，只能看到经过自己的按键与提交。这里维护
+    // 一份「离光标最近的尾部文本」(raw_tail) 作为最小上下文，支撑三件事：
+    //   1) 中文引号/书名号配对：`"` 交替输出 “ / ”，`'` 交替 ‘/’，句末复位；
+    //   2) 数字后的 `.` / `:` 保持半角（3.14、12:30 不该变成 3。14 / 12：30）；
+    //   3) 中英之间自动补空格（上屏片段紧邻中英边界时在交界处补一个半角空格）。
+    fn now_ms_u64() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    fn note_raw_char(&mut self, ch: char) {
+        let mut s = String::new();
+        s.push(ch);
+        self.note_raw_text(&s);
+    }
+
+    /// 记下刚上屏/放行到正文的一段文本的尾部（最多保留 16 个字符）。
+    fn note_raw_text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.raw_tail.push_str(s);
+        let n = self.raw_tail.chars().count();
+        if n > 16 {
+            self.raw_tail = self.raw_tail.chars().skip(n - 16).collect();
+        }
+        self.raw_tail_ms = Self::now_ms_u64();
+    }
+
+    /// 当前尾部是否以半角数字结尾（且足够新，避免几分钟前打的数字干扰）。
+    fn tail_ends_with_digit(&self) -> bool {
+        let now = Self::now_ms_u64();
+        now.saturating_sub(self.raw_tail_ms) <= 15_000
+            && self.raw_tail.chars().last().map_or(false, |c| c.is_ascii_digit())
+    }
+
+    /// 中文字符判断（CJK 统一表意文字 + 扩展 A + 兼容区，足够覆盖日常输入）。
+    fn is_cjk_char(c: char) -> bool {
+        matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+    }
+
+    /// 中文标点模式下的「智能标点」：返回 Some(实际要上屏的字符串) 表示引擎接管，
+    /// None 表示该符号不归标点智能管（照旧放行给宿主）。
+    ///
+    /// 与 `map_punct` 的区别：
+    ///   · `"` `'` `[` `]` 也纳入映射（此前这几个在中文态原样输出半角）；
+    ///   · `"` `'` 按开合交替（配对）；
+    ///   · 数字后的 `.` / `:` 保持半角（时间 12:30、小数 3.14）。
+    fn smart_punct(&mut self, ch: char) -> Option<String> {
+        let out: &str = match ch {
+            ',' => "，",
+            '?' => "？",
+            '!' => "！",
+            ';' => "；",
+            '~' => "…",
+            '(' => "（",
+            ')' => "）",
+            '[' => "【",
+            ']' => "】",
+            '.' => {
+                if self.tail_ends_with_digit() {
+                    "."
+                } else {
+                    "。"
+                }
+            }
+            ':' => {
+                if self.tail_ends_with_digit() {
+                    ":"
+                } else {
+                    "："
+                }
+            }
+            '"' => {
+                self.cn_quote_open = !self.cn_quote_open;
+                if self.cn_quote_open {
+                    "“"
+                } else {
+                    "”"
+                }
+            }
+            '\'' => {
+                self.cn_quote_single_open = !self.cn_quote_single_open;
+                if self.cn_quote_single_open {
+                    "‘"
+                } else {
+                    "’"
+                }
+            }
+            _ => return None,
+        };
+        // 句末标点关闭引号态：下一句的第一个引号应重新从左引号开始
+        if matches!(out, "。" | "！" | "？") {
+            self.cn_quote_open = false;
+            self.cn_quote_single_open = false;
+        }
+        let out = out.to_string();
+        self.note_raw_text(&out);
+        Some(out)
+    }
+
+    /// 记一笔「刚刚上屏了一段非选词文本（标点/触发词等）」：更新联想上下文与尾部，
+    /// 不写 seq 搭配（标点和词的搭配对联想没用）。
+    fn note_text_emit(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.last_commit_text = s.to_string();
+        self.last_commit_ms = Self::now_ms_u64();
+        self.note_raw_text(s);
+    }
+
+    /// 【v385】中英之间自动补空格：当上一次上屏的末尾与本次开头恰好跨语言边界时，
+    /// 在交界处补一个半角空格（中文后接英文/数字、英文/数字后接中文）。
+    /// 返回补好空格后的文本；不满足条件原样返回。
+    fn apply_cn_en_space(&mut self, commit: &str) -> String {
+        let now = Self::now_ms_u64();
+        // 间隔太久（>15s）不当成同一段连续文本，避免把两次无关输入拼上空格
+        if self.last_commit_text.is_empty() || now.saturating_sub(self.last_commit_ms) > 15_000 {
+            return commit.to_string();
+        }
+        let prev_ch = match self.last_commit_text.chars().last() {
+            Some(c) => c,
+            None => return commit.to_string(),
+        };
+        let cur_ch = match commit.chars().next() {
+            Some(c) => c,
+            None => return commit.to_string(),
+        };
+        let prev_cjk = Self::is_cjk_char(prev_ch);
+        let prev_ascii = prev_ch.is_ascii_alphanumeric();
+        let cur_cjk = Self::is_cjk_char(cur_ch);
+        let cur_ascii = cur_ch.is_ascii_alphanumeric();
+        if (prev_cjk && cur_ascii) || (prev_ascii && cur_cjk) {
+            return format!(" {commit}");
+        }
+        commit.to_string()
     }
 
     /// 【联想 v249】记一笔「上一段 → 这一段」的搭配。

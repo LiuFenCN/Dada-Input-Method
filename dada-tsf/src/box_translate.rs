@@ -37,7 +37,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassExW, HWND_MESSAGE,
-    WNDCLASS_STYLES, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_APP,
+    WNDCLASS_STYLES, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_APP, WM_COPYDATA,
 };
 
 use crate::tsf::dlog;
@@ -46,6 +46,12 @@ use crate::tsf::dlog;
 const WM_DADA_TRANSLATE_DONE: u32 = WM_APP + 0x300;
 /// 【v330】低级键盘钩子线程 → TSF 线程：重画语言栏中英图标。
 const WM_DADA_LANGBAR_REFRESH: u32 = WM_APP + 0x301;
+/// 【v389】ActivateEx 内联 AdviseKeyEventSink 失败 → TSF 线程异步自愈
+/// （Unadvise 清坑 + 重注册）。必须在消息循环里做，不能留在 ActivateEx 栈内：
+/// Deactivate 故意不 Unadvise（规避 Chromium 重入崩溃），再次激活时 msctf 里
+/// 残留的旧注册占坑会让内联 Advise 撞 CONNECT_E_ADVISELIMIT (0x80040201)，
+/// 旧代码只打日志不自愈 → 切回哒哒后按键永远进不了 TSF（中文模式打不出中文）。
+const WM_DADA_HEAL_KEYSINK: u32 = WM_APP + 0x302;
 /// 三连空格时间窗（ms）。weasel 同值。
 const TRIPLE_WINDOW_MS: u64 = 300;
 /// 同一次按键的重复 Test 调用去重窗口（ms）。Word 类宿主会对同一次按键多次
@@ -481,10 +487,38 @@ unsafe extern "system" fn translate_wnd_proc(
         on_translate_done();
         return LRESULT(0);
     }
+    // 【v386】单例 UI 进程 dada_ui.exe 发来的手写上屏文字（WM_COPYDATA）。
+    // 会在每个宿主进程的消息窗各走一遍；只有当前前台宿主（foreground_is_ime_host
+    // 且持有焦点上下文）返回 1，UI 进程收到成功即停。
+    if msg == WM_COPYDATA {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        let cds = &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+        if cds.dwData != ime_core::ui_protocol::COPYDATA_COMMIT_MAGIC {
+            return LRESULT(0);
+        }
+        if cds.lpData.is_null() || cds.cbData == 0 || cds.cbData > 4096 {
+            return LRESULT(0);
+        }
+        let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return LRESULT(0);
+        };
+        let ok = crate::tsf::commit_from_ui_bridge(text);
+        dlog(&format!("v386 WM_COPYDATA ui commit ok={ok} text={text:?}"));
+        return LRESULT(if ok { 1 } else { 0 });
+    }
     // 【v330】钩子线程发来的「重画语言栏」请求：这里在 TSF 线程上，
     // `refresh_text()` 拿 ITfLangBarItemSink 指针调 OnUpdate 才是安全的。
     if msg == WM_DADA_LANGBAR_REFRESH {
         crate::lang_bar::refresh_text();
+        return LRESULT(0);
+    }
+    // 【v389】ActivateEx 内联注册 KeyEventSink 失败的延迟自愈：此刻已退出
+    // ActivateEx 调用栈，走与焦点回调同一条「Unadvise 清坑 + 重试」路径。
+    if msg == WM_DADA_HEAL_KEYSINK {
+        crate::tsf::heal_key_sink_posted();
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -560,6 +594,24 @@ pub(crate) fn post_langbar_refresh() {
             WPARAM(0),
             LPARAM(0),
         );
+    }
+}
+
+/// 【v389】投递「自愈 KeyEventSink 注册」请求（TSF 线程，ActivateEx 栈内调用）。
+/// 窗口不存在（未 Activate / 已 Deactivate）返回 false，由调用方决定是否兜底。
+pub(crate) fn post_heal_key_sink() -> bool {
+    let raw = MSG_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_DADA_HEAL_KEYSINK,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
     }
 }
 

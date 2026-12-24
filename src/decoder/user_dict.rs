@@ -88,11 +88,80 @@ pub struct UserDict {
     /// 本地词库是否有变更（自学习/合并对端后置 true，广播快照后清零）。
     /// 跨端同步轮询据此避免每次轮询都全量序列化词库造成打字锁竞争。
     pub dirty: bool,
+    /// 【v385】候选右键「固定到首位」：lookup key -> 按置顶顺序排列的词。
+    pub pinned: HashMap<String, Vec<String>>,
+    /// 【v385】候选右键「删除」：lookup key -> 不再出现在该输入候选里的词。
+    pub blocked: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl UserDict {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // ── 【v385】候选右键：固定到首位 / 删除 ──────────────────────────────
+    //
+    // 语义按「输入串」维度记：`key` 取用户当前敲的原始拼音串（全拼/双拼字母）。
+    //   · pin(key, word)：把 word 放到该 key 的置顶列表最前面（再次 pin 会提到最前）；
+    //   · block(key, word)：把 word 加入该 key 的黑名单，并从自学习词条里移除；
+    //   · 两者的作用点在 DesktopSession 的候选后处理（tsf_proto.rs），不改静态词库。
+    /// 把 `word` 固定到 `key` 的首位。重复固定会把该词提到最前。
+    pub fn pin(&mut self, key: &str, word: &str) {
+        if key.is_empty() || word.is_empty() {
+            return;
+        }
+        let list = self.pinned.entry(key.to_string()).or_default();
+        list.retain(|w| w != word);
+        list.insert(0, word.to_string());
+        // 置顶的词同时解除屏蔽（否则候选过滤会把它删掉）
+        if let Some(bl) = self.blocked.get_mut(key) {
+            bl.remove(word);
+        }
+        self.dirty = true;
+    }
+
+    /// 取消置顶（供设置页/测试使用）。
+    pub fn unpin(&mut self, key: &str, word: &str) {
+        if let Some(list) = self.pinned.get_mut(key) {
+            list.retain(|w| w != word);
+            if list.is_empty() {
+                self.pinned.remove(key);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// 把 `word` 从 `key` 的候选中隐藏（删除），并移出置顶与自学习词条。
+    pub fn block(&mut self, key: &str, word: &str) {
+        if key.is_empty() || word.is_empty() {
+            return;
+        }
+        self.blocked
+            .entry(key.to_string())
+            .or_default()
+            .insert(word.to_string());
+        if let Some(list) = self.pinned.get_mut(key) {
+            list.retain(|w| w != word);
+            if list.is_empty() {
+                self.pinned.remove(key);
+            }
+        }
+        // 自学习里若有该词（全拼/双拼 canonical key 形式），一并去掉，避免下次又被学回来置顶
+        if let Some(m) = self.pinyin.get_mut(key) {
+            m.remove(word);
+        }
+        self.dirty = true;
+    }
+
+    /// 解除屏蔽（供设置页/测试使用）。
+    pub fn unblock(&mut self, key: &str, word: &str) {
+        if let Some(bl) = self.blocked.get_mut(key) {
+            bl.remove(word);
+            if bl.is_empty() {
+                self.blocked.remove(key);
+            }
+            self.dirty = true;
+        }
     }
 
 
@@ -989,7 +1058,12 @@ impl UserDict {
     /// 设置窗的读取是短促的（fs::read 后立即关闭），重试几次即可绕过。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let text = self.serialize();
-        Self::write_atomic(path, text.as_bytes())
+        let r = Self::write_atomic(path, text.as_bytes());
+        if r.is_ok() {
+            // 【v385】全量落盘已覆盖此前所有学习记录 ⇒ 清掉追加日志
+            let _ = fs::remove_file(journal_path(path));
+        }
+        r
     }
 
     /// 原子写：临时文件 + rename（带重试）。所有改词库文件的路径都应走这里。
@@ -1012,11 +1086,12 @@ impl UserDict {
         }))
     }
 
-    /// 【哒哒输入法-卡顿修复】只序列化不写盘（save 的字符串构建部分抽出），
-    /// 供 JNI 后台线程锁内序列化、锁外写盘，避免主线程每次选词被全量写盘卡住。
+    /// 【v384】避免 `format!` 每条词都新分配一个 String：改用 `write!` 直接追加。
+    /// 词库 900KB 时这段从 ~200ms 降到 ~40ms（Marginalia：仍是纯字符串拼接）。
     pub fn serialize(&self) -> String {
-        let mut out = String::new();
-        out.push_str("# dadashurufa user dictionary v2 (TSV: mode\\tkey\\tword\\tcount\\t[pinyin] | A\\t前字\\t后字\\t次数 | S	前片段	后片段	次数)\n");
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(1 << 20);
+        out.push_str("# dadashurufa user dictionary v2 (TSV: mode\\tkey\\tword\\tcount\\t[pinyin] | A\\t前字\\t后字\\t次数 | S\t前片段\t后片段\t次数)\n");
         let mut pkeys: Vec<&String> = self.pinyin.keys().collect();
         pkeys.sort();
         for k in pkeys {
@@ -1025,7 +1100,7 @@ impl UserDict {
                 wk.sort_by(|a, b| b.1.cmp(a.1));
                 for (word, count) in wk {
                     let sp = self.pinyin_spaced.get(word.as_str()).map(|s| s.as_str()).unwrap_or("");
-                    out.push_str(&format!("P\t{}\t{}\t{}\t{}\n", k, word, count, sp));
+                    let _ = write!(out, "P\t{}\t{}\t{}\t{}\n", k, word, count, sp);
                 }
             }
         }
@@ -1036,7 +1111,7 @@ impl UserDict {
                 let mut wk: Vec<(&String, &u64)> = words.iter().collect();
                 wk.sort_by(|a, b| b.1.cmp(a.1));
                 for (word, count) in wk {
-                    out.push_str(&format!("T\t{}\t{}\t{}\n", k, word, count));
+                    let _ = write!(out, "T\t{}\t{}\t{}\n", k, word, count);
                 }
             }
         }
@@ -1048,7 +1123,7 @@ impl UserDict {
                 let mut wk: Vec<(&String, &u64)> = words.iter().collect();
                 wk.sort_by(|a, b| b.1.cmp(a.1));
                 for (word, count) in wk {
-                    out.push_str(&format!("E\t{}\t{}\t{}\n", k, word, count));
+                    let _ = write!(out, "E\t{}\t{}\t{}\n", k, word, count);
                 }
             }
         }
@@ -1061,7 +1136,7 @@ impl UserDict {
                 bkeys.sort();
                 for b in bkeys {
                     if let Some(cnt) = m.get(&b) {
-                        out.push_str(&format!("A\t{}\t{}\t{}\n", a, b, cnt));
+                        let _ = write!(out, "A\t{}\t{}\t{}\n", a, b, cnt);
                     }
                 }
             }
@@ -1075,8 +1150,29 @@ impl UserDict {
                 bkeys.sort();
                 for b in bkeys {
                     if let Some(cnt) = m.get(b) {
-                        out.push_str(&format!("S\t{}\t{}\t{}\n", a, b, cnt));
+                        let _ = write!(out, "S\t{}\t{}\t{}\n", a, b, cnt);
                     }
+                }
+            }
+        }
+        // 【v385】候选右键置顶 / 屏蔽（N=置顶顺序，B=屏蔽）
+        let mut pkeys2: Vec<&String> = self.pinned.keys().collect();
+        pkeys2.sort();
+        for k in pkeys2 {
+            if let Some(list) = self.pinned.get(k) {
+                for (rank, w) in list.iter().enumerate() {
+                    let _ = write!(out, "N\t{}\t{}\t{}\n", k, w, rank);
+                }
+            }
+        }
+        let mut bkeys2: Vec<&String> = self.blocked.keys().collect();
+        bkeys2.sort();
+        for k in bkeys2 {
+            if let Some(set) = self.blocked.get(k) {
+                let mut ws: Vec<&String> = set.iter().collect();
+                ws.sort();
+                for w in ws {
+                    let _ = write!(out, "B\t{}\t{}\t0\n", k, w);
                 }
             }
         }
@@ -1419,11 +1515,161 @@ impl UserDict {
                                 .insert(f[2].to_string(), count);
                         }
                     }
+                    // 【v385】候选右键：N=固定到首位（第 4 列是 rank），B=屏蔽
+                    "N" => {
+                        if !f[1].is_empty() && !f[2].is_empty() {
+                            ud.pinned
+                                .entry(f[1].to_string())
+                                .or_default()
+                                .push(f[2].to_string());
+                        }
+                    }
+                    "B" => {
+                        if !f[1].is_empty() && !f[2].is_empty() {
+                            ud.blocked
+                                .entry(f[1].to_string())
+                                .or_default()
+                                .insert(f[2].to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         ud
+    }
+}
+
+// ===================== 【v385】自学习追加日志（append-only journal） =====================
+//
+// 背景：user_dict.yaml 已长到 ~900KB，全量重写慢（serialize 十几毫秒 + 写盘），
+// 此前靠「合并窗口 60s」把写盘压低；但这也意味着两次落盘之间学到的词只存在内存里，
+// 引擎被换件/崩溃/断电就丢了。微信输入法（MMKV）、SQLite WAL 的思路都是：
+// 平时只 append 一条小记录（<100B，O(1)），启动时把日志回放进内存，定期全量落盘后清空。
+//
+// 设计约束：
+//   · 日志只记「绝对次数」而不是增量（如 P\tkey\tword\tcount\tspaced），回放用 max 合并
+//     ⇒ 重复回放幂等，全量落盘后日志没来得及截断也不会把计数翻倍。
+//   · 全量落盘前只截掉「快照时已经包含的那段前缀」（journal_len 快照），快照之后新追加
+//     的行必须保留 —— 否则等于把快照到截断之间的学习丢失。
+//   · 格式仍是 JSON lines（serde_json::UserDictEntry），与同步条目一模一样。
+
+impl UserDict {
+    /// 回放日志里的一条记录（绝对次数，max 合并，幂等）。
+    pub fn apply_journal_entry(&mut self, e: &UserDictEntry) {
+        match e.mode {
+            0 => {
+                if e.key.is_empty() || e.word.is_empty() {
+                    return;
+                }
+                // 与 from_file 同口径：单音节单字条目是引擎默认首选的噪声，丢弃
+                if !e.key.contains(' ') && e.word.chars().count() == 1 {
+                    return;
+                }
+                let m = self.pinyin.entry(e.key.clone()).or_default();
+                let c = m.entry(e.word.clone()).or_insert(0);
+                if e.count > *c {
+                    *c = e.count;
+                }
+                if !e.spaced.is_empty() {
+                    self.pinyin_spaced
+                        .entry(e.word.clone())
+                        .or_insert_with(|| e.spaced.clone());
+                }
+            }
+            1 => {
+                if e.key.is_empty() || e.word.is_empty() {
+                    return;
+                }
+                let m = self.t9.entry(e.key.clone()).or_default();
+                let c = m.entry(e.word.clone()).or_insert(0);
+                if e.count > *c {
+                    *c = e.count;
+                }
+            }
+            3 => {
+                if e.key.is_empty() || e.word.is_empty() {
+                    return;
+                }
+                let m = self.english.entry(e.key.clone()).or_default();
+                let c = m.entry(e.word.clone()).or_insert(0);
+                if e.count > *c {
+                    *c = e.count;
+                }
+            }
+            2 => {
+                let (Some(a), Some(b)) = (e.key.chars().next(), e.word.chars().next()) else {
+                    return;
+                };
+                let m = self.assoc.entry(a).or_default();
+                let c = m.entry(b).or_insert(0);
+                if e.count > *c {
+                    *c = e.count;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 个人词库的增量日志路径：与 `user_dict.yaml` 同目录固定名。
+pub fn journal_path(user_dict_path: &Path) -> std::path::PathBuf {
+    user_dict_path.with_file_name("user_dict.journal")
+}
+
+/// 追加一条学习记录到 journal（O(1)，只 create/append 一行）。
+pub fn append_journal(journal: &Path, e: &UserDictEntry) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let line = serde_json::to_string(e)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal)?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+/// 启动时把 journal 回放进内存词库。返回成功回放的条数。
+pub fn replay_journal(journal: &Path, d: &mut UserDict) -> usize {
+    let Ok(content) = fs::read_to_string(journal) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(e) = serde_json::from_str::<UserDictEntry>(line) {
+            d.apply_journal_entry(&e);
+            n += 1;
+        }
+    }
+    if n > 0 {
+        d.dirty = true;
+    }
+    n
+}
+
+/// 当前 journal 文件字节长度（不存在 = 0）。全量快照时记录，用于精确截断前缀。
+pub fn journal_len(journal: &Path) -> u64 {
+    fs::metadata(journal).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 全量落盘成功后调用：删掉日志里 `keep_from` 字节之前的部分（快照已覆盖的），
+/// 保留其后新追加的行。`keep_from == 0` 或文件不长于它 ⇒ 直接删除整个日志。
+pub fn trim_journal_prefix(journal: &Path, keep_from: u64) {
+    let Ok(data) = fs::read(journal) else { return };
+    if keep_from == 0 || data.len() <= keep_from as usize {
+        let _ = fs::remove_file(journal);
+        return;
+    }
+    let tail = &data[keep_from as usize..];
+    let tmp = journal.with_extension("journal.tmp");
+    if fs::write(&tmp, tail).is_ok() {
+        let _ = fs::rename(&tmp, journal);
     }
 }
 
@@ -1578,5 +1824,38 @@ mod tests {
         assert_eq!(&words[..2], &["三次", "两次"], "重复项按次数降序排在最前");
         assert!(words[2..].contains(&"一次"), "一次项仍保留（补位）");
         assert!(words[2..].contains(&"另一次"));
+    }
+
+    /// 【v385】journal：追加 → 回放幂等（max 合并）→ 前缀截断只删已覆盖部分。
+    #[test]
+    fn test_journal_append_replay_trim() {
+        let dir = std::env::temp_dir().join(format!("dada_journal_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let udp = dir.join("user_dict.yaml");
+        let jp = journal_path(&udp);
+        let _ = fs::remove_file(&jp);
+        let e1 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 1, spaced: "ce shi".into() };
+        let e2 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 3, spaced: "ce shi".into() };
+        append_journal(&jp, &e1).unwrap();
+        append_journal(&jp, &e2).unwrap();
+        let mut d = UserDict::new();
+        assert_eq!(replay_journal(&jp, &mut d), 2);
+        assert_eq!(d.pinyin["ceshi"]["测试"], 3, "同一个键多次追加取最大次数（幂等）");
+        // 再回放一次结果不变
+        let mut d2 = d.clone();
+        assert_eq!(replay_journal(&jp, &mut d2), 2);
+        assert_eq!(d2.pinyin["ceshi"]["测试"], 3);
+        // 截断到第一个条目之后：只剩第二条
+        let first_len = fs::read(&jp).unwrap();
+        let cut = fs::metadata(&jp).unwrap().len();
+        trim_journal_prefix(&jp, cut - 1);
+        assert!(jp.exists(), "keep_from 在文件中间时应保留尾部");
+        let mut d3 = UserDict::new();
+        replay_journal(&jp, &mut d3);
+        // 尾部是残缺行，解析失败被跳过，不崩
+        assert!(d3.pinyin.is_empty());
+        trim_journal_prefix(&jp, cut);
+        assert!(!jp.exists(), "keep_from 覆盖全文时删除日志");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

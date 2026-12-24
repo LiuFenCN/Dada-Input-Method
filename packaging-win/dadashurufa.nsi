@@ -51,8 +51,11 @@ SetCompressor /SOLID lzma
 ; ---- 杀后端进程（前端 DLL 不杀不反注册：版本化共存，老进程继续用旧版）----
 Function StopBackends
   ExecWait 'taskkill /F /IM dada_engine.exe'
+  ; 【v386】单例 UI 进程（Ctrl+Alt+H 热键 + 手写窗）：引擎停掉后它不再被看护重拉
+  ExecWait 'taskkill /F /IM dada_ui.exe'
   ExecWait 'taskkill /F /IM ime_settings.exe'
   ExecWait 'taskkill /F /IM dada_keyviz.exe'
+  ExecWait 'taskkill /F /IM dada_sync.exe'
 FunctionEnd
 
 ; ---- 遍历真实用户 hive 写 TIP Enable / Assemblies ----
@@ -100,6 +103,17 @@ Section "哒哒输入法" SecMain
   engine_direct:
     File "${SRCDIR}\dada_engine.exe"
   engine_done:
+  ; 【v386】单例 UI 进程（全局热键 + 手写悬浮窗），由引擎看护拉起
+  File "${SRCDIR}\dada_ui.exe"
+  ; 跨设备同步守护进程（剪贴板 / 词库同步 + 设备配对 HTTP 服务）
+  File "${SRCDIR}\dada_sync.exe"
+  ; 按键可视化（Keyviz）。运行中会锁文件 → 先改名挪开再落新件（同设置程序做法）。
+  ClearErrors
+  Rename "$INSTDIR\dada_keyviz.exe" "$INSTDIR\dada_keyviz.old.exe"
+  File "${SRCDIR}\dada_keyviz.exe"
+  ${If} ${FileExists} "$INSTDIR\dada_keyviz.old.exe"
+    Delete "$INSTDIR\dada_keyviz.old.exe"
+  ${EndIf}
   ; 设置程序：开着会锁文件 → 先把在跑的旧文件改名挪开（Windows 允许重命名
   ; 运行中 exe），再落新文件；旧名残留由卸载器清理。
   ClearErrors
@@ -157,6 +171,20 @@ Section "哒哒输入法" SecMain
   File "/oname=$INSTDIR\data\decoder\place.dict" "${SRCDIR}\data\decoder\place.dict"
   File "/oname=$INSTDIR\data\decoder\poem.dict" "${SRCDIR}\data\decoder\poem.dict"
   File "/oname=$INSTDIR\data\decoder\tech.dict" "${SRCDIR}\data\decoder\tech.dict"
+  File "/oname=$INSTDIR\data\decoder\net.dict" "${SRCDIR}\data\decoder\net.dict"
+  ; 五笔 86 / 英文自建 / 网络流行语 / 扩展自定义表（engine 按固定文件名加载）
+  File "/oname=$INSTDIR\data\decoder\wubi86.dict.yaml" "${SRCDIR}\data\decoder\wubi86.dict.yaml"
+  File "/oname=$INSTDIR\data\decoder\en_builtin.dict.yaml" "${SRCDIR}\data\decoder\en_builtin.dict.yaml"
+  File "/oname=$INSTDIR\data\decoder\net.dict.yaml" "${SRCDIR}\data\decoder\net.dict.yaml"
+  File "/oname=$INSTDIR\data\decoder\custom_core_extra.dict.yaml" "${SRCDIR}\data\decoder\custom_core_extra.dict.yaml"
+  ; 【v385】资源清单 + 安装版本标记（引擎启动时校验 md5 / 记录版本）
+  File "/oname=$INSTDIR\data\manifest.txt" "${SRCDIR}\data\manifest.txt"
+  File "/oname=$INSTDIR\data\install_version.txt" "${SRCDIR}\data\install_version.txt"
+  ; 手写 int8 模型（hw_window.rs 探测 install_dir/models）
+  CreateDirectory "$INSTDIR\models\handwritten-ncnn"
+  File "/oname=$INSTDIR\models\hw_mbv2_int8.json" "${SRCDIR}\models\hw_mbv2_int8.json"
+  File "/oname=$INSTDIR\models\hw_mbv2_int8.bin" "${SRCDIR}\models\hw_mbv2_int8.bin"
+  File "/oname=$INSTDIR\models\handwritten-ncnn\charset.json" "${SRCDIR}\models\handwritten-ncnn\charset.json"
   ; 自定义短语是用户数据：升级时不覆盖
   ClearErrors
   IfFileExists "$INSTDIR\data\decoder\custom_phrases.dict.yaml" +2 0
@@ -172,6 +200,7 @@ Section "哒哒输入法" SecMain
 
   ; 登录自启后端（TSF 侧另有管道断线自动拉起，双保险）
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMEEngine" '"$INSTDIR\dada_engine.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMESync" '"$INSTDIR\dada_sync.exe"'
   ; 清理 weasel 时代的残留自启
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMEServer"
 
@@ -188,14 +217,17 @@ Section "哒哒输入法" SecMain
 
   ; 降权拉起后端（安装程序是管理员，直接 Exec 会变成高完整性进程）
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\dada_engine.exe"'
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\dada_sync.exe"'
   SetRebootFlag false
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
   ExecWait 'taskkill /F /IM dada_engine.exe'
+  ExecWait 'taskkill /F /IM dada_ui.exe'
   ExecWait 'taskkill /F /IM ime_settings.exe'
   ExecWait 'taskkill /F /IM dada_keyviz.exe'
+  ExecWait 'taskkill /F /IM dada_sync.exe'
 
   ; 反注册所有 TSF 前端（固定名 + 历史版本化名）
   FindFirst $R0 $R1 "$INSTDIR\dada_tsf*.dll"
@@ -214,10 +246,13 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\CTF\TIP\${DADA_CLSID}"
   DeleteRegValue HKCU "Control Panel\International\User Profile\zh-Hans-CN" "0804:${DADA_CLSID}${DADA_PROFILE}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMEEngine"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DadaIMESync"
 
   Delete "$INSTDIR\dada_engine.exe"
   Delete "$INSTDIR\dada_engine.new.exe"
   Delete "$INSTDIR\dada_engine.old.exe"
+  Delete "$INSTDIR\dada_ui.exe"
+  Delete "$INSTDIR\dada_sync.exe"
   Delete "$INSTDIR\ime_settings.exe"
   Delete "$INSTDIR\ime_settings.old.exe"
   Delete "$INSTDIR\dada_zh.ico"
@@ -232,6 +267,8 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY.txt"
   Delete "$INSTDIR\data\key_tick.wav"
+  Delete "$INSTDIR\data\manifest.txt"
+  Delete "$INSTDIR\data\install_version.txt"
   Delete "$INSTDIR\data\decoder\core.dict"
   Delete "$INSTDIR\data\decoder\core_rare.dict"
   Delete "$INSTDIR\data\decoder\idiom.dict"
@@ -239,8 +276,19 @@ Section "Uninstall"
   Delete "$INSTDIR\data\decoder\place.dict"
   Delete "$INSTDIR\data\decoder\poem.dict"
   Delete "$INSTDIR\data\decoder\tech.dict"
+  Delete "$INSTDIR\data\decoder\net.dict"
   Delete "$INSTDIR\data\decoder\custom_phrases.dict.yaml"
+  Delete "$INSTDIR\data\decoder\wubi86.dict.yaml"
+  Delete "$INSTDIR\data\decoder\en_builtin.dict.yaml"
+  Delete "$INSTDIR\data\decoder\net.dict.yaml"
+  Delete "$INSTDIR\data\decoder\custom_core_extra.dict.yaml"
   RMDir "$INSTDIR\data\decoder"
+  ; 手写模型
+  Delete "$INSTDIR\models\hw_mbv2_int8.json"
+  Delete "$INSTDIR\models\hw_mbv2_int8.bin"
+  Delete "$INSTDIR\models\handwritten-ncnn\charset.json"
+  RMDir "$INSTDIR\models\handwritten-ncnn"
+  RMDir "$INSTDIR\models"
   ; data 里的自学习词库与日志是用户数据，留在原处
   RMDir "$INSTDIR\data"
   RMDir "$INSTDIR"

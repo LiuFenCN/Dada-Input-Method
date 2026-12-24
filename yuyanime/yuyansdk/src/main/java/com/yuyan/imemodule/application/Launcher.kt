@@ -52,11 +52,13 @@ class Launcher {
             // core.dict 一旦存在，引擎的 `from_rime_dict_dir` 就**不再读**
             // 8105/base 这两个 yaml，所以旧的 GPL 来源词库（rime-ice）不进加载路径。
             // ⚠️ 新增任何词库文件都必须同步加进这份 sentinel 列表。
-            // 只列「必须存在」的关键文件。GPL 来源词库（base/8105/en/en_ext/wubi86）
-            // 已被 build.gradle 排除出 APK，**不能再出现在这里** ——
+            // 只列「必须存在」的关键文件。GPL 来源语料词库（base/8105/en/en_ext）
+            // 已物理移出 assets，**不能再出现在这里** ——
             // 否则 decoderReady 永远为 false，每次启动都会重拷整个词库目录。
+            // 【v382】wubi86.dict.yaml 是我们自己要的五笔码表（编码表数据，不是语料），
+            // 已随包发布，故列进 sentinel：缺它就不能算「词库就绪」。
             val needed = listOf(
-                "core.dict", "core_rare.dict", "stroke.dict.yaml"
+                "core.dict", "core_rare.dict", "stroke.dict.yaml", "wubi86.dict.yaml"
             )
             val decoderReady = needed.all { File(decoderDir, it).exists() }
             // assets 词库版本：词库有变更时递增 assets/decoder/dict_version.txt。

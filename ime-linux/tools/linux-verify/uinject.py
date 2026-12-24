@@ -35,9 +35,8 @@ def parse(seq):
       `<esc>`   特殊键（seq 里塞不进 esc 这种字符）
       `N`       大写字母 = Shift+N
 
-    大写这条不是锦上添花：**引擎的模式切换要求 Shift 与字母同时按下**
-    （`dada-ibus.rs` 的 `handle_key` 判的是 `shift && is_ascii_letter(keyval)`），
-    单按 Shift 不切模式。没有大写记法就没法自动化测双拼/五笔。
+    大写用于给英文模式注入真正的大写（验证「Shift+字母 / CapsLock 出大写」）；
+    模式切换已改用 `^ `（Ctrl+Space），英文模式不再把 Shift+字母当热键。
     """
     events = []
     i = 0

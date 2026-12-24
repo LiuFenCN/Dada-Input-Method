@@ -50,7 +50,9 @@ const WH_KEYBOARD_LL: c_int = 13;
 const WH_MOUSE_LL: c_int = 14;
 const HC_ACTION: c_int = 0;
 const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
 const WM_SYSKEYDOWN: UINT = 0x0104;
+const WM_SYSKEYUP: UINT = 0x0105;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_RBUTTONDOWN: UINT = 0x0204;
 const WM_MBUTTONDOWN: UINT = 0x0207;
@@ -507,6 +509,12 @@ static mut G_HWND: HWND = ptr::null_mut();
 static mut G_HOOK: HHOOK = ptr::null_mut();
 static mut G_HOOK_MOUSE: HHOOK = ptr::null_mut();
 static mut G_PENDING: LONG = 0;
+// 【长按不闪】按住某个键时系统会连续投递重复的 WM_KEYDOWN，逐条上屏会让气泡
+// 反复从 alpha=0 重新淡入 → 看起来一直刷/闪。这里记录每个 vk 的按住状态：
+// 重复的 KEYDOWN 直接忽略，只在「首次按下」时显示一次。
+static mut G_HELD: [bool; 256] = [false; 256];
+// 当前气泡正在显示的键（长按期间 TIMER_HIDE 据此续期，松手后再按停留时长隐藏）
+static mut G_CUR_VK: DWORD = 0;
 static mut G_DURATION: UINT = SHOW_MS;
 static mut G_OPACITY: BYTE = 234;
 static mut G_FONT_SIZE: c_int = 28;
@@ -864,6 +872,12 @@ unsafe extern "system" fn hook_proc(code: c_int, wparam: WPARAM, lparam: LPARAM)
     if code == HC_ACTION {
         let info = &*(lparam as *const KBDLLHOOKSTRUCT);
         if wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN {
+            let vk = info.vkCode & 0xFF;
+            // 系统自动重复（按住不放）：同一个键已经处于按下状态，不再重复显示
+            if G_HELD[vk as usize] {
+                return CallNextHookEx(G_HOOK, code, wparam, lparam);
+            }
+            G_HELD[vk as usize] = true;
             // 输入滤波
             if G_FILTER != 0 && !filter_pass(info.vkCode) {
                 return CallNextHookEx(G_HOOK, code, wparam, lparam);
@@ -879,6 +893,9 @@ unsafe extern "system" fn hook_proc(code: c_int, wparam: WPARAM, lparam: LPARAM)
             }
             G_PENDING = 1;
             PostMessageW(G_HWND, MSG_KEY, main as usize, 0);
+        } else if wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP {
+            // 松手：清掉按住标记，下一次按下才重新显示
+            G_HELD[(info.vkCode & 0xFF) as usize] = false;
         }
     }
     CallNextHookEx(G_HOOK, code, wparam, lparam)
@@ -928,6 +945,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             G_MOUSE_MODE = 0;  // 切回键盘键帽模式
+            G_CUR_VK = wp as DWORD;
             // 【键帽宽度按文本实测】不再固定 92px —— 长组合（Ctrl+Alt+Shift+Space、
             // PageDown…）否则会被 DrawTextW 在左右各裁一刀，显示不完整。
             let (cap_w, cap_h) = keycap_size(&text);
@@ -953,6 +971,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
             let my = ((lp >> 16) & 0xFFFF) as c_int;
             G_MOUSE_EVT = evt;
             G_MOUSE_MODE = 1;
+            G_CUR_VK = 0;
             let (iw, ih) = mouse_icon_size();
             let sw = GetSystemMetrics(SM_CXSCREEN);
             let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -1081,6 +1100,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
                 0
             }
             TIMER_HIDE => {
+                // 长按未松手：气泡保持显示（不重新淡入、不闪烁），稍后再检查
+                if G_CUR_VK != 0 && (GetAsyncKeyState(G_CUR_VK as c_int) as u16) & 0x8000 != 0 {
+                    SetTimer(hwnd, TIMER_HIDE, 100, ptr::null());
+                    return 0;
+                }
                 KillTimer(hwnd, TIMER_HIDE);
                 if G_ANIM_MODE == 1 && G_STAGE == 2 {
                     // 淡出动画

@@ -9,9 +9,50 @@ use ime_core::decoder::dict::Dict;
 use ime_core::decoder::user_dict::UserDict;
 use std::path::Path;
 
+/// 指定音节时打印该音节的单字候选来源（静态 / apply_to 后），供「首选和预想不一致」定位。
+fn dump_key(dict: &Dict, key: &str, label: &str) {
+    println!("  -- {label} char_by_syll[{key:?}] --");
+    match dict.char_by_syll.get(key) {
+        Some(list) => {
+            for (i, (c, w)) in list.iter().take(10).enumerate() {
+                let learn = ime_core::decoder::user_dict::user_learn_count(*w);
+                println!(
+                    "    {}. {c}  w={w}{}",
+                    i + 1,
+                    learn.map(|n| format!("  [自学习 次数? {n}]")).unwrap_or_default()
+                );
+            }
+        }
+        None => println!("    (该音节不在 char_by_syll)"),
+    }
+}
+
 fn main() {
     let dir = Path::new(r"D:\Program Files\DadaIME\data\decoder");
     let udp = r"D:\Program Files\DadaIME\data\user_dict.yaml";
+
+    // 带参数 = 指定音节查询模式（例：diag_singlekey ke）
+    if let Some(key) = std::env::args().skip(1).next() {
+        let ud = UserDict::from_file(Path::new(udp));
+        println!("=== 1. 用户词典 key={key:?} 的条目 ===");
+        match ud.pinyin.get(&key) {
+            Some(m) => {
+                let mut v: Vec<_> = m.iter().collect();
+                v.sort_by(|a, b| b.1.cmp(a.1));
+                for (w, c) in v.iter().take(10) {
+                    println!("    {key} -> {w:?}  次数 {c}");
+                }
+            }
+            None => println!("    (无 key={key:?} 的条目)"),
+        }
+        let mut dict = Dict::from_rime_dict_dir(dir);
+        println!("\n=== 2. 纯静态词库 ===");
+        dump_key(&dict, &key, "静态");
+        ud.apply_to(&mut dict);
+        println!("\n=== 3. 叠加自学习之后 ===");
+        dump_key(&dict, &key, "apply_to 后");
+        return;
+    }
 
     let ud = UserDict::from_file(Path::new(udp));
     println!("=== 1. 用户词典 key=\"d\" 的条目 ===");

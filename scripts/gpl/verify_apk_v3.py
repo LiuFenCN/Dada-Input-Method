@@ -39,7 +39,7 @@ else:
 # ---------- B. GPL ----------
 print()
 print('=== B. GPL 词库（必须全部不在包内）===')
-GPL = ['base.dict.yaml', '8105.dict.yaml', 'en.dict.yaml', 'en_ext.dict.yaml', 'wubi86.dict.yaml']
+GPL = ['base.dict.yaml', '8105.dict.yaml', 'en.dict.yaml', 'en_ext.dict.yaml']
 bad = [g for g in GPL if any(x.endswith(g) for x in names)]
 for g in GPL:
     print('  %-20s %s' % (g, '✗ 在包内！' if g in bad else '不在包内 ✓'))

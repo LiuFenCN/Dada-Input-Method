@@ -5,7 +5,7 @@ export interface SelectProps extends React.SelectHTMLAttributes<HTMLSelectElemen
   options: { value: string; label: string }[];
 }
 
-/** 原生 select 套 shadcn 视觉（壳验证够用，后续可换 Radix Select） */
+/** 原生 select 套 macOS 风外观 */
 const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
   ({ className, options, ...props }, ref) => {
     return (
@@ -13,8 +13,8 @@ const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
         <select
           ref={ref}
           className={cn(
-            "glass-field flex h-9 w-full appearance-none rounded-lg px-3 pr-8 text-sm",
-            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "glass-field flex h-8 w-full appearance-none rounded-[8px] px-3 pr-8 text-[13px]",
+            "focus-visible:outline-none",
             "disabled:cursor-not-allowed disabled:opacity-50",
             className,
           )}
@@ -27,8 +27,8 @@ const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
           ))}
         </select>
         {/* 下拉箭头 */}
-        <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center text-muted-foreground">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-muted-foreground">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
             <path d="m6 9 6 6 6-6" />
           </svg>
         </span>

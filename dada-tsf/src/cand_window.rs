@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -17,6 +17,8 @@ use crate::theme;
 #[derive(Clone, Default)]
 pub struct CandidateState {
     pub visible: bool,
+    /// 【v385】当前候选属于哪个引擎会话（右键「固定到首位/删除」要把动作发回该会话）
+    pub sid: u64,
     /// 【v284】窗里列的是「上屏后联想」而不是拼音候选。
     /// 空格在联想态**选高亮词**（与数字键同义，v249 语义、v280 曾放行、v284 恢复）；
     /// 想打普通空格 / 数字时单按 Ctrl 退出联想态（v284，见 tsf.rs 的 0x11 分支）。
@@ -626,6 +628,98 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        // 【v385】候选右键菜单：固定到首位 / 删除该候选
+        WM_RBUTTONUP => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Arc<Mutex<CandidateState>>;
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            let state_arc = (*ptr).clone();
+            let s = state_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if s.candidates.is_empty() || s.assoc {
+                return LRESULT(0);
+            }
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let hit = hit_test_candidate(hwnd, &s, cx, cy);
+            if let Some(idx) = hit {
+                let word = s.candidates[idx].clone();
+                let sid = s.sid;
+                let mut pt = POINT { x: cx, y: cy };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let rows = vec![
+                    crate::menu_window::Row::Header(format!("{}.{}", idx + 1, word)),
+                    crate::menu_window::Row::Sep,
+                    crate::menu_window::Row::Item {
+                        label: "固定到首位".to_string(),
+                        checked: false,
+                    },
+                    crate::menu_window::Row::Item {
+                        label: "删除该候选".to_string(),
+                        checked: false,
+                    },
+                ];
+                let arc_cb = state_arc.clone();
+                let hwnd_val = hwnd.0 as isize;
+                crate::menu_window::show(pt.x, pt.y, rows, move |picked| {
+                    let Some(choice) = picked else {
+                        crate::tsf::dlog("cand menu dismissed (no pick)");
+                        return;
+                    };
+                    crate::tsf::dlog(&format!("cand menu picked={choice} word={word:?}"));
+                    // 【v388 修复】`picked` 是「条目序号」（menu_window::measure 里的
+                    // item_ordinal：只有 Row::Item 才编号，Header/Sep 不占号），
+                    // 不是 rows 下标。这里 rows 是 [Header, Sep, Item(固定), Item(删除)]，
+                    // 所以条目序号是 0=固定到首位、1=删除该候选 —— 此前误按 rows 下标
+                    // 写成 2/3，永远落进 `_ => return`，两个菜单项点了都没反应。
+                    let pin = match choice {
+                        0 => true,
+                        1 => false,
+                        _ => return,
+                    };
+                    let ok = crate::tsf::send_cand_action(sid, pin, &word);
+                    if !ok {
+                        return;
+                    }
+                    // 本地候选列表同步改一下，立刻看到效果（下次引擎响应会覆盖为权威列表）
+                    {
+                        let mut g = arc_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(p) = g.candidates.iter().position(|w| w == &word) {
+                            if pin {
+                                let w = g.candidates.remove(p);
+                                g.candidates.insert(0, w);
+                                if p < g.src_index.len() {
+                                    let si = g.src_index.remove(p);
+                                    g.src_index.insert(0, si);
+                                }
+                                if p < g.comments.len() {
+                                    let cm = g.comments.remove(p);
+                                    g.comments.insert(0, cm);
+                                }
+                            } else {
+                                g.candidates.remove(p);
+                                if p < g.src_index.len() {
+                                    g.src_index.remove(p);
+                                }
+                                if p < g.comments.len() {
+                                    g.comments.remove(p);
+                                }
+                                if g.candidates.is_empty() {
+                                    g.visible = false;
+                                }
+                            }
+                            g.highlight = g.highlight.min(g.candidates.len().saturating_sub(1));
+                        }
+                    }
+                    let h = HWND(hwnd_val as *mut core::ffi::c_void);
+                    if !h.is_invalid() {
+                        post_update(h, false);
+                        let _ = InvalidateRect(Some(h), None, true);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_UPDATE => {
             // 【v244】先清合并标志再读 state：清之前的多次更新都已在 state 里
             // （合并进本次绘制）；清之后若有新更新会重新投递 → 再画一次，不丢更新。
@@ -772,6 +866,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            // 【v384 取证】候选窗重绘是**同步**做在宿主 UI 线程上的（下面 show 路径里的
+            // `UpdateWindow`），所以单次绘制几毫秒就等于每键卡几毫秒。这里记下 >=8ms
+            // 的绘制，判断"卡"到底卡在绘制还是卡在引擎。
+            let t_paint = std::time::Instant::now();
             // 【v381】圆角自愈：`SetWindowRgn` 设的窗口区域会在宿主/系统对窗口
             // 做 SetWindowPos（改尺寸、跨 DPI、被 Chromium 这类多层窗口宿主重排）
             // 之后被**清回整块矩形** —— 表现就是候选条四角变直角（"怎么变成方的了"），
@@ -827,6 +925,13 @@ unsafe extern "system" fn wnd_proc(
                             let _ = DeleteObject(HGDIOBJ(bmp.0));
                             let _ = DeleteDC(mem);
                             let _ = EndPaint(hwnd, &ps);
+                            let el = t_paint.elapsed().as_millis();
+                            if el >= 8 {
+                                crate::tsf::dlog(&format!(
+                                    "cand paint slow {}ms ({}x{})",
+                                    el, cr.right, cr.bottom
+                                ));
+                            }
                             return LRESULT(0);
                         }
                         let _ = DeleteDC(mem);
@@ -841,6 +946,10 @@ unsafe extern "system" fn wnd_proc(
                 paint(hdc, &s, &rect);
             }
             let _ = EndPaint(hwnd, &ps);
+            let el = t_paint.elapsed().as_millis();
+            if el >= 8 {
+                crate::tsf::dlog(&format!("cand paint slow {}ms (direct)", el));
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1035,6 +1144,63 @@ fn measure_size(s: &CandidateState) -> (i32, i32) {
         let _ = DeleteDC(hdc);
         (L.width.max(120), L.height.max(32))
     }
+}
+
+/// 【v385】候选右键命中测试：客户端坐标 (cx, cy) 落在哪个显示候选上。
+/// 几何与 paint() 的同源（同一套 font/tokens/make_layout/item_label/theme::text_width），
+/// 保证右键点到的就是看到的那一项。
+unsafe fn hit_test_candidate(hwnd: HWND, s: &CandidateState, cx: i32, cy: i32) -> Option<usize> {
+    if s.candidates.is_empty() {
+        return None;
+    }
+    let hdc = CreateCompatibleDC(None);
+    if hdc.0.is_null() {
+        return None;
+    }
+    let t = tokens(s);
+    let font = t.make_font(400);
+    let old = SelectObject(hdc, HGDIOBJ(font.0));
+    let L = make_layout(hdc, s);
+    let mut result = None;
+    if s.expanded {
+        let rows = ((s.candidates.len() + L.cols - 1) / L.cols).clamp(1, 5);
+        let row = (cy - L.pad_y) / L.line_h.max(1);
+        if row >= 0 && (row as usize) < rows {
+            let r = row as usize;
+            for col in 0..L.cols {
+                let i = r * L.cols + col;
+                if i >= s.candidates.len() {
+                    break;
+                }
+                let x0 = L.pad_x + L.col_x.get(col).copied().unwrap_or(0);
+                let label = item_label(s, i, col, &s.candidates[i]);
+                let tw = theme::text_width(hdc, &label);
+                if cx >= x0 - 4 && cx <= x0 + tw + 10 {
+                    result = Some(i);
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut x = L.pad_x;
+        if !s.hint.is_empty() {
+            x += theme::text_width(hdc, &s.hint) + 12;
+        }
+        for (i, c) in s.candidates.iter().enumerate() {
+            let label = item_label(s, i, i, c);
+            let tw = theme::text_width(hdc, &label);
+            if cx >= x - 4 && cx <= x + tw + 6 {
+                result = Some(i);
+                break;
+            }
+            x += tw + 12;
+        }
+    }
+    let _ = SelectObject(hdc, old);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteDC(hdc);
+    let _ = hwnd;
+    result
 }
 
 /// 从候选窗状态取统一视觉令牌（与语言栏菜单、提示气泡同源）

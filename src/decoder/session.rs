@@ -100,6 +100,12 @@ impl DecoderSession {
         self.user_dict_path = Some(path.to_string());
         let p = std::path::Path::new(path);
         self.user_dict = UserDict::from_file(p);
+        // 【v385】回放上次全量落盘之后追加的学习日志（append-only journal）
+        let jp = crate::decoder::user_dict::journal_path(p);
+        let replayed = crate::decoder::user_dict::replay_journal(&jp, &mut self.user_dict);
+        if replayed > 0 {
+            log::info!("[UserDict] journal replay: {} 条 ({})", replayed, jp.display());
+        }
         self.user_dict.apply_to(&mut self.dict);
     }
 
@@ -120,6 +126,44 @@ impl DecoderSession {
         Some((path, out))
     }
 
+    /// 【v384 卡顿修复】锁内只**克隆**个人词库（1~2ms），序列化交给调用方在锁外做。
+    ///
+    /// 原 `serialize_user_dict` 全程在解码器锁内跑 YAML/TSV 拼接：词库长到 900KB 后
+    /// 实测 100~300ms，而按键线程同样要拿这把锁 ⇒ 每次后台落盘都把打字卡住一段，
+    /// 日志里 `[SLOW] req=KeyDown 100~500ms` 就是这么来的。
+    pub fn snapshot_user_dict_for_save(&self) -> Option<(String, crate::decoder::user_dict::UserDict, u64)> {
+        let path = self.user_dict_path.clone()?;
+        // 【v385】同时记下此刻 journal 的字节长度：落盘成功后只截掉这段前缀，
+        // 快照之后新追加的学习行必须保留。
+        let jlen = crate::decoder::user_dict::journal_len(&crate::decoder::user_dict::journal_path(
+            std::path::Path::new(&path),
+        ));
+        Some((path, self.user_dict.clone(), jlen))
+    }
+
+    /// 【v385】把一次学习追加进 journal（O(1) 写一行），替代全量重写。
+    /// `count` 取内存里最新的绝对次数（回放幂等）。失败静默：journal 只是加速与
+    /// 防丢，写不了最多退回原来的「等全量落盘」。
+    fn journal_record(&self, mode: u8, key: &str, word: &str, pinyin_spaced: &str) {
+        let Some(path) = &self.user_dict_path else { return };
+        let count = match mode {
+            0 => self.user_dict.pinyin.get(key).and_then(|m| m.get(word)).copied(),
+            1 => self.user_dict.t9.get(key).and_then(|m| m.get(word)).copied(),
+            3 => self.user_dict.english.get(key).and_then(|m| m.get(word)).copied(),
+            _ => None,
+        };
+        let Some(count) = count else { return };
+        let e = crate::decoder::user_dict::UserDictEntry {
+            mode,
+            key: key.to_string(),
+            word: word.to_string(),
+            count,
+            spaced: pinyin_spaced.to_string(),
+        };
+        let jp = crate::decoder::user_dict::journal_path(std::path::Path::new(path));
+        let _ = crate::decoder::user_dict::append_journal(&jp, &e);
+    }
+
     /// 记录一次用户选择并立即生效（叠加进工作词典）。调用方负责在合适时机 `save_user_dict`。
     /// `mode`: 0=全拼/双拼, 1=九键；`key` 为对应 lookup key（全拼去空格拼音 / 九键数字串）；
     /// `pinyin_spaced` 仅全拼需要（带空格拼音，补全 word_to_pinyin）。
@@ -130,6 +174,7 @@ impl DecoderSession {
         if mode == 1 && key.starts_with('L') && word.chars().count() == 1 {
             let canon = key.to_string();
             self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
         }
@@ -138,6 +183,7 @@ impl DecoderSession {
         if mode == 3 && !key.is_empty() && !word.is_empty() {
             let canon = key.to_string();
             self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
         }
@@ -157,6 +203,7 @@ impl DecoderSession {
             key.to_string()
         };
         self.user_dict.record(mode, &canon, word, pinyin_spaced);
+        self.journal_record(mode, &canon, word, pinyin_spaced);
         self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
     }
 

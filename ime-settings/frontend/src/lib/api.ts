@@ -73,6 +73,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ double_pinyin_scheme }),
     }),
+  /// 【v382】切方案大类：0 全拼 / 1 双拼 / 2 五笔86
+  schemaMode: (schema: number) =>
+    request<void>("/api/schema", {
+      method: "PUT",
+      body: JSON.stringify({ schema }),
+    }),
   extra: (x: {
     enter_selects?: boolean;
     /** 上屏后联想（v249，默认开） */
@@ -80,6 +86,8 @@ export const api = {
     fuzzy_bits?: number;
     trad_mode?: boolean;
     quick_translate?: boolean;
+    /** 中英之间自动补空格（默认关） */
+    cn_en_space?: boolean;
     custom_background?: string;
     corner_image?: string;
     corner_position?: number;
@@ -207,7 +215,7 @@ export const api = {
     master?: boolean;
     pairing?: boolean;
   }) =>
-    request<void>("/api/pair/action", {
+    request<Record<string, unknown>>("/api/pair/action", {
       method: "POST",
       body: JSON.stringify(a),
     }),

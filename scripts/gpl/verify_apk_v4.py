@@ -8,7 +8,10 @@ APK 许可与部署断言（v4，2026-10-07）。
   B. `assets/pinyindb/*`（pinyin4j GPL-2 数据）**不得存在**
   C. dex 内**不得**出现 `com/yuyan/imemodule/libs/pinyin4j`（GPL-2 类）
   D. `lib/arm64-v8a/libime_android.so` 必须含当前 `CORE_VERSION` 串（证明跑的是新版）
-  E. GPL 词库（rime-ice / 8105 / base / en / en_ext / wubi86）不得存在
+  E. GPL 词库（rime-ice / 8105 / base / en / en_ext）不得存在
+  H. 五笔码表 `assets/decoder/wubi86.dict.yaml` **必须存在**（v382 起三端支持五笔；
+     该文件由极点五笔 86 表转换，授权 "Freely redistributable without restriction"，
+     不是 rime/rime-wubi 的 LGPL 版本）
 
 用法：
   python _verify_apk_v4.py                 # 自动取最新 debug APK
@@ -34,7 +37,8 @@ except OSError:
     pass
 
 GPL_DICT_NAMES = ("8105.dict.yaml", "base.dict.yaml", "en.dict.yaml",
-                  "en_ext.dict.yaml", "wubi86.dict.yaml")
+                  "en_ext.dict.yaml")
+WUBI_DICT = "assets/decoder/wubi86.dict.yaml"
 
 # 搜狗手写 SDK（2026-10-08 起由自研字形模板匹配替代，必须移出）
 SOGOU_SO = ("libhandwriting.so", "libSogouShell.so",
@@ -104,6 +108,12 @@ def main() -> int:
     print(f"[E] GPL 词库: {'❌ 仍在包内 ' + str(bad) if bad else '✅ 无'}")
     if bad:
         fails.append("E")
+
+    # H 五笔码表必须随包（v382 三端五笔；来源非 rime）
+    has_wubi = WUBI_DICT in names
+    print(f"[H] 五笔码表 {WUBI_DICT}: {'✅ 在包内' if has_wubi else '❌ 缺失'}")
+    if not has_wubi:
+        fails.append("H")
 
     # F 搜狗手写 SDK（含 assets/hw 模型与授权文件）
     bad = [n for n in names if os.path.basename(n) in SOGOU_SO]

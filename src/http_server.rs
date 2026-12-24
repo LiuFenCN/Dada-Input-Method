@@ -220,6 +220,34 @@ async fn handle_request(
         ("OPTIONS", _) => {
             ("200 OK", "text/plain", Vec::new())
         }
+        ("POST", "/clipboard/sensitive") => {
+            let v: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return ("400 Bad Request", "application/json", format!(r#"{{"error":"invalid json: {}"}}"#, e).into_bytes()),
+            };
+            let text = v.get("text").and_then(|x| x.as_str()).unwrap_or_default();
+            if text.is_empty() {
+                return ("400 Bad Request", "application/json", br#"{"error":"text is empty"}"#.to_vec());
+            }
+            #[cfg(windows)]
+            {
+                if crate::clipboard_sec::set_sensitive_clipboard_text(text) {
+                    ("200 OK", "application/json", br#"{"ok":true,"auto_clear_seconds":45}"#.to_vec())
+                } else {
+                    ("409 Conflict", "application/json", r#"{"error":"剪贴板被其他程序占用，请稍后再试"}"#.as_bytes().to_vec())
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = text;
+                ("501 Not Implemented", "application/json", r#"{"error":"仅支持 Windows"}"#.as_bytes().to_vec())
+            }
+        }
+        ("POST", "/clipboard/clear") => {
+            #[cfg(windows)]
+            crate::clipboard_sec::clear_sensitive_clipboard();
+            ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
+        }
         ("POST", "/rerank") => {
             let req: AiRerankRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -317,6 +345,7 @@ async fn handle_request(
             let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let timestamp = req.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
             let device_id = req.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+            sync_service.note_peer_endpoint(device_id, src_ip, None);
             let msg = crate::sync::SyncMessage::ClipboardSync {
                 text: text.to_string(),
                 timestamp,
@@ -367,6 +396,8 @@ async fn handle_request(
                 log::warn!("[SYNC] 忽略未配对设备的词库同步: {}", req.device_id);
                 return ("403 Forbidden", "application/json", br#"{"error":"not paired"}"#.to_vec());
             }
+            let peer_port = req.port;
+            sync_service.note_peer_endpoint(&req.device_id, src_ip, Some(peer_port));
             let received = sync_service.receive_user_dict(req.entries, req.hash);
             let out = serde_json::json!({"ok":true,"received":received});
             ("200 OK", "application/json", serde_json::to_vec(&out).unwrap_or_default())
@@ -387,6 +418,7 @@ async fn handle_request(
                 "paired": paired,
                 "pending_requests": sync_service.get_pending_requests(),
                 "last_pair_result": sync_service.take_pair_result(),
+                "last_user_dict_sync_at": sync_service.last_user_dict_sync_at(),
             });
             let json = serde_json::to_vec(&json).unwrap_or_else(|_| b"{}".to_vec());
             ("200 OK", "application/json", json)
@@ -627,6 +659,7 @@ async fn handle_request(
             if data.is_empty() {
                 return ("400 Bad Request", "application/json", br#"{"error":"empty payload"}"#.to_vec());
             }
+            sync_service.note_peer_endpoint(&device_id, src_ip, None);
             sync_service.receive_payload(&kind, &name, &mime, data, &device_id);
             ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
         }
@@ -658,6 +691,11 @@ struct VaultDaaReq {
     #[serde(default)]
     path: String,
     password: String,
+}
+
+#[derive(Deserialize)]
+struct DaaAccessReq {
+    hint: String,
 }
 
 #[derive(Deserialize)]
@@ -992,6 +1030,17 @@ async fn handle_vault_request(
                 Err(e) => err("409 Conflict", e.to_string()),
             }
         }
+        #[cfg(all(feature = "daa", not(target_os = "android")))]
+        ("POST", "/vault/daa/request") => {
+            let req: DaaAccessReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return bad_json(e),
+            };
+            match crate::vault_daa::request_access(&req.hint) {
+                Ok(access) => ok(serde_json::to_value(access).unwrap_or_default()),
+                Err(e) => err("400 Bad Request", e),
+            }
+        }
         _ => err("404 Not Found", format!("unknown vault endpoint: {}", path)),
     }
 }
@@ -1194,6 +1243,7 @@ async fn handle_sync_request(
             let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let timestamp = req.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
             let device_id = req.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+            sync_service.note_peer_endpoint(device_id, src_ip, None);
             let msg = crate::sync::SyncMessage::ClipboardSync {
                 text: text.to_string(),
                 timestamp,
@@ -1244,6 +1294,8 @@ async fn handle_sync_request(
                 log::warn!("[SYNC] 忽略未配对设备的词库同步: {}", req.device_id);
                 return ("403 Forbidden", "application/json", br#"{"error":"not paired"}"#.to_vec());
             }
+            let peer_port = req.port;
+            sync_service.note_peer_endpoint(&req.device_id, src_ip, Some(peer_port));
             let received = sync_service.receive_user_dict(req.entries, req.hash);
             let out = serde_json::json!({"ok":true,"received":received});
             ("200 OK", "application/json", serde_json::to_vec(&out).unwrap_or_default())
@@ -1390,6 +1442,7 @@ async fn handle_sync_request(
             if data.is_empty() {
                 return ("400 Bad Request", "application/json", br#"{"error":"empty payload"}"#.to_vec());
             }
+            sync_service.note_peer_endpoint(&device_id, src_ip, None);
             sync_service.receive_payload(&kind, &name, &mime, data, &device_id);
             ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
         }
@@ -1408,6 +1461,7 @@ async fn handle_sync_request(
                 "paired": paired,
                 "pending_requests": sync_service.get_pending_requests(),
                 "last_pair_result": sync_service.take_pair_result(),
+                "last_user_dict_sync_at": sync_service.last_user_dict_sync_at(),
             });
             let json = serde_json::to_vec(&json).unwrap_or_else(|_| b"{}".to_vec());
             ("200 OK", "application/json", json)

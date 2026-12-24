@@ -59,7 +59,9 @@ export interface PairStatus {
   last_pair_result?: {
     device_name: string;
     accepted: boolean;
+    at?: number;
   };
+  last_user_dict_sync_at?: number;
 }
 
 export interface AppState {
@@ -81,6 +83,7 @@ export interface AppState {
   /** 【v293】毛玻璃浓度 120~255（候选窗与设置程序共用的同一个值） */
   glass_alpha: number;
   double_pinyin_scheme: number; // 0-6 双拼方案
+  schema: number; // 【v382】0 全拼 1 双拼 2 五笔86
   // 拼音注释
   show_comments: boolean;
   comment_on_top: boolean;
@@ -95,6 +98,8 @@ export interface AppState {
   location_lng: string;
   trad_mode: boolean;
   quick_translate: boolean;
+  /** 中英之间自动补空格（默认关） */
+  cn_en_space: boolean;
   // 翻译多语言（源自动检测 + 目标语言）
   translate_src_lang: string;
   translate_tgt_lang: string;

@@ -96,7 +96,7 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
     <div className="mx-auto w-full max-w-3xl space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">快捷键</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">快捷键</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             快捷键随「应用并重新部署」写入注册表并重启后端生效
           </p>

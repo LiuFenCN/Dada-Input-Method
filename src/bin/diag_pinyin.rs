@@ -54,7 +54,11 @@ fn type_input(stream: &mut TcpStream, input: &str) -> TsfResponse {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // 【v382】`--wubi`：切到五笔方案(2)再输入，跑完立刻切回全拼(0)。
+    // SetSchema 在 daemon 里是广播，会短暂影响用户会话 —— 测试窗口只有几秒。
+    let wubi = raw_args.iter().any(|a| a == "--wubi");
+    let args: Vec<String> = raw_args.into_iter().filter(|a| a != "--wubi").collect();
     let cases = if args.is_empty() {
         vec![
             "nv".to_string(), "nu".to_string(), "lv".to_string(), "lu".to_string(),
@@ -66,10 +70,19 @@ fn main() {
         args
     };
     let mut s = TcpStream::connect("127.0.0.1:5557").expect("engine not running");
+    if wubi {
+        let _ = send(&mut s, &TsfRequest::SetSchema { sid: SID, schema: 2 });
+    }
     for q in cases {
         let r = type_input(&mut s, &q);
         let cands: Vec<String> = r.candidates.iter().take(8).cloned().collect();
-        println!("{q:<8} preedit={:?} 候选={:?}", r.preedit, cands);
+        println!(
+            "{q:<8} preedit={:?} commit={:?} 候选={:?}",
+            r.preedit, r.commit_text, cands
+        );
+    }
+    if wubi {
+        let _ = send(&mut s, &TsfRequest::SetSchema { sid: SID, schema: 0 });
     }
     let _ = send(&mut s, &TsfRequest::Reset { sid: SID });
 }

@@ -2041,7 +2041,16 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
     // 判据：形态像英文单词（2+ 元音、无 3 连辅、长度 4~15）的串正在往英文打，
     // 纠错只会把前缀吃掉。`zhidao`/`nihao` 这类真拼音要么能完整切分
     //（`full_match`，本段根本不进），要么元音/辅音连串不满足英文特征。
-    let typing_english = looks_like_english_word(&full);
+    // 【v382】"正在打英文词"的第二种形态：整串是某个常用英文词的前缀。
+    //
+    // 形态规则 `looks_like_english_word` 要求"无 3 连辅"，而 `workbu` 的 rkb 正好是
+    // 三连辅 ⇒ 被判成非英文 ⇒ 纠错介入，把 `workbu` 纠成 `worebu`（2 次编辑，代价够低），
+    // 随后 `put_front` 清掉 remainder，组字区从 `wo rkbu` 塌成 `wo`。
+    // 用户实测：`workb` 显示完整，多打一个 `u` 就只剩 `wo`；继续打到 `workbuddy`
+    // 纠错代价超阈值又恢复完整 —— 观感就是"拼音老被吞，打长了自己又出来"。
+    // 查表前缀比形态猜测可靠（`work` 命中，`worebu`/`donghau` 不命中）。
+    let typing_english = looks_like_english_word(&full)
+        || crate::decoder::en_words::is_common_english_prefix(&full);
     if !full_match && !english_literal && !en_hit && parsed_ratio_ok && !typing_english {
         if let Some((_, f)) = fuzzy_edit_correct(&full, dict) {
             fixed = Some(f);

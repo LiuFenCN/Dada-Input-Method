@@ -87,6 +87,28 @@ fn hash32(mut x: u32) -> u32 {
     x
 }
 
+// Reduce time in integer units first. Casting epoch milliseconds to f32 loses entire frames.
+fn star_motion(ms: u64, height: u32, pos_seed: u32, seed: u32) -> (f32, f32) {
+    let layer = (seed % 100) as u64;
+    let wrap = u64::from(height) * 10000;
+    let drift = ((ms % wrap) * (200 + 6 * layer)) % wrap;
+    let y = ((u64::from(pos_seed % height) * 10000 + wrap - drift) % wrap) as f32 / 10000.0;
+    let cycle = ((ms % 100000) * (80 + layer) % 100000) as f32 / 100000.0;
+    let phase = cycle * std::f32::consts::TAU + (seed % 628) as f32 / 100.0;
+    (y, (phase.sin() + 1.0) * 0.5)
+}
+
+#[cfg(test)]
+#[test]
+fn star_frames_advance_across_clock_wrap() {
+    // A multiple of both periods (40*10000 for drift, 100000 for twinkle).
+    let boundary = 1_800_000_000_000u64;
+    let (before, a) = star_motion(boundary - 16, 40, 20, 0);
+    let (after, b) = star_motion(boundary + 17, 40, 20, 0);
+    assert!((before - after - 0.66).abs() < 0.001);
+    assert!(b - a > 0.07 && b - a < 0.10);
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -184,11 +206,14 @@ pub unsafe fn line_h(hdc: HDC, font_px: i32) -> i32 {
 pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
     let w = (rect.right - rect.left).max(1);
     let h = (rect.bottom - rect.top).max(1);
-    let fill = |c: u32| {
-        let b = CreateSolidBrush(COLORREF(c));
-        let _ = FillRect(hdc, rect, b);
-        let _ = DeleteObject(HGDIOBJ(b.0));
+    // DC_BRUSH 为系统所有；只改当前 HDC 的颜色，避免每格光晕/每颗星创建 GDI 对象。
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    let old_color = GetDCBrushColor(hdc);
+    let fill_rect = |r: &RECT, color: u32| {
+        SetDCBrushColor(hdc, COLORREF(color));
+        let _ = FillRect(hdc, r, brush);
     };
+    let fill = |color| fill_rect(rect, color);
     match t.bg_style {
         1 => {
             // 【v287 液态玻璃】底色提亮 + 竖向柔光渐变 + 顶部高光线 + 底部暗边。
@@ -206,9 +231,7 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
                 let k = 1.0 - (i as f32 / strips as f32);
                 let amt = ((8.0 + 38.0 * k * k) as i32).clamp(0, 60);
                 let r = RECT { left: rect.left, top: y0, right: rect.right, bottom: y1 };
-                let b = CreateSolidBrush(COLORREF(blend(t.bg, amt)));
-                let _ = FillRect(hdc, &r, b);
-                let _ = DeleteObject(HGDIOBJ(b.0));
+                fill_rect(&r, blend(t.bg, amt));
             }
             // 顶部 1px 高光（玻璃边缘的折光）
             let top = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.top + 1 };
@@ -230,7 +253,8 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
             //   3. 光色取主题高亮色（hl_bg），跟随配色。周期 5s 扫一遍。
             let base = blend(t.bg, -16);
             // 底色呼吸：±3 级明度、周期 4.8s，几乎察觉不到，但定格画面不再"死板"
-            let breathe = (((now_ms() as f32 / 4800.0 * std::f32::consts::TAU).sin()) * 3.0) as i32;
+            let ms = now_ms();
+            let breathe = (((ms % 4800) as f32 / 4800.0 * std::f32::consts::TAU).sin() * 3.0) as i32;
             let strips = 12i32;
             for i in 0..strips {
                 let y0 = rect.top + h * i / strips;
@@ -248,7 +272,7 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
             let light = mix(accent, rgb(0xFF, 0xFF, 0xFF), 0.72);
             // 光斑位置：周期 5s，从左侧画外滑到右侧画外
             let period = 5200u64;
-            let tn = (now_ms() % period) as f32 / period as f32;
+            let tn = (ms % period) as f32 / period as f32;
             // 光斑放大 + 纵向衰减放缓：旧的纵向半径只有 h*0.55，
             // 在 40px 高的候选条上中心以外几乎立刻归零，用户看到的只是一条极淡的亮带。
             let glow_rx = (w as f32 * 0.26).max(72.0);
@@ -279,9 +303,7 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
                             let wgt = (1.0 - (1.0 - halo.min(0.95)) * (1.0 - core.min(0.95))).min(0.78);
                             if wgt > 0.02 {
                                 let r = RECT { left: x, top: y, right: x1, bottom: y1 };
-                                let b = CreateSolidBrush(COLORREF(mix(base, light, wgt)));
-                                let _ = FillRect(hdc, &r, b);
-                                let _ = DeleteObject(HGDIOBJ(b.0));
+                                fill_rect(&r, mix(base, light, wgt));
                             }
                         }
                         y += cell_h;
@@ -305,7 +327,7 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
                 let _ = FillRect(hdc, &r, b);
                 let _ = DeleteObject(HGDIOBJ(b.0));
             }
-            let tms = now_ms() as f32;
+            let ms = now_ms();
             // 星星数量按面积定：每 700px² 一颗，限制在 36~200 之间
             // （旧的 24 颗在 460×55 的候选条上只有十几个点，看着像脏点而不是星空）
             // 【v313】密度与亮度上调：旧的 700px²/颗 在 700×40 的候选条上只有 36 颗，
@@ -318,18 +340,12 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
             );
             for i in 0..count {
                 // 确定性伪随机：同一颗星每帧位置一致，只有亮度随时间变
-                let h1 = hash32(i as u32 * 2654435761);
+                let h1 = hash32((i as u32).wrapping_mul(2654435761));
                 let h2 = hash32(i as u32 * 40503 + 7919);
-                let h3 = hash32(i as u32 * 2246822519 + 13);
+                let h3 = hash32((i as u32).wrapping_mul(2246822519).wrapping_add(13));
                 let px = (h1 % (w as u32)) as f32;
                 // 视差上浮：不同星用不同速度，形成层次
-                let speed = 0.02 + (h3 % 100) as f32 / 100.0 * 0.06;
-                let py = (h2 % (h as u32)) as f32 - (tms * speed) % (h as f32);
-                let py = if py < 0.0 { py + h as f32 } else { py };
-                // 闪烁：相位随机、频率 0.8~1.8Hz
-                let phase = (h3 % 628) as f32 / 100.0;
-                let freq = 0.8 + (h3 % 100) as f32 / 100.0;
-                let tw = ((tms / 1000.0 * freq * 6.283 + phase).sin() + 1.0) * 0.5;
+                let (py, tw) = star_motion(ms, h as u32, h2, h3);
                 let bright = 0.45 + 0.55 * tw;
                 let size = if h3 % 17 == 0 {
                     3
@@ -339,16 +355,15 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
                     1
                 };
                 let color = mix(base, star_tint, bright.min(0.92));
-                let b = CreateSolidBrush(COLORREF(color));
                 let x = rect.left + px as i32;
                 let y = rect.top + py as i32;
                 let r = RECT { left: x, top: y, right: x + size, bottom: y + size };
-                let _ = FillRect(hdc, &r, b);
+                fill_rect(&r, color);
                 // 【v315】光晕放宽到所有 2px 以上的星：只给 1px 点会像脏点，
                 // 有了淡十字才读得出"星"。亮度压到 0.32，不打眼。
                 if size >= 2 || (h3 % 7 == 0 && bright > 0.60) {
                     let halo = mix(base, star_tint, 0.32);
-                    let hb = CreateSolidBrush(COLORREF(halo));
+                    SetDCBrushColor(hdc, COLORREF(halo));
                     for (dx, dy) in [(-2i32, 0i32), (2, 0), (0, -2), (0, 2)] {
                         let hr = RECT {
                             left: x + dx,
@@ -356,11 +371,9 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
                             right: x + dx + 1,
                             bottom: y + dy + 1,
                         };
-                        let _ = FillRect(hdc, &hr, hb);
+                        let _ = FillRect(hdc, &hr, brush);
                     }
-                    let _ = DeleteObject(HGDIOBJ(hb.0));
                 }
-                let _ = DeleteObject(HGDIOBJ(b.0));
             }
         }
         // 【v302】纯色·渐变：纯色家族里的第二款样式。上亮下暗的单向渐变，
@@ -379,9 +392,40 @@ pub unsafe fn paint_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
         }
         _ => fill(t.bg),
     }
+    SetDCBrushColor(hdc, old_color);
     let edge = CreateSolidBrush(COLORREF(if t.border != 0 { t.border } else { rgb(0xD2, 0xD6, 0xDE) }));
     let _ = FrameRect(hdc, rect, edge);
     let _ = DeleteObject(HGDIOBJ(edge.0));
+}
+
+#[cfg(test)]
+#[test]
+fn surface_paints_pixels_and_preserves_dc_color() {
+    // Use a real Windows memory DC. No visible window, registry or theme settings touched.
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, 128, 40);
+        let prev = SelectObject(dc, HGDIOBJ(bmp.0));
+        let sentinel = COLORREF(rgb(12, 34, 56));
+        SetDCBrushColor(dc, sentinel);
+        let mut t = Tokens { bg: rgb(23, 36, 42), fg: rgb(215, 228, 235), hl_bg: rgb(77, 163, 155),
+            hl_fg: 0, comment: 0, label: 0, border: rgb(52, 85, 89), font_px: 16,
+            font_face: String::new(), bg_style: 0 };
+        let r = RECT { left: 0, top: 0, right: 128, bottom: 40 };
+        for style in 0..=4 {
+            t.bg_style = style;
+            paint_surface(dc, &r, &t);
+            assert_eq!(GetDCBrushColor(dc), sentinel);
+            assert_eq!(GetPixel(dc, 0, 0), COLORREF(t.border));
+            if style == 0 { assert_eq!(GetPixel(dc, 64, 20), COLORREF(t.bg)); }
+            if style == 1 { assert_eq!(GetPixel(dc, 64, 20), COLORREF(blend(t.bg, 17))); }
+        }
+        SelectObject(dc, prev);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+    }
 }
 
 /// 圆角胶囊（高亮条 / 菜单选中行共用同一观感）

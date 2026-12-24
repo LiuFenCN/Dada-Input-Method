@@ -9,7 +9,8 @@ use ime_core::tsf_proto::*;
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
-use std::net::TcpStream;
+// 【v385】IPC 已从固定 TCP 5557 迁到按登录会话命名的命名管道
+use ime_core::pipe_io::PipeStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::os::windows::process::CommandExt;
@@ -32,8 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, PeekMessageW, PM_NOREMOVE, PostThreadMessageW,
 };
 
-const DAEMON_ADDR: &str = "127.0.0.1:5557";
-/// 【v191】TCP 连接超时。此前 `TcpStream::connect` 无超时，实测最坏 2040ms，
+// 【v385】原 `127.0.0.1:5557` 已废弃：IPC 改走按登录会话命名的命名管道
+// （`\\.\pipe\dada_ime_engine_s<sid>`，名字由 ime_core::pipe_io 生成）。
+/// 【v191】连接超时。此前连接无超时，实测最坏 2040ms，
 /// 而它跑在 TSF 回调（宿主 UI 线程）上 → 打不出字 + 应用卡死。压到 60ms 兜住。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(60);
 /// 最近一次 TCP 连接尝试时刻（ms），用于失败后的退避限频
@@ -48,7 +50,7 @@ static LAST_CONNECT_TRY_MS: AtomicU64 = AtomicU64::new(0);
 /// `z h e h z o n g`（preedit=`zhe hzong`，两键间隔仅 15ms），紧接着这条切不出拼音的
 /// 乱码串又被「英文直输」当成英文单词整条上屏，用户看到的就是「打一半突然乱套」。
 /// 改成进程级单连接后：同线程内的请求严格按调用顺序串行，跨线程本就是不同 sid，互不干扰。
-static CONN: std::sync::Mutex<Option<std::net::TcpStream>> = std::sync::Mutex::new(None);
+static CONN: std::sync::Mutex<Option<PipeStream>> = std::sync::Mutex::new(None);
 
 /// 【v285】超时未确认按键的本地重放 —— Marvis「首字母凭空消失 / 裸拼音上屏」根治。
 ///
@@ -93,6 +95,14 @@ impl KeyStroke {
 const REQ_FRAME_TIMEOUT_MS: u64 = 200;
 const REQ_KEY_FRAME_TIMEOUT_MS: u64 = 350;
 const REQ_BATCH_TIMEOUT_MS: u64 = 500;
+/// 【v389】整批预算按帧数放宽：`REQ_BATCH_TIMEOUT_MS + 每额外帧 40ms`。
+///
+/// 旧实现整批封顶恒为 500ms：一旦重放挂起涨到十几二十个字母（每次超时 +1），
+/// 「Reset + 24 重放 + 当前键」= 26 帧根本塞不进 500ms（帧都还没发完预算就到期），
+/// 于是**即使引擎早已恢复也永远失败** —— 用户看到的是「彻底打不出任何字」，
+/// 只能停手等 1.5s TTL 把 pending 丢掉（或切输入法）才解套。
+/// 26 帧时预算 = 500 + 25×40 = 1500ms；引擎正常（~5-10ms/帧）整批 ~150-260ms。
+const REQ_BATCH_EXTRA_FRAME_MS: u64 = 40;
 const REPLAY_TTL_MS: u64 = 1500;
 const REPLAY_MAX_KEYS: usize = 24;
 
@@ -100,6 +110,10 @@ const REPLAY_MAX_KEYS: usize = 24;
 static KEY_TRACE: Mutex<(u64, Vec<KeyStroke>)> = Mutex::new((0, Vec::new()));
 /// 超时未确认的完整字母序列：(sid, keys, 毫秒时间戳)。
 static PENDING_REPLAY: Mutex<Option<(u64, Vec<KeyStroke>, u64)>> = Mutex::new(None);
+/// 【v389】重放因 TTL 过期 / sid 不符被丢弃 ⇒ 引擎缓冲里可能还留着上一条
+/// 半成功批次写进去的残余拼音。下一键必须强制带 Reset 前缀（[Reset, 本键]），
+/// 否则引擎把旧残留当新拼音接上，候选/上屏出现幽灵字母。
+static REPLAY_DROPPED_RESET: AtomicBool = AtomicBool::new(false);
 
 fn trace_get(sid: u64) -> Vec<KeyStroke> {
     let g = KEY_TRACE.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,6 +160,9 @@ fn replay_peek(sid: u64, now: u64) -> Option<Vec<KeyStroke>> {
         Some(_) => {
             dlog("v285 replay dropped (sid mismatch or expired)");
             *g = None;
+            // 【v389】丢弃重放 = 放弃那串字母，但引擎缓冲里可能还有残余 →
+            // 下一键强制 Reset 前缀（见 REPLAY_DROPPED_RESET 注释）。
+            REPLAY_DROPPED_RESET.store(true, Ordering::SeqCst);
             None
         }
         None => None,
@@ -520,6 +537,52 @@ unsafe fn verified_prev_len(ec: u32, sel: &ITfRange) -> i32 {
         return 0;
     }
     dlog("prev preedit NOT in doc (skip shrink, read failed)");
+    0
+}
+
+/// 【v385】宽松吸收：光标左侧紧贴着一截**裸拼音**时，返回该串的 UTF-16 长度。
+///
+/// 用在 `sync_composition` 建新组词前的左扩：`verified_prev_len` 要求左侧**完整等于**
+/// `last_preedit`，可焦点被打断（弹窗抢焦点、宿主把组词提交成正文、DocumentMgr 换新）之后
+/// 那段文字往往只留下半截或已经不在 `last_preedit` 的记录里，于是核实失败 → 一个字符都不删
+/// → `StartComposition` 在旧字母后面写新 preedit，界面上就是「cho」+「chon」=「chochon」
+/// （用户报障原话：回到窗口后输入法又在原有字母后面把 cho 还原了一遍）。
+///
+/// 判据只放宽一格：左侧末尾连续 ASCII 字母串，必须与**新 preedit 或上一次 preedit**
+/// 共享 >= 2 个字符的公共前缀才算数；正文里紧贴光标的英文单词（hello、workbuddy）
+/// 与拼音串没有公共前缀，一律不动。
+unsafe fn loose_left_pinyin_len(ec: u32, sel: &ITfRange, new_preedit: &str) -> i32 {
+    let Some(tsf) = current_tsf() else { return 0 };
+    let prev = tsf
+        .last_preedit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let cap = new_preedit.chars().count().max(prev.chars().count()) + 8;
+    let Some(s) = read_left_text(ec, sel, cap) else { return 0 };
+    let rev: String = s.chars().rev().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let tail: String = rev.chars().rev().collect();
+    if tail.is_empty() {
+        return 0;
+    }
+    let common = |a: &str, b: &str| {
+        a.chars()
+            .zip(b.chars())
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    let hit_new = common(&tail, new_preedit) >= 2;
+    let hit_prev = !prev.is_empty() && common(&tail, &prev) >= 2;
+    if hit_new || hit_prev {
+        let n = tail.chars().count() as i32;
+        dlog(&format!(
+            "loose_left_pinyin {tail:?} new={new_preedit:?} prev={prev:?} -> absorb {n}"
+        ));
+        return n;
+    }
+    dlog(&format!(
+        "loose_left_pinyin skip {tail:?} new={new_preedit:?} prev={prev:?}"
+    ));
     0
 }
 
@@ -979,6 +1042,23 @@ static LAST_PREEDIT_MS: AtomicU64 = AtomicU64::new(0);
 /// 这个「无现场恢复」的有效期。太长了会把早已过期的半截拼音重新塞回正文。
 const RESUME_HINT_TTL_MS: u64 = 30_000;
 
+/// 【v387】最近一次**恢复现场**（把打断前的拼音重建回来）的时刻（ms）。
+///
+/// 用途一：`abandon_for_new_doc` 的「伪换文档」分支会置 `need_daemon_reset`
+/// ⇒ 下一次按键先 Reset ⇒ 引擎里刚恢复的那串拼音被清空 ⇒ 继续打字只从新键
+/// 开始组词，文档里已经打出去的老字母被忽略，用户看到「重复一部分」。
+/// 恢复后 2 秒内不许再置这个复位标志。
+///
+/// 用途二：日志里区分「正常起组词」与「恢复后的第一次按键」。
+static LAST_RESUME_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 【v387】恢复现场时从**文档里**读回来的尾部拼音（临时中转）。
+///
+/// 弹窗打断后宿主常把组词固化成正文（`cho`），而引擎缓冲可能已经因为复位只剩
+/// 后半个串（`ng`）。这时引擎不知道的那几个字母必须从文档读回来补进现场，
+/// 否则继续打字就是「新串贴在旧串后面」= 用户说的重复。
+static RESUME_DOC_TAIL: Mutex<Option<String>> = Mutex::new(None);
+
 /// 【v349】上一次上屏的现场，供「退格回溯」使用。
 ///
 /// 用户报障（2026-12-04）：「多个字已经上屏了前几个，发现内容错了想重选，
@@ -1104,14 +1184,7 @@ impl DadaTsf {
             return false;
         }
         LAST_CONNECT_TRY_MS.store(now, Ordering::SeqCst);
-        let addr: std::net::SocketAddr = match DAEMON_ADDR.parse() {
-            Ok(a) => a,
-            Err(_) => {
-                self.offline.store(true, Ordering::SeqCst);
-                return false;
-            }
-        };
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match PipeStream::connect(CONNECT_TIMEOUT) {
             Ok(mut s) => {
                 let _ = s.set_nodelay(true);
                 *conn = Some(s);
@@ -1136,13 +1209,7 @@ impl DadaTsf {
                     // spawn + 等待全部移入后台线程，杜绝 UI 线程 sleep 卡死宿主
                     std::thread::spawn(|| {
                         // CREATE_NO_WINDOW=0x08000000
-                        let ready = || {
-                            DAEMON_ADDR
-                                .parse::<std::net::SocketAddr>()
-                                .ok()
-                                .map(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).is_ok())
-                                .unwrap_or(false)
-                        };
+                        let ready = || PipeStream::probe();
                         // ① 计划任务拉起（管理员身份，游戏通道需要）
                         let _ = std::process::Command::new("schtasks.exe")
                             .args(["/run", "/tn", "DadaIME Engine"])
@@ -1224,7 +1291,13 @@ impl DadaTsf {
         let _ = stream.set_read_timeout(Some(per_frame));
         let _ = stream.set_write_timeout(Some(per_frame));
         let batch_t0 = std::time::Instant::now();
-        let total_deadline = batch_t0 + std::time::Duration::from_millis(REQ_BATCH_TIMEOUT_MS);
+        // 【v389】整批预算随帧数放宽（见 REQ_BATCH_EXTRA_FRAME_MS 注释）：固定 500ms
+        // 会让长重放批次（Reset + 24 键 + 当前键）注定超时，pending 永不落地。
+        let extra_frames = reqs.len().saturating_sub(1) as u64;
+        let total_deadline = batch_t0
+            + std::time::Duration::from_millis(
+                REQ_BATCH_TIMEOUT_MS + extra_frames * REQ_BATCH_EXTRA_FRAME_MS,
+            );
         macro_rules! req_fail {
             ($why:expr, $idx:expr) => {{
                 self.offline.store(true, Ordering::SeqCst);
@@ -1332,8 +1405,12 @@ impl DadaTsf {
 
     /// 取出「前缀请求」（只窥视状态，发送成功后由 finish_prefix 落地）。
     fn take_prefix(&self, sid: u64, allow_replay: bool) -> (Vec<TsfRequest>, Vec<KeyStroke>) {
-        let need_reset = self.need_daemon_reset.load(Ordering::SeqCst);
+        let mut need_reset = self.need_daemon_reset.load(Ordering::SeqCst);
         let replay = if allow_replay { replay_peek(sid, now_ms()) } else { None };
+        // 【v389】replay_peek 刚丢弃的过期 pending 也算：本键直接带上 Reset。
+        if REPLAY_DROPPED_RESET.swap(false, Ordering::SeqCst) {
+            need_reset = true;
+        }
         if !allow_replay {
             replay_clear();
             trace_set(sid, Vec::new());
@@ -1440,7 +1517,7 @@ pub fn is_any_composing() -> bool {
 fn fire_and_forget(req: TsfRequest) {
     let payload = encode_request(&req);
     std::thread::spawn(move || {
-        if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
+        if let Ok(mut s) = PipeStream::connect(std::time::Duration::from_millis(200)) {
             let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
             let _ = s.write_all(&payload);
             // 读掉响应避免 daemon 侧写阻塞（不关心内容）
@@ -1454,6 +1531,56 @@ fn fire_and_forget(req: TsfRequest) {
 pub fn send_ascii_fire_and_forget(ascii: bool) {
     remember_mode_for_foreground(ascii);
     fire_and_forget(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii });
+}
+
+/// 【v385】候选窗右键动作：把「固定到首位 / 删除该候选」用独立短连接发给引擎。
+///
+/// 不复用进程级 CONN：右键是低频操作，且发生在候选窗/菜单线程，绝不能被按键
+/// 线程的锁/退避状态牵连，也不能反过来卡住按键路径。成功（`resp.ok`）返回 true。
+pub fn send_cand_action(sid: u64, pin: bool, word: &str) -> bool {
+    let req = if pin {
+        TsfRequest::PinCandidate {
+            sid,
+            word: word.to_string(),
+        }
+    } else {
+        TsfRequest::BlockCandidate {
+            sid,
+            word: word.to_string(),
+        }
+    };
+    let payload = encode_request(&req);
+    let mut s = match PipeStream::connect(std::time::Duration::from_millis(200)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    if s.write_all(&payload).is_err() {
+        return false;
+    }
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+    loop {
+        if let Some((resp, _n)) = decode_response(&buf) {
+            dlog(&format!(
+                "v385 cand action pin={pin} word={word:?} ok={} cands={}",
+                resp.ok,
+                resp.candidates.len()
+            ));
+            return resp.ok;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        match s.read(&mut tmp) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return false,
+        }
+    }
 }
 
 // ============ 【v334】每个窗口各自记住中/英状态 ============
@@ -1616,14 +1743,19 @@ pub fn set_schema_fire_and_forget(schema: u8) {
 /// 任何失败一律返回 0（全拼），宁可勾错也不让菜单弹不出来。
 pub fn daemon_query_schema() -> u8 {
     let frame = encode_request(&TsfRequest::GetState { sid: cur_sid() });
-    if let Ok(mut s) = TcpStream::connect(DAEMON_ADDR) {
+    if let Ok(mut s) = PipeStream::connect(std::time::Duration::from_millis(300)) {
         let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(300)));
         let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
         if s.write_all(&frame).is_ok() {
             let mut buf = vec![0u8; 4096];
             if let Ok(n) = s.read(&mut buf) {
                 if let Some((resp, _)) = decode_response(&buf[..n]) {
-                    return if resp.schema == "双拼" { 1 } else { 0 };
+                    // 【v382】方案名 → 序号：0 全拼 / 1 双拼 / 2 五笔
+                    return match resp.schema.as_str() {
+                        "双拼" => 1,
+                        "五笔" => 2,
+                        _ => 0,
+                    };
                 }
             }
         }
@@ -1873,6 +2005,35 @@ impl DadaTsf {
                 },
                 None => {
                     dlog("sync comp=None -> sel path");
+                    // 【v384 修「全选残留拼音再打字 → 出现一堆拼音」】
+                    //
+                    // 用户操作：文档里留下了上一轮被宿主固化的裸拼音（`cho`），
+                    // 他把这几个字母全选，再按键盘继续打 —— 组字区变成 `chochon`。
+                    // 原因：`write_range` 取的是**当前选区**，`StartComposition` 起在
+                    // 选区起点，SetText 只替换自己那段范围 ⇒ 选区里的旧字母原地留下，
+                    // 新的 preedit 紧贴在它们后面写入，界面上就是「旧串 + 新串」拼接。
+                    //
+                    // 输入法语义上「选中后输入 = 替换选中内容」，所以这里先把选区读一遍，
+                    // 只有确认是**裸拼音**（纯 ASCII 字母/空格/撇号、长度有限）才清空；
+                    // 用户选中的是正常正文时一个字都不动，交还给宿主原有行为。
+                    {
+                        let mut buf = vec![0u16; 64];
+                        let mut got = buf.len() as u32;
+                        if sel_range.GetText(ec, 0, &mut buf, &mut got).is_ok() {
+                            let n = (got as usize).min(buf.len());
+                            let t = String::from_utf16_lossy(&buf[..n]);
+                            let pinyinish = !t.is_empty()
+                                && t.chars().count() <= 40
+                                && t.chars()
+                                    .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '\'');
+                            if pinyinish {
+                                dlog(&format!(
+                                    "sync: clear selected bare pinyin {t:?} before composing"
+                                ));
+                                let _ = sel_range.SetText(ec, 0, &[]);
+                            }
+                        }
+                    }
                     sel_range.clone()
                 }
             };
@@ -1895,7 +2056,13 @@ impl DadaTsf {
                                 // 再整段替换。旧实现直接信 `preedit_len` 这个计数器 ——
                                 // 计数过期/宿主自己清过时，删掉的是用户正文
                                 // （"一个退格键把我输入的都删除"）。
-                                let old_n = verified_prev_len(ec, &sel_range);
+                                let mut old_n = verified_prev_len(ec, &sel_range);
+                                if old_n == 0 {
+                                    // 【v385】严格核实只看"左侧完整等于 last_preedit"。弹窗/焦点打断回来时，
+                                    // 左侧往往只剩半截裸拼音，核实失败 → 不删 → 新组词贴在旧字母后面
+                                    // （`cho` + `chon` = `chochon`）。放宽一格再试。
+                                    old_n = loose_left_pinyin_len(ec, &sel_range, &resp2.preedit);
+                                }
                                 if old_n > 0 {
                                     if r.Collapse(ec, TF_ANCHOR_START).is_ok() {
                                         let mut moved = 0i32;
@@ -2101,6 +2268,7 @@ impl DadaTsf {
             (out, src)
         };
         let st = CandidateState {
+            sid: cur_sid(),
             assoc: resp.assoc,
             visible: {
                 let has = !resp.candidates.is_empty();
@@ -2154,8 +2322,12 @@ impl DadaTsf {
             bg_style: cfg.bg_style,
             anim: (now_ms() % 10_000) as f32 / 1000.0,
             expanded: self.cand_expanded.load(Ordering::SeqCst),
-            // 双拼不是默认态，得让人看得见在打什么（全拼留空，不打扰）
-            hint: if resp.schema == "双拼" { "双拼".to_string() } else { String::new() },
+            // 双拼/五笔不是默认态，得让人看得见在打什么（全拼留空，不打扰）
+            hint: if resp.schema == "双拼" || resp.schema == "五笔" {
+                resp.schema.clone()
+            } else {
+                String::new()
+            },
             row_focus: self.cand_row.load(Ordering::SeqCst) as usize,
             // 【v251】有没有拼音还在组字串里 —— 只有它才决定"要不要被无操作计时收窗"。
             // 用本次引擎响应的 preedit 判断（不用 self.composing：那个状态有异步
@@ -2962,6 +3134,110 @@ impl DadaTsf {
         true
     }
 
+    /// 【v387】恢复现场前，把「文档里已经打出去的那截拼音」读回来并入现场。
+    ///
+    /// 用户报障（2026-12-18）：打 chong 打到 cho 被弹窗打断，宿主把组词固化成
+    /// 正文 `cho`；回来以后输入法只按引擎缓冲恢复，可引擎那边可能已经被别的
+    /// 路径复位成半截（`ng`）。两边一拼，继续打字就把**已经打出去的部分**又
+    /// 打了一遍。
+    ///
+    /// 做法：只读地看光标左侧的尾部 ASCII 字母串 `tail`，满足下面全部条件才让
+    /// 引擎「接管整串」（`SetPreedit{tail}`）：
+    ///   · `tail` 与要恢复的拼音 `want` 有 ≥2 字符公共前缀，或一方是另一方的前缀；
+    ///   · `tail` **比 want 长**（短的情况 `verified_prev_len` / `loose_left_pinyin_len`
+    ///     会在重建组词时删掉重写，不会重复）；
+    ///   · 长度差不超过 8（再多就不像同一串拼音了）。
+    ///
+    /// 不满足就什么都不做：正文里紧贴光标的英文单词（hello / workbuddy）与拼音
+    /// 没有公共前缀，绝不会被吞。
+    fn reclaim_doc_pinyin(&self, want: &str) -> bool {
+        if want.is_empty() {
+            return false;
+        }
+        *RESUME_DOC_TAIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let cap = (want.chars().count() + 8).min(32);
+        self.request_edit_session(move |ec| unsafe {
+            let Some(ctx) = self_ctx() else { return };
+            let mut sel = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            if ctx
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+                .is_err()
+                || fetched == 0
+            {
+                return;
+            }
+            let Some(sel_range) = (*sel[0].range).clone() else { return };
+            let Some(s) = read_left_text(ec, &sel_range, cap) else { return };
+            // 只取紧贴光标的尾部连续 ASCII 字母
+            let rev: String = s.chars().rev().take_while(|c| c.is_ascii_alphabetic()).collect();
+            let tail: String = rev.chars().rev().collect();
+            if !tail.is_empty() {
+                *RESUME_DOC_TAIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(tail);
+            }
+        });
+        let tail = match RESUME_DOC_TAIL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            Some(t) => t,
+            None => return false,
+        };
+        let common = |a: &str, b: &str| {
+            a.chars()
+                .zip(b.chars())
+                .take_while(|(x, y)| x == y)
+                .count()
+        };
+        let related =
+            common(&tail, want) >= 2 || tail.starts_with(want) || want.starts_with(&tail);
+        if !related {
+            dlog(&format!(
+                "v387 reclaim skip: doc_tail={tail:?} want={want:?} (不相关)"
+            ));
+            return false;
+        }
+        let (tl, wl) = (tail.chars().count(), want.chars().count());
+        if tl <= wl {
+            dlog(&format!(
+                "v387 reclaim: doc_tail={tail:?} want={want:?} (文档不比引擎长，交给核实删除)"
+            ));
+            return false;
+        }
+        if tl - wl > 8 {
+            dlog(&format!(
+                "v387 reclaim skip: doc_tail={tail:?} want={want:?} (长度差 {} 太大)",
+                tl - wl
+            ));
+            return false;
+        }
+        let r = self.request(TsfRequest::SetPreedit {
+            sid: cur_sid(),
+            pinyin: tail.clone(),
+        });
+        if r.preedit.is_empty() {
+            dlog(&format!(
+                "v387 reclaim: engine refused doc_tail={tail:?}"
+            ));
+            return false;
+        }
+        dlog(&format!(
+            "v387 reclaim ok: doc_tail={tail:?} want={want:?} -> engine_preedit={:?}",
+            r.preedit
+        ));
+        *self
+            .last_preedit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = r.preedit.clone();
+        self.preedit_len
+            .store(r.preedit.chars().count() as i32, Ordering::SeqCst);
+        LAST_PREEDIT_MS.store(now_ms(), Ordering::SeqCst);
+        *self.last_resp.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+        self.update_candidate_window(&r);
+        true
+    }
+
     /// 【v333】焦点回到**原来那个窗口**：把存下的现场原地重建（拼音 + 候选都回来）。
     ///
     /// 只认窗口、不认文档：Chromium/Electron 每次重新聚焦往往换一个 DocumentMgr，
@@ -3000,6 +3276,10 @@ impl DadaTsf {
         self.composing.store(true, Ordering::SeqCst);
         ANY_COMPOSING.store(true, Ordering::SeqCst);
         *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = snap.preedit.clone();
+        LAST_RESUME_MS.store(now_ms(), Ordering::SeqCst);
+        // 【v387】先看文档里「已经打出去的那截拼音」：宿主把组词固化成正文后，
+        // 引擎缓冲可能只留了后半截。文档里更长就把整串交还引擎，别忽略它。
+        let adopted = self.reclaim_doc_pinyin(&snap.preedit);
         // 【v339】宿主刚刚杀过组词（<=2.5s）：那串拼音已经在**正文**里了，
         // 立刻再 StartComposition 会立刻被宿主再杀一次 —— 日志实录
         // `resume composition age=4ms` 后 14ms 就 `OnCompositionTerminated comp=""`，
@@ -3008,15 +3288,26 @@ impl DadaTsf {
         // 不建 composition：空格/数字照常选，提交时 commit1 走 comp=None 回退，
         // 用 verified_prev_len 核实后把那截拼音替换成汉字。
         let just_killed = now_ms().saturating_sub(self.term_killed_ms.load(Ordering::SeqCst)) < 2500;
+        // 【v387】reclaim 可能把文档里更长的整串交给引擎了：重建时用最新响应，
+        // 否则还是拿旧的短串去盖，等于白读。
+        let cur = if adopted {
+            self.last_resp
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| snap.resp.clone())
+        } else {
+            snap.resp.clone()
+        };
         self.preedit_len.store(
-            if just_killed { 0 } else { snap.preedit.chars().count() as i32 },
+            if just_killed { 0 } else { cur.preedit.chars().count() as i32 },
             Ordering::SeqCst,
         );
         if just_killed {
             dlog("v339 resume: host just killed composition -> restore local state only (no StartComposition)");
-            self.update_candidate_window(&snap.resp);
+            self.update_candidate_window(&cur);
         } else {
-            self.sync_composition(&snap.resp);
+            self.sync_composition(&cur);
         }
     }
 
@@ -3066,7 +3357,19 @@ impl DadaTsf {
         self.preedit_len
             .store(st.preedit.chars().count() as i32, Ordering::SeqCst);
         *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = st.preedit.clone();
-        self.sync_composition(&st);
+        LAST_RESUME_MS.store(now_ms(), Ordering::SeqCst);
+        // 【v387】同上：文档里可能还躺着比引擎更长的拼音，先并进现场再重建
+        let adopted = self.reclaim_doc_pinyin(&st.preedit);
+        let cur = if adopted {
+            self.last_resp
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| st.clone())
+        } else {
+            st.clone()
+        };
+        self.sync_composition(&cur);
     }
 
     fn clear_composition(&self) {
@@ -3194,6 +3497,18 @@ impl DadaTsf {
         // 安全性：仍然**不往新文档写任何东西**（不 SetText / 不 EndComposition），
         // 只是把 Local composition 留着，语义与"根本没发生换文档"一致。
         if self.composing.load(Ordering::SeqCst) {
+            // 【v387】刚恢复现场 2 秒内别再置复位标志。
+            //
+            // 这条分支原意是「伪换文档，下次按键先 Reset 引擎缓冲再处理新输入」。
+            // 但打断恢复（park → abandon → resume）会在同一毫秒连锁走一遍，
+            // `need_daemon_reset` 一旦被置起，用户接着打字时那串**刚恢复的拼音**
+            // 就被 Reset 清掉了：继续输入只从新键开始组词，文档里已经打出去的
+            // 那几个字母被晾在原地 ⇒ 用户看到「重复了一部分」。
+            let resumed_ms = LAST_RESUME_MS.load(Ordering::SeqCst);
+            if resumed_ms > 0 && now_ms().saturating_sub(resumed_ms) < 2000 {
+                dlog("abandon_for_new_doc: 刚恢复现场(<=2s) -> 不清引擎缓冲、不置 reset");
+                return;
+            }
             dlog("abandon_for_new_doc: 组词中(伪换文档) -> 保留候选窗，仅标记待 Reset");
             self.need_daemon_reset.store(true, Ordering::SeqCst);
             return;
@@ -4380,9 +4695,71 @@ pub(crate) fn self_ctx() -> Option<ITfContext> {
     current_tsf().and_then(|tsf| tsf.focus_context.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
+/// 【v386】单例 UI 进程（dada_ui.exe）的手写结果上屏入口，由 TSF 线程消息窗的
+/// wndproc 在收到 WM_COPYDATA 时调用（见 box_translate.rs::translate_wnd_proc）。
+///
+/// 只有「当前前台属于本进程（或本进程的父进程）」且「有焦点上下文」的宿主才真正
+/// 上屏 —— 这样 UI 进程可以无脑群发所有宿主的消息窗，唯一对的那个接单。
+/// 返回 true 表示已交给 commit_text（走与候选选词完全相同的上屏路径）。
+pub fn commit_from_ui_bridge(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if !foreground_is_ime_host() {
+        return false;
+    }
+    if self_ctx().is_none() {
+        return false;
+    }
+    match current_tsf() {
+        Some(t) => {
+            dlog(&format!("v386 ui bridge commit {:?}", text));
+            t.commit_text(text.to_string(), false);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 【v383】手写窗上屏入口：识别出的字走与候选选词**同一条** commit 路径。
+///
+/// 不做新的上屏实现——`commit_text` 已经处理了 composition 替换、选区兜底、
+/// 自杀宽限戳这些坑；手写窗只是"文本从哪来"不同而已。
+/// 返回 false 表示此刻没有活动的 TIP 实例（窗口线程据此记日志，不静默失败）。
+pub fn commit_external_text(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    match current_tsf() {
+        Some(t) => {
+            t.commit_text(text.to_string(), false);
+            true
+        }
+        None => false,
+    }
+}
+
 /// 当前 TSF 实例的内部状态（box_translate 等兄弟模块用；字段均为 pub）。
 pub(crate) fn current_dada() -> Option<&'static DadaTsf> {
     current_tsf().map(|tsf| &tsf.this)
+}
+
+/// 【v389】由消息窗口 wndproc（段言：translate_wnd_proc）在 TSF 线程消息循环里
+/// 调用：对「当前线程的 TSF 实例」重跑一次 KeyEventSink 注册（含 Unadvise 清坑 +
+/// 重试自愈），补上 ActivateEx 内联注册失败后无人修复的空窗。
+pub(crate) fn heal_key_sink_posted() {
+    match current_tsf() {
+        Some(tsf) => {
+            let tid = unsafe { GetCurrentThreadId() };
+            dlog(&format!(
+                "v389 heal_key_sink_posted tid={tid} cur_sink_tid={} has_sink={}",
+                tsf.key_sink_thread.load(Ordering::SeqCst),
+                tsf.key_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            ));
+            tsf._register_key_sink();
+        }
+        None => dlog("v389 heal_key_sink_posted: current_tsf is None, skip"),
+    }
 }
 
 /// 当前焦点 DocumentMgr 的身份（裸指针值，仅作身份比对，不调用）。
@@ -4428,7 +4805,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v381 2026-12-07 cand-round-selfheal (候选条四角变直角: SetWindowRgn 的窗口区域在宿主 SetWindowPos/跨 DPI 后被清成整块矩形, 旧版只在 show 时设一次; 现在绘制入口检查一次, 区域没了就按当前尺寸重建 —— 修「候选 UI 怎么变成方的了」); 含 v380 组词中回车认领(last_preedit 漏判) + v379 未组词全角标点";
+pub const DLL_VERSION: &str = "v389 2026-12-22 blackout-fix (修复经常彻底打不出字+切回哒哒打不出中文: ①ActivateEx 内联 AdviseKeyEventSink 失败立刻投递消息窗自愈 Unadvise+重注册(不再等焦点回调, 空窗可达36s) ②重放批次预算随帧数放宽 500+40*(n-1)ms(旧固定500ms让 Reset+24键 长重放注定超时→pending 卡死永不落地) ③重放过期丢弃后下一键强制带 Reset 防引擎残缓冲幽灵字母; 另含 v388 cand-menu-pick-fix, v387 resume-reclaim + cn-en-space-opt-in, v386 session-pipe + single-ui-hw)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4663,7 +5040,15 @@ impl DadaTsf_Impl {
                         self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
                         dlog(&format!("ActivateEx inline advise KeyEventSink ok (tid={})", cur_tid));
                     }
-                    Err(e) => dlog(&format!("ActivateEx inline advise KeyEventSink FAIL {:?}", e)),
+                    Err(e) => {
+                        // 【v389】旧代码只记日志等下一次焦点回调来 heal —— 实测
+                        // 空窗可达 36 秒（期间按键全数不进 TSF：切回哒哒后中文
+                        // 打不出任何字）。现在立刻投递消息窗自愈（脱离本栈执行）。
+                        dlog(&format!("ActivateEx inline advise KeyEventSink FAIL {:?}, post heal", e));
+                        if !crate::box_translate::post_heal_key_sink() {
+                            dlog("v389 post_heal_key_sink skipped (msg window missing)");
+                        }
+                    }
                 }
             }
         }
@@ -5460,10 +5845,7 @@ fn on_test_key_down_impl(
             if conn.is_some() {
                 true
             } else {
-                match std::net::TcpStream::connect_timeout(
-                    &crate::tsf::DAEMON_ADDR.parse().unwrap_or(std::net::SocketAddr::from(([127,0,0,1],5557))),
-                    std::time::Duration::from_millis(50),
-                ) {
+                match PipeStream::connect(std::time::Duration::from_millis(50)) {
                     Ok(s) => {
                         let _ = s.set_nodelay(true);
                         *conn = Some(s);
@@ -5700,7 +6082,12 @@ fn on_test_key_down_impl(
             // 【v379】Shift 必须参与：`!` `(` `)` `?` `:` 全在 Shift 位上
             // （v378 之前这里还用 shift=false 算 ch，Shift+1 会被当成 `1`）。
             let c2 = vkey_to_char(vkey, shift_held());
-            c2 != '\0' && ime_core::tsf_proto::map_punct(c2, true) != c2
+            // 【v385】引号/方头括号也归标点智能（引擎 smart_punct 负责开合配对），
+            // map_punct 不覆盖它们，这里一并认领，否则键不进 OnKeyDown，
+            // 中文态打出的还是半角 " ' [ ]。
+            c2 != '\0'
+                && (ime_core::tsf_proto::map_punct(c2, true) != c2
+                    || matches!(c2, '"' | '\'' | '[' | ']'))
         }
     {
         // 中文标点模式：这批符号会被引擎改写成全角并上屏（未组词 → 单独一个
@@ -5743,10 +6130,7 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
             if conn.is_some() {
                 true
             } else {
-                match std::net::TcpStream::connect_timeout(
-                    &crate::tsf::DAEMON_ADDR.parse().unwrap_or(std::net::SocketAddr::from(([127,0,0,1],5557))),
-                    std::time::Duration::from_millis(50),
-                ) {
+                match PipeStream::connect(std::time::Duration::from_millis(50)) {
                     Ok(s) => {
                         let _ = s.set_nodelay(true);
                         *conn = Some(s);
@@ -5985,6 +6369,21 @@ pub static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
 static CAPS_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 /// Ctrl+Alt+M 自测热键的下键边沿状态（防 auto-repeat 连弹菜单）
 static DEV_MENU_DOWN: AtomicBool = AtomicBool::new(false);
+/// 【v384】Ctrl+Alt+H 下键边沿状态（v386 起已搬到 dada_ui.exe，DLL 侧不再使用）
+#[allow(dead_code)]
+static HW_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+#[allow(dead_code)]
+static HW_HOOK_MS: AtomicUsize = AtomicUsize::new(0);
+/// Ctrl+Alt+M 自测热键的上次触发时间戳（同款自愈窗）
+static DEV_MENU_MS: AtomicUsize = AtomicUsize::new(0);
+
+/// 钩子回调里的时间戳（usize，给 AtomicUsize 用）。钩子路径只读系统时钟，不分配。
+fn hook_now_ms() -> usize {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as usize)
+        .unwrap_or(0)
+}
 
 /// 【v330】本进程内我们的 TIP 当前是否处于 Activate 态（Deactivate 清 false）。
 ///
@@ -6046,13 +6445,24 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
         // 低级钩子回调超过 LowLevelHooksTimeout(默认 3s) 会被系统静默摘掉。
         if (*kb).vkCode == 0x4D && modifier_held(VK_CONTROL) && modifier_held(VK_MENU) {
             let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-            let prev = DEV_MENU_DOWN.swap(down, Ordering::SeqCst);
-            if down && !prev {
-                dlog("dev hotkey Ctrl+Alt+M -> theme schema menu");
-                std::thread::spawn(crate::menu_window::show_schema_menu_at_cursor);
-                return LRESULT(1);
+            if down {
+                let prev = DEV_MENU_DOWN.swap(true, Ordering::SeqCst);
+                let now = hook_now_ms();
+                let last = DEV_MENU_MS.load(Ordering::SeqCst);
+                // 同 v384：1s 自愈窗，keyup 被抢走也不会"一次后就死"
+                if !prev || now.saturating_sub(last) > 1000 {
+                    DEV_MENU_MS.store(now, Ordering::SeqCst);
+                    dlog("dev hotkey Ctrl+Alt+M -> theme schema menu");
+                    std::thread::spawn(crate::menu_window::show_schema_menu_at_cursor);
+                    return LRESULT(1);
+                }
+            } else {
+                DEV_MENU_DOWN.store(false, Ordering::SeqCst);
             }
         }
+        // 【v386】Ctrl+Alt+H 手写窗热键已搬到单例 UI 进程 dada_ui.exe
+        // （RegisterHotKey 全局注册，不再依赖各宿主进程的低级键盘钩子）。
+        // 这里只保留热键之外的分支。
         // 【v330】Ctrl+Space 中英切换 —— 交给低级钩子，**这是唯一可信入口**。
         //
         // 为什么不在 TSF 键事件里做：msctf 把 Ctrl+Space 当系统热键在**分发前**

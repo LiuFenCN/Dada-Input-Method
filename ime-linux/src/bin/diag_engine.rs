@@ -62,7 +62,11 @@ impl St {
             };
         }
         if !self.other.is_empty() {
-            return self.other.clone();
+            return if self.mode == Mode::Wubi {
+                self.other.to_uppercase()
+            } else {
+                self.other.clone()
+            };
         }
         self.candidates.get(self.cursor).cloned().unwrap_or_default()
     }
@@ -231,23 +235,63 @@ fn main() {
         format!("缓冲={:?} 组字区={dp_display:?}（应为展开式如 ni'h）", st.pinyin),
     );
 
-    // ---- 五笔：khlg → 中国 ----
+    // ---- 五笔 86：khlg → 中国；dhfd → 唯一候选「在」（触发自动上屏）----
     //
-    // ⚠️ 本地词库**没有** `wubi86.dict.yaml`（GPL-3.0，合规移除，见
-    // `docs/COMPLIANCE.md`），所以这里只能验证「解码调用链通」而非结果内容。
-    // Fedora 的开发测试目录里拷了一份专供验证（不进分发包）。
+    // 词库是**非 rime 源**（极点五笔 86 极爽词库，Free redistributable，
+    // 见 lib/dicts/wubi86.dict.yaml 头部），随 Linux 包一起分发。
     st.reset();
     s.reset();
     st.mode = Mode::Wubi;
     type_str(&mut s, &mut st, "khlg");
     let wubi_top = st.candidates.first().cloned().unwrap_or_default();
-    let wubi_got_something = !wubi_top.is_empty();
     check(
-        "五笔解码链路（无词库时允许空）",
-        true,
-        format!(
-            "候选首项={wubi_top:?}（空=词库无 wubi86，属预期）有输出={wubi_got_something}"
-        ),
+        "五笔 khlg → 中国",
+        wubi_top == "中国",
+        format!("候选首项={wubi_top:?} 共{}个 组字区={:?}", st.candidates.len(), st.preedit()),
+    );
+    // 组字区必须是大写码串（与 PC / 安卓候选窗一致）
+    check(
+        "五笔组字区大写",
+        st.preedit() == "KHLG",
+        format!("组字区={:?}（应 KHLG）", st.preedit()),
+    );
+
+    // 四码唯一 → 前端会直接上屏（拆成单独用例：必须真是 1 条候选）
+    st.reset();
+    s.reset();
+    st.mode = Mode::Wubi;
+    type_str(&mut s, &mut st, "dhfd");
+    check(
+        "五笔 dhfd 唯一候选（自动上屏前提）",
+        st.candidates.len() == 1 && st.candidates[0] == "在",
+        format!("候选={:?}", st.candidates),
+    );
+
+    // 有重码的四码码位不能被抢（aaaa → 工 / 恭恭敬敬 / 㠭）
+    st.reset();
+    s.reset();
+    st.mode = Mode::Wubi;
+    type_str(&mut s, &mut st, "aaaa");
+    check(
+        "五笔 aaaa 有重码不自动上屏",
+        st.candidates.len() > 1 && st.candidates.first().map(|w| w == "工").unwrap_or(false),
+        format!("候选={:?}", st.candidates),
+    );
+
+    // 退格逐码：khl 应回到 3 码，不再是 4 码的中国
+    st.reset();
+    s.reset();
+    st.mode = Mode::Wubi;
+    type_str(&mut s, &mut st, "khlg");
+    st.other.pop();
+    st.other.pop();
+    let (cands3, _) = decode_buffer(&mut s, Mode::Wubi, &st.other);
+    st.candidates = cands3.into_iter().filter(|w| !w.is_empty()).collect();
+    st.cursor = 0;
+    check(
+        "五笔退格逐码 kh（中=口+丨）",
+        st.other == "kh" && st.candidates.first().map(|w| w == "中").unwrap_or(false),
+        format!("码串={:?} 候选首项={:?}", st.other, st.candidates.first()),
     );
 
     // ---- 英文：候选即输入串 ----

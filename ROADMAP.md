@@ -17,22 +17,15 @@
 
 ## 桌面端功能集（与移动端差异，2026-08-09 明确）
 
-> 移动端（安卓）覆盖：全拼 / 双拼 / 笔画 / 九键 T9 / 英文 / 手写。
-> **桌面端（Windows / Linux）功能集不同**。~~按用户确认只需：全拼 / 双拼 / 五笔 / 手写~~
-> **2026-10-12 更新：PC 端不做五笔**（自研缺 25 键字根表与拆字数据、第三方码表有许可风险、需求量小），
-> 笔画/九键在 PC 端同样不做。**PC 端现为：全拼 / 双拼**——Windows `Ctrl+\`` 方案环 `全拼 ⇄ 双拼`；
-> Linux Shift 环 `全拼 → 双拼 → 英文`。手写仍走系统/三方，不在解码核心内。
+> **2026-12-09（v382）现状 —— 用户拍板的跨端矩阵**：
+> - 全拼 / 双拼 / 英文：三端全有。
+> - **五笔 86：Windows / Linux / 安卓三端全有**（2026-10-12 的"PC 不做五笔"已被推翻）。码表换**非 rime 源**（极点五笔 86，Free redistributable），见 `docs/COMPLIANCE.md` 第 5 条。
+> - 九键 T9：**仅安卓**。笔画：**仅安卓**。桌面端这两项不做（Windows 安装器、Linux `install_dev.sh`/`verify.py` 都在禁）。
+> - 手写：安卓已有（自研 `handwriting.rs`）；**Windows 已在 v383 落地**（`Ctrl+Alt+H` 悬浮小窗，见 `docs/handwriting.md`）；Linux 仍待做。
 
-- **九键 T9 是移动端专属**：桌面没有九宫格小键盘，不需 T9；但 T9 解码逻辑仍保留在共享会话里（移动端用），桌面壳不暴露 `dada_input_t9_*` 即可。
-- **五笔（wubi）已补齐（D1，2026-08-09），但仅桌面端需要**：解码核心此前只有**笔画（stroke）**；现已新增 `src/decoder/wubi.rs` + `wubi86.dict.yaml` 码表，
-  **真实消费者是桌面端**——Windows 在 `DadaWithWeasel.cpp` 的 `Refresh()` 加一路 `dada_input_wubi` 分支即可暴露五笔；Linux 照抄。
-  > **⚠️ 安卓不需要五笔键盘（2026-08-09 用户确认）**。因此：
-  > - 安卓侧**不规划五笔键盘 UI / 路由**，D1 不含安卓键盘工作；
-  > - 安卓 JNI `inputWubi` / `isWubiFullCode` + Kotlin `wubiCandidates()` / `wubiFullCode()` 目前是**死代码**（无键盘调用），发版前可一并剥离；
-  > - `wubi86.dict.yaml` 仍放在 `assets/decoder/`，因为它同时是 **Windows 部署源**（`build_ime_win.bat` 把它拷到 `weasel/output/data/decoder`）与 `ime-win` 单测 `dict_dir()` 的来源；代价是安卓 APK 会多带这份表（~2.3 MB，运行时加载进内存但未使用）——发版精简安卓时可把它从 `assets/decoder` + `Launcher.kt` 的 sentinel 列表里移除，但**必须同步改 `build_ime_win.bat` 改用独立桌面词库源**，否则 Windows 部署会漏五笔。
-- **手写（handwriting）走系统/三方**：桌面环境（Windows Weasel / Linux fcitx5·IBus）的手写通常由系统或插件提供，我们的解码核心不内置手写识别；安卓侧的手写（`libhandwriting.so` + A6 白名单绕过）是移动端独立路径，桌面不沿用。
-- 跨端复用的仍是**同一份纯 Rust 解码核心** + **共享会话层（M0 已完成）**，桌面壳只是少了 T9；
-  **五笔也已于 2026-10-12 从 PC 端移除**（见上），`wubi.rs` / `stroke.rs` 解码逻辑保留在核心里（安卓笔画仍用）。
+- **九键 T9 是移动端专属**：桌面没有九宫格小键盘，不需 T9；T9 解码逻辑仍保留在共享会话里（移动端用），桌面壳不暴露 `dada_input_t9_*`。Linux `lib.rs` 里那套 `dada_*_t9_*` 导出因此是**无前端的死代码**，待清理。
+- **五笔三端落地方式**：核心 `src/decoder/wubi.rs`（`normalize_wubi` 截 4 码、`decode_wubi` 精确码→码长→词频）+ 会话 `input_wubi`；Windows 走 `tsf_proto.rs` 的 schema 2、Linux 走 `dada-ibus.rs` 的 `Mode::Wubi`、安卓走 `DecoderEngine.Mode.WUBI`。三端**同一规则**：四码唯一自动上屏（码表实测 76.6% 的四码码位无重码）、有重码照旧列候选、退格逐码、组字区显示大写码串、选词不进自学习（字根码不是拼音 key）。
+- **手写**：安卓自研（`handwriting.rs` + `hw_nn.rs` + `mbv2_int8` 模型）；Windows v383 已在解码核心外接了悬浮画板（`dada-tsf/src/hw_window.rs`，识别仍复用同一个 `HwNet`）；Linux 待做。
 
 ## 当前可复用资产盘点（2026-08-09）
 
@@ -317,7 +310,7 @@
 
 ## 桌面端专属工作（五笔 / 手写，当前与移动端差异点）
 
-> 桌面端功能集 = 全拼 / 双拼 / 五笔 / 手写（见上方"桌面端功能集"小节）。其中五笔是解码核心**当前缺失**的能力，需补；手写大概率走系统/三方，不在解码核心内。
+> 桌面端功能集 = 全拼 / 双拼 / 五笔 / 手写（见上方"桌面端功能集"小节）。五项里**五笔三端已齐**（v382）；**Windows 手写 v383 已落地**，只剩 Linux 手写。
 
 ### D1 — 五笔解码模块（`src/decoder/wubi.rs`）✅（2026-08-09 已完成）
 - **背景**：解码核心此前只有**笔画（stroke）**，没有**五笔（wubi）**——桌面端最大的能力缺口，现已补齐。
@@ -339,10 +332,13 @@
   `ime-win/tests/smoke.rs::test_wubi` 加载**真实码表**验证 `khlg`→中国、一级简码 `a`→工 首位、码长判定；aarch64 `.so` 编译含新符号。
 - **后续可选**：98 版码表切换（同一 loader，换文件名即可）、`z` 学习键反查、用户自造词。
 
-### D2 — 手写接入策略 ⚪（待定，大概率系统/三方）
-- Windows Weasel / Linux fcitx5·IBus 的手写识别通常由系统或插件（如 Windows 触摸手写、fcitx5 的 handwriting 插件）提供，**不在我们解码核心内**。
-- 若需把手写候选词接到我们词典/组词，后续评估；安卓侧的手写（`libhandwriting.so` + A6 白名单绕过）是移动端独立路径，桌面不沿用。
-- **结论**：桌面手写暂不纳入解码核心工作范围，由系统/三方负责。
+### D2 — 手写接入策略 ✅ Windows 已落地（v383）/ Linux 待做
+- **Windows（已做）**：`dada-tsf/src/hw_window.rs` 的悬浮画板，`Ctrl+Alt+H` 唤起，
+  笔迹 → `ime_core::decoder::hw_nn::HwNet`（与安卓同一套 MBV2-int8 模型）→ 点候选走
+  `tsf::commit_external_text()` 上屏。模型放 `<安装目录>/models/`。详见 `docs/handwriting.md`。
+- **Linux（待做）**：IBus 的 `CommitText` 只有引擎自己能发，所以画板要么由 `dada-ibus`
+  自己建（X11 线程 + 回调），要么在面板与引擎之间开一条消息通道；后者更干净，还没做。
+- 早期结论「桌面手写交给系统/三方」已作废：自研 `HwNet` 离线验证过（`diag_hwnn` 与 Python 前向逐样本对齐），足以自己扛。
 
 ## 跨端（各端交付后叠加，且应尽早抽公共层防漂移）
 
@@ -386,7 +382,7 @@
 | C3 Linux 验证 | ⚪ 未开始 |
 | M0 抽取共享会话层防漂移 | ✅ 已完成（`src/decoder/session.rs`） |
 | D1 五笔解码模块（**桌面端**必需；安卓已剥离死代码） | ✅ 已完成（核心 `src/decoder/wubi.rs` + `wubi86.dict.yaml` + Windows `dada_input_wubi`；安卓 `inputWubi` 死代码已于 A7 剥离） |
-| D2 桌面手写接入策略 | ⚪ 待定（系统/三方） |
+| D2 桌面手写接入策略 | ✅ Windows（v383 悬浮画板）；Linux 待做 |
 | 跨端 M3/M4 | ⚪ 未开始 |
 | E0 设置内词库管理入口（导出/导入/重置） | ✅ 已完成（SAF 导出导入+热加载+重置，已出 APK） |
 | E1 常用语快捷匹配 | ✅ 已完成（设置页+候选注入+导出导入，已装真机） |

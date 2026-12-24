@@ -237,6 +237,9 @@ object InputModeSwitcher {
             saveInputMode(newInputMode)
             KeyboardManager.instance.switchKeyboard()
         }
+        // 重新弹出键盘/切换输入框：清掉一次性 Shift（并自愈引擎侧残留的大小写），
+        // 避免上一输入框遗留的 Shift 让新输入框首字母变大写；有意开启的 CapsLock 保留。
+        resetCharCase()
         (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
     }
 
@@ -337,11 +340,13 @@ object InputModeSwitcher {
             // 【哒哒输入法】根据键盘布局动态选择 schema，避免全键盘默认使用九键 schema 导致无法输入中文
             val schema = when (newInputMode and MASK_SKB_LAYOUT) {
                 MASK_SKB_LAYOUT_QWERTY_PINYIN -> {
-                    // 26键布局同时承载「全拼」与「小鹤双拼(flypy/natural/abc/mspy/sogou/ziguang)」。
-                    // 双拼菜单(Pinyin26Double)复用了该布局，但 schema 实为 double_pinyin_*；
-                    // 若 pinyinModeRime 已是双拼方案则保留之，否则退回全拼，否则双拼会被本分支强行压回全拼。
+                    // 26键布局同时承载「全拼 / 小鹤等双拼 / 五笔86」。
+                    // 双拼菜单(Pinyin26Double)与五笔菜单(PinyinWubi)都复用了该布局，
+                    // 若 pinyinModeRime 已是双拼方案或 wubi 则保留之，否则退回全拼，
+                    // 否则切过去会被本分支强行压回全拼。
                     val stored = getInstance().internal.pinyinModeRime.getValue()
-                    if (stored.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)) stored
+                    if (stored == CustomConstant.SCHEMA_ZH_WUBI) stored
+                    else if (stored.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)) stored
                     else CustomConstant.SCHEMA_ZH_QWERTY
                 }
                 MASK_SKB_LAYOUT_T9_PINYIN -> CustomConstant.SCHEMA_ZH_T9
@@ -364,6 +369,16 @@ object InputModeSwitcher {
             CustomConstant.SCHEMA_ZH_STROKE, CustomConstant.SCHEMA_ZH_DOUBLE_LX17 -> KeyEvent.META_CAPS_LOCK_ON
             else -> MASK_CASE_LOWER
         }
+        // 【修复「九键切英文默认全大写」】上面只是把 UI 侧 modifiers 归零，引擎另有一份
+        // DecoderEngine.charCase（只有 processShiftKey / resetCharCase 会写）。若之前在任何
+        // 模式双击过 Shift（CAPS_LOCK_ON）或单击过 Shift（SHIFT_ON）后直接切模式，引擎这份
+        // 会原样带进新模式：切到英文后 applyCase 把候选/组字串/上屏文本整体大写，而且
+        // resetCharCase 只处理 SHIFT_ON、九键又没有 Shift 键可清 ⇒ 只能重启输入法。
+        // 模式切换一律以「小写态」启动引擎（笔画/LX17 的 CAPS_LOCK 只是 prism 路由用的
+        // modifiers 中间量，不是用户可见的大小写）。
+        Kernel.setCharCase(MASK_CASE_LOWER)
+        // 切换模式时清掉双击计时，避免切过去第一下 Shift 被误判为双击 CapsLock。
+        lsatClickTime = 0L
     }
 
     /**
@@ -376,10 +391,18 @@ object InputModeSwitcher {
      * 表现就是「自动首字母大写」，且关不掉。这里必须同步回引擎。
      */
     fun resetCharCase() {
-        if(mToggleStates.modifiers == KeyEvent.META_SHIFT_ON){
-            mToggleStates.modifiers = MASK_CASE_LOWER
-            Kernel.setCharCase(MASK_CASE_LOWER)
-            (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
+        when {
+            mToggleStates.modifiers == KeyEvent.META_SHIFT_ON -> {
+                mToggleStates.modifiers = MASK_CASE_LOWER
+                Kernel.setCharCase(MASK_CASE_LOWER)
+                (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.updateStates()
+            }
+            mToggleStates.modifiers == MASK_CASE_LOWER -> {
+                // 自愈：UI 已是小写态但引擎 charCase 仍残留旧值（如历史版本遗留的
+                // SHIFT/CAPS_LOCK）时，顺手把引擎拉回小写。charCase 原本就是 0 时
+                // DecoderEngine.setCharCase → applyCase 会立即返回，热路径开销可忽略。
+                Kernel.setCharCase(MASK_CASE_LOWER)
+            }
         }
     }
 
@@ -389,6 +412,9 @@ object InputModeSwitcher {
     fun reset( ) {
         mInputMode = MODE_UNSET
         mRecentLauageInputMode = MODE_UNSET
+        mToggleStates.modifiers = MASK_CASE_LOWER
+        lsatClickTime = 0L
+        Kernel.setCharCase(MASK_CASE_LOWER)
     }
 
 }

@@ -10,7 +10,7 @@ names = z.namelist()
 
 print()
 print('=== 1) GPL 词库无回归 ===')
-GPL = ['base.dict.yaml', '8105.dict.yaml', 'en.dict.yaml', 'en_ext.dict.yaml', 'wubi86.dict.yaml']
+GPL = ['base.dict.yaml', '8105.dict.yaml', 'en.dict.yaml', 'en_ext.dict.yaml']
 leak = []
 for g in GPL:
     hit = [n for n in names if n.endswith(g)]

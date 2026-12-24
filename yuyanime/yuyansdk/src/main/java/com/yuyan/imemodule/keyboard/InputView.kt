@@ -434,7 +434,13 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             lastSpacePressTime = 0
         }
         if(event.isSystem) return processSystemKeys(event)
-        else if(isFunctionKey(event.keyCode)){
+        if(isFunctionKey(event.keyCode)){
+            // 空格/回车等非 Shift 功能键同样消费一次性 Shift（候选文本已在按 Shift 时
+            // 被 applyCase 改成首字母大写，清掉修饰状态不会撤销大小写）；Shift 键本身
+            // 不能预清，否则无法通过再次点击关闭已锁定的大写状态。
+            if (event.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT && event.keyCode != KeyEvent.KEYCODE_SHIFT_RIGHT) {
+                InputModeSwitcher.resetCharCase()
+            }
             processFunctionKey(event)
             return true
         }
@@ -450,8 +456,18 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     private fun processEnglishKey(event: KeyEvent): Boolean {
         val keyCode = event.keyCode
-        val keyChar = event.unicodeChar
-        val label = keyChar.toChar().toString()
+        // 软键盘 KeyEvent 是 9 参构造（unicodeChar 恒为 0），必须和 processInput 一样
+        // 从 keyCode 派生字符，否则直输模式会把 '\u0000' 当字符提交（整键无输出）。
+        // 大小写取自事件 metaState：Shift 单击（一次性大写）/ CapsLock 锁定大写。
+        val upper = event.isShiftPressed || event.isCapsLockOn
+        val label = when {
+            event.unicodeChar != 0 -> event.unicodeChar.toChar().toString()
+            keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> {
+                val base = 'a'.code + (keyCode - KeyEvent.KEYCODE_A)
+                (if (upper) base - ('a' - 'A') else base).toChar().toString()
+            }
+            else -> ""
+        }
         var result = true
         when {
             keyCode == KeyEvent.KEYCODE_DEL -> {
@@ -667,6 +683,15 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                 textBeforeCursors.clear()
                 val t0 = System.nanoTime()
                 DecodingInfo.inputAction(event)
+                // 【v382】五笔「四码全码唯一」自动上屏：native 已在 preCommitText 里给出词，
+                // 本键直接上屏并回到空闲态（与 PC 端同一规则），不再等用户按空格。
+                val autoCommit = Kernel.commitText
+                if (autoCommit.isNotEmpty()) {
+                    android.util.Log.d("DecoderVal", "auto commit: $autoCommit")
+                    commitDecInfoText(autoCommit)
+                    resetToIdleState()
+                    return true
+                }
                 val inputMs = (System.nanoTime() - t0) / 1_000_000
                 val t1 = System.nanoTime()
                 updateCandidate()

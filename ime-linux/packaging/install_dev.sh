@@ -82,14 +82,14 @@ else
   echo "-- 跳过按键显示：未找到 dada-keyviz（cargo build --release --bin dada-keyviz）"
 fi
 
-# 2) 词库（只拷运行必需的；开发目录里的 wubi86.dict.yaml 是 GPL-3.0，
-#    **绝不能**进分发包 —— 这里显式排除，只在开发安装时也一并排除以免误用）
+# 2) 词库（只拷运行必需的；wubi86 现为极点五笔 86 表，授权 Freely redistributable，
+#    v382 起 Linux 也要五笔，故不再排除它；base/en/en_ext 仍排除）
 echo "-- 词库（排除 GPL 黑名单文件）"
 for f in "$DICT_SRC"/*.dict; do
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in
-    wubi86.dict|base.dict|en_ext.dict)
+    base.dict|en_ext.dict)
       echo "   跳过（GPL 黑名单）: $base"
       continue
       ;;
@@ -101,7 +101,7 @@ for f in "$DICT_SRC"/*.dict.yaml; do
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in
-    wubi86.dict.yaml|base.dict.yaml|en_ext.dict.yaml)
+    base.dict.yaml|en_ext.dict.yaml)
       echo "   跳过（GPL 黑名单）: $base"
       continue
       ;;
@@ -117,8 +117,8 @@ for f in "$DICT_SRC"/*.dict.yaml; do
 done
 
 # 清掉**旧版本装进去的**排除项（否则升级后残留，等于排除没生效）
-for stale in wubi86.dict wubi86.dict.yaml base.dict base.dict.yaml \
-             en_ext.dict en_ext.dict.yaml stroke.dict.yaml; do
+for stale in base.dict base.dict.yaml \
+             en.dict.yaml en_ext.dict en_ext.dict.yaml stroke.dict.yaml; do
   if [ -e "$PREFIX/decoder/$stale" ]; then
     rm -f "$PREFIX/decoder/$stale"
     echo "   清理旧安装残留: $stale"

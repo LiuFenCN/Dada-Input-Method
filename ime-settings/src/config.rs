@@ -109,6 +109,9 @@ pub struct AppState {
     pub glass_alpha: i32,
     /// 双拼方案 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空
     pub double_pinyin_scheme: i32,
+    /// 【v382】当前输入方案：0 全拼 / 1 双拼 / 2 五笔86
+    #[serde(default)]
+    pub schema: i32,
     // 拼音注释
     pub show_comments: bool,
     pub comment_on_top: bool,
@@ -123,6 +126,9 @@ pub struct AppState {
     pub location_lng: String,
     pub trad_mode: bool,
     pub quick_translate: bool,
+    /// 【v387】中英之间自动补空格（默认关）
+    #[serde(default)]
+    pub cn_en_space: bool,
     // 翻译多语言（源自动检测 + 目标语言）
     pub translate_src_lang: String,
     pub translate_tgt_lang: String,
@@ -465,7 +471,10 @@ fn reg_open() -> Option<winreg::RegKey> {
     use winreg::enums::*;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    hkcu.create_subkey(REG_ROOT).ok().map(|(k, _)| k)
+    // 先尝试直接打开（通常已存在），避免每次读取都走 CreateSubKey 的写路径
+    hkcu.open_subkey_with_flags(REG_ROOT, KEY_READ | KEY_WRITE)
+        .ok()
+        .or_else(|| hkcu.create_subkey(REG_ROOT).ok().map(|(k, _)| k))
 }
 
 fn reg_read_dword(name: &str, def: u32) -> u32 {
@@ -598,6 +607,27 @@ pub fn theme_mode() -> i32 {
     reg_read_dword("ThemeMode", 2) as i32
 }
 
+/// 系统当前是否偏好深色（AppsUseLightTheme == 0）。
+pub fn system_prefers_dark() -> bool {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme").ok())
+        .map(|v| v == 0)
+        .unwrap_or(false)
+}
+
+/// 设置窗创建 WebView/标题栏前用的初始明暗（ThemeMode: 0 浅 / 1 深 / 2 跟随系统）。
+pub fn initial_dark() -> bool {
+    match theme_mode() {
+        0 => false,
+        1 => true,
+        _ => system_prefers_dark(),
+    }
+}
+
 // 日间/夜间自动切换（日出日落）
 pub fn theme_auto_switch() -> bool {
     reg_read_dword("ThemeAutoSwitch", 0) != 0
@@ -637,6 +667,11 @@ pub fn trad_mode() -> bool {
 
 pub fn quick_translate() -> bool {
     reg_read_dword("QuickTranslate", 1) != 0
+}
+
+/// 【v387】中英之间自动补空格，**默认关**（用户报「中文后打英文凭空多空格」）
+pub fn cn_en_space() -> bool {
+    reg_read_dword("CnEnSpace", 0) != 0
 }
 
 /// 翻译源语言：auto=自动检测（默认），或具体语言代码（zh-CN/en/ja/ko/ru/ug/bo/fr/de/es）
@@ -898,6 +933,25 @@ pub fn double_pinyin_scheme() -> i32 {
     } else {
         0
     }
+}
+
+/// 【v382】当前输入方案：0 全拼 / 1 双拼 / 2 五笔86
+pub fn schema_mode() -> i32 {
+    match reg_read_dword("Schema", 0) {
+        2 => 2,
+        1 => 1,
+        _ => 0,
+    }
+}
+
+/// 【v382】只改方案大类（不动双拼方案号）。写注册表后需重启引擎。
+pub fn apply_schema_mode(v: i32) -> bool {
+    let x = match v {
+        2 => 2,
+        1 => 1,
+        _ => 0,
+    };
+    reg_write_dword("Schema", x)
 }
 
 pub fn apply_bg_style(v: i32) -> bool {
@@ -2084,6 +2138,7 @@ pub fn apply_extra(
     fuzzy_bits: u32,
     trad_mode: bool,
     quick_translate: bool,
+    cn_en_space: bool,
     bg: &str,
     corner: &str,
     corner_pos: i32,
@@ -2104,6 +2159,7 @@ pub fn apply_extra(
         & reg_write_dword("FuzzyConfig", fuzzy_bits)
         & reg_write_dword("TradMode", if trad_mode { 1 } else { 0 })
         & reg_write_dword("QuickTranslate", if quick_translate { 1 } else { 0 })
+        & reg_write_dword("CnEnSpace", if cn_en_space { 1 } else { 0 })
         & reg_write_str("CustomBackground", bg)
         & reg_write_str("CornerImage", corner)
         & reg_write_dword("CornerPosition", pos as u32)
@@ -2307,9 +2363,143 @@ pub fn delete_user_dict_entry(mode: &str, key: &str, word: &str) -> bool {
 //
 // 帧格式与 `src/tsf_proto.rs` 一致（magic "DADA" + 版本 + 长度 + JSON）。
 // 这里不依赖 ime-core（本 crate 是独立 workspace，只吃这条本地协议）。
-const ENGINE_PORT: u16 = 5557;
+// 【v385】原固定 TCP 127.0.0.1:5557 已废弃：IPC 改为按登录会话命名的命名管道
+// （`\\.\pipe\dada_ime_engine_s<sid>`，与 ime-core::pipe_io 同一命名规则）。
 const ENGINE_MAGIC: u32 = 0x4441_4441;
 const ENGINE_PROTO_VER: u32 = 1;
+
+/// 本登录会话的引擎管道名。
+fn engine_pipe_name() -> String {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut sid: u32 = 0;
+    unsafe {
+        let _ = ProcessIdToSessionId(std::process::id(), &mut sid);
+    }
+    format!(r"\\.\pipe\dada_ime_engine_s{}", sid)
+}
+
+/// 极简命名管道客户端：只给 engine_request 用（写一帧、读一帧、关掉）。
+struct PipeClient(windows_sys::Win32::Foundation::HANDLE);
+
+unsafe impl Send for PipeClient {}
+
+impl Drop for PipeClient {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+impl PipeClient {
+    fn connect(name: &str, timeout: std::time::Duration) -> Option<PipeClient> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+        let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                return Some(PipeClient(h));
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY {
+                let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                if remain.is_zero() {
+                    return None;
+                }
+                unsafe {
+                    let _ = WaitNamedPipeW(w.as_ptr(), remain.as_millis().clamp(1, 20) as u32);
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Option<()> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let mut off = 0usize;
+        while off < data.len() {
+            let mut w: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.0,
+                    data[off..].as_ptr(),
+                    (data.len() - off) as u32,
+                    &mut w,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || w == 0 {
+                return None;
+            }
+            off += w as usize;
+        }
+        Some(())
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> Option<()> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut off = 0usize;
+        while off < buf.len() {
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            if avail == 0 {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            let want = (avail as usize).min(buf.len() - off) as u32;
+            let mut got: u32 = 0;
+            let ok2 = unsafe {
+                ReadFile(
+                    self.0,
+                    buf[off..].as_mut_ptr(),
+                    want,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok2 == 0 || got == 0 {
+                return None;
+            }
+            off += got as usize;
+        }
+        Some(())
+    }
+}
 
 /// 词库文件里的 mode 字母 → 引擎内部 mode 编号（见 `src/decoder/user_dict.rs::remove`）
 fn user_dict_mode_id(letter: &str) -> Option<u8> {
@@ -2325,24 +2515,21 @@ fn user_dict_mode_id(letter: &str) -> Option<u8> {
 /// 发一帧请求给引擎，取响应里的 `ok`。
 /// 返回 `None` = 连不上/协议不合 —— 调用方据此回退到"直接改文件"。
 fn engine_request(body: &serde_json::Value) -> Option<bool> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
     use std::time::Duration;
 
     let json = serde_json::to_vec(body).ok()?;
-    let mut s = TcpStream::connect(("127.0.0.1", ENGINE_PORT)).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
-    // 删除会让引擎重建工作词典（约 0.7s，见 session.rs 的 remove_user_dict_entry）
-    s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    // 【v385】按会话命名管道替代固定 TCP 5557
+    let mut s = PipeClient::connect(&engine_pipe_name(), Duration::from_millis(300))?;
     let mut frame = Vec::with_capacity(12 + json.len());
     frame.extend_from_slice(&ENGINE_MAGIC.to_le_bytes());
     frame.extend_from_slice(&ENGINE_PROTO_VER.to_le_bytes());
     frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
     frame.extend_from_slice(&json);
-    s.write_all(&frame).ok()?;
+    s.write_all(&frame)?;
 
+    // 删除会让引擎重建工作词典（约 0.7s，见 session.rs 的 remove_user_dict_entry）
     let mut head = [0u8; 12];
-    s.read_exact(&mut head).ok()?;
+    s.read_exact(&mut head, Duration::from_secs(15))?;
     if u32::from_le_bytes(head[0..4].try_into().ok()?) != ENGINE_MAGIC {
         return None;
     }
@@ -2351,7 +2538,7 @@ fn engine_request(body: &serde_json::Value) -> Option<bool> {
         return None;
     }
     let mut buf = vec![0u8; len];
-    s.read_exact(&mut buf).ok()?;
+    s.read_exact(&mut buf, Duration::from_secs(15))?;
     serde_json::from_slice::<serde_json::Value>(&buf)
         .ok()
         .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
@@ -2689,6 +2876,7 @@ pub fn state() -> AppState {
         location_lng: location_lng(),
         trad_mode: trad_mode(),
         quick_translate: quick_translate(),
+        cn_en_space: cn_en_space(),
         translate_src_lang: translate_src_lang(),
         translate_tgt_lang: translate_tgt_lang(),
         input_lang: input_lang(),
@@ -2715,7 +2903,9 @@ pub fn state() -> AppState {
         keyviz_indicator_size: keyviz_indicator_size(),
         candidate_follow: candidate_follow(),
         bg_style: bg_style(),
-        glass_alpha: glass_alpha(),        double_pinyin_scheme: double_pinyin_scheme(),
+        glass_alpha: glass_alpha(),
+        double_pinyin_scheme: double_pinyin_scheme(),
+        schema: schema_mode(),
         phrases: custom_phrases(),
         shortcut_cn_en: shortcut_cn_en(),
         shortcut_full_half: shortcut_full_half(),
@@ -2726,7 +2916,10 @@ pub fn state() -> AppState {
         clipboard_enabled: clipboard_enabled(),
         clipboard_port: clipboard_port(),
         clipboard_receive_dir: clipboard_receive_dir(),
-        user_dict: user_dict_entries(),
+        // 【性能】自学习词条动辄数万条（3MB+ JSON），设置页列表只显示词条数，
+        // 浏览词条走 /api/dict/browse 单独按需加载。这里不再把整份词条塞进首屏 state，
+        // 避免每次打开设置都要序列化/传输/解析几 MB 数据。
+        user_dict: Vec::new(),
         user_dict_path: user_dict_path().to_string_lossy().into_owned(),
         enabled_dicts: enabled_dicts(),
         dict_opt_ids: DICT_OPT_IDS.iter().map(|s| s.to_string()).collect(),

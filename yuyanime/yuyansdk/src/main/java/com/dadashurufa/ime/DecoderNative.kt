@@ -54,6 +54,11 @@ object DecoderNative {
     external fun getT9LockedWord(): String?
     /** 九键一次同步全部状态（合并多次 JNI 往返，提升打字性能）：6 行聚合串 */
     external fun t9SyncState(): String?
+    /**
+     * 【v382】五笔一次同步全部状态（3 行聚合串）：
+     * 行1 组字码（大写，如 "KHLG"）／行2 候选（\u0001 分隔）／行3 四码唯一时的自动上屏词（空=不自动）。
+     */
+    external fun wubiSyncState(input: String): String?
     external fun reset()
     // ---- 个人词库 / 自学习（C 功能）----
     /** 设置个人词库文件路径（app 私有目录下的 user_dict.txt）并加载 */
@@ -160,6 +165,17 @@ object DecoderNative {
 
     fun t9Syllables(digit: String): List<String> =
         runCatching { inputT9Digit(digit) }.getOrNull()?.toList() ?: emptyList()
+
+    /** 【v382】五笔同步状态：(组字码, 候选, 自动上屏词)。会话未就绪时返回空三段。 */
+    fun wubiSyncSafe(input: String): Triple<String, List<String>, String> =
+        runCatching {
+            val raw = wubiSyncState(input) ?: return@runCatching Triple("", emptyList(), "")
+            val lines = raw.split('\n', limit = 3)
+            val comp = lines.getOrNull(0) ?: ""
+            val cands = (lines.getOrNull(1) ?: "").split('\u0001').filter { it.isNotEmpty() }
+            val auto = lines.getOrNull(2) ?: ""
+            Triple(comp, cands, auto)
+        }.getOrDefault(Triple("", emptyList(), ""))
 
     /** 当前九键分段拼音：每段 "alt1|alt2|..."（active 排首），供左侧栏显示与点击循环切音。 */
     fun t9SegmentSyllables(): List<String> =

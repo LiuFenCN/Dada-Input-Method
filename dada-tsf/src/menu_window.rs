@@ -69,11 +69,11 @@ pub fn close_active() {
     }
 }
 
-const PAD_X: i32 = 10;
+const PAD_X: i32 = 8;
 const PAD_Y: i32 = 6;
-/// 左侧选中标记（圆点）预留列宽
-const GUTTER: i32 = 16;
-const MIN_WIDTH: i32 = 156;
+/// 左侧勾选标记预留列宽
+const GUTTER: i32 = 22;
+const MIN_WIDTH: i32 = 188;
 /// 菜单专用字号上限（px）。
 ///
 /// 【为什么要单独钉死】此前菜单直接吃候选窗的 `font_px`（设置 → 外观 →
@@ -82,6 +82,39 @@ const MIN_WIDTH: i32 = 156;
 /// 菜单是低频操作面板，不该跟候选字号联动：固定 14px、行高更紧，观感也更像
 /// 系统菜单。候选窗/提示气泡仍按设置走。
 const MENU_FONT_PX: i32 = 14;
+
+/// 菜单专用 Apple 设计语言令牌：不跟随候选窗配色（候选窗可被用户换成任意主题色），
+/// 固定走 macOS 式中性浅/深菜单底 + 系统蓝高亮，只随明暗主题切换。
+/// 背景样式强制为纯色（`bg_style = 0`），表面渐变由本文件的 `apple_surface` 单独画。
+fn apple_tokens(mut t: Tokens) -> Tokens {
+    let dark = crate::config::is_dark_theme();
+    if dark {
+        t.bg = theme::rgb(44, 44, 46);       // #2C2C2E 深色菜单底
+        t.fg = theme::rgb(245, 245, 247);    // #F5F5F7
+        t.hl_bg = theme::rgb(10, 132, 255);  // #0A84FF Apple dark 系统蓝
+        t.hl_fg = theme::rgb(255, 255, 255);
+        t.comment = theme::rgb(152, 152, 157);
+        t.label = t.comment;
+        t.border = theme::rgb(86, 86, 91);
+    } else {
+        t.bg = theme::rgb(248, 248, 250);    // #F8F8FA 浅色菜单底
+        t.fg = theme::rgb(29, 29, 31);       // #1D1D1F Apple 墨色
+        t.hl_bg = theme::rgb(0, 113, 227);   // #0071E3 Apple light 系统蓝
+        t.hl_fg = theme::rgb(255, 255, 255);
+        t.comment = theme::rgb(110, 110, 115);
+        t.label = t.comment;
+        t.border = theme::rgb(209, 209, 214);
+    }
+    t.font_px = MENU_FONT_PX;
+    t.font_face = "Microsoft YaHei UI".to_string();
+    t.bg_style = 0;
+    t
+}
+
+fn is_light_bg(c: u32) -> bool {
+    let (r, g, b) = theme::channels(c);
+    (299 * r + 587 * g + 114 * b) / 1000 >= 128
+}
 
 struct Geometry {
     /// 每行 [top, bottom)（客户区坐标）
@@ -194,9 +227,9 @@ pub fn show(x: i32, y: i32, rows: Vec<Row>, on_pick: impl FnOnce(Option<usize>) 
         }
     }
     std::thread::spawn(move || unsafe {
-        let mut t = Tokens::from_config(&crate::config::refresh_force());
-        // 菜单字号与候选字号解耦（见 MENU_FONT_PX 的说明）
-        t.font_px = MENU_FONT_PX;
+        // 菜单统一走 Apple 设计语言（中性底 + 系统蓝高亮），不再套用候选窗配色；
+        // 候选窗配色仍可任意自定义，菜单只跟随候选主题的明暗。
+        let t = apple_tokens(Tokens::from_config(&crate::config::refresh_force()));
         let g = measure(&t, &rows);
         // 弹在按钮/鼠标位置，但不越出工作区（副屏、屏角、任务栏遮挡都钳回来；
         // 语言栏在屏幕底部，钳制会把菜单整体翻到锚点上方，与 TrackPopupMenu
@@ -233,6 +266,9 @@ unsafe fn measure(t: &Tokens, rows: &[Row]) -> Geometry {
     let font = t.make_font(400);
     let old = SelectObject(hdc, HGDIOBJ(font.0));
     let line = theme::line_h(hdc, t.font_px.max(13));
+    let mut small = t.clone();
+    small.font_px = 12;
+    let header_font = small.make_font(600);
     let mut spans = Vec::with_capacity(rows.len());
     let mut item_ordinal = Vec::with_capacity(rows.len());
     let mut y = PAD_Y;
@@ -241,14 +277,16 @@ unsafe fn measure(t: &Tokens, rows: &[Row]) -> Geometry {
     for row in rows {
         match row {
             Row::Header(s) => {
-                let h = line + 2;
+                let _ = SelectObject(hdc, HGDIOBJ(header_font.0));
+                let h = theme::line_h(hdc, 12) + 2;
                 spans.push((y, y + h));
                 item_ordinal.push(None);
                 y += h + 4;
                 text_w = text_w.max(theme::text_width(hdc, s));
+                let _ = SelectObject(hdc, HGDIOBJ(font.0));
             }
             Row::Item { label, .. } => {
-                let h = line + 8;
+                let h = line + 6;
                 spans.push((y, y + h));
                 item_ordinal.push(Some(next_item));
                 next_item += 1;
@@ -256,17 +294,18 @@ unsafe fn measure(t: &Tokens, rows: &[Row]) -> Geometry {
                 text_w = text_w.max(theme::text_width(hdc, label));
             }
             Row::Sep => {
-                let h = 11;
+                let h = 9;
                 spans.push((y, y + h));
                 item_ordinal.push(None);
                 y += h;
             }
         }
     }
-    let width = (PAD_X * 2 + GUTTER + text_w + 16).max(MIN_WIDTH);
+    let width = (PAD_X * 2 + GUTTER + text_w + 20).max(MIN_WIDTH);
     let height = y + PAD_Y;
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteObject(HGDIOBJ(header_font.0));
     let _ = DeleteDC(hdc);
     Geometry {
         spans,
@@ -549,17 +588,65 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+/// Apple 菜单表面：中性竖向微渐变 + 细描边。浅色像 macOS 浅色菜单，
+/// 深色像 macOS 深色菜单；四角圆角由 `theme::apply_round_corners` 的 DWM 圆角负责。
+unsafe fn apple_surface(hdc: HDC, rect: &RECT, t: &Tokens) {
+    let w = (rect.right - rect.left).max(1);
+    let h = (rect.bottom - rect.top).max(1);
+    let light = is_light_bg(t.bg);
+    let (top, bottom) = if light {
+        (theme::rgb(253, 253, 254), theme::rgb(244, 244, 247))
+    } else {
+        (theme::rgb(52, 52, 55), theme::rgb(38, 38, 41))
+    };
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    let old_color = GetDCBrushColor(hdc);
+    let strips = 24i32;
+    for i in 0..strips {
+        let y0 = rect.top + h * i / strips;
+        let y1 = rect.top + h * (i + 1) / strips;
+        let k = i as f32 / (strips - 1).max(1) as f32;
+        let color = theme::mix(top, bottom, k);
+        SetDCBrushColor(hdc, COLORREF(color));
+        let _ = FillRect(
+            hdc,
+            &RECT { left: rect.left, top: y0, right: rect.right, bottom: y1 },
+            brush,
+        );
+    }
+    SetDCBrushColor(hdc, old_color);
+    let edge = CreateSolidBrush(COLORREF(t.border));
+    let _ = FrameRect(hdc, rect, edge);
+    let _ = DeleteObject(HGDIOBJ(edge.0));
+    // 顶部 1px 内高光（浅色）/ 外沿提亮（深色），让边缘有微弱的材质感
+    let hi_color = if light { theme::rgb(255, 255, 255) } else { theme::rgb(68, 68, 72) };
+    let hi = CreateSolidBrush(COLORREF(hi_color));
+    let _ = FillRect(
+        hdc,
+        &RECT {
+            left: rect.left + 1,
+            top: rect.top + 1,
+            right: rect.right - 1,
+            bottom: rect.top + 2,
+        },
+        hi,
+    );
+    let _ = DeleteObject(HGDIOBJ(hi.0));
+}
+
 unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
     let t = &m.t;
-    theme::paint_surface(hdc, rect, t);
+    apple_surface(hdc, rect, t);
     let font = t.make_font(400);
-    let bold = t.make_font(700);
+    let mut small = t.clone();
+    small.font_px = 12;
+    let header_font = small.make_font(600);
     let _ = SetBkMode(hdc, TRANSPARENT);
     for (i, row) in m.rows.iter().enumerate() {
         let (top, bottom) = m.spans[i];
         match row {
             Row::Header(s) => {
-                let _ = SelectObject(hdc, HGDIOBJ(font.0));
+                let _ = SelectObject(hdc, HGDIOBJ(header_font.0));
                 let _ = SetTextColor(hdc, COLORREF(t.comment));
                 let mut rc = RECT {
                     left: PAD_X,
@@ -577,13 +664,13 @@ unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
             }
             Row::Sep => {
                 let mid = (top + bottom) / 2;
-                let br = CreateSolidBrush(COLORREF(theme::mix(t.border, t.bg, 0.35)));
+                let br = CreateSolidBrush(COLORREF(theme::mix(t.border, t.bg, 0.45)));
                 let _ = FillRect(
                     hdc,
                     &RECT {
-                        left: PAD_X,
+                        left: PAD_X + 4,
                         top: mid,
-                        right: m.width - PAD_X,
+                        right: m.width - PAD_X - 4,
                         bottom: mid + 1,
                     },
                     br,
@@ -593,9 +680,10 @@ unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
             Row::Item { label, checked } => {
                 let is_hover = m.hover == m.item_ordinal[i];
                 if is_hover {
-                    theme::pill(hdc, 6, top + 3, m.width - 6, bottom - 3, 14, t.hl_bg);
+                    // Apple 菜单高亮：圆角小矩形（不是大胶囊），普通字重不变粗，避免文字抖动
+                    theme::pill(hdc, 5, top + 2, m.width - 5, bottom - 2, 10, t.hl_bg);
                 }
-                let _ = SelectObject(hdc, HGDIOBJ(if is_hover { bold.0 } else { font.0 }));
+                let _ = SelectObject(hdc, HGDIOBJ(font.0));
                 let fg = if is_hover { t.hl_fg } else { t.fg };
                 let _ = SetTextColor(hdc, COLORREF(fg));
                 let mut rc = RECT {
@@ -612,30 +700,27 @@ unsafe fn paint(hdc: HDC, m: &Snapshot, rect: &RECT) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 if *checked {
-                    // 选中标用主题高亮色实心圆点。不用 ✓：部分字体无该码位，
-                    // GDI 会掉成方块；圆点在任何字体下都稳定，也更贴近设置里的观感。
                     let cy = (top + bottom) / 2;
-                    let r = (t.font_px.max(13) / 5).clamp(3, 5);
-                    dot(hdc, PAD_X + GUTTER / 2, cy, r, if is_hover { fg } else { t.hl_bg });
+                    let color = if is_hover { fg } else { t.hl_bg };
+                    checkmark(hdc, PAD_X + GUTTER / 2, cy, color);
                 }
             }
         }
     }
     let _ = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = DeleteObject(HGDIOBJ(font.0));
-    let _ = DeleteObject(HGDIOBJ(bold.0));
+    let _ = DeleteObject(HGDIOBJ(header_font.0));
 }
 
-unsafe fn dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: u32) {
-    let pen = CreatePen(PS_NULL, 0, COLORREF(0));
-    let br = CreateSolidBrush(COLORREF(color));
+/// 矢量勾选标记：不依赖「✓」字体码位（个别中文字体缺字会显示方块）
+unsafe fn checkmark(hdc: HDC, cx: i32, cy: i32, color: u32) {
+    let pen = CreatePen(PS_SOLID, 2, COLORREF(color));
     let op = SelectObject(hdc, HGDIOBJ(pen.0));
-    let ob = SelectObject(hdc, HGDIOBJ(br.0));
-    let _ = Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    let _ = MoveToEx(hdc, cx - 4, cy, None);
+    let _ = LineTo(hdc, cx - 1, cy + 3);
+    let _ = LineTo(hdc, cx + 4, cy - 4);
     let _ = SelectObject(hdc, op);
-    let _ = SelectObject(hdc, ob);
     let _ = DeleteObject(HGDIOBJ(pen.0));
-    let _ = DeleteObject(HGDIOBJ(br.0));
 }
 
 /// 屏幕锚点：少数宿主不给坐标（返回 0,0）时退到鼠标位置

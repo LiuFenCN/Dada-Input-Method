@@ -1,0 +1,144 @@
+# 哒哒词库 · 网络热词（可选分类词库 net）
+# 每行 `词<TAB>拼音（空格分隔）<TAB>权重`，权重上限 3000（保证不压过核心常用词）。
+# 来源：人工整理的近年网络流行语、2025/2026 年度流行语与 AI 时代新词，clean-room 自建。
+# 改这里后重跑 `cargo run --release --manifest-path tools/dictgen/Cargo.toml` 生成 out/net.dict。
+绝绝子	jue jue zi	900
+破防	po fang	1200
+躺平	tang ping	1100
+内卷	nei juan	1100
+摆烂	bai lan	1100
+社死	she si	1000
+无语子	wu yu zi	800
+好家伙	hao jia huo	1000
+真香	zhen xiang	1100
+打工人	da gong ren	1100
+干饭人	gan fan ren	900
+干饭	gan fan	1000
+锦鲤	jin li	900
+戏精	xi jing	900
+铁憨憨	tie han han	800
+小确幸	xiao que xing	900
+暴风吸入	bao feng xi ru	700
+多喝热水	duo he re shui	800
+你品品	ni pin pin	700
+燃起来了	ran qi lai le	800
+凡尔赛	fan er sai	1000
+柠檬精	ning meng jing	900
+吃瓜群众	chi gua qun zhong	900
+十级学者	shi ji xue zhe	700
+上头	shang tou	1000
+下头	xia tou	1000
+拿捏	na nie	1000
+格局	ge ju	900
+破圈	po quan	900
+出圈	chu quan	900
+爷青回	ye qing hui	800
+爷青结	ye qing jie	750
+爱了爱了	ai le ai le	800
+集美	ji mei	900
+憨憨	han han	800
+机智的一批	ji zhi de yi pi	700
+无语	wu yu	1000
+离谱	li pu	1100
+狂飙	kuang biao	1000
+显眼包	xian yan bao	1100
+松弛感	song chi gan	1100
+班味	ban wei	1000
+硬控	ying kong	850
+偷感	tou gan	800
+红温	hong wen	850
+水灵灵	shui ling ling	800
+搭子	da zi	1100
+电子榨菜	dian zi zha cai	900
+平替	ping ti	1000
+质价比	zhi jia bi	800
+主理人	zhu li ren	900
+情绪价值	qing xu jia zhi	1400
+数智化	shu zhi hua	800
+新质生产力	xin zhi sheng chan li	1200
+具身智能	ju shen zhi neng	1400
+人形机器人	ren xing ji qi ren	1100
+智能体	zhi neng ti	1400
+数字人	shu zi ren	1000
+大模型	da mo xing	1400
+深度求索	shen du qiu suo	1300
+词元	ci yuan	1500
+手搓	shou cuo	1400
+夯爆了	hang bao le	1200
+不烧心	bu shao xin	1100
+大结果	da jie guo	1200
+一人公司	yi ren gong si	1300
+中国购物开箱	zhong guo gou wu kai xiang	1000
+新大众文艺	xin da zhong wen yi	1000
+活人感	huo ren gan	1400
+赛博对账	sai bo dui zhang	1200
+数字游民	shu zi you min	1200
+苏超	su chao	1300
+韧性	ren xing	1100
+谷子	gu zi	1200
+谷子经济	gu zi jing ji	1000
+预制菜	yu zhi cai	1100
+预制	yu zhi	900
+敬自己一杯	jing zi ji yi bei	1000
+助我破鼎	zhu wo po ding	1000
+千百次练习	qian bai ci lian xi	850
+如何呢又能怎	ru he ne you neng zen	1000
+村咖	cun ka	1000
+来财	lai cai	900
+浪浪山小妖怪	lang lang shan xiao yao guai	950
+最棒的小羊	zui bang de xiao yang	850
+高能量的一天	gao neng liang de yi tian	850
+丝瓜汤文学	si gua tang wen xue	850
+竖店	shu dian	800
+票根经济	piao gen jing ji	850
+育儿补贴	yu er bu tie	900
+拉布布	la bu bu	950
+杭州六小龙	hang zhou liu xiao long	900
+低空经济	di kong jing ji	900
+上门经济	shang men jing ji	800
+悦己经济	yue ji jing ji	800
+银发经济	yin fa jing ji	900
+冰雪经济	bing xue jing ji	850
+首发经济	shou fa jing ji	800
+从从容容	cong cong rong rong	950
+匆匆忙忙	cong cong mang mang	950
+连滚带爬	lian gun dai pa	950
+游刃有余	you ren you yu	900
+电子宠物	dian zi chong wu	800
+脑机接口	nao ji jie kou	900
+自动驾驶	zi dong jia shi	1000
+智能驾驶	zhi neng jia shi	1000
+智能家居	zhi neng jia ju	950
+智能设备	zhi neng she bei	900
+深度学习	shen du xue xi	1000
+强化学习	qiang hua xue xi	850
+多模态	duo mo tai	950
+提示词	ti shi ci	950
+数字分身	shu zi fen shen	800
+小趴菜	xiao pa cai	800
+尊嘟假嘟	zun du jia du	850
+哈基米	ha ji mi	900
+泰裤辣	tai ku la	800
+纯爱战神	chun ai zhan shen	800
+浓人	nong ren	700
+淡人	dan ren	700
+发疯文学	fa feng wen xue	900
+没苦硬吃	mei ku ying chi	1000
+没福硬享	mei fu ying xiang	850
+内核稳定	nei he wen ding	850
+出片	chu pian	1000
+吃谷	chi gu	800
+痛包	tong bao	750
+漫展	man zhan	800
+整活	zheng huo	900
+乐子人	le zi ren	850
+嘴替	zui ti	950
+互联网嘴替	hu lian wang zui ti	850
+特种兵式旅游	te zhong bing shi lv you	850
+特种兵	te zhong bing	800
+吃播	chi bo	850
+直播带货	zhi bo dai huo	900
+颜值经济	yan zhi jing ji	800
+懒人经济	lan ren jing ji	750
+单身经济	dan shen jing ji	750
+网红经济	wang hong jing ji	800

@@ -160,7 +160,7 @@ export default function StatsPage() {
   if (!snap) {
     return (
       <div className="w-full space-y-4">
-        <div className="text-lg font-semibold">输入统计</div>
+        <div className="text-[26px] font-bold tracking-[-0.03em]">输入统计</div>
         <div className="text-sm text-muted-foreground">
           {error ? `读取失败：${error}` : "加载中…"}
         </div>
@@ -188,7 +188,7 @@ export default function StatsPage() {
     <div className="w-full space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="text-lg font-semibold">输入统计</div>
+          <div className="text-[26px] font-bold tracking-[-0.03em]">输入统计</div>
           <div className="mt-0.5 text-xs text-muted-foreground">
             只记在本机 data/input_stats.json，不采集内容、不上传、不参与多设备同步
           </div>

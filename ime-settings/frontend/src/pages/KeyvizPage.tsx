@@ -180,7 +180,7 @@ export default function KeyvizPage({ state }: { state: AppState }) {
     <div className="mx-auto w-full max-w-3xl space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">按键提示</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">按键提示</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             在屏幕角落实时显示你按下的按键组合，适合教学、演示与直播
           </p>

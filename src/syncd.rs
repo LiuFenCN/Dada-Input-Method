@@ -13,14 +13,17 @@
 //! 与老 ime-core 的差别：不初始化 RIME 引擎、不跑 WebSocket 输入服务、不守护 WeaselServer。
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ai::ContextAiService;
 use crate::config_api::ConfigService;
+use crate::decoder::user_dict::{journal_path, replay_journal, UserDictEntry};
 use crate::decoder::UserDict;
+use crate::pipe_io::{engine_pipe_name, PipeStream};
 use crate::sync::{DeviceType, SyncService};
+use crate::tsf_proto::{decode_response, encode_request, TsfRequest};
 use crate::vault::VaultService;
 /// 文件日志器（无控制台子系统，日志写入文件）
 struct FileLogger {
@@ -756,49 +759,155 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>, vault_service: Arc<Va
     }
 }
 
+/// 个人词库文件 + journal 的轻量指纹（只 stat，不读文件内容）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DictFileStamp {
+    yaml_len: u64,
+    yaml_mtime: u128,
+    journal_len: u64,
+    journal_mtime: u128,
+}
+
+fn meta_stamp(p: &std::path::Path) -> (u64, u128) {
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn dict_stamp(path: &std::path::Path, jpath: &std::path::Path) -> DictFileStamp {
+    let (yaml_len, yaml_mtime) = meta_stamp(path);
+    let (journal_len, journal_mtime) = meta_stamp(jpath);
+    DictFileStamp { yaml_len, yaml_mtime, journal_len, journal_mtime }
+}
+
+/// 通过引擎 IPC 合入对端词库并取回合并后的完整快照。
+/// 空 entries = 仅获取当前引擎内存态快照。
+/// 引擎不可用时返回 None（调用方回退为文件合并，但会保留 journal）。
+fn engine_merge_user_dict(entries: Vec<UserDictEntry>) -> Option<Vec<UserDictEntry>> {
+    let mut pipe = PipeStream::connect_name(&engine_pipe_name(), Duration::from_millis(400)).ok()?;
+    let _ = pipe.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = pipe.set_write_timeout(Some(Duration::from_secs(5)));
+    let frame = encode_request(&TsfRequest::MergeUserDict { entries });
+    if pipe.write_all(&frame).is_err() {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 16384];
+    loop {
+        if let Some((resp, _)) = decode_response(&buf) {
+            return Some(resp.user_dict_snapshot);
+        }
+        if buf.len() > 128 * 1024 * 1024 {
+            log::warn!("[SYNC] 引擎词库快照过大，放弃本次读取");
+            return None;
+        }
+        match pipe.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) => {
+                log::warn!("[SYNC] 读取引擎词库响应失败: {}", e);
+                return None;
+            }
+        }
+    }
+}
+
+/// 从磁盘读取个人词库并回放 journal（引擎不可用时的回退）。
+fn load_disk_user_dict(path: &std::path::Path) -> UserDict {
+    let mut ud = UserDict::from_file(path);
+    let jp = journal_path(path);
+    let _ = replay_journal(&jp, &mut ud);
+    ud
+}
+
+/// 回退路径：磁盘合并对端词条（基于 yaml + journal 的并集，避免丢 journal 中尚未落盘的本地新词）。
+fn merge_dict_on_disk(path: &std::path::Path, entries: &[UserDictEntry]) -> Result<usize, String> {
+    let mut ud = load_disk_user_dict(path);
+    let changed = ud.merge_entries(entries);
+    if changed > 0 {
+        ud.save(path).map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
 /// 词库/自学习跨端同步（每 2 秒轮询）：
-/// 1) 接收对端快照 → 合并进本地 user_dict.txt（双向对等合并，max 幂等）；
-/// 2) 本地 user_dict.txt 被 WeaselServer(ime_core.dll) 打字更新后 → 广播快照给已配对设备。
-/// 两端都在打字，合并策略由 UserDict::merge_entries 决定（词频取最大、关联度幂等累计）。
+/// 1) 接收对端快照 → 通过引擎（内存唯一真源）合并并落盘；引擎不可用才回退为 yaml+journal 合并；
+/// 2) 本地 yaml/journal 指纹变化或新设备配对 → 从引擎取完整快照并广播给已配对设备。
+/// 这样不会出现「dada_sync 写文件被引擎内存旧态覆盖」或「journal 新学词被合并写盘删掉」的丢词问题。
 async fn monitor_user_dict(sync_service: Arc<SyncService>) {
-    // 新版词库落在 <安装目录>\\data\\user_dict.yaml，不是老架构的 %APPDATA%\\DadaIME\\user_dict.txt
-    let path = user_dict_path().to_string_lossy().to_string();
-    // 最近一次广播的快照哈希（内容不变不重复广播；合并落盘后同步为合并结果，避免立刻回播）
+    let path = user_dict_path();
+    let jpath = journal_path(&path);
     let mut last_broadcast_hash: Option<String> = None;
+    let mut last_stamp = dict_stamp(&path, &jpath);
+    let mut last_paired_count = 0usize;
+    // 打字期间 journal 指纹变化很频繁：本地变更广播至少间隔 5 秒，
+    // 避免每 2 秒向引擎要一次全量快照（数 MB JSON）并与解码锁争用。
+    let mut last_broadcast_at: Option<std::time::Instant> = None;
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-        // 1) 接收对端词库快照并合并落盘（DLL 侧按 mtime 热重载，即时生效）
-        if let Some((entries, _hash)) = sync_service.take_user_dict() {
-            let mut ud = UserDict::from_file(std::path::Path::new(&path));
-            let changed = ud.merge_entries(&entries);
-            if changed > 0 {
-                if let Err(e) = ud.save(std::path::Path::new(&path)) {
-                    log::warn!("[SYNC] 合并后写回 user_dict 失败: {}", e);
-                } else {
-                    log::info!("[SYNC] 合并对端词库落盘: {} 条目变更", changed);
-                    // 合并后的本地数据已是两端并集，同步本端广播去重哈希，避免立刻把它再广播回去
-                    let merged_hash = UserDict::user_dict_hash(&ud.to_sync_entries());
-                    last_broadcast_hash = Some(merged_hash);
+        // 1) 取出所有对端词库快照（FIFO 队列，多设备并发推送也不丢）
+        while let Some((entries, _hash)) = sync_service.take_user_dict() {
+            match engine_merge_user_dict(entries.clone()) {
+                Some(snapshot) => {
+                    let hash = UserDict::user_dict_hash(&snapshot);
+                    log::info!("[SYNC] 引擎已合并对端词库，当前快照 {} 条目", snapshot.len());
+                    last_broadcast_hash = Some(hash);
                 }
+                None => match merge_dict_on_disk(&path, &entries) {
+                    Ok(changed) => {
+                        let snapshot = load_disk_user_dict(&path).to_sync_entries();
+                        let hash = UserDict::user_dict_hash(&snapshot);
+                        log::info!(
+                            "[SYNC] 引擎不可用，回退磁盘合并对端词库: {} 条目变更，当前 {} 条目",
+                            changed,
+                            snapshot.len()
+                        );
+                        last_broadcast_hash = Some(hash);
+                    }
+                    Err(e) => log::warn!("[SYNC] 合并对端词库失败: {}", e),
+                },
             }
+            last_stamp = dict_stamp(&path, &jpath);
         }
 
-        // 2) 本地词库文件有变化（DLL 打字记录）→ 广播给已配对设备
-        if sync_service.get_paired().is_empty() {
+        // 2) 本地词库有变化（或新设备刚配对）→ 广播给已配对设备
+        let paired_count = sync_service.get_paired().len();
+        if paired_count == 0 {
+            last_paired_count = 0;
             continue;
         }
-        let ud = UserDict::from_file(std::path::Path::new(&path));
-        if ud.is_empty() {
+        let stamp = dict_stamp(&path, &jpath);
+        let newly_paired = paired_count != last_paired_count;
+        last_paired_count = paired_count;
+        if !newly_paired && last_broadcast_hash.is_some() && stamp == last_stamp {
             continue;
         }
-        let snapshot = ud.to_sync_entries();
+        if !newly_paired && last_broadcast_at.map_or(false, |t| t.elapsed() < Duration::from_secs(5)) {
+            continue;
+        }
+        last_stamp = stamp;
+
+        // 优先向引擎取完整快照（含尚未落盘的 journal 新词）；引擎不可用再读磁盘并回放 journal
+        let snapshot = engine_merge_user_dict(Vec::new())
+            .unwrap_or_else(|| load_disk_user_dict(&path).to_sync_entries());
         let hash = UserDict::user_dict_hash(&snapshot);
-        if last_broadcast_hash.as_deref() == Some(hash.as_str()) {
+        let same_as_last = last_broadcast_hash.as_deref() == Some(hash.as_str());
+        last_broadcast_hash = Some(hash);
+        if snapshot.is_empty() || (same_as_last && !newly_paired) {
             continue;
         }
-        last_broadcast_hash = Some(hash);
+        last_broadcast_at = Some(std::time::Instant::now());
         sync_service.broadcast_user_dict(&snapshot).await;
     }
 }

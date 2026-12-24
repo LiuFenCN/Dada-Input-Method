@@ -389,6 +389,14 @@ impl HwNet {
 
     /// 识别：返回 top-k 字符（按得分降序）。
     pub fn recognize(&self, strokes: &[Vec<(f32, f32)>], top_k: usize) -> Vec<char> {
+        self.recognize_scored(strokes, top_k)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    /// 与 [`recognize`](Self::recognize) 相同，但同时返回原始 logits（供组合英数结果时观察置信度）。
+    pub fn recognize_scored(&self, strokes: &[Vec<(f32, f32)>], top_k: usize) -> Vec<(char, f32)> {
         let input = self.preprocess(strokes);
         let logits = self.forward(&input);
         let mut idx: Vec<usize> = (0..logits.len()).collect();
@@ -400,7 +408,7 @@ impl HwNet {
         idx.sort_unstable_by(|&a, &b| {
             logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal)
         });
-        idx.into_iter().map(|i| self.chars[i]).collect()
+        idx.into_iter().map(|i| (self.chars[i], logits[i])).collect()
     }
 
     pub fn num_classes(&self) -> usize {

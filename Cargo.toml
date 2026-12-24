@@ -62,8 +62,19 @@ vault-core = { path = "../Digital asset account/daa/crates/vault-core", optional
 # Windows-specific
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.20"
+# 【v385】命名管道 IPC（按登录会话命名，取代固定 TCP 5557）
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
 windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -76,6 +87,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
     # 游戏兼容输入通道（src/game_ime.rs）：低级键盘钩子 + SendInput 上屏
     "Win32_UI_Input_KeyboardAndMouse",

@@ -1278,3 +1278,11 @@
 注意安全=stay safe
 慢点开=drive slowly
 欢迎下次再来=welcome back again
+
+# 常用双字词补充（v382）
+# 说明：候选直翻只在首位命中本词表时出现。`zhi dao` 的首位随输入在
+# 指导/知道/直到/制导 之间跳，四个都得收，否则改了首选就没译文。
+指导=guide
+直到=until
+制导=guidance
+

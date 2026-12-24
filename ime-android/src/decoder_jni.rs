@@ -189,9 +189,9 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_init(
         );
         let dir: String = jstr(&mut env, &dict_dir);
         log::info!("[DecoderJNI] init dict_dir={}", dir);
-        // Android 端无五笔键盘：跳过 wubi86.dict.yaml 加载，省 ~25MB native 内存
-        // （输入法内存过大是系统 LMK 杀进程/卡死的根因之一）。
-        ime_core::decoder::dict::set_skip_wubi(true);
+        // 【v382】安卓端恢复加载 wubi86.dict.yaml（五笔已进入本端功能矩阵）。
+        // 代价是常驻多约 25MB native 内存，用户已知情；此前这里是 set_skip_wubi(true)。
+        ime_core::decoder::dict::set_skip_wubi(false);
         let dict = Dict::from_rime_dict_dir(Path::new(&dir));
         if dict.char_by_syll.is_empty() {
             log::error!("[DecoderJNI] dict empty (check path): {}", dir);
@@ -356,6 +356,50 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputStroke(
         // 【哒哒输入法】候选截断：见 MAX_CAND 注释（安卓单键热路径性能）。
         let items: Vec<String> = items.into_iter().take(MAX_CAND).collect();
         to_jstring_array(&mut env, &items)
+    })
+}
+
+
+/// Java: DecoderNative.wubiSyncState(input: String): String
+///
+/// 五笔一次拉全部状态（对齐九键 t9SyncState 的「一次 JNI 拿齐」做法）：
+/// 行1 = 组字串（大写码串，如 "KHLG"）
+/// 行2 = 候选（`\u0001` 分隔）
+/// 行3 = 自动上屏词（四码全码且该码位只有一个候选时非空，Kotlin 侧据此直接上屏）
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_wubiSyncState(
+    mut env: JNIEnv,
+    _class: JClass,
+    input: JString,
+) -> jstring {
+    ffi_guard!(std::ptr::null_mut(), {
+        let s = jstr(&mut env, &input);
+        let (code, cands, auto) = match get_session() {
+            Some(g) => {
+                let mut sess = g.lock().unwrap_or_else(|e| e.into_inner());
+                let cands: Vec<String> = sess.input_wubi(&s).into_iter().take(MAX_CAND).collect();
+                // 字根码只收字母并截到 4 码（与 Rust 侧 normalize_wubi 同规则）
+                let code: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_uppercase())
+                    .take(4)
+                    .collect();
+                // 四码唯一 → 直接上屏（86 版惯例，与 PC 端 tsf_proto 的 redecode_wubi 一致）
+                let auto = if code.chars().count() == 4 && cands.len() == 1 {
+                    cands[0].clone()
+                } else {
+                    String::new()
+                };
+                (code, cands, auto)
+            }
+            None => (String::new(), Vec::new(), String::new()),
+        };
+        let payload = format!("{code}\n{}\n{auto}", cands.join("\u{1}"));
+        match env.new_string(payload) {
+            Ok(js) => js.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
     })
 }
 

@@ -8,6 +8,20 @@ pub mod engine;
 pub mod server;
 pub mod http_server;
 pub mod config_api;
+/// 一次性凭据剪贴板：不进 Win+V / 云剪贴板 / 局域网同步，45 秒自动清空。
+#[cfg(windows)]
+pub mod clipboard_sec;
+/// 输入统计：字数 / 词频 / 速度 / 日序列（只落本机，可关可清）
+pub mod stats;
+/// 【v385】安装资源清单（manifest）校验 + 安装版本标记
+pub mod asset_manifest;
+/// 【v385】按登录会话命名的引擎 IPC 命名管道（取代固定 TCP 5557）
+#[cfg(windows)]
+pub mod pipe_io;
+/// 【v386】单例 UI 进程（dada_ui.exe）与宿主 DLL 的上屏约定 / 手写悬浮窗
+pub mod ui_protocol;
+#[cfg(windows)]
+pub mod hw_window;
 /// 自研输入法解码核心（替换 Rime 解码层：全拼/T9/双拼/笔画/英文）
 pub mod decoder;
 /// 密码保险箱（KeePass kdbx4 存储 + 主密码解锁 + 条目/分组管理）

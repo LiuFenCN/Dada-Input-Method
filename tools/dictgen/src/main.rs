@@ -55,7 +55,7 @@ const MAX_PHRASE_LEN: usize = 8;
 const CHECK_TOP_N: usize = 50_000;
 
 /// 可选分类词库 → THUOCL 词表映射（id 与引擎 `OPTIONAL_DICTS` 一一对应）。
-/// `net`（网络流行语）暂无宽松许可数据源，待补；缺失时引擎自动跳过。
+/// `net`（网络流行语）来自人工整理、自带注音的 `data/net_words.txt`（见 build_net_category）。
 const CATEGORY_SOURCES: &[(&str, &[&str])] = &[
     ("idiom", &["chengyu"]),
     ("place", &["diming"]),
@@ -258,6 +258,13 @@ fn main() {
         );
         println!("[dictgen] 分类词库 {}：{} 条", id, entries.len());
         write_dict(&out_dir.join(format!("{}.dict", id)), &entries);
+    }
+
+    // 网络热词（人工整理词表 + 手写拼音，不依赖外部许可数据）
+    let net_entries = build_net_category(&manifest_dir.join("data/net_words.txt"), &blocklist);
+    println!("[dictgen] 分类词库 net：{} 条", net_entries.len());
+    if !net_entries.is_empty() {
+        write_dict(&out_dir.join("net.dict"), &net_entries);
     }
 
     if let Some(dir) = check_dir {
@@ -725,6 +732,52 @@ fn build_category(
                 weight: merged[w],
             });
         }
+    }
+    sort_entries(&mut out);
+    out
+}
+
+/// 构建可选分类词库 `net.dict`：读取 `data/net_words.txt`（每行 `词\t拼音\t权重`）。
+/// 只收纯汉字词条、拼音音节数必须与字数一致，权重钳制在分类词库上限内。
+fn build_net_category(path: &Path, blocklist: &HashSet<String>) -> Vec<Entry> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Entry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').map(|s| s.trim()).collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let word = f[0];
+        let n = word.chars().count();
+        if n < 2 || n > MAX_WORD_LEN || blocklist.contains(word) || !seen.insert(word.to_string()) {
+            continue;
+        }
+        // 只收纯汉字（跳过含英文/符号的词条，避免拼音与字形不匹配）
+        if !word.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+            continue;
+        }
+        let syllables: Vec<&str> = f[1].split_whitespace().collect();
+        if syllables.len() != n || !syllables.iter().all(|s| valid_reading(s)) {
+            eprintln!("[dictgen] net 跳过（拼音不匹配）: {}", word);
+            continue;
+        }
+        let weight: u64 = f[2]
+            .parse::<u64>()
+            .unwrap_or(100)
+            .clamp(1, CATEGORY_MAX_WEIGHT);
+        out.push(Entry {
+            word: word.to_string(),
+            pinyin: syllables.join(" "),
+            weight,
+            colloc: false,
+        });
     }
     sort_entries(&mut out);
     out

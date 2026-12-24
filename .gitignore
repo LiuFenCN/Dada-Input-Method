@@ -197,3 +197,10 @@ packaging-win/staging/
 
 # ===== keyviz 自测输出（每次 --selftest 生成，属于运行期产物）=====
 /keyviz-rust/keyviz_selftest.txt
+# ===== 本机一次性产物收口（2026-12-24 开源前）=====
+/are
+/*.reg
+/index.html
+/dadashurufa-intro.html
+/lib/
+/tools/dictgen/out_before_colloc/

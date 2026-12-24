@@ -275,7 +275,7 @@ export default function UserDictPage({ state }: { state: AppState }) {
     <div className="mx-auto w-full max-w-4xl space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">词库管理</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">词库管理</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {view === "list"
               ? `共 ${total} 个词库 · 修改即时生效`

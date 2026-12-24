@@ -21,6 +21,7 @@ pub mod translate;
 pub mod tone_pinyin;
 pub mod pinyin_text;
 pub mod handwriting;
+pub mod hw_ascii;
 pub mod hw_nn;
 pub mod multilang;
 pub mod assoc_seed;

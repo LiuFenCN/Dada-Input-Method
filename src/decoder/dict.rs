@@ -1201,9 +1201,15 @@ pub(crate) fn load_wubi_path(d: &mut Dict, dir: &Path) {
     d.wubi_entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 }
 
-/// 从同目录 `en.dict.yaml` / `en_ext.dict.yaml` 加载英文词表（缺失跳过）。
+/// 从同目录加载英文词表（缺失跳过）。
+///
+/// 加载顺序 / 优先级：
+/// - `en_builtin.dict.yaml`：**自建基础词表**（v382 起，项目自有数据，
+///   `lib/dicts/en_builtin.dict.yaml` + `src/decoder/en_common.txt` 同源）；
+/// - `en.dict.yaml` / `en_ext.dict.yaml`：旧 rime-ice 表的名字，GPL 来源已从
+///   发行包删除，这里只保留读取路径，兼容用户本地残留的大词表（有则用、无则跳过）。
 pub(crate) fn load_english_path(d: &mut Dict, dir: &Path) {
-    for fname in ["en.dict.yaml", "en_ext.dict.yaml"] {
+    for fname in ["en_builtin.dict.yaml", "en.dict.yaml", "en_ext.dict.yaml"] {
         let p = dir.join(fname);
         let content = match std::fs::read_to_string(&p) {
             Ok(c) => c,
@@ -1283,6 +1289,8 @@ pub(crate) fn load_custom_phrases_path(
         Ok(c) => c,
         Err(_) => return,
     };
+    // 【v385】收集本次显式条目，供循环结束后补「首字母触发」自动编码
+    let mut phrase_rows: Vec<(String, String, u64)> = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("---")
@@ -1318,6 +1326,7 @@ pub(crate) fn load_custom_phrases_path(
             .entry(code.clone())
             .or_default()
             .push((text.to_string(), weight));
+        phrase_rows.push((code.clone(), text.to_string(), weight));
         // 整词拼音索引：编码是拼音串时（如 nihao）全拼整词层也能命中
         if is_alnum_code {
             let wi = pool_word_fast(&mut d.word_pool, pool_idx, text);
@@ -1335,6 +1344,49 @@ pub(crate) fn load_custom_phrases_path(
                 .or_default()
                 .push((wi, weight));
         }
+    }
+    // 【v385】首字母触发：中文常用语自动补一条「每字拼音首字母」编码
+    // （例：今天天气不错 → jttqbc），和显式触发码并存。仅在：
+    //   · 文本 2~12 个字符且每字都能查到读音（纯中文短语）；
+    //   · 自动码没有被任何显式条目占用、也没有重复挂同一文本；
+    // 才追加，且权重比显式码低 1，命中时显式码仍排在前面。
+    for (code, text, weight) in &phrase_rows {
+        let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if chars.len() < 2 || chars.len() > 12 {
+            continue;
+        }
+        let mut initials = String::new();
+        let mut ok = true;
+        for ch in &chars {
+            let key = ch.to_string();
+            match d.word_to_pinyin.get(&key) {
+                Some((sp, _)) => match sp.chars().next() {
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        initials.push(c.to_ascii_lowercase());
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                },
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || initials.is_empty() || &initials == code {
+            continue;
+        }
+        // 显式码优先：自动首字母码不能顶替用户手配的触发码
+        if phrase_rows.iter().any(|(c2, _, _)| c2 == &initials) {
+            continue;
+        }
+        let list = d.word_by_code.entry(initials).or_default();
+        if list.iter().any(|(w, _)| w == text) {
+            continue;
+        }
+        list.push((text.clone(), weight.saturating_sub(1).max(1)));
     }
     for v in d.word_by_code.values_mut() {
         v.sort_by(|a, b| b.1.cmp(&a.1));

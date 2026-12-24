@@ -4,23 +4,23 @@ import { cn } from "@/lib/utils";
 type Variant = "default" | "secondary" | "outline" | "ghost" | "destructive";
 type Size = "default" | "sm" | "lg" | "icon";
 
-// 液态玻璃按钮：半透明主色 + backdrop-filter 微模糊（强度由 .btn-glass 提供）。
-// 用 85%/95% 而非纯色，是为了让背后的光斑能透出一点点 —— 这是玻璃感的关键；
-// 但保持足够不透明，避免「字压在彩色光斑上看不清」。
+// 【v388 Apple 风】实色系统控件，去掉玻璃按钮的厚重高光；轮廓按钮保持轻量描边。
 const variants: Record<Variant, string> = {
-  default: "bg-primary/85 text-primary-foreground hover:bg-primary/95",
-  secondary: "bg-secondary/70 text-secondary-foreground hover:bg-secondary/90",
+  default:
+    "bg-primary text-primary-foreground shadow-[0_1px_2px_rgba(0,0,0,.08)] hover:bg-primary/90",
+  secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
   outline:
-    "border border-border bg-foreground/5 hover:bg-foreground/10 hover:text-accent-foreground",
-  ghost: "hover:bg-foreground/10 hover:text-accent-foreground",
-  destructive: "bg-destructive/88 text-destructive-foreground hover:bg-destructive/95",
+    "border border-border bg-card/60 text-foreground hover:bg-foreground/[0.05] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
+  ghost: "text-foreground hover:bg-foreground/[0.06] dark:hover:bg-white/[0.08]",
+  destructive:
+    "bg-destructive text-destructive-foreground shadow-[0_1px_2px_rgba(0,0,0,.08)] hover:bg-destructive/90",
 };
 
 const sizes: Record<Size, string> = {
-  default: "h-9 px-4 py-2",
-  sm: "h-8 rounded-lg px-3 text-xs",
-  lg: "h-10 rounded-xl px-8",
-  icon: "h-9 w-9",
+  default: "h-8 px-3.5 text-[13px]",
+  sm: "h-7 px-2.5 text-xs",
+  lg: "h-9 px-5 text-[13px]",
+  icon: "h-8 w-8",
 };
 
 export interface ButtonProps
@@ -34,8 +34,8 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     return (
       <button
         className={cn(
-          "btn-glass inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+          "btn-glass inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] font-medium",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
           "disabled:pointer-events-none disabled:opacity-50",
           variants[variant],
           sizes[size],

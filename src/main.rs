@@ -968,6 +968,13 @@ async fn monitor_clipboard(sync_service: Arc<SyncService>, vault_service: Arc<Va
                     prev_image_hash = None;
                 }
             } else {
+            // 一次性凭据剪贴板不参与局域网同步。
+            if clipboard_is_sensitive() {
+                last_text = None;
+                last_image_hash = None;
+                prev_image_hash = None;
+                continue;
+            }
             let text = read_clipboard_text();
             if let Some(text) = text {
                 if text.len() > 0 && text.len() < 1024 * 1024 {
@@ -1108,6 +1115,120 @@ fn set_clipboard_text(text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+/// 敏感凭据专用剪贴板：能正常粘贴，但不进 Win+V 历史、不上云、不参与
+/// 哒哒自己的局域网剪贴板同步；45 秒后如果内容没被替换就自动清空。
+#[cfg(windows)]
+static SENSITIVE_CLIP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn sensitive_format_id() -> u32 {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let name: Vec<u16> = "DadaSensitiveClipboard"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr())) }
+}
+
+#[cfg(windows)]
+pub(crate) fn clipboard_is_sensitive() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let fmt = sensitive_format_id();
+    fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
+}
+
+#[cfg(windows)]
+unsafe fn set_clipboard_dword(format: u32, value: u32) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+        let ptr = GlobalLock(hglobal);
+        if !ptr.is_null() {
+            *(ptr as *mut u32) = value;
+            let _ = GlobalUnlock(hglobal);
+            let _ = SetClipboardData(format, HANDLE(hglobal.0));
+        }
+    }
+}
+
+/// 写入一次性凭据。返回 false 表示剪贴板被其他程序占用。
+#[cfg(windows)]
+pub(crate) fn set_sensitive_clipboard_text(text: &str) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    if text.is_empty() || text.len() > 1024 * 1024 {
+        return false;
+    }
+
+    unsafe {
+        if OpenClipboard(clipboard_hwnd()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+
+        let wcs: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wcs.len() * 2;
+        let mut text_ok = false;
+        if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let ptr = GlobalLock(hglobal);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wcs.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+                let _ = GlobalUnlock(hglobal);
+                text_ok = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hglobal.0)).is_ok();
+            }
+        }
+
+        if text_ok {
+            // 标记为敏感内容，供自己的剪贴板监控跳过。
+            set_clipboard_dword(sensitive_format_id(), 1);
+            for name in [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+            ] {
+                let wcs: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(wcs.as_ptr()));
+                if fmt != 0 {
+                    set_clipboard_dword(fmt, 0);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+
+        if text_ok {
+            let generation = SENSITIVE_CLIP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(45));
+                if SENSITIVE_CLIP_GEN.load(std::sync::atomic::Ordering::SeqCst) == generation {
+                    clear_sensitive_clipboard();
+                }
+            });
+        }
+        text_ok
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_sensitive_clipboard() {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+    if !clipboard_is_sensitive() {
+        return;
+    }
+    unsafe {
+        if OpenClipboard(clipboard_hwnd()).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
     }
 }
 

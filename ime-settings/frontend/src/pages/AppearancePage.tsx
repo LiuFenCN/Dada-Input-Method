@@ -124,6 +124,7 @@ export default function AppearancePage({
   const [fuzzy, setFuzzy] = useState(state.fuzzy_bits);
   const [tradMode, setTradMode] = useState(state.trad_mode);
   const [quickTranslate, setQuickTranslate] = useState(state.quick_translate);
+  const [cnEnSpace, setCnEnSpace] = useState(state.cn_en_space ?? false);
   const [translateSrcLang, setTranslateSrcLang] = useState(state.translate_src_lang || "auto");
   const [translateTgtLang, setTranslateTgtLang] = useState(state.translate_tgt_lang || "en");
   const [inputLang, setInputLang] = useState(state.input_lang || "zh");
@@ -154,6 +155,8 @@ export default function AppearancePage({
   };
   // 默认全拼：不预选任何双拼方案（仅用户点击后高亮）
   const [dpScheme, setDpScheme] = useState<number | null>(null);
+  // 【v382】当前方案大类：0 全拼 / 1 双拼 / 2 五笔86
+  const [schemaMode, setSchemaMode] = useState<number>(state.schema ?? 0);
   // 日间/夜间自动切换
   const [autoSwitch, setAutoSwitch] = useState(state.theme_auto_switch);
   const [dayScheme, setDayScheme] = useState(state.day_scheme);
@@ -179,6 +182,7 @@ export default function AppearancePage({
 
   const saveDpScheme = (v: number) => {
     setDpScheme(v);
+    setSchemaMode(1);
     api.schema(v).then(flash).catch(() => flash());
   };
 
@@ -209,7 +213,7 @@ export default function AppearancePage({
     <div className="mx-auto w-full max-w-3xl space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">外观定制</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">外观定制</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             修改后立即保存并自动生效
           </p>
@@ -351,7 +355,7 @@ export default function AppearancePage({
           )}
         </CardContent>
       </CollapsibleCard>
-      <CollapsibleCard title={'输入方案'} desc={'全拼 / 双拼。小鹤双拼验证：打 nihc 出「你好」（c=ao）'}>
+      <CollapsibleCard title={'输入方案'} desc={'全拼 / 双拼 / 五笔86。小鹤双拼验证：打 nihc 出「你好」（c=ao）；五笔验证：打 khlg 出「中国」'}>
         <CardContent>
           <div className="flex flex-wrap gap-2">
             {[
@@ -363,27 +367,40 @@ export default function AppearancePage({
               { v: 4, label: "搜狗双拼" },
               { v: 5, label: "紫光双拼" },
               { v: 6, label: "星空双拼" },
-            ].map((x) => (
-              <button
-                key={x.v}
-                onClick={() => {
-                  if (x.v < 0) {
-                    setDpScheme(null);
-                    api.schema(-1).then(flash).catch(() => flash());
-                  } else {
-                    saveDpScheme(x.v);
-                  }
-                }}
-                className={cn(
-                  "rounded-full border px-3 py-1.5 text-xs font-medium",
-                  (x.v < 0 ? dpScheme === null : dpScheme === x.v)
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-input text-muted-foreground",
-                )}
-              >
-                {x.label}
-              </button>
-            ))}
+              { v: 100, label: "五笔86" },
+            ].map((x) => {
+              const active =
+                x.v >= 100
+                  ? schemaMode === 2
+                  : x.v < 0
+                    ? schemaMode === 0
+                    : schemaMode === 1 && dpScheme === x.v;
+              return (
+                <button
+                  key={x.v}
+                  onClick={() => {
+                    if (x.v >= 100) {
+                      setSchemaMode(2);
+                      api.schemaMode(2).then(flash).catch(() => flash());
+                    } else if (x.v < 0) {
+                      setDpScheme(null);
+                      setSchemaMode(0);
+                      api.schemaMode(0).then(flash).catch(() => flash());
+                    } else {
+                      saveDpScheme(x.v);
+                    }
+                  }}
+                  className={cn(
+                    "rounded-full border px-3 py-1.5 text-xs font-medium",
+                    active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-input text-muted-foreground",
+                  )}
+                >
+                  {x.label}
+                </button>
+              );
+            })}
           </div>
         </CardContent>
       </CollapsibleCard>
@@ -625,6 +642,18 @@ export default function AppearancePage({
               onCheckedChange={(v) => {
                 setQuickTranslate(v);
                 saveExtra({ quick_translate: v });
+              }}
+            />
+          </Row>
+          <Row
+            title="中英之间自动补空格"
+            desc="打完中文紧接着打英文/数字时，在交界处补一个半角空格。默认关闭：多数场景下这个空格是多余的。"
+          >
+            <Switch
+              checked={cnEnSpace}
+              onCheckedChange={(v) => {
+                setCnEnSpace(v);
+                saveExtra({ cn_en_space: v });
               }}
             />
           </Row>

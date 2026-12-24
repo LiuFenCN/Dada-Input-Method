@@ -26,19 +26,20 @@ fn wide(s: &str) -> Vec<u16> {
 fn activate_existing() {
     let title = wide("哒哒输入法设置");
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+        // 首次打开时窗口可能还在初始化，短暂轮询几次避免「点了没反应」
+        for _ in 0..40 {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
 }
 
 fn main() {
-    // 配置路径统一迁移：把旧 data\weasel.custom.yaml 的关键字段合并进
-    // %APPDATA%\Rime\weasel.custom.yaml（后端实际读取位置）
-    config::migrate_legacy_custom();
-
     // 解析 --port N（测试用固定端口；缺省随机端口）
     let args: Vec<String> = std::env::args().collect();
     let requested_port: u16 = args
@@ -49,7 +50,7 @@ fn main() {
 
     // 单实例守卫：已存在实例则激活并退出（不杀进程，避免目录损坏）
     let name = wide(MUTEX_NAME);
-    unsafe {
+    let mutex_handle = unsafe {
         let mutex = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         let existed = GetLastError() == ERROR_ALREADY_EXISTS;
         if existed {
@@ -57,13 +58,19 @@ fn main() {
             CloseHandle(mutex);
             return;
         }
-        // 保持句柄存活至进程结束（绑定到 _，随进程退出自动释放）
-        let _ = mutex;
-    }
+        mutex
+    };
+
+    // 配置路径统一迁移：把旧 data\weasel.custom.yaml 的关键字段合并进
+    // %APPDATA%\Rime\weasel.custom.yaml（后端实际读取位置）
+    // 放在单实例检查之后：重复点击托盘设置时直接激活窗口，不做多余磁盘读取。
+    config::migrate_legacy_custom();
 
     let port = httpd::start_with_port(requested_port);
     if let Err(e) = webview::run(port) {
         eprintln!("WebView 启动失败: {e}");
+        unsafe { CloseHandle(mutex_handle) };
         std::process::exit(1);
     }
+    unsafe { CloseHandle(mutex_handle) };
 }

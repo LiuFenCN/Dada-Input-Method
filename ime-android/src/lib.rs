@@ -122,8 +122,8 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
         let mut last_hash = String::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // 1) 接收对端词库快照 → 合并进解码会话（幂等，max 不膨胀）
-            if let Some((entries, _hash)) = sync_for_ud.take_user_dict() {
+            // 1) 接收对端词库快照 → 合并进解码会话（FIFO 队列，多设备同时推送不丢；幂等 max 不膨胀）
+            while let Some((entries, _hash)) = sync_for_ud.take_user_dict() {
                 let changed = crate::decoder_jni::access_session_mut(|s| {
                     s.merge_user_dict_entries(&entries)
                 })
@@ -132,13 +132,17 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
                     log::info!("[SYNC] 合并对端词库进解码会话: {} 条目变更", changed);
                 }
             }
-            // 2) 广播本地快照给已配对设备：仅本地词库有变更时才全量快照 + 哈希，
-            //    内容未变不重复广播；无变更时仅轻量检查（几乎不持解码锁）。
+            // 2) 广播本地快照给已配对设备：
+            //    - 首次配对后即使本地词库没有新变更（!dirty）也主动发一次完整快照，
+            //      否则新配对设备要等本机下次打字才能收到词库；
+            //    - 之后仅本地词库有变更时才全量快照 + 哈希，内容未变不重复广播。
             if sync_for_ud.get_paired().is_empty() {
+                last_hash.clear();
                 continue;
             }
+            let need_initial = last_hash.is_empty();
             let snapshot = crate::decoder_jni::access_session_mut(|s| {
-                if !s.user_dict_dirty() {
+                if !s.user_dict_dirty() && !need_initial {
                     return None;
                 }
                 s.mark_user_dict_clean();
@@ -146,11 +150,9 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_init(
             })
             .flatten();
             let Some(snapshot) = snapshot else { continue; };
-            if snapshot.is_empty() {
-                continue;
-            }
             let hash = UserDict::user_dict_hash(&snapshot);
-            if hash == last_hash {
+            if snapshot.is_empty() || hash == last_hash {
+                last_hash = hash;
                 continue;
             }
             last_hash = hash;

@@ -27,6 +27,8 @@ enum class SkbMenuMode {
     PinyinHandWriting,
     Pinyin26Double,
     PinyinStroke,
+    /** 【v382】五笔86（复用 26 键布局） */
+    PinyinWubi,
     ClipBoard,
     ClearClipBoard,
     Phrases,

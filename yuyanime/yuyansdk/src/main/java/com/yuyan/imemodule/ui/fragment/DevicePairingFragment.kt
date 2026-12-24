@@ -194,13 +194,18 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
 
         // 收到对端配对请求 → 弹确认框（蓝牙式）
         obj.optJSONArray("pending_requests")?.let { arr ->
+            val currentIds = mutableSetOf<String>()
             for (i in 0 until arr.length()) {
                 val pr = arr.getJSONObject(i)
                 val rid = pr.optString("device_id", "")
-                if (rid.isEmpty() || rid in seenRequests) continue
+                if (rid.isEmpty()) continue
+                currentIds.add(rid)
+                if (rid in seenRequests) continue
                 seenRequests.add(rid)
                 showPairRequestDialog(pr)
             }
+            // 已消失的请求（超时/已处理/对端重发）从已弹记录清理，允许同一设备之后重新发起时再次弹窗
+            seenRequests.retainAll(currentIds)
         }
 
         renderDevices(
@@ -224,10 +229,12 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
         val deviceId = pr.optString("device_id", "")
         val reqCode = pr.optString("code", "")
         if (!isAdded) return
+        var handled = false
         AlertDialog.Builder(requireContext())
             .setTitle(R.string.pair_request_title)
             .setMessage(getString(R.string.pair_request_message, name, reqCode))
             .setPositiveButton(R.string.pair_request_accept) { _, _ ->
+                handled = true
                 if (ImeCore.acceptPairRequestSafe(deviceId)) {
                     val msg = getString(R.string.pair_request_accepted, name)
                     Toast.makeText(requireContext(), msg, Toast.LENGTH_LONG).show()
@@ -235,6 +242,7 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
                 }
             }
             .setNegativeButton(R.string.pair_request_reject) { _, _ ->
+                handled = true
                 if (ImeCore.rejectPairRequestSafe(deviceId)) {
                     val msg = getString(R.string.pair_request_rejected, name)
                     Toast.makeText(requireContext(), msg, Toast.LENGTH_SHORT).show()
@@ -242,8 +250,8 @@ class DevicePairingFragment : Fragment(R.layout.fragment_device_pairing) {
                 }
             }
             .setOnDismissListener {
-                // 用户直接点外部关闭视为拒绝（不回传，仅本地移除，避免误配对）
-                if (ImeCore.rejectPairRequestSafe(deviceId)) {
+                // 用户直接点外部关闭视为拒绝（已点过接受/拒绝时不再重复回传）
+                if (!handled && ImeCore.rejectPairRequestSafe(deviceId)) {
                     status(getString(R.string.pair_request_rejected, name))
                 }
             }

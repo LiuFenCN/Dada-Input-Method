@@ -1322,6 +1322,7 @@ fn settings_rows(t: &ui_config::Tokens) -> Vec<Row> {
             vec![
                 ("全拼".into(), Act::Mode("pinyin"), mode == "pinyin"),
                 ("双拼".into(), Act::Mode("double"), mode == "double"),
+                ("五笔".into(), Act::Mode("wubi"), mode == "wubi"),
                 ("英文".into(), Act::Mode("english"), mode == "english"),
             ],
         ),

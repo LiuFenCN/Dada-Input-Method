@@ -109,10 +109,12 @@ pub struct State {
 }
 
 impl State {
-    /// 托盘图标上的字：中/双/英（英文档必须一眼分得出来，否则用户以为打不出中文）
+    /// 托盘图标上的字：中/双/五/英（英文档必须一眼分得出来，否则用户以为打不出中文；
+    /// 五笔同理——字根码只收 a–y，误当成拼音会以为"坏了"）
     pub fn glyph(&self) -> &'static str {
         match self.mode.as_str() {
             "双拼" => "双",
+            "五笔" => "五",
             "英文" => "英",
             _ => "中",
         }
@@ -227,11 +229,12 @@ impl Default for EngineConf {
     }
 }
 
-/// conf 里的档位（`pinyin`/`double`/`english`）→ 运行态与界面用的中文名。
-/// 与 `dada-ibus.rs::Mode::name()` 逐串一致 —— 托盘按这个名字取"中/双/英"。
+/// conf 里的档位（`pinyin`/`double`/`wubi`/`english`）→ 运行态与界面用的中文名。
+/// 与 `dada-ibus.rs::Mode::name()` 逐串一致 —— 托盘按这个名字取"中/双/五/英"。
 pub fn mode_display(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "double" | "dp" | "双拼" => "双拼",
+        "wubi" | "wb" | "五笔" | "五笔86" => "五笔",
         "english" | "en" | "英文" => "英文",
         _ => "全拼",
     }

@@ -4,20 +4,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "[1/5] cargo 构建 dada_tsf / dada_engine ..."
+echo "[1/6] cargo 构建 dada_tsf / dada_engine / dada_ui ..."
 cargo build --release -p dada-tsf
-cargo build --release -p ime-core --bin dada_engine
-echo "[2/5] cargo 构建 ime_settings ..."
+cargo build --release -p ime-core --bin dada_engine --bin dada_ui
+echo "[2/6] cargo 构建 ime_settings ..."
 ( cd ime-settings && cargo build --release )
 
-echo "[3/5] dictgen 生成词库 ..."
+echo "[3/6] dictgen 生成词库 ..."
 STAGING="$PWD/packaging-win/staging"
 rm -rf "$STAGING"
 mkdir -p "$STAGING/data/decoder"
 cargo run --release -p dictgen -- --out "$STAGING/data/decoder"
 
-echo "[4/5] 组装暂存区 ..."
-cp target/release/dada_tsf.dll target/release/dada_engine.exe "$STAGING/"
+echo "[4/6] 组装暂存区 ..."
+cp target/release/dada_tsf.dll target/release/dada_engine.exe target/release/dada_ui.exe "$STAGING/"
 cp ime-settings/target/release/ime-settings.exe "$STAGING/ime_settings.exe"
 cp assets/dada_zh.ico assets/dada_zh_dark.ico assets/dada_zh_light.ico \
    assets/dada_en.ico assets/dada_en_dark.ico assets/dada_en_light.ico \
@@ -28,13 +28,38 @@ cp licenses/THIRD_PARTY.txt "$STAGING/"
 cp /cygdrive/c/Windows/System32/vcruntime140.dll \
    /cygdrive/c/Windows/System32/vcruntime140_1.dll "$STAGING/"
 
+# 五笔 / 英文自建 / 网络流行语 / 扩展自定义（真源在安卓 assets decoder 目录；
+# stroke.dict.yaml 笔画仅安卓键盘，PC 不随包）。
+DECODER_SRC="yuyanime/yuyansdk/src/main/assets/decoder"
+cp "$DECODER_SRC/wubi86.dict.yaml" "$DECODER_SRC/en_builtin.dict.yaml" \
+   "$DECODER_SRC/net.dict.yaml" "$DECODER_SRC/custom_core_extra.dict.yaml" \
+   "$STAGING/data/decoder/"
+[ -f "$DECODER_SRC/dict_version.txt" ] && cp "$DECODER_SRC/dict_version.txt" "$STAGING/data/decoder/"
+
+# 手写 int8 模型（同安卓一套 MBV2-int8 + charset）；fp32 权重 / 训练转换件不随包。
+mkdir -p "$STAGING/models/handwritten-ncnn"
+cp models/hw_mbv2_int8.json models/hw_mbv2_int8.bin "$STAGING/models/"
+cp models/handwritten-ncnn/charset.json "$STAGING/models/handwritten-ncnn/"
+
 # 自定义短语出厂模板（升级时安装器不会覆盖用户已有的）
 cat > "$STAGING/data/decoder/custom_phrases.dict.yaml" <<'EOF'
 # 自定义短语：编码 -> 短语（每行一条，Tab 分隔；升级安装不会覆盖本文件）
 EOF
 
-echo "[5/5] makensis ..."
+# 【v385】安装资源清单 + 安装版本标记：引擎启动时按 data/manifest.txt 做 md5 校验，
+# 把 data/install_version.txt 写进日志。custom_phrases.dict.yaml 属于用户可编辑文件
+# （升级不覆盖），不进清单，否则用户一改就报 mismatch。
+echo "[5/6] 生成资源清单 manifest + 版本标记 ..."
 STAMP=$(date +%Y%m%d%H%M)
+(
+  cd "$STAGING"
+  find data/decoder models -type f ! -name 'custom_phrases.dict.yaml' | LC_ALL=C sort | while read -r f; do
+    printf '%s  %s\n' "$(md5sum "$f" | awk '{print $1}')" "$f"
+  done > data/manifest.txt
+  printf '%s\n' "$STAMP" > data/install_version.txt
+)
+
+echo "[6/6] makensis ..."
 mkdir -p publish
 # Git Bash 会把 /D... 参数误当 POSIX 路径转换，禁掉
 MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 \

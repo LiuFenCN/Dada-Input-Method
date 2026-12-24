@@ -130,7 +130,7 @@ export default function PhrasesPage({ state }: { state: AppState }) {
     <div className="mx-auto w-full max-w-3xl space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-semibold">常用语</h2>
+          <h2 className="text-[26px] font-bold tracking-[-0.03em]">常用语</h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             输入触发文本即可上屏对应词条；一个触发文本可对应多条词条，一个词条也可绑定多个触发文本
           </p>

@@ -16,12 +16,25 @@
 
 use std::path::{Path, PathBuf};
 
-use vault_core::{EntryKind, EntrySecrets, NewEntry, Vault};
+use serde::{Deserialize, Serialize};
+use vault_core::{EntryKind, EntrySecrets, NewEntry, Vault, VaultError};
 
 use crate::vault::EntryFull;
 
-/// DAA 默认库位置：`%USERPROFILE%\.daa\daa-vault.sqlite`（与桌面端一致）。
+/// DAA 默认库位置，必须与数字身份桌面端一致：
+/// `DAA_HOME` → `%LOCALAPPDATA%\DAA\daa-vault.sqlite` → `%USERPROFILE%\.daa`。
+///
+/// 旧实现固定用 `%USERPROFILE%\.daa`，但桌面端在 Windows 上默认写
+/// `%LOCALAPPDATA%\DAA`。结果输入法打开的是另一份旧库，用户输入桌面端
+/// 正确主密码仍会报“主密码错误”。
 pub fn default_daa_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("DAA_HOME") {
+        return PathBuf::from(home).join("daa-vault.sqlite");
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("DAA").join("daa-vault.sqlite");
+    }
     let base = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());
@@ -65,10 +78,20 @@ fn secrets_of(e: &EntryFull) -> EntrySecrets {
     }
 }
 
+fn open_error(path: &Path, e: VaultError) -> String {
+    match e {
+        VaultError::InvalidPassword => format!(
+            "DAA 库主密码错误（当前路径：{}）。请确认这里打开的是数字身份桌面端正在用的档案",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// 打开已有 DAA 库；不存在则新建。主密码策略由 `vault-core` 决定（≥12 位）。
 fn open_or_create(path: &Path, master_password: &str) -> Result<Vault, String> {
     if path.exists() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-        Vault::open(path, master_password).map_err(|e| e.to_string())
+        Vault::open(path, master_password).map_err(|e| open_error(path, e))
     } else {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -122,7 +145,8 @@ pub fn export_entries(
 
 /// DAA 库 → 输入法条目。`tags` 还原成分组路径；没有 tags 的归到 `["DAA"]`。
 pub fn import_entries(daa_path: &Path, master_password: &str) -> Result<Vec<EntryFull>, String> {
-    let mut vault = Vault::open(daa_path, master_password).map_err(|e| e.to_string())?;
+    let mut vault = Vault::open(daa_path, master_password)
+        .map_err(|e| open_error(daa_path, e))?;
     let metas = vault.list_entries().map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(metas.len());
     for m in metas {
@@ -143,6 +167,84 @@ pub fn import_entries(daa_path: &Path, master_password: &str) -> Result<Vec<Entr
         });
     }
     Ok(out)
+}
+
+/// One credential selected by the user inside DAA.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaaAccess {
+    pub request_id: String,
+    pub id: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub totp_secret: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentEndpoint {
+    port: Option<u16>,
+    token: Option<String>,
+    unlocked: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentRequest<'a> {
+    hint: &'a str,
+    purpose: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentError {
+    error: String,
+}
+
+fn agent_endpoint_path() -> PathBuf {
+    let base = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join(".daa").join("agent-endpoint.json")
+}
+
+/// Ask the running DAA desktop app for credentials for `hint` (domain/app).
+/// `hint` may be empty: then DAA lists recent entries and the user chooses.
+/// The caller deliberately does not choose an entry: DAA shows candidates and
+/// the user selects which entry + fields to release.
+pub fn request_access(hint: &str) -> Result<DaaAccess, String> {
+    let hint = hint.trim();
+    let raw = std::fs::read_to_string(agent_endpoint_path())
+        .map_err(|_| "数字身份未运行或尚未解锁，请先打开数字身份".to_string())?;
+    let ep: AgentEndpoint = serde_json::from_str(&raw)
+        .map_err(|_| "数字身份端点文件损坏，请重启数字身份".to_string())?;
+    if ep.unlocked == Some(false) || ep.token.as_deref().unwrap_or("").is_empty() {
+        return Err("数字身份已锁定，请先在数字身份里解锁".into());
+    }
+    let port = ep.port.ok_or_else(|| "数字身份服务尚未启动".to_string())?;
+    let token = ep.token.unwrap_or_default();
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(200))
+        .build()
+        .map_err(|e| format!("创建请求失败：{e}"))?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/v1/request"))
+        .bearer_auth(&token)
+        .header("X-DAA-Client", "dadashurufa")
+        .json(&AgentRequest {
+            hint,
+            purpose: "login_fill",
+        })
+        .send()
+        .map_err(|e| format!("无法连接数字身份：{e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = resp
+            .json::<AgentError>()
+            .map(|e| e.error)
+            .unwrap_or_else(|_| format!("数字身份返回 HTTP {status}"));
+        return Err(msg);
+    }
+    resp.json::<DaaAccess>()
+        .map_err(|e| format!("数字身份返回格式异常：{e}"))
 }
 
 #[cfg(test)]

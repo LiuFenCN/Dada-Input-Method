@@ -68,6 +68,9 @@ pub struct UserDictSyncReq {
     pub timestamp: u64,
     #[serde(default)]
     pub hash: String,
+    /// 发送方 HTTP 同步端口（用于对端地址变化时刷新已配对记录；旧版为空）
+    #[serde(default)]
+    pub port: u16,
 }
 
 /// 设备信息
@@ -293,8 +296,9 @@ pub struct SyncService {
     pub ai_stats_rx: Arc<Mutex<Option<AiStatsData>>>,
     /// 收到的图片/文件负载
     pub payload_rx: Arc<Mutex<Option<PayloadItem>>>,
-    /// 收到的词库/自学习快照（对端全量 entries + 内容哈希），供各端合并进本地 UserDict
-    pub user_dict_rx: Arc<Mutex<Option<(Vec<UserDictEntry>, String)>>>,
+    /// 收到的词库/自学习快照队列（对端全量 entries + 内容哈希），供各端合并进本地 UserDict。
+    /// 使用 FIFO 队列而非单槽：多台已配对设备同时推送时不会互相覆盖丢快照。
+    pub user_dict_rx: Arc<Mutex<std::collections::VecDeque<(Vec<UserDictEntry>, String)>>>,
     /// 最近一次广播的剪贴板内容哈希（去重，避免重复广播）
     last_clipboard_hash: Arc<Mutex<String>>,
     /// 最近一次广播的词库快照哈希（去重，避免重复广播同一快照）
@@ -303,6 +307,8 @@ pub struct SyncService {
     pending_requests: Arc<Mutex<Vec<PairRequest>>>,
     /// 最近一次配对结果（发起方轮询 status 取走，用于提示"对方已接受/拒绝"）
     last_pair_result: Arc<Mutex<Option<PairResult>>>,
+    /// 最近一次词库同步时间（秒，0=从未同步；用于配对页展示）
+    last_user_dict_sync_at: Arc<Mutex<u64>>,
 }
 
 impl SyncService {
@@ -344,11 +350,12 @@ impl SyncService {
             clipboard_rx: Arc::new(Mutex::new(None)),
             ai_stats_rx: Arc::new(Mutex::new(None)),
             payload_rx: Arc::new(Mutex::new(None)),
-            user_dict_rx: Arc::new(Mutex::new(None)),
+            user_dict_rx: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             last_clipboard_hash: Arc::new(Mutex::new(String::new())),
             last_user_dict_hash: Arc::new(Mutex::new(String::new())),
             pending_requests: Arc::new(Mutex::new(Vec::new())),
             last_pair_result: Arc::new(Mutex::new(None)),
+            last_user_dict_sync_at: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -418,9 +425,10 @@ impl SyncService {
     pub fn set_pairing_code(&self, code: &str) -> bool {
         if code.is_empty() {
             *self.pairing_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            // 退出配对模式时清空发现列表，避免界面残留上一次的发现结果
+            // 退出配对模式时清空发现列表与待确认请求，避免界面残留过期结果/退出后仍可接受旧请求
             self.devices.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            info!("[SYNC] 退出配对模式，清空发现列表");
+            self.pending_requests.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            info!("[SYNC] 退出配对模式，清空发现列表与待确认请求");
             return true;
         }
         if code.trim().len() < 4 {
@@ -499,6 +507,10 @@ impl SyncService {
 
     /// 待确认配对请求列表（UI 轮询 status 获取；超时 120s 自动清理）。
     pub fn get_pending_requests(&self) -> Vec<PairRequest> {
+        // 非配对模式下不接受任何配对确认（旧请求即使残留也不展示、不可接受）
+        if !self.in_pairing_mode() {
+            return Vec::new();
+        }
         let now = now_secs();
         let mut pending = self.pending_requests.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|p| now.saturating_sub(p.received_at) < 120);
@@ -710,6 +722,15 @@ impl SyncService {
             paired.insert(peer.device_id.clone(), peer);
             !existed
         };
+        // 新增配对设备后清空广播去重记录：下一轮立即把本机词库/剪贴板状态同步给新设备
+        if is_new {
+            if let Ok(mut h) = self.last_user_dict_hash.lock() {
+                h.clear();
+            }
+            if let Ok(mut h) = self.last_clipboard_hash.lock() {
+                h.clear();
+            }
+        }
         self.save_persist();
         info!("[SYNC] 已配对设备保存: {} (is_new={})", name, is_new);
     }
@@ -925,8 +946,8 @@ impl SyncService {
         let listen_self_id = self_id.clone();
         // 监听线程也需要独立的 pairing_code 引用（发送线程已 move 一个）
         let listen_pairing = pairing_code.clone();
-        // 发送线程
-        let send_name = self.device_name();
+        // 发送线程：动态读取设备名（改名后无需重启即可在信标中生效）
+        let send_name = self.device_name.clone();
         std::thread::spawn(move || {
             let sock = match std::net::UdpSocket::bind("0.0.0.0:0") {
                 Ok(s) => s,
@@ -969,11 +990,15 @@ impl SyncService {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 }
+                let cur_name = send_name
+                    .lock()
+                    .map(|n| n.replace('|', " "))
+                    .unwrap_or_else(|e| e.into_inner().replace('|', " "));
                 let msg = format!(
                     "{}{}|{}|{}|{}|1",
                     BEACON_MAGIC,
                     self_id,
-                    send_name,
+                    cur_name,
                     device_type,
                     http_port
                 );
@@ -1188,6 +1213,10 @@ impl SyncService {
     /// 广播剪贴板到所有已配对设备。
     /// 去重：内容哈希与上次广播一致则跳过（避免同一内容反复广播）。
     pub async fn broadcast_clipboard(&self, text: &str) {
+        // 无已配对设备时不能记下去重哈希，否则配对后同样的内容不会再发
+        if self.get_paired().is_empty() {
+            return;
+        }
         let hash = format!("{:x}", default_hash(text));
         {
             let mut last = self.last_clipboard_hash.lock().unwrap_or_else(|e| e.into_inner());
@@ -1313,26 +1342,73 @@ impl SyncService {
             .unwrap_or_default()
     }
 
+    /// 收到对端同步请求时刷新其 IP/端口（设备 DHCP 换地址后无需重新配对即可继续同步）。
+    /// 仅更新已配对设备；返回是否发生变更。
+    pub fn note_peer_endpoint(&self, device_id: &str, addr: &str, port: Option<u16>) -> bool {
+        if device_id.is_empty() {
+            return false;
+        }
+        let changed = {
+            let mut paired = self.paired.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = paired.get_mut(device_id) {
+                let mut c = false;
+                if !addr.is_empty() && p.addr != addr {
+                    p.addr = addr.to_string();
+                    c = true;
+                }
+                if let Some(pt) = port {
+                    if pt != 0 && p.port != pt {
+                        p.port = pt;
+                        c = true;
+                    }
+                }
+                c
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.save_persist();
+            info!("[SYNC] 更新已配对设备地址: {} -> {}:{:?}", device_id, addr, port);
+        }
+        changed
+    }
+
+    /// 最近一次词库同步时间（秒，0=从未同步）
+    pub fn last_user_dict_sync_at(&self) -> u64 {
+        self.last_user_dict_sync_at
+            .lock()
+            .map(|v| *v)
+            .unwrap_or(0)
+    }
+
     /// 收到对端词库/自学习快照（由 HTTP /sync/user_dict 端点调用）。
-    /// 存入缓冲供各端轮询取出并合并进本地 UserDict（双向对等合并由 UserDict::merge_entries 完成）。
+    /// 入队缓冲供各端轮询取出并合并进本地 UserDict（双向对等合并由 UserDict::merge_entries 完成）。
+    /// 用队列 + 上限避免多台设备同时推送时后到覆盖先到。
     pub fn receive_user_dict(&self, entries: Vec<UserDictEntry>, hash: String) -> usize {
         let n = entries.len();
         info!("[SYNC] 收到词库快照: {} entries hash={}", n, hash);
         if let Ok(mut rx) = self.user_dict_rx.lock() {
-            *rx = Some((entries, hash));
+            if rx.len() >= 16 {
+                rx.pop_front();
+            }
+            rx.push_back((entries, hash));
+        }
+        if let Ok(mut at) = self.last_user_dict_sync_at.lock() {
+            *at = now_secs();
         }
         n
     }
 
     /// 取出对端词库快照（每次取一次；返回 entries + 内容哈希）。
     pub fn take_user_dict(&self) -> Option<(Vec<UserDictEntry>, String)> {
-        self.user_dict_rx.lock().ok().and_then(|mut rx| rx.take())
+        self.user_dict_rx.lock().ok().and_then(|mut rx| rx.pop_front())
     }
 
     /// 广播本地词库/自学习快照到所有已配对设备。
     /// 去重：内容哈希与上次广播一致则跳过（合并收敛后两端内容一致，不再重复广播）。
     pub async fn broadcast_user_dict(&self, entries: &[UserDictEntry]) {
-        if entries.is_empty() {
+        if entries.is_empty() || self.get_paired().is_empty() {
             return;
         }
         let hash = crate::decoder::user_dict::UserDict::user_dict_hash(entries);
@@ -1349,7 +1425,11 @@ impl SyncService {
             device_id: self.device_id.clone(),
             timestamp: now_secs(),
             hash,
+            port: self.http_port,
         };
+        if let Ok(mut at) = self.last_user_dict_sync_at.lock() {
+            *at = now_secs();
+        }
         let body = match serde_json::to_string(&req) {
             Ok(b) => b,
             Err(e) => {

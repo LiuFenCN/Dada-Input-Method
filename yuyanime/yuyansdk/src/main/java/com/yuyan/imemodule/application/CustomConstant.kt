@@ -15,6 +15,7 @@ object CustomConstant {
     const val SCHEMA_ZH_DOUBLE_FLYPY = "double_pinyin_" // 小鹤双拼
     const val SCHEMA_ZH_DOUBLE_LX17 = "double_pinyin_ls17" // 乱序17双拼
     const val SCHEMA_ZH_STROKE = "stroke" // 五笔画
+    const val SCHEMA_ZH_WUBI = "wubi" // 【v382】五笔86
     const val YUYAN_IME_REPO = "https://github.com/LiuFenCN/Dada-Input-Method"
     const val LICENSE_URL = "https://github.com/LiuFenCN/Dada-Input-Method/blob/master/LICENSE"
     const val FEEDBACK_TXC_REPO = "https://github.com/LiuFenCN/Dada-Input-Method/issues"
