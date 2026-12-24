@@ -38,7 +38,7 @@ ime-linux/tools/linux-verify/*.png
 # ===== 手写训练产物：唯一副本在本机，不入库（*.bin 已被上面规则挡掉） =====
 # 要长期保留请开 git-lfs 或另设备份；APK 实际用的部署副本在
 # yuyanime/yuyansdk/src/main/assets/decoder/hw/（那个是要入库的）。
-/models/
+/models/*
 
 # ===== 一次性截图 / 临时产物 =====
 __shots/
@@ -229,3 +229,6 @@ packaging-win/staging/
 /check_setting_win.ps1
 /enum_windows.ps1
 /build_weasel_*.bat
+
+# 手写 ASCII 模板：ime-core 的 hw_ascii.rs include_bytes 编译期必需，体积 1.6MB，允许入库
+!/models/hw_ascii.bin

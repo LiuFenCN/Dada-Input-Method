@@ -1,0 +1,52 @@
+[package]
+name = "vault-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Digital asset account encrypted vault core"
+
+[features]
+# `native-store` gates the SQLite-backed persistence layer (store.rs / vault.rs).
+# Desktop & mobile enable it by default. The Web/WASM build disables it so the
+# pure-crypto layer (crypto/models/totp/password_policy/import) can compile to
+# wasm32 without dragging in rusqlite's bundled C SQLite.
+default = ["native-store"]
+native-store = ["dep:rusqlite"]
+# `wasm` routes OS RNG through the browser's crypto.getRandomValues via
+# getrandom's js backend. Enable together with default-features = false.
+wasm = ["getrandom/js", "uuid/js"]
+
+# 说明：本 crate 也作为**跨仓库 path 依赖**被 dadashurufa 的 ime-core 引用
+# （输入法「密码保险箱」与 DAA 联动）。所以依赖写成显式版本而不是
+# `workspace = true` —— 否则在外部 workspace 里解析会报
+# "failed to find workspace root"。改版本时与 daa/Cargo.toml 的
+# [workspace.dependencies] 保持同步，避免同一 workspace 内出现两份实现。
+[dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+# Direct dep so the `wasm` feature can enable its `js` RNG backend.
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
+keepass = "0.13"
+# Pin the AES version keepass uses to 0.9.x (cipher 0.5 ecosystem). Without
+# this anchor, keepass's loose `aes <0.9.3` resolves to 0.8.x (cipher 0.4)
+# and collides with the `cipher 0.5` it also depends on. aes-gcm keeps 0.8.x.
+aes = "=0.9.2"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha1 = "0.10"
+subtle = "2"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+# Only used by the KDBX import round-trip test to generate a fixture.
+keepass = { version = "0.13", features = ["save_kdbx4"] }
