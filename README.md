@@ -1,5 +1,7 @@
 # 哒哒输入法（DadaIME）
 
+> 🔗 项目介绍页：https://liufencn.github.io/Dada-Input-Method/
+
 一款**自研解码核**的跨平台中文输入法，覆盖 **Windows**、**Android** 与 **Linux** 三端。
 
 哒哒输入法由**自研 Rust 解码核**（`ime-core`）驱动：Windows 走自研 TSF 壳（`dada_tsf` / `dada_engine`），Android 走 JNI + YuyanIME 框架，Linux 走 IBus（`ime-linux/`：`dada-ibus` / `dada-panel` / `dada-keyviz`）。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。

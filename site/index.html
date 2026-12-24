@@ -1,0 +1,1374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#C6FF00">
+<title>哒哒输入法 — 打字，本该如此自然。</title>
+<meta name="description" content="哒哒输入法是一款自研 Rust 解码核的离线中文输入法，覆盖 Windows、Android 与 Linux 三端。全拼、双拼、五笔、九键、手写、游戏通道、按键可视化，毛玻璃候选窗与自学习词库，安静、克制、快得几乎没有存在感。">
+<link rel="preconnect" href="https://miaoda.feishu.cn">
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@400;500;700;900&family=Anton&family=Barlow+Condensed:wght@600;700;800&family=JetBrains+Mono:wght@400;700&display=swap">
+<script>document.documentElement.classList.add('js');</script>
+<style>
+/* ============================================================
+   DADAIME // MARATHON-STYLE SYSTEM
+   ============================================================ */
+:root{
+  --ink:#080A08;
+  --ink-2:#10140E;
+  --ink-3:#0D110C;
+  --line:#2C3227;
+  --paper:#F0EEE4;
+  --white:#FCFBF6;
+  --lime:#C6FF00;
+  --orange:#FF4800;
+  --blue:#1C42FF;
+  --magenta:#FF2A8A;
+  --cyan:#00E2EB;
+  --dim:#9BA291;
+  --sans:"Noto Sans SC","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --display:"Anton","Barlow Condensed","Impact","Arial Narrow",sans-serif;
+  --cond:"Barlow Condensed","Arial Narrow",sans-serif;
+  --mono:"JetBrains Mono","Consolas","SFMono-Regular",monospace;
+  --pad:clamp(20px,4vw,40px);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%;background:var(--ink)}
+body{
+  font-family:var(--sans);
+  background:var(--ink);
+  color:var(--paper);
+  line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  overflow-x:hidden;
+}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+::selection{background:var(--lime);color:var(--ink)}
+
+/* grain + scanlines */
+body::before{
+  content:"";position:fixed;inset:0;z-index:9999;pointer-events:none;opacity:.075;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.8'/%3E%3C/svg%3E");
+}
+body::after{
+  content:"";position:fixed;inset:0;z-index:9998;pointer-events:none;opacity:.28;
+  background:repeating-linear-gradient(0deg,rgba(0,0,0,.16) 0 1px,transparent 1px 4px);
+}
+
+/* ============================================================
+   Ticker + Nav
+   ============================================================ */
+.ticker{
+  height:28px;background:var(--lime);color:var(--ink);overflow:hidden;border-bottom:2px solid var(--ink);
+  display:flex;align-items:center;position:relative;z-index:102;
+}
+.ticker-track{
+  display:flex;gap:34px;white-space:nowrap;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.12em;
+  padding-left:34px;animation:ticker 32s linear infinite;
+}
+.ticker-track span{display:inline-flex;align-items:center;gap:34px}
+.ticker-track span::after{content:"✦";font-size:10px}
+@keyframes ticker{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+
+.nav{
+  position:sticky;top:0;z-index:100;height:64px;background:rgba(8,10,8,.92);
+  -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  border-bottom:2px solid var(--lime);
+}
+.nav-inner{
+  max-width:1240px;height:100%;margin:0 auto;padding:0 var(--pad);
+  display:flex;align-items:center;gap:26px;
+}
+.brand{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:900;letter-spacing:.01em;white-space:nowrap;color:var(--paper)}
+.brand-mark{
+  display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;
+  background:var(--lime);color:var(--ink);font-size:16px;font-weight:900;border-radius:4px;
+  box-shadow:3px 3px 0 var(--orange);
+}
+.nav-links{display:flex;align-items:center;gap:20px;margin-left:auto}
+.nav-links a{
+  font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.06em;color:var(--dim);
+  padding:6px 2px;border-bottom:2px solid transparent;transition:color .18s,border-color .18s;white-space:nowrap;
+}
+.nav-links a:hover{color:var(--lime);border-color:var(--lime)}
+.nav-right{display:flex;align-items:center;gap:10px;margin-left:6px}
+.nav-ghost{
+  font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.06em;color:var(--paper);
+  border:1.5px solid #454C3E;padding:7px 13px;border-radius:999px;white-space:nowrap;transition:.18s;
+}
+.nav-ghost:hover{border-color:var(--lime);color:var(--lime)}
+.nav-cta{
+  font-size:13px;font-weight:800;color:var(--ink);background:var(--lime);
+  padding:8px 17px;border-radius:999px;white-space:nowrap;transition:.18s;
+}
+.nav-cta:hover{background:var(--paper)}
+
+/* ============================================================
+   Reveal
+   ============================================================ */
+.js .reveal{opacity:0;transform:translateY(24px);transition:opacity .75s cubic-bezier(.2,.7,.2,1),transform .75s cubic-bezier(.2,.7,.2,1)}
+.js .reveal.in{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation:none !important;transition:none !important}
+  .js .reveal{opacity:1;transform:none}
+}
+
+/* ============================================================
+   Hero — acid lime poster
+   ============================================================ */
+.hero{
+  position:relative;overflow:hidden;background:var(--lime);color:var(--ink);
+  padding:34px 0 76px;border-bottom:2px solid var(--ink);
+}
+.hero-grid-bg{
+  position:absolute;inset:0;pointer-events:none;opacity:.16;
+  background-image:linear-gradient(var(--ink) 1px,transparent 1px),linear-gradient(90deg,var(--ink) 1px,transparent 1px);
+  background-size:64px 64px;
+}
+.hero-bars{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.hero-bars i{position:absolute;display:block}
+.hero-bars i:nth-child(1){width:150px;height:150%;background:var(--ink);left:66%;top:-20%;transform:skewX(-11deg)}
+.hero-bars i:nth-child(2){width:34px;height:150%;background:var(--orange);left:73.6%;top:-20%;transform:skewX(-11deg)}
+.hero-bars i:nth-child(3){width:72px;height:150%;background:var(--ink);left:77.2%;top:-20%;transform:skewX(-11deg)}
+.hero-inner{position:relative;z-index:2;max-width:1240px;margin:0 auto;padding:0 var(--pad)}
+.hero-top{
+  display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;max-width:62%;
+  font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.1em;
+  border-bottom:1.5px solid var(--ink);padding:10px 0 12px;
+}
+.hero-kicker{
+  display:inline-flex;align-items:center;gap:10px;margin-top:30px;
+  font-family:var(--mono);font-size:12px;font-weight:700;letter-spacing:.1em;
+}
+.hero-kicker b{background:var(--ink);color:var(--lime);padding:4px 8px;letter-spacing:.05em}
+.hero-kicker span{opacity:.68}
+.hero-title{
+  margin-top:10px;font-size:clamp(70px,11.2vw,172px);font-weight:900;letter-spacing:-.06em;line-height:.88;
+  color:var(--ink);position:relative;z-index:2;
+}
+.hero-en{
+  font-family:var(--display);font-size:clamp(58px,10.4vw,154px);line-height:.84;letter-spacing:.045em;
+  color:var(--ink);margin-top:-4px;text-shadow:5px 5px 0 rgba(8,10,8,.14);
+}
+.hero-tagline{
+  display:inline-flex;align-items:center;gap:16px;flex-wrap:wrap;max-width:100%;
+  background:var(--ink);color:var(--paper);padding:10px 18px 9px;margin-top:22px;
+  border-radius:3px;transform:rotate(-.5deg);
+}
+.hero-tagline span{font-size:clamp(19px,2.7vw,32px);font-weight:800;letter-spacing:-.02em;line-height:1.1}
+.hero-tagline small{font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.14em;color:var(--lime)}
+.hero-sub{
+  max-width:610px;margin-top:22px;font-size:clamp(15px,1.6vw,18px);line-height:1.7;font-weight:500;color:rgba(8,10,8,.82);
+}
+.hero-actions{display:flex;align-items:center;flex-wrap:wrap;gap:14px 20px;margin-top:30px}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:46px;padding:0 25px;border-radius:999px;font-size:15px;font-weight:800;letter-spacing:.01em;
+  border:2px solid var(--ink);transition:transform .18s,box-shadow .18s,background .18s,color .18s;
+}
+.btn:hover{transform:translateY(-2px)}
+.btn-dark{background:var(--ink);color:var(--lime);box-shadow:5px 5px 0 rgba(8,10,8,.24)}
+.btn-dark:hover{background:var(--orange);color:var(--ink);box-shadow:5px 5px 0 var(--ink)}
+.btn-outline{background:transparent;color:var(--ink)}
+.btn-outline:hover{background:var(--ink);color:var(--lime)}
+.btn-arrow{display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:800;border-bottom:2px solid var(--ink);padding-bottom:2px}
+.btn-arrow:hover{color:var(--orange);border-color:var(--orange)}
+.hero-badges{display:flex;flex-wrap:wrap;gap:8px;margin-top:28px}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.08em;
+  border:1.5px solid var(--ink);padding:5px 11px;border-radius:999px;text-transform:uppercase;
+}
+.pill-lime{background:var(--ink);color:var(--lime);border-color:var(--ink)}
+
+.hero-art{position:absolute;right:-40px;top:150px;width:560px;height:560px;z-index:1;pointer-events:none}
+.crosshair{position:absolute;left:50%;top:50%;width:640px;height:640px;transform:translate(-50%,-50%)}
+.crosshair::before,.crosshair::after{content:"";position:absolute;background:var(--ink);opacity:.7}
+.crosshair::before{left:0;right:0;top:50%;height:2px}
+.crosshair::after{top:0;bottom:0;left:50%;width:2px}
+.target{
+  position:absolute;left:50%;top:50%;width:360px;height:360px;transform:translate(-50%,-50%);
+  border-radius:50%;border:8px solid var(--ink);display:grid;place-items:center;background:var(--lime);
+}
+.target::before{content:"";position:absolute;inset:66px;border:5px solid var(--ink);border-radius:50%}
+.target-inner{
+  position:relative;width:132px;height:132px;border-radius:50%;background:var(--ink);color:var(--lime);
+  display:grid;place-items:center;font-size:72px;font-weight:900;line-height:1;
+}
+.target-ticks{
+  position:absolute;left:50%;top:50%;width:416px;height:416px;transform:translate(-50%,-50%);
+  background:repeating-conic-gradient(var(--ink) 0 1.1deg,transparent 1.1deg 6deg);
+  -webkit-mask:radial-gradient(circle,transparent 0 65%,#000 65% 70%,transparent 70%);
+  mask:radial-gradient(circle,transparent 0 65%,#000 65% 70%,transparent 70%);
+}
+.hero-art-card{
+  position:absolute;right:96px;bottom:54px;width:318px;background:var(--ink);color:var(--paper);
+  border-radius:6px;padding:12px 14px;box-shadow:6px 6px 0 var(--orange);font-family:var(--mono);
+}
+.hac-top{display:flex;justify-content:space-between;font-size:9px;letter-spacing:.12em;color:var(--lime);padding-bottom:8px;border-bottom:1px solid #343A30}
+.hac-cands{display:flex;gap:6px;padding:10px 0;font-size:13px;white-space:nowrap;overflow:hidden}
+.hac-cands b{background:var(--lime);color:var(--ink);padding:2px 7px;border-radius:999px}
+.hac-cands span{padding:2px 4px;color:#C8CDC0}
+.hac-foot{display:flex;justify-content:space-between;gap:10px;border-top:1px solid #343A30;padding-top:8px;font-size:9px;color:var(--dim)}
+.hero-vert{
+  position:absolute;right:38px;top:40px;writing-mode:vertical-rl;font-family:var(--mono);font-size:10px;
+  font-weight:700;letter-spacing:.18em;color:var(--ink);opacity:.7;
+}
+.hero-art .barcode{
+  position:absolute;left:22px;bottom:78px;width:120px;height:34px;opacity:.85;
+  background:repeating-linear-gradient(90deg,var(--ink) 0 2px,transparent 2px 5px,var(--ink) 5px 6px,transparent 6px 10px);
+}
+
+/* marquee divider */
+.marquee{background:var(--ink);color:var(--lime);border-bottom:2px solid var(--ink);overflow:hidden;height:54px;display:flex;align-items:center}
+.marquee-track{display:flex;gap:42px;white-space:nowrap;animation:ticker 26s linear infinite;padding-left:42px;font-family:var(--display);font-size:30px;letter-spacing:.06em;line-height:1}
+.marquee-track em{color:var(--orange);font-style:normal}
+.marquee-track span{display:inline-flex;align-items:center;gap:42px}
+.marquee-track span::after{content:"///";color:var(--paper);font-family:var(--mono);font-size:16px;letter-spacing:0}
+
+/* ============================================================
+   Section scaffolding
+   ============================================================ */
+.sec{padding:clamp(76px,9vw,118px) 0;position:relative;overflow:hidden}
+.sec.dark{background:var(--ink);color:var(--paper);--accent:var(--lime);--line-soft:rgba(240,238,228,.22);--muted:#9BA291;--card:var(--ink-3)}
+.sec.paper{background:var(--paper);color:var(--ink);--accent:var(--orange);--line-soft:rgba(8,10,8,.22);--muted:#565C50;--card:#F8F6EE}
+.sec.lime{background:var(--lime);color:var(--ink);--accent:var(--ink);--line-soft:rgba(8,10,8,.28);--muted:#30362A;--card:var(--lime)}
+.sec.blue{background:var(--blue);color:var(--paper);--accent:var(--lime);--line-soft:rgba(240,238,228,.28);--muted:#C6CEFF;--card:var(--ink)}
+.wrap{max-width:1240px;margin:0 auto;padding:0 var(--pad);position:relative;z-index:1}
+.sec-head{
+  display:grid;grid-template-columns:1fr auto;gap:24px;align-items:end;
+  border-bottom:2px solid currentColor;padding-bottom:26px;margin-bottom:46px;
+}
+.kicker{
+  display:inline-flex;align-items:center;gap:9px;font-family:var(--mono);font-size:11px;font-weight:700;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--accent);
+}
+.kicker::before{content:"";width:9px;height:9px;background:currentColor;display:inline-block}
+.sec-head h2{
+  margin-top:14px;font-size:clamp(38px,5.6vw,76px);font-weight:900;letter-spacing:-.045em;line-height:1.02;text-wrap:balance;
+}
+.sec-head p{margin-top:16px;max-width:650px;font-size:clamp(15px,1.55vw,18px);line-height:1.65;color:var(--muted)}
+.sec-num{
+  font-family:var(--display);font-size:clamp(64px,8.4vw,132px);line-height:.75;opacity:.16;letter-spacing:.02em;user-select:none;
+}
+
+/* ============================================================
+   Features bento
+   ============================================================ */
+.bento{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.card{
+  grid-column:span 6;position:relative;overflow:hidden;background:var(--card);
+  border:1.5px solid var(--line-soft);padding:28px 28px 26px;display:flex;flex-direction:column;
+  transition:transform .24s,border-color .24s,box-shadow .24s;
+}
+.card::after{content:"";position:absolute;right:-1px;top:-1px;width:15px;height:15px;background:var(--accent)}
+.card:hover{transform:translateY(-4px);border-color:var(--accent);box-shadow:10px 10px 0 rgba(198,255,0,.14)}
+.sec.paper .card:hover{box-shadow:10px 10px 0 rgba(8,10,8,.14)}
+.card .mod{font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.12em;color:var(--accent);margin-bottom:12px}
+.card h3{font-size:clamp(23px,2.1vw,30px);font-weight:900;letter-spacing:-.03em;line-height:1.12}
+.card p{margin-top:12px;font-size:15px;line-height:1.65;color:var(--muted);max-width:560px}
+.span-7{grid-column:span 7}
+.span-5{grid-column:span 5}
+.span-4{grid-column:span 4}
+.span-8{grid-column:span 8}
+.visual{margin-top:auto;padding-top:24px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.05em;padding:6px 10px;
+  border:1px solid #3A4134;color:#C9CEC2;border-radius:999px;
+}
+.chip.hot{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.wave{display:flex;align-items:flex-end;gap:6px;height:82px;margin-bottom:20px}
+.wave i{display:block;width:9px;background:var(--lime);animation:wave 1s ease-in-out infinite alternate}
+.wave i:nth-child(1){height:32%}
+.wave i:nth-child(2){height:68%;animation-delay:.1s}
+.wave i:nth-child(3){height:44%;animation-delay:.2s;background:var(--orange)}
+.wave i:nth-child(4){height:88%;animation-delay:.3s}
+.wave i:nth-child(5){height:56%;animation-delay:.15s}
+.wave i:nth-child(6){height:38%;animation-delay:.25s}
+.wave i:nth-child(7){height:74%;animation-delay:.05s}
+.wave i:nth-child(8){height:48%;animation-delay:.2s;background:var(--orange)}
+.wave i:nth-child(9){height:94%;animation-delay:.12s}
+.wave i:nth-child(10){height:60%;animation-delay:.28s}
+.wave i:nth-child(11){height:36%;animation-delay:.08s}
+.wave i:nth-child(12){height:70%;animation-delay:.18s}
+@keyframes wave{from{transform:scaleY(.45);transform-origin:bottom}to{transform:scaleY(1);transform-origin:bottom}}
+.key-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.k{
+  font-family:var(--mono);font-size:11px;font-weight:700;padding:8px 12px;border:1px solid #3A4134;
+  color:#C9CEC2;border-radius:4px;background:#12160F;
+}
+.k.active{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.theme-stack{display:flex;flex-direction:column;gap:10px}
+.theme-row{display:flex;align-items:center;gap:12px}
+.theme-name{flex:0 0 96px;font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.03em}
+.theme-win{
+  display:flex;gap:6px;align-items:center;flex:1;min-width:0;overflow:hidden;white-space:nowrap;
+  border:1.5px solid;padding:9px 12px;font-size:13px;border-radius:6px;
+}
+.theme-win .cand-item{padding:2px 7px;border-radius:999px}
+.theme-win .cand-item.first{font-weight:700}
+.theme-win.sky{background:var(--lime);color:var(--ink);border-color:var(--ink)}
+.theme-win.sky .cand-item.first{background:var(--ink);color:var(--lime)}
+.theme-win.wechat{background:var(--paper);color:var(--ink);border-color:#C9C6B8}
+.theme-win.wechat .cand-item.first{background:var(--blue);color:var(--paper)}
+.theme-win.midnight{background:#151A12;color:var(--paper);border-color:var(--lime)}
+.theme-win.midnight .cand-item.first{background:var(--lime);color:var(--ink)}
+.theme-swatches{display:flex;gap:6px;margin-top:8px}
+.theme-swatches .sw{height:16px;flex:1;border-radius:2px}
+.sw.b1{background:var(--lime)}.sw.b2{background:var(--blue)}.sw.b3{background:var(--orange)}
+.sw.b4{background:var(--magenta)}.sw.b5{background:var(--cyan)}.sw.b6{background:var(--paper)}
+
+.menu-visual{width:max-content;min-width:230px;background:#12160F;border:1.5px solid #3A4134;font-size:14px}
+.menu-head{padding:11px 14px;font-weight:700;color:var(--paper)}
+.menu-sep{height:1px;background:#343A30}
+.menu-row{padding:11px 14px;color:#C9CEC2}
+.menu-row.hot{background:var(--lime);color:var(--ink);font-weight:800}
+
+.hw-mini-frame{border:1.5px solid #3A4134;background:#10140F;width:100%;max-width:310px}
+.hw-mini-bar{display:flex;justify-content:space-between;padding:8px 11px;border-bottom:1px solid #343A30;font-family:var(--mono);font-size:10px;color:var(--lime)}
+.hw-mini-canvas{
+  height:104px;display:grid;place-items:center;border-bottom:1px solid #343A30;
+  background-image:linear-gradient(#252B21 1px,transparent 1px),linear-gradient(90deg,#252B21 1px,transparent 1px);
+  background-size:25px 25px;
+}
+.hw-glyph{font-size:62px;font-weight:900;color:var(--lime);line-height:1;text-shadow:4px 4px 0 rgba(198,255,0,.18)}
+.hw-mini-tools{display:flex;gap:14px;padding:8px 11px;border-bottom:1px solid #343A30;font-size:11px;color:#B6BCAE}
+.hw-mini-tools .dis{opacity:.35}
+.hw-mini-cands{display:flex;gap:4px;padding:8px;flex-wrap:wrap}
+.hw-mini-cand{padding:3px 7px;border:1px solid #3A4134;font-size:12px;color:#C9CEC2}
+.hw-mini-cand:first-child{background:var(--lime);color:var(--ink);border-color:var(--lime);font-weight:800}
+
+.phrase-flow{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
+.trigger{
+  font-family:var(--mono);font-size:13px;font-weight:700;padding:6px 12px;border:1.5px solid #4A5142;
+  border-radius:999px;color:var(--paper);
+}
+.trigger:first-child{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.arrow{color:var(--orange);font-family:var(--mono)}
+.phrase-list{display:flex;flex-wrap:wrap;gap:8px}
+.phrase-pill{
+  padding:7px 13px;border:1px solid #3A4134;font-size:13px;color:#C9CEC2;border-radius:999px;
+}
+.phrase-pill.first{background:var(--paper);color:var(--ink);border-color:var(--paper);font-weight:800}
+
+/* mini strip */
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:16px}
+.mini{
+  background:var(--card);border:1.5px solid var(--line-soft);padding:22px 22px 24px;
+  transition:transform .24s,border-color .24s;
+}
+.mini:hover{transform:translateY(-4px);border-color:var(--lime)}
+.mini .icon{width:38px;height:38px;display:grid;place-items:center;background:var(--lime);color:var(--ink);margin-bottom:16px}
+.mini h4{font-size:17px;font-weight:800;letter-spacing:-.01em}
+.mini p{margin-top:8px;font-size:13.5px;line-height:1.65;color:var(--muted)}
+
+/* ============================================================
+   Interface
+   ============================================================ */
+.iface-grid{display:grid;grid-template-columns:1.3fr .7fr;gap:20px}
+.iface-panel{background:#0B0E0A;color:var(--paper);border:2px solid var(--ink);padding:22px;display:flex;flex-direction:column}
+.iface-cap{margin-top:18px;padding-top:14px;border-top:1px solid #343A30;display:flex;flex-direction:column;gap:5px;font-size:13px;color:#9BA291;line-height:1.55}
+.iface-cap strong{font-family:var(--mono);font-size:11px;letter-spacing:.08em;color:var(--lime);text-transform:uppercase}
+.settings{border:1.5px solid #3A4134;background:#10140F;font-size:12px}
+.set-titlebar{display:flex;justify-content:space-between;align-items:center;padding:9px 13px;background:var(--ink);border-bottom:1px solid #343A30}
+.set-app{display:flex;align-items:center;gap:8px;font-weight:700;font-size:11px;color:var(--paper)}
+.set-logo{
+  display:inline-flex;align-items:center;justify-content:center;width:21px;height:21px;
+  background:var(--lime);color:var(--ink);font-weight:900;font-size:12px;border-radius:3px;
+}
+.set-logo.big{width:32px;height:32px;font-size:17px}
+.set-win{display:flex;gap:10px;color:#7E8576;font-family:var(--mono);font-size:11px}
+.set-body{display:grid;grid-template-columns:182px 1fr;min-height:400px}
+.set-side{border-right:1px solid #2B3027;padding:14px 12px;background:#090C08}
+.set-brand{display:flex;align-items:center;gap:9px;padding:4px 4px 16px;border-bottom:1px solid #242A20;margin-bottom:10px}
+.set-brand strong{display:block;font-size:12px}
+.set-brand span{display:block;font-family:var(--mono);font-size:9px;color:var(--dim);margin-top:2px}
+.set-group{font-family:var(--mono);font-size:9px;letter-spacing:.12em;color:#6E7566;padding:10px 6px 5px;text-transform:uppercase}
+.set-item{display:flex;align-items:center;gap:8px;padding:7px 8px;color:#AEB4A6;border-radius:3px;font-size:11.5px}
+.set-item.active{background:var(--lime);color:var(--ink);font-weight:800}
+.si{font-style:normal;width:14px;text-align:center;opacity:.9}
+.set-dir{margin-top:18px;padding:10px 8px 0;border-top:1px solid #242A20;font-family:var(--mono);font-size:8.5px;line-height:1.6;color:#6E7566;word-break:break-all}
+.set-main{padding:18px 18px 16px;background:#0D110C}
+.set-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:6px}
+.set-head h3{font-size:20px;font-weight:900;letter-spacing:-.02em}
+.set-head p{font-size:10px;color:var(--dim);margin-top:3px}
+.set-badge{font-family:var(--mono);font-size:9px;color:var(--lime);border:1px solid var(--lime);padding:3px 7px;white-space:nowrap}
+.set-card{border:1px solid #2E342A;padding:11px 12px;margin-top:10px;background:#10140F}
+.set-card-head{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--paper)}
+.set-card-head span{font-family:var(--mono);color:var(--dim)}
+.set-card p{font-size:10px;color:#828A7A;margin:3px 0 8px}
+.set-seg,.set-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.set-seg span,.set-chips span{font-size:10px;padding:4px 9px;border:1px solid #3A4134;color:#B6BCAE;border-radius:999px}
+.set-chips span.sm{font-size:9px;padding:3px 7px}
+.set-seg span.on,.set-chips span.on{background:var(--lime);color:var(--ink);border-color:var(--lime);font-weight:800}
+.dark-panel{background:#0B0E0A}
+.iface-menu-wrap{padding:14px 0 8px;display:flex;justify-content:center}
+.lang-menu{width:240px;background:#10140F;border:1.5px solid var(--lime);box-shadow:7px 7px 0 rgba(198,255,0,.16)}
+.am-row{display:flex;align-items:center;gap:10px;padding:11px 14px;font-size:13px;color:var(--paper)}
+.am-row.hot{background:var(--lime);color:var(--ink);font-weight:800}
+.am-check{width:14px;font-family:var(--mono);font-size:11px}
+.am-sep{height:1px;background:#343A30}
+.iface-notes{display:flex;flex-direction:column;gap:11px;margin-top:12px}
+.iface-note{display:flex;gap:10px;font-size:12.5px;line-height:1.6;color:#AEB4A6}
+.iface-note .dot{flex:0 0 7px;height:7px;background:var(--lime);margin-top:6px}
+.iface-note strong{color:var(--paper)}
+
+/* ============================================================
+   Handwriting
+   ============================================================ */
+.hw-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:clamp(28px,5vw,64px);align-items:center;max-width:1240px;margin:0 auto;padding:0 var(--pad)}
+.hw-copy h2{font-size:clamp(40px,5.8vw,78px);font-weight:900;letter-spacing:-.045em;line-height:1.02;margin-top:12px}
+.hw-copy .lead{margin-top:18px;font-size:clamp(15px,1.6vw,18px);line-height:1.7;color:var(--muted);max-width:520px;font-weight:500}
+.hw-list{margin-top:24px;display:flex;flex-direction:column;gap:12px}
+.hw-li{display:flex;gap:11px;align-items:flex-start;font-size:14.5px;line-height:1.55}
+.hw-li .check{
+  flex:0 0 20px;height:20px;background:var(--ink);color:var(--lime);display:grid;place-items:center;
+  font-family:var(--mono);font-size:11px;font-weight:700;margin-top:1px;
+}
+.hw-li strong{font-weight:800}
+.hw-shortcut{margin-top:26px;display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.hw-shortcut .keycap{
+  display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:32px;padding:0 10px;
+  background:var(--ink);color:var(--lime);font-family:var(--mono);font-size:12px;font-weight:700;
+  border-radius:5px;box-shadow:3px 3px 0 rgba(8,10,8,.22);
+}
+.hw-shortcut .keycap.plus{background:none;color:var(--ink);box-shadow:none;min-width:auto;padding:0 2px;font-weight:400}
+.hw-shortcut .text{margin-left:8px;font-family:var(--mono);font-size:11px;color:#30362A}
+.hw-window{
+  max-width:470px;margin-left:auto;background:var(--ink);color:var(--paper);
+  border:3px solid var(--ink);box-shadow:14px 14px 0 var(--orange);
+}
+.hw-titlebar{display:flex;justify-content:space-between;align-items:center;padding:11px 15px;border-bottom:1px solid #343A30;font-family:var(--mono);font-size:11px;letter-spacing:.08em;color:var(--lime)}
+.hw-winbtns{display:flex;gap:12px;color:var(--paper)}
+.hw-canvas{
+  height:230px;display:grid;place-items:center;
+  background-color:#0F130E;
+  background-image:linear-gradient(#252C21 1px,transparent 1px),linear-gradient(90deg,#252C21 1px,transparent 1px);
+  background-size:34px 34px;
+}
+.hw-big{font-size:126px;font-weight:900;color:var(--lime);line-height:1;text-shadow:7px 7px 0 rgba(198,255,0,.16)}
+.hw-tools{display:flex;gap:20px;padding:11px 15px;border-top:1px solid #343A30;border-bottom:1px solid #343A30;font-size:12px;color:#C6CCBE}
+.hw-tool.dis{opacity:.35}
+.hw-cands{display:grid;grid-template-columns:repeat(8,1fr)}
+.hw-cand{padding:14px 0;text-align:center;border-right:1px solid #2B3027;font-size:22px;font-weight:700}
+.hw-cand:last-child{border-right:0}
+.hw-cand:first-child{background:var(--lime);color:var(--ink)}
+.hw-cap{margin-top:22px;text-align:right;font-family:var(--mono);font-size:11px;letter-spacing:.06em;color:#30362A}
+
+/* ============================================================
+   Performance
+   ============================================================ */
+.pipeline{display:flex;align-items:stretch;gap:10px;margin-bottom:56px}
+.pipe-node{
+  flex:1;background:#0D110C;border:1.5px solid #343A30;padding:18px 14px;display:flex;flex-direction:column;gap:8px;
+}
+.pipe-node.core{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.pipe-node .big{font-size:18px;font-weight:900;letter-spacing:-.02em;line-height:1.25}
+.pipe-node .small{font-family:var(--mono);font-size:10px;line-height:1.55;color:#9BA291}
+.pipe-node.core .small{color:rgba(8,10,8,.72)}
+.pipe-arrow{flex:0 0 26px;display:grid;place-items:center;font-family:var(--mono);color:var(--lime);font-size:22px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);border-top:2px solid var(--paper)}
+.stat{padding:26px 22px 0;border-right:1px solid #343A30}
+.stat:last-child{border-right:0}
+.stat .value{display:block;font-family:var(--display);font-size:clamp(70px,9vw,126px);line-height:.82;color:var(--lime);letter-spacing:.01em}
+.stat:nth-child(2) .value{color:var(--orange)}
+.stat:nth-child(3) .value{color:var(--paper)}
+.stat .label{display:block;margin-top:14px;font-size:17px;font-weight:800}
+.stat .sub{display:block;margin-top:6px;font-size:13px;line-height:1.55;color:var(--dim)}
+
+/* ============================================================
+   Demo
+   ============================================================ */
+.demo-window{
+  max-width:880px;margin:0 auto;background:var(--ink);color:var(--paper);
+  border:3px solid var(--ink);box-shadow:14px 14px 0 rgba(8,10,8,.55);
+}
+.demo-top{display:flex;align-items:center;gap:12px;padding:11px 18px;border-bottom:1px solid #343A30;font-family:var(--mono);font-size:10px;letter-spacing:.08em;color:var(--lime)}
+.demo-dots{display:flex;gap:6px}
+.demo-dots i{width:9px;height:9px;border-radius:50%;background:var(--lime)}
+.demo-dots i:nth-child(2){background:var(--orange)}
+.demo-dots i:nth-child(3){background:var(--paper)}
+.demo-body{padding:34px 30px 26px}
+.demo-typed{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px;font-size:clamp(24px,3vw,32px);font-weight:700;letter-spacing:-.02em;min-height:1.5em}
+.demo-preedit{color:var(--lime);border-bottom:2px dashed var(--lime);padding:0 2px;line-height:1.2}
+.demo-caret{display:inline-block;width:3px;height:1.05em;background:var(--lime);align-self:center;animation:blink 1.1s steps(1) infinite}
+@keyframes blink{0%,55%{opacity:1}56%,100%{opacity:0}}
+.demo-bar{
+  margin-top:22px;background:var(--paper);color:var(--ink);border:2px solid var(--ink);
+  padding:9px 10px;display:inline-flex;max-width:100%;overflow-x:auto;transition:opacity .16s;
+}
+.demo-bar.switching{opacity:.22}
+.demo-cands{display:flex;gap:4px;white-space:nowrap}
+.demo-cand{padding:4px 11px;border-radius:999px;font-size:15px;font-weight:500}
+.demo-cand.first{background:var(--ink);color:var(--lime);font-weight:800}
+.demo-chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}
+.demo-chip{
+  border:1.5px solid #4A5142;color:var(--paper);padding:8px 16px;font-family:var(--mono);
+  font-size:12px;font-weight:700;border-radius:999px;transition:.18s;
+}
+.demo-chip:hover{border-color:var(--lime);color:var(--lime)}
+.demo-chip.active{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.demo-caption{margin-top:16px;font-family:var(--mono);font-size:11px;color:#9BA291;line-height:1.6}
+
+/* ============================================================
+   Privacy
+   ============================================================ */
+.privacy-card{max-width:1240px;margin:0 auto;padding:0 var(--pad)}
+.privacy-card h2{
+  margin-top:14px;font-size:clamp(48px,8vw,108px);font-weight:900;letter-spacing:-.055em;line-height:.95;color:var(--lime);
+}
+.privacy-card .lead{margin-top:20px;max-width:640px;font-size:clamp(16px,1.8vw,20px);line-height:1.65;color:#C6CCBE}
+.privacy-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:42px}
+.p-item{background:#0D110C;border:1.5px solid #343A30;padding:26px;transition:border-color .2s}
+.p-item:hover{border-color:var(--lime)}
+.p-item .icon{width:40px;height:40px;display:grid;place-items:center;background:var(--lime);color:var(--ink);margin-bottom:16px}
+.p-item h4{font-size:19px;font-weight:900}
+.p-item p{margin-top:9px;font-size:14px;line-height:1.65;color:var(--dim)}
+
+/* ============================================================
+   Platforms
+   ============================================================ */
+.platform-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.plat{border:2px solid var(--ink);background:var(--paper);display:flex;flex-direction:column;box-shadow:9px 9px 0 rgba(8,10,8,.16)}
+.plat-top{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:16px 20px;border-bottom:2px solid var(--ink)}
+.plat.win .plat-top{background:var(--blue);color:var(--paper)}
+.plat.android .plat-top{background:var(--lime);color:var(--ink)}
+.plat.linux .plat-top{background:var(--orange);color:var(--ink)}
+.plat-name{display:flex;align-items:center;gap:9px;font-family:var(--display);font-size:34px;line-height:1;letter-spacing:.04em}
+.plat-tag{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.05em;border:1px solid currentColor;padding:4px 7px;white-space:nowrap}
+.plat-body{padding:24px 22px 20px;display:flex;flex-direction:column;flex:1}
+.plat h3{font-size:22px;font-weight:900;letter-spacing:-.025em;line-height:1.2}
+.plat p{margin-top:10px;font-size:13.5px;line-height:1.65;color:#4B5146}
+.plat ul{list-style:none;margin-top:18px;padding-top:12px;border-top:1px solid rgba(8,10,8,.22);display:flex;flex-direction:column;gap:7px}
+.plat li{font-size:13px;font-weight:600;padding-left:17px;position:relative;color:#1B1F18}
+.plat li::before{content:"";position:absolute;left:0;top:6px;width:7px;height:7px;background:var(--ink)}
+.plat.win li::before{background:var(--blue)}
+.plat.android li::before{background:#5A7A00}
+.plat.linux li::before{background:var(--orange)}
+.plat-foot{margin-top:auto;border-top:2px solid var(--ink);padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-family:var(--mono);font-size:10px;color:#444A40}
+.plat-foot span:nth-child(2){color:#6A7064}
+.plat-dl{
+  background:var(--ink);color:var(--lime);font-family:var(--sans);font-size:13px;font-weight:800;
+  padding:7px 18px;border-radius:999px;transition:.18s;
+}
+.plat-dl:hover{background:var(--orange);color:var(--ink)}
+
+.specs{border:2px solid var(--ink);margin-top:26px;background:var(--paper)}
+.spec-row{display:grid;grid-template-columns:178px 1fr;gap:18px;padding:13px 20px;border-bottom:1px solid rgba(8,10,8,.22);font-size:13.5px}
+.spec-row:last-child{border-bottom:0}
+.spec-k{font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#5A6054;padding-top:3px}
+.spec-v{line-height:1.65;color:#252A22}
+.spec-v a{color:var(--blue);font-weight:700;text-decoration:underline;text-underline-offset:3px}
+
+/* ============================================================
+   CTA + Footer
+   ============================================================ */
+.cta{position:relative;overflow:hidden;background:var(--lime);color:var(--ink);padding:clamp(76px,9vw,112px) 0;border-top:2px solid var(--ink)}
+.cta::before{
+  content:"";position:absolute;inset:0;opacity:.13;
+  background:repeating-linear-gradient(0deg,var(--ink) 0 1px,transparent 1px 6px);
+}
+.cta-inner{position:relative;z-index:1;max-width:1080px;margin:0 auto;padding:0 var(--pad);text-align:center}
+.cta-mark{
+  display:inline-flex;align-items:center;justify-content:center;width:70px;height:70px;
+  background:var(--ink);color:var(--lime);font-size:38px;font-weight:900;border-radius:10px;
+  box-shadow:6px 6px 0 var(--orange);margin-bottom:24px;
+}
+.cta h2{font-size:clamp(42px,7vw,98px);font-weight:900;letter-spacing:-.055em;line-height:.98}
+.cta p{margin-top:18px;font-size:clamp(15px,1.7vw,19px);color:#2C3226;font-weight:500}
+.cta .hero-actions{justify-content:center;margin-top:30px}
+.cta .btn-dark{box-shadow:6px 6px 0 rgba(8,10,8,.24)}
+.cta .btn-dark:hover{background:var(--orange);color:var(--ink);box-shadow:6px 6px 0 var(--ink)}
+.cta .btn-arrow:hover{color:var(--orange);border-color:var(--orange)}
+
+footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
+.footer-inner{max-width:1240px;margin:0 auto;padding:40px var(--pad);display:flex;flex-wrap:wrap;gap:22px 30px;align-items:center;justify-content:space-between}
+.footer-brand{display:flex;align-items:center;gap:9px;color:var(--paper);font-weight:800;font-size:14px;white-space:nowrap}
+.footer-brand .brand-mark{width:24px;height:24px;font-size:12px;box-shadow:2px 2px 0 var(--orange);border-radius:3px}
+.footer-links{display:flex;gap:18px;flex-wrap:wrap;font-family:var(--mono);font-size:11px}
+.footer-links a:hover{color:var(--lime)}
+.footer-note{flex-basis:100%;font-size:12px;line-height:1.65;color:#7E8576;max-width:900px}
+
+/* ============================================================
+   Responsive
+   ============================================================ */
+@media (max-width:1080px){
+  .hero-art{right:-170px;opacity:.32}
+  .hero-inner{max-width:100%}
+  .hero-sub{max-width:560px}
+  .iface-grid{grid-template-columns:1fr}
+  .platform-grid{grid-template-columns:1fr}
+  .plat{box-shadow:7px 7px 0 rgba(8,10,8,.14)}
+  .strip{grid-template-columns:repeat(2,1fr)}
+  .hw-grid{grid-template-columns:1fr}
+  .hw-window{margin:0 auto}
+  .hw-cap{text-align:left}
+  .span-7,.span-5,.span-4,.span-8{grid-column:span 12}
+  .pipeline{flex-direction:column}
+  .pipe-arrow{flex:0 0 28px;transform:rotate(90deg)}
+  .pipe-node{flex-direction:row;align-items:baseline;justify-content:space-between;gap:20px}
+  .privacy-grid{grid-template-columns:1fr}
+}
+@media (max-width:860px){
+  .hero-top{max-width:100%}
+  .nav-links{display:none}
+  .nav-right{margin-left:auto}
+  .sec-head{grid-template-columns:1fr;gap:8px}
+  .sec-num{display:none}
+  .set-body{grid-template-columns:1fr}
+  .set-side{display:none}
+  .stats{grid-template-columns:1fr}
+  .stat{border-right:0;border-bottom:1px solid #343A30;padding:22px 0 24px}
+  .stat:last-child{border-bottom:0}
+}
+@media (max-width:640px){
+  .ticker{height:26px}
+  .nav-inner{gap:12px}
+  .nav-ghost{display:none}
+  .hero{padding-top:22px;padding-bottom:56px}
+  .hero-top{font-size:9px}
+  .hero-kicker{flex-wrap:wrap}
+  .hero-kicker span{display:none}
+  .hero-title{font-size:clamp(52px,15vw,74px);letter-spacing:-.07em}
+  .hero-en{font-size:clamp(48px,14vw,92px)}
+  .hero-art{display:none}
+  .hero-tagline{padding:9px 13px}
+  .hero-tagline small{display:none}
+  .hero-actions{gap:12px 16px}
+  .btn{height:43px;padding:0 20px;font-size:14px}
+  .marquee{height:44px}
+  .marquee-track{font-size:23px;gap:28px}
+  .strip{grid-template-columns:1fr}
+  .card{padding:24px 20px 22px}
+  .theme-row{align-items:flex-start;flex-direction:column;gap:5px}
+  .theme-name{flex:none}
+  .theme-win{width:100%}
+  .hw-cands{grid-template-columns:repeat(4,1fr)}
+  .hw-cand:nth-child(4){border-right:0}
+  .hw-cand:nth-child(n+5){border-top:1px solid #2B3027}
+  .hw-canvas{height:190px}
+  .hw-big{font-size:104px}
+  .demo-body{padding:26px 18px 22px}
+  .spec-row{grid-template-columns:1fr;gap:4px;padding:13px 16px}
+  .footer-inner{padding:32px 20px}
+  .plat-top{padding:14px 16px}
+  .plat-name{font-size:30px}
+  .plat-body{padding:20px 18px 16px}
+}
+</style>
+</head>
+<body>
+
+<div class="ticker" aria-hidden="true">
+  <div class="ticker-track">
+    <span>DADAIME // OFFLINE INPUT SYSTEM</span><span>WINDOWS · ANDROID · LINUX</span><span>RELEASE v389</span><span>RUST CORE</span><span>0 CLOUD // 0 ACCOUNT</span><span>AGPL-3.0</span>
+    <span>DADAIME // OFFLINE INPUT SYSTEM</span><span>WINDOWS · ANDROID · LINUX</span><span>RELEASE v389</span><span>RUST CORE</span><span>0 CLOUD // 0 ACCOUNT</span><span>AGPL-3.0</span>
+  </div>
+</div>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="#top" aria-label="哒哒输入法 首页">
+      <span class="brand-mark">哒</span>
+      <span>哒哒输入法</span>
+    </a>
+    <div class="nav-links">
+      <a href="#features">特性</a>
+      <a href="#interface">界面</a>
+      <a href="#handwriting">手写</a>
+      <a href="#performance">内核</a>
+      <a href="#demo">体验</a>
+      <a href="#privacy">隐私</a>
+      <a href="#platforms">平台</a>
+    </div>
+    <div class="nav-right">
+      <a class="nav-ghost" href="https://github.com/LiuFenCN/Dada-Input-Method" target="_blank" rel="noopener">GITHUB ↗</a>
+      <a class="nav-cta" href="#platforms">下载 v389</a>
+    </div>
+  </div>
+</nav>
+
+<main id="top">
+
+  <!-- ============================================================
+       Hero
+       ============================================================ -->
+  <section class="hero">
+    <div class="hero-grid-bg" aria-hidden="true"></div>
+    <div class="hero-bars" aria-hidden="true"><i></i><i></i><i></i></div>
+
+    <div class="hero-art" aria-hidden="true">
+      <div class="crosshair"></div>
+      <div class="target-ticks"></div>
+      <div class="target"><div class="target-inner">哒</div></div>
+      <div class="hero-vert">NO CLOUD // ONLY INPUT // 389</div>
+      <div class="barcode"></div>
+      <div class="hero-art-card">
+        <div class="hac-top"><span>INPUT FEED</span><span>LOCAL / CH.01</span></div>
+        <div class="hac-cands"><b>1.哒哒</b><span>2.大大</span><span>3.达到</span><span>4.答案</span></div>
+        <div class="hac-foot"><span>da'da</span><span>全拼 · 双拼 · 五笔 86</span></div>
+      </div>
+    </div>
+
+    <div class="hero-inner">
+      <div class="hero-top">
+        <span>DADAIME // OFFLINE INPUT SYSTEM</span>
+        <span>SYS.389 · 2026 · RUNNER CLASS</span>
+      </div>
+      <p class="hero-kicker reveal"><b>01</b> 三端自研离线输入法 <span>WINDOWS · ANDROID · LINUX</span></p>
+      <h1 class="hero-title reveal">哒哒输入法</h1>
+      <div class="hero-en reveal" aria-hidden="true">DADAIME</div>
+      <div class="hero-tagline reveal">
+        <span>打字，本该如此自然。</span>
+        <small>TYPE / THINK / FLOW</small>
+      </div>
+      <p class="hero-sub reveal">一枚安静、克制、快得几乎没有存在感的输入法。自研 Rust 解码核，Windows · Android · Linux 三端共用，全链路离线运行，把每一次按键都变成恰到好处的候选。</p>
+      <div class="hero-actions reveal">
+        <a class="btn btn-dark" href="#demo">▶ 试一试</a>
+        <a class="btn btn-outline" href="#platforms">获取安装包 ↓</a>
+        <a class="btn-arrow" href="#features">探索全部特性 →</a>
+      </div>
+      <div class="hero-badges reveal">
+        <span class="pill pill-lime">● ALL OFFLINE</span>
+        <span class="pill">0 CLOUD</span>
+        <span class="pill">0 ACCOUNT</span>
+        <span class="pill">RUST CORE</span>
+        <span class="pill">AGPL-3.0</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="marquee" aria-hidden="true">
+    <div class="marquee-track">
+      <span>OFFLINE FIRST <em>///</em> WINDOWS · ANDROID · LINUX <em>///</em> NO CLOUD <em>///</em> NO ACCOUNT <em>///</em> RUST INSIDE</span>
+      <span>OFFLINE FIRST <em>///</em> WINDOWS · ANDROID · LINUX <em>///</em> NO CLOUD <em>///</em> NO ACCOUNT <em>///</em> RUST INSIDE</span>
+    </div>
+  </div>
+
+  <!-- ============================================================
+       Features
+       ============================================================ -->
+  <section class="sec dark" id="features">
+    <div class="wrap">
+      <div class="section-head-block sec-head reveal">
+        <div>
+          <p class="kicker">01 // Features</p>
+          <h2>每一处，都为打字而生。</h2>
+          <p>从解码核到候选窗，哒哒把复杂留给自己，把顺滑留给你。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">01</div>
+      </div>
+
+      <div class="bento">
+        <article class="card span-7 reveal">
+          <span class="mod">CORE / 01</span>
+          <h3>自研 Rust 解码核</h3>
+          <p>从按键到候选，整条链路都在本机以毫秒级完成。Windows、Android 与 Linux 三端共用同一颗解码核，单一常驻引擎、按会话隔离输入状态，切窗口、切应用都不丢字、不串字。</p>
+          <div class="visual">
+            <div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="chips">
+              <span class="chip hot">毫秒级响应</span>
+              <span class="chip">全离线解码</span>
+              <span class="chip">单引擎常驻</span>
+              <span class="chip">多窗口隔离</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card span-5 reveal">
+          <span class="mod">SCHEMES / 02</span>
+          <h3>全拼、双拼、五笔，都顺手。</h3>
+          <p>Windows 端支持全拼、七种双拼方案与五笔 86；Linux 端支持全拼、双拼与五笔 86，Shift 循环切换；Android 端还多了九键、笔画、乱序 17 与英文输入。切换即时生效。</p>
+          <div class="visual">
+            <div class="key-row"><span class="k active">全拼</span><span class="k">双拼</span><span class="k">五笔 86</span></div>
+            <div class="key-row"><span class="k">小鹤</span><span class="k">自然码</span><span class="k">智能 ABC</span><span class="k">微软</span><span class="k">搜狗</span><span class="k">紫光</span><span class="k">星空</span></div>
+          </div>
+        </article>
+
+        <article class="card span-7 reveal">
+          <span class="mod">THEMES / 03</span>
+          <h3>毛玻璃候选窗，随光而变。</h3>
+          <p>纯色、渐变、毛玻璃、流光、星点五种背景，毛玻璃浓度可调。内置七套配色，跟着日出日落自动换色；16 个色彩通道，连边框和箭头都能改。</p>
+          <div class="visual theme-stack">
+            <div class="theme-row">
+              <span class="theme-name">哒哒·晴空</span>
+              <div class="theme-win sky"><span class="cand-item first">1.哒哒</span><span class="cand-item">2.大大</span><span class="cand-item">3.达到</span><span class="cand-item">4.答案</span></div>
+            </div>
+            <div class="theme-row">
+              <span class="theme-name">哒哒·微信风</span>
+              <div class="theme-win wechat"><span class="cand-item first">1.哒哒</span><span class="cand-item">2.大大</span><span class="cand-item">3.达到</span><span class="cand-item">4.答案</span></div>
+            </div>
+            <div class="theme-row">
+              <span class="theme-name">哒哒·极夜</span>
+              <div class="theme-win midnight"><span class="cand-item first">1.哒哒</span><span class="cand-item">2.大大</span><span class="cand-item">3.达到</span><span class="cand-item">4.答案</span></div>
+            </div>
+            <div class="theme-swatches" aria-hidden="true"><span class="sw b1"></span><span class="sw b2"></span><span class="sw b3"></span><span class="sw b4"></span><span class="sw b5"></span><span class="sw b6"></span></div>
+          </div>
+        </article>
+
+        <article class="card span-5 reveal">
+          <span class="mod">ADAPTIVE / 04</span>
+          <h3>越用，越懂你。</h3>
+          <p>自学习词库默默记住你的用词习惯，只增不丢。候选项右键即可「固定到首位」或「删除该候选」，选中项用一抹荧光清楚标出。</p>
+          <div class="visual">
+            <div class="menu-visual">
+              <div class="menu-head">1.哒哒</div>
+              <div class="menu-sep"></div>
+              <div class="menu-row hot">固定到首位</div>
+              <div class="menu-row">删除该候选</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card span-4 reveal">
+          <span class="mod">HANDWRITE / 05</span>
+          <h3>随手写个字。</h3>
+          <p>按 <strong>Ctrl + Alt + H</strong>，硬朗的手写板浮在光标旁。一笔一笔写，停顿不清空；选字后只清笔迹，面板不关闭。</p>
+          <div class="visual">
+            <div class="hw-mini-frame">
+              <div class="hw-mini-bar"><span>手写</span><span>− ×</span></div>
+              <div class="hw-mini-canvas"><span class="hw-glyph">哒</span></div>
+              <div class="hw-mini-tools"><span>撤销</span><span class="dis">前进</span><span>清空重写</span></div>
+              <div class="hw-mini-cands"><span class="hw-mini-cand">哒</span><span class="hw-mini-cand">大</span><span class="hw-mini-cand">达</span><span class="hw-mini-cand">答</span><span class="hw-mini-cand">打</span><span class="hw-mini-cand">搭</span><span class="hw-mini-cand">塔</span><span class="hw-mini-cand">踏</span></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card span-8 reveal">
+          <span class="mod">PHRASES / 06</span>
+          <h3>常用语，一触即发。</h3>
+          <p>输入一个符号或首字母，常用内容立刻出现。一个触发词对应多条，一条常用语也能绑定多个触发方式。</p>
+          <div class="visual">
+            <div class="phrase-flow">
+              <span class="trigger">@</span><span class="arrow">→</span>
+              <span class="trigger">em</span><span class="arrow">→</span>
+              <span class="trigger">addr</span><span class="arrow">→</span>
+              <span class="trigger">qq</span>
+            </div>
+            <div class="phrase-list">
+              <span class="phrase-pill first">qq.com</span><span class="phrase-pill">163.com</span><span class="phrase-pill">gmail.com</span>
+              <span class="phrase-pill">邮箱地址</span><span class="phrase-pill">公司地址</span><span class="phrase-pill">收货地址</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="strip">
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h10M4 17h7"/><circle cx="18" cy="15.5" r="3"/></svg></div>
+          <h4>智能标点</h4>
+          <p>引号、括号自动配对，数字后的英文句点保持半角，中英文之间自动留出呼吸感。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></div>
+          <h4>输入统计</h4>
+          <p>字数、连续天数、30 天趋势、60 秒实时速度、候选命中率与高频词 Top 20。只存本机，可随时关闭或清空。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h9M4 18h6"/><path d="M17 15l3 3-3 3"/><path d="M20 18h-5"/></svg></div>
+          <h4>上下文联想</h4>
+          <p>上屏后顺着上文继续给词，也会记住退格重打的纠错习惯，下一次更快选对。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0114-5.3L20 9"/><path d="M20 4v5h-5"/><path d="M20 12a8 8 0 01-14 5.3L4 15"/><path d="M4 20v-5h5"/></svg></div>
+          <h4>跨设备互传</h4>
+          <p>同一 Wi-Fi 下与手机同步剪贴板，互传文本、图片和文件；不用登录，也不经过云端。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg></div>
+          <h4>按键可视化</h4>
+          <p>内置 Keyviz 风格键帽提示，极简 / 笔记本 / 超薄 / PBT 四种皮肤；鼠标点击与滚轮也能实时呈现。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 11h4M8 9v4M15 10h.01M18 12h.01"/><rect x="2.5" y="6.5" width="19" height="11" rx="4.5"/><path d="M8 17.5L6.5 21M16 17.5l1.5 3.5"/></svg></div>
+          <h4>游戏通道</h4>
+          <p>UE / Unity / Godot 或反作弊拦截 TSF 时自动接管：输入框内联拼音、进程外候选窗，Enter 打字、Esc 取消，WASD 一个键都不抢。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/></svg></div>
+          <h4>打字音效</h4>
+          <p>内置默认按键音，也可指定任意 WAV 文件。敲下的每个字，都有一点好听的回应。</p>
+        </article>
+        <article class="mini reveal">
+          <div class="icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/><circle cx="12" cy="15" r="1.5"/></svg></div>
+          <h4>数字身份凭据</h4>
+          <p>本地密码保险箱与凭据管理，内置 MIT 许可的 vault-core；敏感数据加密保存，只在本机解锁。</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Interface
+       ============================================================ -->
+  <section class="sec paper" id="interface">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div>
+          <p class="kicker">02 // Interface</p>
+          <h2>界面，像仪表盘一样清楚。</h2>
+          <p>深色底、荧光强调、硬朗描边。从设置窗口到语言栏右键菜单，信息分层清楚，操作一步到位。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">02</div>
+      </div>
+
+      <div class="iface-grid">
+        <div class="iface-panel reveal">
+          <div class="settings" aria-hidden="true">
+            <div class="set-titlebar">
+              <div class="set-app"><span class="set-logo">哒</span><span>哒哒输入法设置</span></div>
+              <div class="set-win"><span>−</span><span>□</span><span>×</span></div>
+            </div>
+            <div class="set-body">
+              <div class="set-side">
+                <div class="set-brand">
+                  <span class="set-logo big">哒</span>
+                  <div><strong>哒哒输入法</strong><span>SETTINGS / v389</span></div>
+                </div>
+                <div class="set-group">概览</div>
+                <div class="set-item"><i class="si">▥</i><span>输入统计</span></div>
+                <div class="set-group">输入</div>
+                <div class="set-item active"><i class="si">◐</i><span>外观定制</span></div>
+                <div class="set-item"><i class="si">▤</i><span>常用语</span></div>
+                <div class="set-item"><i class="si">⌘</i><span>快捷键</span></div>
+                <div class="set-item"><i class="si">▭</i><span>按键提示</span></div>
+                <div class="set-group">工具</div>
+                <div class="set-item"><i class="si">▣</i><span>剪贴板</span></div>
+                <div class="set-item"><i class="si">⌁</i><span>设备配对</span></div>
+                <div class="set-item"><i class="si">▤</i><span>词库管理</span></div>
+                <div class="set-item"><i class="si">◈</i><span>数字身份凭据</span></div>
+                <div class="set-dir"><span>数据目录</span><br><span>ime-settings\target\release\data</span></div>
+              </div>
+              <div class="set-main">
+                <div class="set-head">
+                  <div>
+                    <h3>外观定制</h3>
+                    <p>修改后立即保存并自动生效</p>
+                  </div>
+                  <span class="set-badge">AUTO SAVE</span>
+                </div>
+                <div class="set-card">
+                  <div class="set-card-head"><b>主题模式</b><span>⌃</span></div>
+                  <p>设置窗口自身的外观主题</p>
+                  <div class="set-seg"><span>浅色</span><span>深色</span><span class="on">跟随系统</span></div>
+                </div>
+                <div class="set-card">
+                  <div class="set-card-head"><b>候选窗背景样式</b><span>⌃</span></div>
+                  <p>纯色 / 动态 / 毛玻璃</p>
+                  <div class="set-chips"><span class="on">纯色</span><span>动态</span><span>毛玻璃</span></div>
+                  <div class="set-chips"><span class="on sm">标准</span><span class="sm">渐变</span></div>
+                </div>
+                <div class="set-card">
+                  <div class="set-card-head"><b>输入方案</b><span>⌃</span></div>
+                  <p>全拼 / 双拼 / 五笔 86，随时切换</p>
+                  <div class="set-chips"><span class="on">全拼</span><span>小鹤双拼</span><span>自然码</span><span>智能 ABC</span><span>微软双拼</span><span>搜狗双拼</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="iface-cap">
+            <strong>Settings / 深色界面</strong>
+            <span>分组侧栏、硬边卡片与荧光分段控件，状态一眼可辨；浅色 / 深色 / 跟随系统一键切换。</span>
+          </div>
+        </div>
+
+        <div class="iface-panel dark-panel reveal">
+          <div class="iface-menu-wrap">
+            <div class="lang-menu" aria-hidden="true">
+              <div class="am-row"><span class="am-check">✓</span><span>全拼</span></div>
+              <div class="am-row hot"><span class="am-check"></span><span>双拼</span></div>
+              <div class="am-sep"></div>
+              <div class="am-row"><span class="am-check"></span><span>设置哒哒输入法…</span></div>
+            </div>
+          </div>
+          <div class="iface-notes">
+            <div class="iface-note"><span class="dot"></span><span><strong>语言栏右键菜单</strong>：全拼 / 双拼 / 设置。荧光高亮、硬边描边、勾选清楚。</span></div>
+            <div class="iface-note"><span class="dot"></span><span><strong>设置启动更快</strong>：只读取必要配置，首屏立即呈现；点关闭直接退出，不再等待。</span></div>
+            <div class="iface-note"><span class="dot"></span><span><strong>候选右键同款</strong>：固定到首位、删除该候选也用同一套菜单语言，操作清楚不打断输入。</span></div>
+          </div>
+          <div class="iface-cap">
+            <strong>Language Menu / 深色</strong>
+            <span>黑底 + 荧光黄绿高亮，信息层级直接、不绕弯。</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Handwriting
+       ============================================================ -->
+  <section class="sec lime" id="handwriting">
+    <div class="hw-grid">
+      <div class="hw-copy reveal">
+        <p class="kicker">03 // Handwriting</p>
+        <h2>写下来，它就懂了。</h2>
+        <p class="lead">遇到不会念、打不出的字，不必离开当前窗口。轻按快捷键，在手写板上写下一笔，答案就在指尖。</p>
+        <div class="hw-list">
+          <div class="hw-li"><span class="check">✓</span><span>独立悬浮窗，<strong>不抢焦点</strong>，文档选区不丢失</span></div>
+          <div class="hw-li"><span class="check">✓</span><span>一笔一笔写：停顿不会清空，每笔抬起自动识别累计笔迹</span></div>
+          <div class="hw-li"><span class="check">✓</span><span>支持<strong>撤销 / 前进 / 清空重写</strong>；选中候选只清笔迹，面板不关闭</span></div>
+          <div class="hw-li"><span class="check">✓</span><span>中文、英文字母、数字与常用符号都能认，全部在本地完成</span></div>
+        </div>
+        <div class="hw-shortcut">
+          <span class="keycap">Ctrl</span><span class="keycap plus">+</span>
+          <span class="keycap">Alt</span><span class="keycap plus">+</span>
+          <span class="keycap">H</span>
+          <span class="text">随时唤起手写板 · 可缩小为标题条或关闭</span>
+        </div>
+      </div>
+
+      <div class="reveal">
+        <div class="hw-window" aria-hidden="true">
+          <div class="hw-titlebar">
+            <span>HANDWRITE // 手写</span>
+            <div class="hw-winbtns"><span>−</span><span>×</span></div>
+          </div>
+          <div class="hw-canvas"><span class="hw-big">好</span></div>
+          <div class="hw-tools">
+            <span class="hw-tool">撤销</span>
+            <span class="hw-tool dis">前进</span>
+            <span class="hw-tool">清空重写</span>
+          </div>
+          <div class="hw-cands">
+            <div class="hw-cand">好</div><div class="hw-cand">如</div><div class="hw-cand">妈</div><div class="hw-cand">姐</div>
+            <div class="hw-cand">她</div><div class="hw-cand">妹</div><div class="hw-cand">妙</div><div class="hw-cand">始</div>
+          </div>
+        </div>
+        <p class="hw-cap">中文汉字 · 英文字母 · 数字 · 常用符号</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Performance
+       ============================================================ -->
+  <section class="sec dark" id="performance">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div>
+          <p class="kicker">04 // Under the hood</p>
+          <h2>安静，但快到骨子里。</h2>
+          <p>不是把功能堆在一起，而是把整条链路重写了一遍。从输入框架到解码核，每一环都干净、直接、可预期。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">04</div>
+      </div>
+
+      <div class="pipeline reveal">
+        <div class="pipe-node">
+          <span class="big">按键</span>
+          <span class="small">键盘 / 触控 / 手写笔</span>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-node">
+          <span class="big">TSF 输入法壳</span>
+          <span class="small">原生接入 Windows<br>不卡宿主、不抢输入</span>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-node">
+          <span class="big">会话命名管道</span>
+          <span class="small">按登录会话隔离<br>同用户可访问</span>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-node core">
+          <span class="big">Rust 解码核</span>
+          <span class="small">拼音 · 双拼 · 五笔<br>手写 · 自学习 · 常用语</span>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-node">
+          <span class="big">候选窗</span>
+          <span class="small">毫秒级到达<br>跟手出现</span>
+        </div>
+      </div>
+
+      <div class="stats reveal">
+        <div class="stat">
+          <span class="value">0</span>
+          <span class="label">云端输入上传</span>
+          <span class="sub">输入内容不采集、不离开本机</span>
+        </div>
+        <div class="stat">
+          <span class="value">1</span>
+          <span class="label">个常驻引擎</span>
+          <span class="sub">词库只加载一次，全系统共享</span>
+        </div>
+        <div class="stat">
+          <span class="value">100%</span>
+          <span class="label">本地运算</span>
+          <span class="sub">断网也能照常打字、手写</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Demo
+       ============================================================ -->
+  <section class="sec blue" id="demo">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div>
+          <p class="kicker">05 // Try it</p>
+          <h2>试一试，几乎零延迟。</h2>
+          <p>点选一组输入，看看候选如何即时出现。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">05</div>
+      </div>
+
+      <div class="demo-window reveal">
+        <div class="demo-top">
+          <div class="demo-dots"><i></i><i></i><i></i></div>
+          <span>DADAIME // 候选预览</span>
+        </div>
+        <div class="demo-body">
+          <div class="demo-typed">
+            <span class="typed-text" id="demoContext">今天想写点什么</span>
+            <span class="demo-preedit" id="demoPreedit">da'da</span>
+            <span class="demo-caret"></span>
+          </div>
+          <div class="demo-bar" id="demoBar">
+            <div class="demo-cands" id="demoCands">
+              <span class="demo-cand first">1.哒哒</span>
+              <span class="demo-cand">2.大大</span>
+              <span class="demo-cand">3.达到</span>
+              <span class="demo-cand">4.答案</span>
+              <span class="demo-cand">5.打扮</span>
+            </div>
+          </div>
+          <div class="demo-chips" role="tablist" aria-label="选择示例输入">
+            <button class="demo-chip active" data-key="dada" role="tab" aria-selected="true">da'da</button>
+            <button class="demo-chip" data-key="chong" role="tab" aria-selected="false">chong</button>
+            <button class="demo-chip" data-key="zhidao" role="tab" aria-selected="false">zhi'dao</button>
+            <button class="demo-chip" data-key="phrase" role="tab" aria-selected="false">@ 常用语</button>
+          </div>
+          <p class="demo-caption" id="demoCaption">固定的示例词库，仅演示 5 个候选与真实候选窗外观。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Privacy
+       ============================================================ -->
+  <section class="sec dark" id="privacy">
+    <div class="privacy-card reveal">
+      <p class="kicker">06 // Privacy</p>
+      <h2>你的字，只属于你。</h2>
+      <p class="lead">没有账号，没有云端，没有上传。哒哒只为输入而存在，安静地待在你的电脑和手机里。</p>
+      <div class="privacy-grid">
+        <div class="p-item">
+          <div class="icon"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg></div>
+          <h4>全离线运行</h4>
+          <p>解码、词库、手写识别全部在本地完成。哪怕断网，中文输入与手写也照常工作。</p>
+        </div>
+        <div class="p-item">
+          <div class="icon"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 12h8M12 8v8"/></svg></div>
+          <h4>只存本机</h4>
+          <p>自学习词库、输入统计只保存在本机数据目录。统计可以随时关闭，也可以一键清空。</p>
+        </div>
+        <div class="p-item">
+          <div class="icon"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="3"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></div>
+          <h4>按会话隔离</h4>
+          <p>引擎通过按登录会话命名的本地管道通信，只允许当前用户与系统服务访问，不向网络暴露。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       Platforms & specs
+       ============================================================ -->
+  <section class="sec paper" id="platforms">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div>
+          <p class="kicker">07 // Availability</p>
+          <h2>三端就位，一个 Release 全带走。</h2>
+          <p>同一颗自研 Rust 解码核，在 Windows、Android 与 Linux 桌面保持一致的顺手。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">07</div>
+      </div>
+
+      <div class="platform-grid">
+        <article class="plat win reveal">
+          <div class="plat-top">
+            <div class="plat-name">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5l7.5-1v7.1H3V5.5zm8.6-1.2L21 3v8.6h-9.4V4.3zM3 12.7h7.5v7.1L3 18.6v-5.9zm8.6 0H21V21l-9.4-1.3v-7z"/></svg>
+              <span>WINDOWS</span>
+            </div>
+            <span class="plat-tag">TSF 原生输入法</span>
+          </div>
+          <div class="plat-body">
+            <h3>为桌面而生的顺滑。</h3>
+            <p>原生接入 Windows 输入框架，紧凑的毛玻璃候选窗与清晰的设置界面，设置即时生效。全拼、双拼、五笔 86 与可累计笔迹的手写悬浮板，长文写作也从容。</p>
+            <ul>
+              <li>全拼 / 双拼 / 五笔 86</li><li>手写悬浮板（字 / 数 / 符号）</li><li>毛玻璃候选窗</li><li>候选右键固定 / 删除</li><li>按键可视化</li><li>输入统计</li>
+            </ul>
+          </div>
+          <div class="plat-foot"><span>Win 10 / 11 · x64</span><span>v389</span><a class="plat-dl" href="https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/DadaSetup.exe" target="_blank" rel="noopener">下载 EXE</a></div>
+        </article>
+
+        <article class="plat android reveal">
+          <div class="plat-top">
+            <div class="plat-name">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="3"/><path d="M11 18.5h2"/></svg>
+              <span>ANDROID</span>
+            </div>
+            <span class="plat-tag">自研 JNI 解码核</span>
+          </div>
+          <div class="plat-body">
+            <h3>掌心之间，同样懂你。</h3>
+            <p>全拼、双拼、九键、笔画、五笔与乱序键盘随心切换，内置手写与九键整词自学习，常用语、Emoji 一触即达，同 Wi-Fi 还能互传文本、图片和文件。</p>
+            <ul>
+              <li>全拼 / 双拼 / 九键</li><li>笔画 / 五笔 86 / 乱序 17</li><li>内置手写</li><li>整词自学习</li><li>常用语触发</li><li>跨设备互传</li>
+            </ul>
+          </div>
+          <div class="plat-foot"><span>Android 9+ · arm64</span><span>12180700</span><a class="plat-dl" href="https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-ime_12180700_release.apk" target="_blank" rel="noopener">下载 APK</a></div>
+        </article>
+
+        <article class="plat linux reveal">
+          <div class="plat-top">
+            <div class="plat-name">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 20h8M12 17v3M7 9l2 2-2 2M11 13h4"/></svg>
+              <span>LINUX</span>
+            </div>
+            <span class="plat-tag">IBus · KDE Wayland</span>
+          </div>
+          <div class="plat-body">
+            <h3>开源桌面，也能顺手打字。</h3>
+            <p>面向 KDE Plasma Wayland（IBus）的原生组件：dada-ibus 引擎、dada-panel 自绘候选窗与 dada-keyviz 按键显示。全拼、双拼、五笔 86 随 Shift 循环切换，个人词库与 Windows / Android 同格式。</p>
+            <ul>
+              <li>全拼 / 双拼 / 五笔 86</li><li>Shift 循环切换输入方案</li><li>毛玻璃候选窗</li><li>候选固定 / 删除</li><li>网络热词与自学习词库</li><li>按键可视化</li>
+            </ul>
+          </div>
+          <div class="plat-foot"><span>Fedora 44 · x86_64</span><span>0.1.3</span><a class="plat-dl" href="https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v389/dadashurufa-0.1.3-1.fc44.x86_64.rpm" target="_blank" rel="noopener">下载 RPM</a></div>
+        </article>
+      </div>
+
+      <div class="specs reveal">
+        <div class="spec-row"><span class="spec-k">解码核心</span><span class="spec-v">自研 Rust 解码核，Windows、Android 与 Linux 三端共用</span></div>
+        <div class="spec-row"><span class="spec-k">输入方案</span><span class="spec-v">Windows：全拼、双拼（小鹤 / 自然码 / 智能 ABC / 微软 / 搜狗 / 紫光 / 星空）、五笔 86；Linux：全拼、双拼、五笔 86（Shift 循环切换）；Android 另有九键、笔画、五笔 86、乱序 17 与英文</span></div>
+        <div class="spec-row"><span class="spec-k">词库体系</span><span class="spec-v">核心词库 + 生僻字库 + 可选分类词库（含网络热词 net 等 6 类）+ 自学习词库 + 自定义词库，全部离线</span></div>
+        <div class="spec-row"><span class="spec-k">外观</span><span class="spec-v">毛玻璃候选窗；纯色 / 渐变 / 毛玻璃 / 流光 / 星点五种背景；内置 7 套配色，支持日间 / 夜间自动切换；16 个色彩通道可逐项编辑</span></div>
+        <div class="spec-row"><span class="spec-k">跨设备</span><span class="spec-v">同一 Wi-Fi 下配对后自动同步剪贴板（文本、图片与文件）与个人词库；配对支持请求确认、结果提示与逐台移除</span></div>
+        <div class="spec-row"><span class="spec-k">隐私</span><span class="spec-v">无账号、无云端上传；输入统计默认仅存本机，可关闭或清空</span></div>
+        <div class="spec-row"><span class="spec-k">获取</span><span class="spec-v">统一在 <a href="https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v389" target="_blank" rel="noopener">GitHub Release · v389</a> 发布：Windows 安装包、Android APK 与 Linux RPM 放在同一个发行版里；源码 AGPL-3.0，可自行构建</span></div>
+        <div class="spec-row"><span class="spec-k">手写识别</span><span class="spec-v">中文汉字 + 英文字母 / 数字 / 常用符号本地识别；多笔累计、停顿不清空，支持撤销 / 前进 / 清空重写；选字只清笔迹不关窗，可缩小为标题条</span></div>
+        <div class="spec-row"><span class="spec-k">快捷键</span><span class="spec-v">Ctrl+Space 中英 / 任意模式循环 · Ctrl+Alt+H 手写板 · Shift / Ctrl+. 中英标点 · Shift+Space 全半角 · Ctrl+Shift+F 简繁 · PageUp / PageDown / 方向键 / - / = 翻页</span></div>
+        <div class="spec-row"><span class="spec-k">游戏与引擎</span><span class="spec-v">UE（含堡垒之夜）/ Unity / Godot 自动走游戏通道：内联拼音 + 进程外候选窗，不抢 WASD，Esc 取消，Enter 发送；独占全屏下建议用无边框全屏或窗口化</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================
+       CTA
+       ============================================================ -->
+  <section class="cta">
+    <div class="cta-inner reveal">
+      <div class="cta-mark" aria-hidden="true">哒</div>
+      <h2>准备好了吗？<br>开始更自然的打字。</h2>
+      <p>哒哒输入法 · 静默运行，随叫随到。</p>
+      <div class="hero-actions">
+        <a class="btn btn-dark" href="https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v389" target="_blank" rel="noopener">下载 v389 安装包</a>
+        <a class="btn-arrow" href="#features">再看看特性 →</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="footer-inner">
+    <div class="footer-brand"><span class="brand-mark">哒</span><span>哒哒输入法 · DADAIME</span></div>
+    <div class="footer-links">
+      <a href="#features">特性</a><a href="#interface">界面</a><a href="#handwriting">手写</a><a href="#performance">内核</a><a href="#privacy">隐私</a><a href="#platforms">平台</a>
+    </div>
+    <p class="footer-note">© 2026 DADAIME 哒哒输入法。本页面为产品介绍页面；Windows、Android 与 Linux 安装包统一在 GitHub Release 发布，各端功能细节以所安装版本为准。</p>
+  </div>
+</footer>
+
+<script>
+// Scroll reveal
+(function () {
+  const items = document.querySelectorAll('.reveal');
+  if (!('IntersectionObserver' in window)) {
+    items.forEach(function (el) { el.classList.add('in'); });
+    return;
+  }
+  const io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      if (entry.isIntersecting) {
+        entry.target.classList.add('in');
+        io.unobserve(entry.target);
+      }
+    });
+  }, { threshold: 0.1, rootMargin: '0px 0px -40px 0px' });
+  items.forEach(function (el) { io.observe(el); });
+})();
+
+// Interactive demo
+(function () {
+  const data = {
+    dada: {
+      preedit: "da'da",
+      context: '今天想写点什么',
+      caption: '固定的示例词库，仅演示 5 个候选与真实候选窗外观。',
+      cands: ['哒哒', '大大', '达到', '答案', '打扮']
+    },
+    chong: {
+      preedit: 'chong',
+      context: '下一站是',
+      caption: '固定的示例词库，仅演示 5 个候选与真实候选窗外观。',
+      cands: ['冲', '充', '虫', '宠', '重']
+    },
+    zhidao: {
+      preedit: "zhi'dao",
+      context: '很高兴',
+      caption: '固定的示例词库，仅演示 5 个候选与真实候选窗外观。',
+      cands: ['指导', '知道', '直到', '制导', '之道']
+    },
+    phrase: {
+      preedit: '@',
+      context: '联系邮箱：',
+      caption: '常用语：输入 @ 触发，候选项直接是预设内容；同样只存本机。',
+      cands: ['qq.com', '163.com', 'gmail.com', '邮箱地址', '工作邮箱']
+    }
+  };
+
+  const preeditEl = document.getElementById('demoPreedit');
+  const contextEl = document.getElementById('demoContext');
+  const candsEl = document.getElementById('demoCands');
+  const captionEl = document.getElementById('demoCaption');
+  const barEl = document.getElementById('demoBar');
+  const chips = Array.prototype.slice.call(document.querySelectorAll('.demo-chip'));
+
+  function render(key) {
+    const d = data[key];
+    if (!d) return;
+    barEl.classList.add('switching');
+    window.setTimeout(function () {
+      preeditEl.textContent = d.preedit;
+      contextEl.textContent = d.context;
+      captionEl.textContent = d.caption;
+      var html = '';
+      d.cands.forEach(function (w, i) {
+        html += '<span class="demo-cand' + (i === 0 ? ' first' : '') + '">' + (i + 1) + '.' + w + '</span>';
+      });
+      candsEl.innerHTML = html;
+      barEl.classList.remove('switching');
+    }, 130);
+    chips.forEach(function (c) {
+      const on = c.getAttribute('data-key') === key;
+      c.classList.toggle('active', on);
+      c.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+
+  chips.forEach(function (c) {
+    c.addEventListener('click', function () { render(c.getAttribute('data-key')); });
+  });
+})();
+</script>
+</body>
+</html>
