@@ -204,3 +204,9 @@ packaging-win/staging/
 /dadashurufa-intro.html
 /lib/
 /tools/dictgen/out_before_colloc/
+
+# ===== GitHub 分发安装包（git 直接推送；仅放当前发布版本，重打前先删旧名）=====
+!/publish/
+/publish/*
+!/publish/DadaSetup.exe
+!/publish/dadashurufa-ime_12180700_release.apk
