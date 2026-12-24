@@ -596,7 +596,10 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
    ============================================================ */
 .film{margin:0;border:2px solid var(--ink);background:var(--ink);box-shadow:12px 12px 0 var(--ink)}
 .film-frame{background:#000;aspect-ratio:16/9}
-.film-frame video{display:block;width:100%;height:100%;object-fit:contain;background:#000}
+.film-frame video,.film-frame iframe{display:block;width:100%;height:100%;border:0;object-fit:contain;background:#000}
+.film-cta{margin-top:26px;display:flex;align-items:center;gap:14px 20px;flex-wrap:wrap}
+.film-cta .btn-dark{box-shadow:5px 5px 0 rgba(8,10,8,.24)}
+.film-cta .btn-dark:hover{background:var(--orange);color:var(--ink);box-shadow:5px 5px 0 var(--ink)}
 .film-hud{display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap;font-family:var(--mono);font-size:10px;letter-spacing:.12em;padding:10px 14px;background:var(--ink)}
 .film-hud-top{border-bottom:1px solid var(--line);color:var(--lime)}
 .film-hud-bot{border-top:1px solid var(--line);color:var(--dim)}
@@ -670,6 +673,7 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
   .film{box-shadow:7px 7px 0 var(--ink)}
   .film-hud{font-size:9px;padding:9px 10px}
   .film-hud span:last-child{display:none}
+  .film-cta{margin-top:20px}
 }
 </style>
 </head>
@@ -771,20 +775,21 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
         <div>
           <p class="kicker">REEL // 115 SEC</p>
           <h2>115 秒，看完哒哒。</h2>
-          <p>从安装到第一行字，从全拼、双拼、五笔到毛玻璃候选窗、离线词库、手写与游戏通道，一支片子把功能和用法一次讲清。</p>
+          <p>从安装到第一行字，从全拼、双拼、五笔到毛玻璃候选窗、离线词库、手写与游戏通道，这支发布片把功能和用法一次讲清，已发布在哔哩哔哩。</p>
         </div>
         <div class="sec-num" aria-hidden="true">115</div>
       </div>
       <figure class="film reveal">
-        <div class="film-hud film-hud-top"><span>DADAIME // PROMO FILM</span><span>1080P60 · H.264 · 01:55</span></div>
+        <div class="film-hud film-hud-top"><span>DADAIME // PROMO FILM</span><span>BILIBILI · BV1UESxzfEUG · 1080P60</span></div>
         <div class="film-frame">
-          <video controls playsinline preload="metadata" poster="media/dada-promo-poster.jpg" width="1920" height="1080">
-            <source src="media/dada-promo-1080p60.mp4" type="video/mp4">
-            你的浏览器不支持 HTML5 视频，<a href="media/dada-promo-1080p60.mp4">点此下载观看</a>。
-          </video>
+          <iframe src="https://player.bilibili.com/player.html?bvid=BV1UESxzfEUG&page=1&high_quality=1&danmaku=0&autoplay=0" title="哒哒输入法 发布 — 宣发片" scrolling="no" allowfullscreen="true" allow="autoplay; fullscreen"></iframe>
         </div>
-        <figcaption class="film-hud film-hud-bot"><span>00:00 — 01:55</span><span>按播放键开始 / SOUND ON</span><span>LOCAL ONLY // NO CLOUD</span></figcaption>
+        <figcaption class="film-hud film-hud-bot"><span>00:00 — 01:56</span><span>点击画面播放 / SOUND ON</span><span>LOCAL ONLY // NO CLOUD</span></figcaption>
       </figure>
+      <div class="film-cta reveal">
+        <a class="btn btn-dark" href="https://www.bilibili.com/video/BV1UESxzfEUG/" target="_blank" rel="noopener">在哔哩哔哩观看 ↗</a>
+        <span style="font-family:var(--mono);font-size:11px;letter-spacing:.1em;color:var(--muted)">BVID: BV1UESxzfEUG</span>
+      </div>
     </div>
   </section>
 
