@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub Release and upload installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=".github/release-notes/${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" --title "哒哒输入法 ${TAG}" --notes-file "$NOTES"
+            else
+              gh release create "$TAG" --title "哒哒输入法 ${TAG}" --generate-notes
+            fi
+          fi
+          gh release upload "$TAG" publish/DadaSetup.exe publish/dadashurufa-ime_12180700_release.apk --clobber
