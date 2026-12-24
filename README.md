@@ -1,6 +1,6 @@
 # 哒哒输入法（DadaIME）
 
-> 🔗 项目介绍页：https://liufencn.github.io/Dada-Input-Method/
+> 🔗 项目介绍页（含 115 秒宣发片）：https://liufencn.github.io/Dada-Input-Method/
 
 一款**自研解码核**的跨平台中文输入法，覆盖 **Windows**、**Android** 与 **Linux** 三端。
 

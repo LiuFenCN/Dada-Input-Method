@@ -592,6 +592,17 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
 .footer-note{flex-basis:100%;font-size:12px;line-height:1.65;color:#7E8576;max-width:900px}
 
 /* ============================================================
+   Promo Film
+   ============================================================ */
+.film{margin:0;border:2px solid var(--ink);background:var(--ink);box-shadow:12px 12px 0 var(--ink)}
+.film-frame{background:#000;aspect-ratio:16/9}
+.film-frame video{display:block;width:100%;height:100%;object-fit:contain;background:#000}
+.film-hud{display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap;font-family:var(--mono);font-size:10px;letter-spacing:.12em;padding:10px 14px;background:var(--ink)}
+.film-hud-top{border-bottom:1px solid var(--line);color:var(--lime)}
+.film-hud-bot{border-top:1px solid var(--line);color:var(--dim)}
+.film-hud span:last-child{color:var(--lime)}
+
+/* ============================================================
    Responsive
    ============================================================ */
 @media (max-width:1080px){
@@ -656,6 +667,9 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
   .plat-top{padding:14px 16px}
   .plat-name{font-size:30px}
   .plat-body{padding:20px 18px 16px}
+  .film{box-shadow:7px 7px 0 var(--ink)}
+  .film-hud{font-size:9px;padding:9px 10px}
+  .film-hud span:last-child{display:none}
 }
 </style>
 </head>
@@ -677,6 +691,7 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
     <div class="nav-links">
       <a href="#features">特性</a>
       <a href="#interface">界面</a>
+      <a href="#film">短片</a>
       <a href="#handwriting">手写</a>
       <a href="#performance">内核</a>
       <a href="#demo">体验</a>
@@ -746,6 +761,32 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
       <span>OFFLINE FIRST <em>///</em> WINDOWS · ANDROID · LINUX <em>///</em> NO CLOUD <em>///</em> NO ACCOUNT <em>///</em> RUST INSIDE</span>
     </div>
   </div>
+
+  <!-- ============================================================
+       Promo film
+       ============================================================ -->
+  <section class="sec paper" id="film">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div>
+          <p class="kicker">REEL // 115 SEC</p>
+          <h2>115 秒，看完哒哒。</h2>
+          <p>从安装到第一行字，从全拼、双拼、五笔到毛玻璃候选窗、离线词库、手写与游戏通道，一支片子把功能和用法一次讲清。</p>
+        </div>
+        <div class="sec-num" aria-hidden="true">115</div>
+      </div>
+      <figure class="film reveal">
+        <div class="film-hud film-hud-top"><span>DADAIME // PROMO FILM</span><span>1080P60 · H.264 · 01:55</span></div>
+        <div class="film-frame">
+          <video controls playsinline preload="metadata" poster="media/dada-promo-poster.jpg" width="1920" height="1080">
+            <source src="media/dada-promo-1080p60.mp4" type="video/mp4">
+            你的浏览器不支持 HTML5 视频，<a href="media/dada-promo-1080p60.mp4">点此下载观看</a>。
+          </video>
+        </div>
+        <figcaption class="film-hud film-hud-bot"><span>00:00 — 01:55</span><span>按播放键开始 / SOUND ON</span><span>LOCAL ONLY // NO CLOUD</span></figcaption>
+      </figure>
+    </div>
+  </section>
 
   <!-- ============================================================
        Features
@@ -1282,7 +1323,7 @@ footer{background:var(--ink);color:var(--dim);border-top:2px solid var(--lime)}
   <div class="footer-inner">
     <div class="footer-brand"><span class="brand-mark">哒</span><span>哒哒输入法 · DADAIME</span></div>
     <div class="footer-links">
-      <a href="#features">特性</a><a href="#interface">界面</a><a href="#handwriting">手写</a><a href="#performance">内核</a><a href="#privacy">隐私</a><a href="#platforms">平台</a>
+      <a href="#features">特性</a><a href="#interface">界面</a><a href="#film">短片</a><a href="#handwriting">手写</a><a href="#performance">内核</a><a href="#privacy">隐私</a><a href="#platforms">平台</a>
     </div>
     <p class="footer-note">© 2026 DADAIME 哒哒输入法。本页面为产品介绍页面；Windows、Android 与 Linux 安装包统一在 GitHub Release 发布，各端功能细节以所安装版本为准。</p>
   </div>
