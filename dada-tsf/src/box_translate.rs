@@ -36,8 +36,9 @@ use windows::Win32::UI::TextServices::{
     TF_SELECTIONSTYLE, TF_TF_MOVESTART,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassExW, HWND_MESSAGE,
-    WNDCLASS_STYLES, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_APP, WM_COPYDATA,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostMessageW, RegisterClassExW,
+    SetTimer, HWND_MESSAGE, WNDCLASS_STYLES, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_APP,
+    WM_COPYDATA, WM_TIMER,
 };
 
 use crate::tsf::dlog;
@@ -56,6 +57,12 @@ const WM_DADA_HEAL_KEYSINK: u32 = WM_APP + 0x302;
 /// 组词要上屏/清掉、引擎要 SetAsciiMode，这些只能在 TSF 线程做（钩子线程只
 /// 有一个纯原子标志，直接翻会留下"看着切了、组词还在"的半截状态）。
 const WM_DADA_CSPACE_TOGGLE: u32 = WM_APP + 0x303;
+/// 【v395】TSF 线程自己给自己投递：安排「残余拼音延迟写入」定时器。
+const WM_DADA_RESIDUAL_SYNC: u32 = WM_APP + 0x304;
+/// 残余拼音延迟写入定时器 id（消息窗专用）。
+const RESIDUAL_TIMER_ID: usize = 0xDA7A;
+/// 延迟毫秒数：足够让 commit1/commit2 两个异步编辑会话先收尾。
+const RESIDUAL_DELAY_MS: u32 = 40;
 /// 三连空格时间窗（ms）。weasel 同值。
 const TRIPLE_WINDOW_MS: u64 = 300;
 /// 同一次按键的重复 Test 调用去重窗口（ms）。Word 类宿主会对同一次按键多次
@@ -530,6 +537,16 @@ unsafe extern "system" fn translate_wnd_proc(
         crate::tsf::cspace_toggle_from_hook_posted();
         return LRESULT(0);
     }
+    // 【v395】残余拼音延迟写入：先用 40ms 单次定时器等 commit1/commit2 收尾。
+    if msg == WM_DADA_RESIDUAL_SYNC {
+        let _ = SetTimer(Some(hwnd), RESIDUAL_TIMER_ID, RESIDUAL_DELAY_MS, None);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == RESIDUAL_TIMER_ID {
+        let _ = KillTimer(Some(hwnd), RESIDUAL_TIMER_ID);
+        crate::tsf::run_pending_residual_sync();
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -635,6 +652,24 @@ pub(crate) fn post_cspace_toggle() -> bool {
         PostMessageW(
             Some(HWND(raw as *mut core::ffi::c_void)),
             WM_DADA_CSPACE_TOGGLE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// 【v395】请求 TSF 线程在 commit 收尾后延迟写入残余拼音。
+/// 返回 false = 消息窗不存在（未 Activate），调用方走立即写入兜底。
+pub(crate) fn post_residual_sync() -> bool {
+    let raw = MSG_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_DADA_RESIDUAL_SYNC,
             WPARAM(0),
             LPARAM(0),
         )

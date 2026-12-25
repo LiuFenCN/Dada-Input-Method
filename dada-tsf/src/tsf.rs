@@ -1081,6 +1081,21 @@ struct CommitSnap {
 }
 static LAST_COMMIT_SNAP: Mutex<Option<CommitSnap>> = Mutex::new(None);
 
+/// 【v395】部分选词后的残余拼音，延迟到 commit1/commit2 两个异步编辑会话收尾后
+/// 再由消息窗定时器写进文档。
+///
+/// 旧实现选词后立刻 `sync_composition`，与 commit1(SetText "记")/commit2(EndComposition)
+/// 形成三个并发异步编辑会话；微信/CEF 下三者时序失控：host 先把旧组词 `ji bi ji`
+/// 固化成正文，残余 sync 又建不起新组词，下一次提交读不到左侧（`read_left got=0`）
+/// 只能把「笔记」直接插在后面 ⇒ 正文出现 `ji bi ji笔记`。
+/// 现在先只刷候选窗（用户仍能看到候选），40ms 后无新按键再由消息窗回调写残余拼音。
+struct PendingResidual {
+    resp: TsfResponse,
+    /// 发起时的焦点文档身份；40ms 内切窗口/换焦点就作废，绝不写错文档
+    doc_id: u64,
+}
+static PENDING_RESIDUAL: Mutex<Option<PendingResidual>> = Mutex::new(None);
+
 /// 【v357】纠错样本：用户打错 → 退格 → 重打时把两串配对记下来。
 ///
 /// 目的不是立刻改排序（学错一次就污染词库），而是先攒**真实现场**：
@@ -1931,6 +1946,22 @@ impl DadaTsf {
     }
 
     /// 鍐欎細璇濆唴锛氭洿鏂扮粍璇嶆枃鏈?+ 鍊欓€夌獥
+    /// 【v395】部分选词/提交带残余拼音：先刷候选窗，把残余拼音的文档写入延后
+    /// 到 commit1/commit2 收尾之后（消息窗 40ms 定时器），避免三方编辑会话竞态。
+    fn schedule_residual_sync(&self, resp: &TsfResponse) {
+        let doc_id = current_focus_doc_id();
+        *PENDING_RESIDUAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingResidual {
+            resp: resp.clone(),
+            doc_id,
+        });
+        self.update_candidate_window(resp);
+        if !crate::box_translate::post_residual_sync() {
+            // 消息窗不存在（未 Activate/无宿主消息循环）：退回原来的立即写入
+            PENDING_RESIDUAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.sync_composition(resp);
+        }
+    }
+
     fn sync_composition(&self, resp: &TsfResponse) {
         // 【v333】存一份最近的响应：焦点被抢走再回来时，靠它把拼音/候选原样重建
         // （重建不需要再问引擎，引擎缓冲本来就没被清）。
@@ -3730,14 +3761,11 @@ impl DadaTsf {
                     resp.preedit
                 ));
             } else {
-                // 【v255】日常续打保持 v252 行为（立即写 preedit）。
-                // v253 曾把有提交的那一轮延后到 commit2 再写，实测在本机
-                // EDIT 宿主上并没有改善（残余拼音照样固化），反而改变了
-                // 用户一直用得好好的时序 —— 所以撤回，只保留展开网格那条
-                // 异常路径的规避。
-                self.sync_composition(&resp);
+                // 【v395】不在选词同一键里立刻写残余拼音（避免与 commit1/commit2
+                // 抢编辑会话）；先刷候选窗保证有候选，40ms 后由消息窗定时器写入残余。
+                self.schedule_residual_sync(&resp);
                 dlog(&format!(
-                    "after_select continue preedit={:?} expanded={was_expanded}",
+                    "after_select continue preedit={:?} expanded={was_expanded} (deferred)",
                     resp.preedit
                 ));
             }
@@ -3899,6 +3927,9 @@ impl DadaTsf {
     }
 
     pub fn handle_key(&self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool, scan: u32) -> bool {
+        // 【v395】新按键到达：作废尚未写入的残余拼音延迟任务。
+        // 这一键的响应会带着最新 preedit 自己走 sync_composition，旧的别再覆盖。
+        PENDING_RESIDUAL.lock().unwrap_or_else(|e| e.into_inner()).take();
         // 【v285】回车 / Esc 是用户明确放弃本次组词：上一串超时未确认的字母
         // 不得在下一键被「复活」。其它提前 return 的分支不碰 pending（TTL 兜底）。
         if is_abandon_key(vkey) {
@@ -4654,7 +4685,7 @@ impl DadaTsf {
             if resp.composing || !resp.preedit.is_empty() {
                 self.composing.store(true, Ordering::SeqCst);
                 ANY_COMPOSING.store(true, Ordering::SeqCst);
-                self.sync_composition(&resp);
+                self.schedule_residual_sync(&resp);
             }
             return true;
         }
@@ -4851,6 +4882,32 @@ pub(crate) fn cspace_toggle_from_hook_posted() {
 /// 三空格整框翻译用它做「焦点未变」复核：翻译耗时数秒，期间用户若切走
 /// 焦点，向旧上下文写文本会改到别的应用——拿不到身份返回 0，调用方按
 /// 「焦点已变」处理（安全侧）。
+/// 【v395】消息窗定时器到点：把延迟的残余拼音写入文档（TSF 线程）。
+pub(crate) fn run_pending_residual_sync() {
+    let pending = PENDING_RESIDUAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(p) = pending else { return };
+    if p.resp.preedit.is_empty() {
+        return;
+    }
+    let cur_doc = current_focus_doc_id();
+    if p.doc_id != 0 && cur_doc != p.doc_id {
+        dlog(&format!(
+            "v395 deferred residual skipped: focus changed doc {:#x} -> {:#x}",
+            p.doc_id, cur_doc
+        ));
+        return;
+    }
+    if let Some(tsf) = current_tsf() {
+        dlog(&format!(
+            "v395 deferred residual sync preedit={:?}",
+            p.resp.preedit
+        ));
+        // 已避开提交同一键；清掉 150ms 合并保护，确保残余拼音这一下真的写入
+        tsf.last_commit_ms.store(0, Ordering::SeqCst);
+        tsf.sync_composition(&p.resp);
+    }
+}
+
 pub(crate) fn current_focus_doc_id() -> u64 {
     let Some(t) = current_dada() else { return 0 };
     let tm = t
@@ -4890,7 +4947,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v393 2026-12-25 disable-backspace-undo-commit (停用退格整串回溯上一次上屏：退格只按常规删拼音或放行给宿主删正文，不再撤回已上屏文字; 含 v390 game-compat, v391 first-input-fix, v392 residual-backspace-fix)";
+pub const DLL_VERSION: &str = "v395 2026-12-25 deferred-residual-sync (部分选词后残余拼音延迟到 commit1/commit2 收尾后由消息窗定时器写入，避免微信/CEF 三方编辑会话竞态把整串拼音固化成正文; 含 v393 disable-backspace-undo-commit, v391 first-input-fix, v392 residual-backspace-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
