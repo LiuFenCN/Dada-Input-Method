@@ -153,13 +153,17 @@ button.row:active { background: var(--fill); }
   font-size: 11.5px; font-weight: 600; color: var(--blue);
   background: rgba(0, 113, 227, .12); border-radius: 999px; padding: 3px 8px; white-space: nowrap;
 }
+.tag {
+  font-size: 11px; font-weight: 600; color: var(--blue);
+  background: rgba(0, 113, 227, .12); border-radius: 6px; padding: 2px 6px; flex: none; white-space: nowrap;
+}
 .kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
   color: var(--muted); background: var(--fill); border-radius: 6px; padding: 2px 7px;
 }
 
 .slider-row { display: block; padding: 12px 14px; position: relative; }
-.slider-row + .slider-row::before, .slider-row + .row::before {
+.slider-row + .slider-row::before, .slider-row + .row::before, .row + .slider-row::before {
   content: ""; position: absolute; left: 14px; right: 0; top: 0; height: .5px; background: var(--line);
 }
 .slider-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
@@ -167,14 +171,17 @@ button.row:active { background: var(--fill); }
 input[type=range] {
   width: 100%; margin: 12px 0 2px; accent-color: var(--blue); height: 4px;
 }
+.marks { display: flex; justify-content: space-between; margin-top: 3px; font-size: 11px; color: var(--muted); }
 .select {
   border: 0; background: var(--fill); border-radius: 8px; padding: 6px 26px 6px 10px;
-  font-size: 13.5px; color: var(--text); outline: none;
+  font-size: 13.5px; color: var(--text); outline: none; max-width: 46%;
   -webkit-appearance: none; appearance: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6e73' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 8px center;
 }
 :root[data-dark="1"] .select { background-color: var(--fill); }
+.select option { color: #111; background: #fff; }
+:root[data-dark="1"] .select option { color: #eee; background: #222; }
 
 .add-btn {
   display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -182,9 +189,19 @@ input[type=range] {
   background: rgba(0, 113, 227, .12); color: var(--blue); font-size: 15px; font-weight: 600;
 }
 .add-btn svg { width: 18px; height: 18px; flex: none; }
-.phrase-del svg { width: 19px; height: 19px; }
 .add-btn:active { background: rgba(0, 113, 227, .2); }
-.empty { padding: 32px 16px; text-align: center; color: var(--muted); font-size: 14px; }
+.mini-btn {
+  flex: none; padding: 6px 10px; border-radius: 8px;
+  background: rgba(0, 113, 227, .12); color: var(--blue); font-size: 13px; font-weight: 600;
+}
+.mini-btn:active { background: rgba(0, 113, 227, .22); }
+.inline-input {
+  width: 150px; flex: none; border: 0; background: var(--fill); border-radius: 8px;
+  padding: 7px 9px; font-size: 14px; outline: none; text-align: right;
+}
+.inline-input:focus { box-shadow: 0 0 0 1.5px var(--blue); }
+.phrase-del svg { width: 19px; height: 19px; }
+.empty { padding: 26px 16px; text-align: center; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .phrase-text { font-size: 15.5px; white-space: pre-wrap; word-break: break-word; }
 .phrase-key { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
 .phrase-del {
@@ -192,6 +209,62 @@ input[type=range] {
   color: var(--red); flex: none;
 }
 .phrase-del:active { background: var(--fill); }
+
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0; -webkit-overflow-scrolling: touch; }
+.chip {
+  flex: none; padding: 8px 14px; border-radius: 999px;
+  background: var(--fill); color: var(--text); font-size: 13.5px; font-weight: 500;
+}
+.chip.on { background: var(--blue); color: #fff; }
+
+/* 主题预览 */
+.theme-preview-card { padding: 12px; }
+.tp-bar {
+  height: 28px; border-radius: 11px 11px 0 0; display: flex; align-items: center;
+  justify-content: center; gap: 8px; font-size: 12px; font-weight: 600;
+}
+.tp-keys { border-radius: 0 0 13px 13px; padding: 7px; display: flex; flex-direction: column; gap: 5px; }
+.tp-row { display: flex; gap: 4px; }
+.tp-key {
+  flex: 1; height: 24px; border-radius: 5px; display: flex; align-items: center;
+  justify-content: center; font-size: 11px; font-weight: 600;
+}
+.tp-fn { flex: 1.5; } .tp-accent { flex: 1.5; }
+.theme-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding: 10px; }
+.theme-tile {
+  position: relative; display: flex; align-items: center; gap: 9px; text-align: left;
+  padding: 9px; border-radius: 12px; background: var(--card); border: 1.5px solid transparent;
+}
+:root[data-dark="1"] .theme-tile { border-color: var(--line); }
+.theme-tile.sel { border-color: var(--blue); }
+.theme-tile > svg.check {
+  position: absolute; left: 28px; top: 6px; width: 16px; height: 16px; padding: 2px;
+  border-radius: 50%; background: var(--blue); color: #fff; box-sizing: content-box;
+  box-shadow: 0 0 0 1.5px var(--card);
+}
+.theme-tile:active { background: var(--fill); }
+.theme-swatch {
+  width: 36px; height: 36px; border-radius: 9px; overflow: hidden; flex: none;
+  display: flex; flex-direction: column; border: .5px solid var(--line);
+}
+.sw-bar { height: 27%; }
+.sw-body { flex: 1; display: flex; align-items: center; justify-content: center; gap: 3px; }
+.sw-key, .sw-accent { width: 22%; height: 44%; border-radius: 3px; }
+.theme-info { min-width: 0; flex: 1; }
+.theme-name { display: block; font-size: 13px; font-weight: 600; line-height: 1.25; word-break: break-all; }
+.theme-meta { display: block; margin-top: 2px; font-size: 10.5px; color: var(--muted); }
+.theme-edit-dot {
+  position: absolute; right: 6px; bottom: 6px; font-size: 10.5px; color: var(--blue);
+  padding: 1px 4px; border-radius: 5px; background: rgba(0, 113, 227, .1);
+}
+
+/* 设备配对 */
+.pair-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 700; letter-spacing: 2px; color: var(--blue); flex: none; }
+.pair-req { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: rgba(0, 113, 227, .1); border: 1px solid rgba(0, 113, 227, .25); }
+.pair-req-title { font-size: 14.5px; font-weight: 600; }
+.pair-req-sub { margin-top: 2px; font-size: 13px; color: var(--muted); }
+.btn-row { display: flex; gap: 10px; margin-top: 10px; }
+.btn-row .btn { height: 38px; border-radius: 10px; font-size: 14px; }
 
 .sheet-mask {
   position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, .38);
@@ -203,8 +276,10 @@ input[type=range] {
   padding: 10px 16px 24px; box-shadow: 0 -12px 40px rgba(0,0,0,.24);
   animation: up .22s cubic-bezier(.2,.8,.2,1);
 }
-.sheet-grab { width: 38px; height: 5px; border-radius: 3px; background: var(--line); margin: 2px auto 12px; }
-.sheet-title { font-size: 18px; font-weight: 700; margin: 0 2px 12px; }
+.sheet.sheet-tall { max-height: 84vh; display: flex; flex-direction: column; }
+.sheet-grab { width: 38px; height: 5px; border-radius: 3px; background: var(--line); margin: 2px auto 12px; flex: none; }
+.sheet-title { font-size: 18px; font-weight: 700; margin: 0 2px 12px; flex: none; }
+.sheet-list { flex: 1 1 auto; min-height: 0; max-height: 52vh; overflow: auto; border-radius: 12px; background: var(--card); -webkit-overflow-scrolling: touch; }
 .field-label { font-size: 12.5px; color: var(--muted); margin: 10px 2px 6px; }
 .field {
   width: 100%; border: 1px solid var(--line); border-radius: 11px; background: var(--card);
@@ -212,7 +287,7 @@ input[type=range] {
 }
 .field:focus { border-color: var(--blue); }
 textarea.field { min-height: 88px; }
-.sheet-actions { display: flex; gap: 10px; margin-top: 16px; }
+.sheet-actions { display: flex; gap: 10px; margin-top: 16px; flex: none; }
 .btn {
   flex: 1; height: 46px; border-radius: 12px; font-size: 15.5px; font-weight: 600;
   display: flex; align-items: center; justify-content: center;
@@ -220,6 +295,13 @@ textarea.field { min-height: 88px; }
 .btn-primary { background: var(--blue); color: #fff; }
 .btn-secondary { background: var(--fill); color: var(--text); }
 .btn-danger { color: var(--red); background: rgba(229, 72, 77, .12); }
+.confirm-msg { font-size: 14.5px; line-height: 1.5; color: var(--muted); white-space: pre-wrap; margin: 0 2px 6px; }
+.license-text {
+  flex: 1 1 auto; min-height: 0; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-family: inherit; font-size: 13px; line-height: 1.55; color: var(--text);
+  background: var(--card); border-radius: 12px; padding: 12px; margin: 0;
+  -webkit-overflow-scrolling: touch;
+}
 
 .toast {
   position: fixed; left: 50%; bottom: 34px; z-index: 80; transform: translate(-50%, 16px);
@@ -261,7 +343,8 @@ textarea.field { min-height: 88px; }
     back: "m15 5-7 7 7 7",
     search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z m5.5 12.5L20 20",
     trash: "M5 7h14 M9 7V5h6v2 M7 7l1 13h8l1-13 M10 11v5m4-5v5",
-    plus: "M12 5v14M5 12h14"
+    plus: "M12 5v14M5 12h14",
+    lock: "M6 11h12v9H6z M8 11V8a4 4 0 0 1 8 0v3"
   };
 
   var DP_SCHEMES = [
@@ -274,6 +357,23 @@ textarea.field { min-height: 88px; }
     ["shoudao", "首道双拼", "双拼键位 · 首道双拼"]
   ];
 
+  var THEME_LABELS = {
+    MaterialLight: "浅色 Material", MaterialDark: "深色 Material",
+    PixelLight: "浅色 Pixel", PixelDark: "深色 Pixel",
+    AMOLEDBlack: "纯黑 AMOLED", NordLight: "浅色 Nord", NordDark: "深色 Nord",
+    Monokai: "Monokai", TransparentDark: "透明深色", TransparentLight: "透明浅色",
+    CustomRed: "红色", CustomPink: "粉色", CustomYellow: "黄色",
+    CustomCrimson: "绯红", CustomPurple: "紫色", CustomBlue: "蓝色",
+    Cathi: "治愈喵岛", Dongsen: "动森森友", Endfield: "终末地工业",
+    LiquidGlass: "液态玻璃", LiquidGlassDark: "深色液态玻璃"
+  };
+  var FULL_DISPLAY_KEY_MODES = [
+    ["SwitchIme", "切换输入法"], ["SwitchLanguage", "切换语言"],
+    ["Clipboard", "剪贴板"], ["Phrases", "常用语"], ["None", "无功能"]
+  ];
+  var FULL_DISPLAY_CENTER_MODES = [["MoveCursor", "快速移动光标"], ["None", "无功能"]];
+  var DP_MODE_NAMES = { "-1": "全部", "0": "全拼", "1": "九键", "2": "联想", "3": "英文" };
+
   function icon(name, cls) {
     var p = SVG[name] || "";
     return '<svg class="' + (cls || "") + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + p + '"/></svg>';
@@ -283,11 +383,26 @@ textarea.field { min-height: 88px; }
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
   }
+  function themeLabel(name) {
+    if (THEME_LABELS[name]) return THEME_LABELS[name];
+    if (/^[0-9a-f]{8}-/i.test(name || "")) return "自定义主题";
+    return name || "主题";
+  }
 
   // 浏览器预览用的最小 mock；真机由 Android WebView 注入 window.DadaSettings
   function makeMock() {
+    var themeDefs = [
+      { name: "LiquidGlass", isDark: false, custom: false, barColor: "#eef1f6", keyboardColor: "rgba(238,242,247,0.90)", keyBackgroundColor: "rgba(255,255,255,0.86)", keyTextColor: "#1d1d1f", functionKeyBackgroundColor: "rgba(209,214,224,0.85)", accentKeyBackgroundColor: "#0071e3", accentKeyTextColor: "#ffffff", keyPressHighlightColor: "rgba(0,0,0,0.12)", popupBackgroundColor: "#ffffff" },
+      { name: "LiquidGlassDark", isDark: true, custom: false, barColor: "#1c1c1e", keyboardColor: "rgba(28,28,30,0.90)", keyBackgroundColor: "rgba(60,60,67,0.88)", keyTextColor: "#f5f5f7", functionKeyBackgroundColor: "rgba(44,44,46,0.9)", accentKeyBackgroundColor: "#0a84ff", accentKeyTextColor: "#ffffff", keyPressHighlightColor: "rgba(255,255,255,0.2)", popupBackgroundColor: "#2c2c2e" },
+      { name: "MaterialLight", isDark: false, custom: false, barColor: "#e4e7e9", keyboardColor: "#eceff1", keyBackgroundColor: "#fbfbfc", keyTextColor: "#37474f", functionKeyBackgroundColor: "#c9ced1", accentKeyBackgroundColor: "#5cb5ab", accentKeyTextColor: "#ffffff" },
+      { name: "MaterialDark", isDark: true, custom: false, barColor: "#21272b", keyboardColor: "#263238", keyBackgroundColor: "#404a50", keyTextColor: "#d9dbdc", functionKeyBackgroundColor: "#3b464c", accentKeyBackgroundColor: "#6eaca8", accentKeyTextColor: "#ffffff" },
+      { name: "Cathi", isDark: false, custom: false, barColor: "#fff1e6", keyboardColor: "#ffe9d6", keyBackgroundColor: "#ffffff", keyTextColor: "#5b4636", functionKeyBackgroundColor: "#f5d7bd", accentKeyBackgroundColor: "#ff8a5c", accentKeyTextColor: "#ffffff" },
+      { name: "Endfield", isDark: true, custom: false, barColor: "#15181a", keyboardColor: "#1e2326", keyBackgroundColor: "#2c3337", keyTextColor: "#e8eef2", functionKeyBackgroundColor: "#252b2f", accentKeyBackgroundColor: "#f2c14e", accentKeyTextColor: "#15181a" }
+    ];
     var s = {
-      scheme: "double", doubleScheme: "flypy", dark: false, isDefault: true, version: "20261226.0033",
+      scheme: "double", doubleScheme: "flypy", dark: false, isDefault: true, version: "20261226.0134",
+      activeTheme: "LiquidGlass", lightTheme: "LiquidGlass", darkTheme: "LiquidGlassDark", hasPaired: true,
+      themeColors: themeDefs[0],
       prefs: {
         chinese_jian_fan_enable: false, chinese_association_enable: true, chinese_association_date_enable: true,
         page_key_mode: "NONE", search_english_cell_enable: true, abc_auto_capitalize_enable: false,
@@ -297,12 +412,28 @@ textarea.field { min-height: 88px; }
         space_swipe_move_cursor: true, swipe_move_cursor_speed: 10, keyboard_one_handed_mod_enable: false,
         keyboard_one_handed_mod: "LEFT", half_width_symbols_tips: "All",
         keyboard_menu_lock_english_enable: false, keyboard_abc_number_line_enable: false,
-        show_virtual_keyboard_with_external: false
+        show_virtual_keyboard_with_external: false,
+        keyboard_font_bold_enable: true, keyboard_font_size: 100, keyboard_symbol_show_enable: true,
+        keyboard_symbol_slide_up_mod: "MEDIUM", key_border: true, keyboard_key_margin_x: 10,
+        keyboard_key_margin_y: 20, key_radius: 20, keyboard_style_mod: "Yuyan",
+        follow_system_dark_mode: true, full_display_keyboard_enable: true,
+        full_display_key_mode_left: "SwitchIme", full_display_key_mode_right: "Clipboard",
+        full_display_center_mode: "MoveCursor", clipboard_enable: true, clipboard_suggestion: true,
+        clipboard_sync: true, clipboar_limit: 50, clipboard_limit: 50, clipboard_item_timeout: 30,
+        clipboard_layout_mode: "ListView", hand_writing_width: 35, hand_writing_speed: 500,
+        key_press_vibration_amplitude: 0, key_press_sound_volume: 0, ime_hide_icon_enable: false
       },
       phrases: [{ text: "北京市朝阳区建国路 88 号", keyword: "dz" }, { text: "我的电话 13800000000", keyword: "wddh" }]
     };
+    var vault = { exists: false, unlocked: false, entry_count: 0 };
+    var dictEntries = [
+      { mode: 0, key: "duan", word: "端", count: 42 },
+      { mode: 0, key: "ni", word: "你", count: 31 },
+      { mode: 2, key: "端", word: "午", count: 8 },
+      { mode: 1, key: "96", word: "我", count: 5 }
+    ];
     return {
-      getState: function () { return JSON.stringify({ scheme: s.scheme, doubleScheme: s.doubleScheme, rime: "", dark: s.dark, isDefault: s.isDefault, version: s.version, prefs: s.prefs, phraseCount: s.phrases.length }); },
+      getState: function () { return JSON.stringify({ scheme: s.scheme, doubleScheme: s.doubleScheme, rime: "", dark: s.dark, isDefault: s.isDefault, version: s.version, prefs: s.prefs, phraseCount: s.phrases.length, activeTheme: s.activeTheme, themeColors: s.themeColors, lightTheme: s.lightTheme, darkTheme: s.darkTheme, hasPaired: s.hasPaired }); },
       setPref: function (k, v) { s.prefs[k] = v; return true; },
       setScheme: function (v) { s.scheme = v; return true; },
       setDoubleScheme: function (v) { s.doubleScheme = v; s.scheme = "double"; return true; },
@@ -311,6 +442,71 @@ textarea.field { min-height: 88px; }
       phraseUpdate: function (i, t, k) { if (s.phrases[i]) s.phrases[i] = { text: t, keyword: k }; return true; },
       phraseRemove: function (i) { s.phrases.splice(i, 1); return true; },
       pinyinHead: function (t) { return String(t || "").slice(0, 4); },
+      themesList: function () { return JSON.stringify(themeDefs); },
+      setTheme: function (n, slot) {
+        var found = themeDefs.filter(function (t) { return t.name === n; })[0];
+        if (!found) return false;
+        if (slot === "light") s.lightTheme = n;
+        else if (slot === "dark") s.darkTheme = n;
+        else { s.activeTheme = n; s.themeColors = found; }
+        return true;
+      },
+      duplicateBuiltin: function (n) { return n ? "mock-custom-theme" : ""; },
+      newCustomTheme: function () { toast("预览模式：打开自定义主题"); return true; },
+      editCustomTheme: function () { toast("预览模式：编辑自定义主题"); return true; },
+      previewSound: function () { return true; },
+      previewVibrate: function () { return true; },
+      pairStatus: function () {
+        return JSON.stringify({
+          device_name: "我的手机", is_master: true, in_pairing_mode: false, http_port: 15987,
+          my_pairing_code: "482913", device_id: "demo-device-01", paired: [],
+          devices: [{ device_id: "peer-1", device_name: "书房电脑", device_type: "Windows", addr: "192.168.1.20", port: 15987 }],
+          pending_requests: [], last_pair_result: { at: 0, device_name: "", accepted: false }
+        });
+      },
+      pairSetName: function () { return true; }, pairSetMaster: function () { return true; },
+      pairResetCode: function () { return "123456"; }, pairEnter: function () { return true; },
+      pairExit: function () { return true; }, pairWith: function () { return true; },
+      pairAccept: function () { return true; }, pairReject: function () { return true; },
+      pairRemove: function () { return true; }, pairTakeOutcome: function () { return ""; },
+      dictSources: function (force) {
+        return JSON.stringify({
+          totalDicts: 3, totalEntries: 12345,
+          sources: [
+            { id: "", name: "自学习词库", tag: "个人", desc: "你打字时选过的词 · 可逐条管理", count: dictEntries.length, present: true, manageable: true },
+            { id: "common", name: "常用词库", tag: "自研", desc: "只读 · 静态词库", count: 12300, present: true, manageable: false },
+            { id: "rare", name: "生僻字词库", tag: "自研", desc: "只读 · 生僻字（扩展静态词库）", count: 41, present: true, manageable: false }
+          ]
+        });
+      },
+      userDictPage: function (mode, query, limit) {
+        var q = String(query || "").trim().toLowerCase();
+        var pinyin = 0, t9 = 0, assoc = 0, english = 0;
+        dictEntries.forEach(function (e) { if (e.mode === 0) pinyin++; else if (e.mode === 1) t9++; else if (e.mode === 2) assoc++; else english++; });
+        var shown = dictEntries.filter(function (e) {
+          return (mode === -1 || e.mode === mode) && (!q || e.word.toLowerCase().indexOf(q) >= 0 || e.key.toLowerCase().indexOf(q) >= 0);
+        });
+        return JSON.stringify({ total: dictEntries.length, shown: shown.length, truncated: false, counts: { pinyin: pinyin, t9: t9, assoc: assoc, english: english }, items: shown.slice(0, limit) });
+      },
+      userDictDelete: function (mode, key, word) {
+        dictEntries = dictEntries.filter(function (e) { return !(e.mode === mode && e.key === key && e.word === word); });
+        return true;
+      },
+      userDictReset: function () { dictEntries = []; return true; },
+      exportUserDict: function () { toast("预览模式：导出个人词库"); return true; },
+      importUserDict: function () { toast("预览模式：导入个人词库"); return true; },
+      vaultStatus: function () { return JSON.stringify(vault); },
+      vaultCreate: function (pw) { vault = { exists: true, unlocked: true, entry_count: 3 }; return true; },
+      vaultUnlock: function (pw) { if (vault.exists) { vault.unlocked = true; return true; } return false; },
+      vaultLock: function () { vault.unlocked = false; return true; },
+      exportUserData: function () { toast("预览模式：导出用户数据"); return true; },
+      importUserData: function () { toast("预览模式：导入用户数据"); return true; },
+      aboutInfo: function () {
+        return JSON.stringify({ version: s.version, commit: "abcdef12345-dirty", buildTime: "2026-12-26T01:34:00+08:00", repo: "https://github.com/LiuFenCN/Dada-Input-Method", upstreamRepo: "https://github.com/gurecn/YuyanIme", licenseName: "GNU Affero General Public License v3.0", upstreamLicenseName: "语燕输入法 YuyanIME · BSD-3-Clause", feedbackRepo: "https://github.com/LiuFenCN/Dada-Input-Method/issues" });
+      },
+      licenseText: function (kind) { return "（预览模式）" + kind + " 许可全文"; },
+      privacyPolicy: function () { return "欢迎使用哒哒输入法。\n\n哒哒输入法不搜集、上传、分析用户任何信息。"; },
+      exportCrashLogs: function () { toast("预览模式：导出崩溃日志"); return true; },
       openNative: function (p) { toast("预览模式：打开原生页 " + p); return true; },
       openSetup: function () { toast("预览模式：去启用输入法"); return true; },
       openUrl: function (u) { toast("预览模式：" + u); return true; }
@@ -326,6 +522,34 @@ textarea.field { min-height: 88px; }
   var dragging = false;
   var modal = null;
 
+  // 主题页状态
+  var themeData = [];
+  var themeLoaded = false;
+  var themeDuplicateList = [];
+
+  // 词库页状态
+  var dictSourcesData = null;
+  var dictSourcesLoading = false;
+  var dictPage = null;
+  var dictFilter = -1;
+  var dictQuery = "";
+  var dictLoading = false;
+  var dictSearchTimer = 0;
+
+  // 配对页状态
+  var pairData = null;
+  var pairTimer = 0;
+  var pairDevicesCache = [];
+  var pairPairedCache = [];
+  var pairPendingCache = [];
+  var pairDirty = false;
+  var pairLastResultAt = 0;
+  var pairStatusMsg = "";
+
+  // 其他 / 关于
+  var vault = null;
+  var about = null;
+
   var app = document.getElementById("app");
   var overlay = document.getElementById("overlay");
   var toastEl = document.getElementById("toast");
@@ -335,7 +559,7 @@ textarea.field { min-height: 88px; }
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 1800);
+    toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 1900);
   }
   function pref(k, fallback) {
     if (!state || !state.prefs) return fallback;
@@ -355,21 +579,39 @@ textarea.field { min-height: 88px; }
     if (st.scheme === "hand") return "手写输入";
     return "";
   }
+  function isEditing() {
+    var el = document.activeElement;
+    return !!(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+  }
 
-  function refresh(force) {
-    var raw = bridge.getState();
-    if (!force && raw === lastStateJson) return;
+  // ---------- 状态与刷新 ----------
+  function applyState(raw) {
     lastStateJson = raw;
     state = JSON.parse(raw);
     document.documentElement.setAttribute("data-dark", state.dark ? "1" : "0");
     document.documentElement.style.background = state.dark ? "#000" : "#f2f2f7";
+  }
+  function refresh(force) {
+    var raw = bridge.getState();
+    if (!force && raw === lastStateJson) return;
+    applyState(raw);
     if (route === "/phrases") loadPhrases();
+    if (route === "/pair" && document.getElementById("pairName")) {
+      updatePairStatic();
+      return;
+    }
     render();
   }
   function loadPhrases() {
     try { phrases = JSON.parse(bridge.phrasesList()); } catch (e) { phrases = []; }
   }
+  function rerenderKeepScroll() {
+    var y = window.scrollY;
+    render();
+    window.scrollTo(0, y);
+  }
 
+  // ---------- 路由 ----------
   function parseRoute() {
     var h = location.hash || "#/";
     if (h.indexOf("#/") !== 0) return "/";
@@ -379,13 +621,42 @@ textarea.field { min-height: 88px; }
     route = parseRoute();
     query = "";
     modal = null;
+    stopPairPoll();
+    clearTimeout(dictSearchTimer);
     renderOverlay();
     if (route === "/phrases") loadPhrases();
+    try {
+      var raw = bridge.getState();
+      if (raw !== lastStateJson) applyState(raw);
+    } catch (e) {}
     render();
     window.scrollTo(0, 0);
+    enterRoute();
+  }
+  function enterRoute() {
+    if (route === "/theme") {
+      reloadThemes();
+    } else if (route === "/pair") {
+      pairDirty = false;
+      pairLastResultAt = 0;
+      pairStatusMsg = "";
+      refreshPair();
+      startPairPoll();
+    } else if (route === "/userdict") {
+      if (!dictSourcesData) loadDictSources(false);
+    } else if (route === "/userdict/entries") {
+      dictPage = null;
+      dictLoading = true;
+      setTimeout(loadDictPage, 20);
+    } else if (route === "/other") {
+      loadVault();
+    } else if (route === "/about") {
+      loadAbout();
+    }
   }
   window.addEventListener("hashchange", onRoute);
 
+  // ---------- 通用 setter ----------
   function setPref(k, v) {
     if (state && state.prefs) state.prefs[k] = v;
     bridge.setPref(k, String(v));
@@ -404,12 +675,20 @@ textarea.field { min-height: 88px; }
     render();
     setTimeout(function () { refresh(true); }, 220);
   }
-  window.dadaRefresh = function () { refresh(true); };
+  window.dadaRefresh = function () {
+    refresh(true);
+    if (route === "/theme") reloadThemes();
+    else if (route === "/pair") refreshPair();
+    else if (route === "/other") loadVault();
+    else if (route === "/about") loadAbout();
+    else if (route === "/userdict" && !dictSourcesData) loadDictSources(false);
+  };
 
   // ---------- 通用控件 ----------
-  function topbar(title, back) {
+  function topbar(title, back, backPath) {
+    var bp = backPath || "/";
     return '<div class="topbar' + (back ? " bordered" : "") + '">' +
-      (back ? '<button class="topbar-back" onclick="dadaGo(\'/\')" aria-label="返回">' + icon("back") + '</button>' : '') +
+      (back ? '<button class="topbar-back" onclick="dadaGo(\'' + bp + '\')" aria-label="返回">' + icon("back") + '</button>' : '') +
       '<div class="topbar-title">' + esc(title) + '</div></div>';
   }
   function rowNav(o) {
@@ -421,18 +700,25 @@ textarea.field { min-height: 88px; }
       (o.check ? icon("check", "check") : (o.noChev ? "" : icon("chev", "chev"))) + '</button>';
   }
   function rowSwitch(o) {
-    var on = !!pref(o.key, o.def);
+    return rowSwitchCustom({
+      title: o.title, sub: o.sub, tile: o.tile, icon: o.icon, disabled: o.disabled,
+      on: !!pref(o.key, o.def), action: "dadaToggle('" + o.key + "'," + (!pref(o.key, o.def)) + ")"
+    });
+  }
+  function rowSwitchCustom(o) {
+    var on = !!o.on;
     var disabled = !!o.disabled;
     return '<div class="row' + (disabled ? " disabled" : "") + '" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
       (o.tile ? '<span class="tile ' + o.tile + '">' + icon(o.icon) + '</span>' : '') +
       '<span class="row-main"><span class="row-title">' + o.title + '</span>' +
       (o.sub ? '<span class="row-sub">' + o.sub + '</span>' : '') + '</span>' +
       '<button class="switch' + (on ? " on" : "") + '" role="switch" aria-checked="' + on + '" aria-label="' + esc(o.title) + '" ' +
-      'onclick="dadaToggle(\'' + o.key + '\',' + (!on) + ')"></button></div>';
+      'onclick="' + o.action + '"></button></div>';
   }
   function rowSelect(o) {
     var cur = pref(o.key, o.def);
-    return '<div class="row" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
+    var disabled = !!o.disabled;
+    return '<div class="row' + (disabled ? " disabled" : "") + '" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
       '<span class="row-main"><span class="row-title">' + o.title + '</span>' +
       (o.sub ? '<span class="row-sub">' + o.sub + '</span>' : '') + '</span>' +
       '<select class="select" onchange="dadaSelect(\'' + o.key + '\',this.value)">' +
@@ -451,11 +737,14 @@ textarea.field { min-height: 88px; }
       'onpointerdown="dragging=true" oninput="dadaSlideInput(\'' + o.key + '\',this.value,' + o.max + ',' + o.min + ',\'' + (o.unit || "") + '\')" ' +
       'onchange="dragging=false;dadaSlideCommit(\'' + o.key + '\',this.value)" onpointerup="dragging=false"></div>';
   }
+  function sliderMarks(marks) {
+    return '<div class="marks">' + marks.map(function (m) { return '<span>' + m + '</span>'; }).join("") + '</div>';
+  }
   function group(label, rowsHtml, id) {
     return '<div class="group-label">' + label + '</div><div class="card"' + (id ? ' id="' + id + '"' : '') + '>' + rowsHtml + '</div>';
   }
 
-  // ---------- 页面 ----------
+  // ---------- 主页 ----------
   function renderHome() {
     var st = state;
     var groups = [
@@ -465,26 +754,26 @@ textarea.field { min-height: 88px; }
           { title: "输入设置", sub: "输入方案、双拼与中英文选项", tile: "t-blue", icon: "sliders", action: "dadaGo('/input')", value: schemeLabel(st) },
           { title: "常用语", sub: st.phraseCount ? st.phraseCount + " 条常用语" : "添加快捷短语与自动补全", tile: "t-green", icon: "chat", action: "dadaGo('/phrases')" },
           { title: "键盘设置", sub: "双拼提示、键盘外观与按键行为", tile: "t-indigo", icon: "keyboard", action: "dadaGo('/keyboard')" },
-          { title: "主题", sub: "键盘配色与实时预览", tile: "t-purple", icon: "palette", action: "dadaNative('theme')" },
-          { title: "按键效果", sub: "按键音效与振动反馈", tile: "t-pink", icon: "bell", action: "dadaNative('feedback')" },
-          { title: "手写设置", sub: "手写识别范围与速度", tile: "t-orange", icon: "pen", action: "dadaNative('handwriting')" },
-          { title: "全面屏键盘优化", sub: "左右功能键与中间区域", tile: "t-gray", icon: "grid", action: "dadaNative('fulldisplay')" }
+          { title: "主题", sub: "键盘配色与实时预览", tile: "t-purple", icon: "palette", action: "dadaGo('/theme')" },
+          { title: "按键效果", sub: "按键音效与振动反馈", tile: "t-pink", icon: "bell", action: "dadaGo('/feedback')" },
+          { title: "手写设置", sub: "笔画粗细与识别灵敏度", tile: "t-orange", icon: "pen", action: "dadaGo('/handwriting')" },
+          { title: "全面屏键盘优化", sub: "左右功能键与中间区域", tile: "t-gray", icon: "grid", action: "dadaGo('/fulldisplay')" }
         ]
       },
       {
         label: "工具",
         items: [
-          { title: "剪贴板", sub: "剪贴板历史与跨端同步", tile: "t-cyan", icon: "clipboard", action: "dadaNative('clipboard')" },
-          { title: "设备配对", sub: "局域网设备配对与词库同步", tile: "t-indigo", icon: "globe", action: "dadaNative('pair')" },
-          { title: "词库管理", sub: "用户词库与拆分标签", tile: "t-gray", icon: "book", action: "dadaNative('userdict')" }
+          { title: "剪贴板", sub: "剪贴板历史与跨端同步", tile: "t-cyan", icon: "clipboard", action: "dadaGo('/clipboard')" },
+          { title: "设备配对", sub: "局域网设备配对与词库同步", tile: "t-indigo", icon: "globe", action: "dadaGo('/pair')" },
+          { title: "词库管理", sub: "用户词库与自学习词条", tile: "t-gray", icon: "book", action: "dadaGo('/userdict')" }
         ]
       },
       {
         label: "其他",
         items: [
-          { title: "其他设置", sub: "隐藏状态栏图标等杂项", tile: "t-gray", icon: "more", action: "dadaNative('other')" },
+          { title: "其他设置", sub: "隐藏桌面图标、保险箱与数据备份", tile: "t-gray", icon: "more", action: "dadaGo('/other')" },
           { title: "吐槽与反馈", sub: "在 GitHub 提交问题与建议", tile: "t-blue", icon: "pen", action: "dadaFeedback()" },
-          { title: "关于", sub: "版本、开源许可与隐私政策", tile: "t-gray", icon: "info", action: "dadaNative('about')", value: "v" + (st.version || "") }
+          { title: "关于", sub: "版本、开源许可与隐私政策", tile: "t-gray", icon: "info", action: "dadaGo('/about')", value: "v" + (st.version || "") }
         ]
       }
     ];
@@ -506,7 +795,6 @@ textarea.field { min-height: 88px; }
     app.innerHTML = html;
     filterHome();
   }
-
   function filterHome() {
     var q = query.trim().toLowerCase();
     var cards = app.querySelectorAll(".page .card");
@@ -523,6 +811,8 @@ textarea.field { min-height: 88px; }
       if (label && label.classList.contains("group-label")) label.style.display = visible ? "" : "none";
     });
   }
+
+  // ---------- 输入设置 ----------
   function renderInput() {
     var st = state;
     var isDouble = st.scheme === "double";
@@ -560,6 +850,8 @@ textarea.field { min-height: 88px; }
     html += '</div>';
     app.innerHTML = html;
   }
+
+  // ---------- 键盘设置 ----------
   function renderKeyboard() {
     var html = topbar("键盘设置", true) + '<div class="page">';
     html += group("键盘外观",
@@ -584,6 +876,8 @@ textarea.field { min-height: 88px; }
     html += '</div>';
     app.innerHTML = html;
   }
+
+  // ---------- 常用语 ----------
   function renderPhrases() {
     var html = topbar("常用语", true) + '<div class="page">';
     if (!phrases.length) {
@@ -601,21 +895,840 @@ textarea.field { min-height: 88px; }
     html += '</div>';
     app.innerHTML = html;
   }
+
+  // ---------- 主题 ----------
+  function swatchHtml(t) {
+    return '<span class="theme-swatch" style="background:' + esc(t.keyboardColor) + '">' +
+      '<span class="sw-bar" style="background:' + esc(t.barColor) + '"></span>' +
+      '<span class="sw-body"><span class="sw-key" style="background:' + esc(t.keyBackgroundColor) + '"></span>' +
+      '<span class="sw-accent" style="background:' + esc(t.accentKeyBackgroundColor) + '"></span></span></span>';
+  }
+  function miniKeyboard(c) {
+    if (!c) return '';
+    var rows = [
+      ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+      ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+      ["⇧", "z", "x", "c", "v", "b", "n", "m", "⌫"]
+    ];
+    var keys = rows.map(function (row) {
+      return '<div class="tp-row">' + row.map(function (k) {
+        var isFn = k === "⇧" || k === "⌫";
+        return '<span class="tp-key' + (isFn ? " tp-fn" : "") + '" style="background:' + esc(c.functionKeyBackgroundColor || c.keyBackgroundColor) + ';color:' + esc(c.keyTextColor) + '">' + k + '</span>';
+      }).join("") + '</div>';
+    }).join("");
+    keys += '<div class="tp-row"><span class="tp-key tp-accent" style="background:' + esc(c.accentKeyBackgroundColor) + ';color:' + esc(c.accentKeyTextColor) + '">空格</span></div>';
+    return '<div class="theme-preview-card card" style="margin-bottom:12px" data-search="主题预览">' +
+      '<div class="tp-bar" style="background:' + esc(c.barColor) + ';color:' + esc(c.keyTextColor) + '"><span>ni</span><span>你</span><span>尼</span><span>呢</span></div>' +
+      '<div class="tp-keys" style="background:' + esc(c.keyboardColor) + '">' + keys + '</div></div>';
+  }
+  function reloadThemes() {
+    try { themeData = JSON.parse(bridge.themesList()) || []; } catch (e) { themeData = []; }
+    themeLoaded = true;
+    if (route === "/theme") rerenderKeepScroll();
+  }
+  function themeSelectRow(slot, title, current, disabled) {
+    var opts = themeData.map(function (t) {
+      return '<option value="' + esc(t.name) + '"' + (t.name === current ? " selected" : "") + '>' + esc(themeLabel(t.name)) + '</option>';
+    }).join("");
+    return '<div class="row' + (disabled ? " disabled" : "") + '">' +
+      '<span class="row-main"><span class="row-title">' + title + '</span>' +
+      '<span class="row-sub">' + (disabled ? "开启跟随系统后生效" : "跟随系统时使用的主题") + '</span></span>' +
+      '<select class="select" onchange="dadaThemeSlot(\'' + slot + '\',this.value)">' + opts + '</select></div>';
+  }
+  function renderTheme() {
+    var c = state.themeColors || { barColor: "#eef1f6", keyboardColor: "rgba(238,242,247,0.9)", keyBackgroundColor: "#fff", keyTextColor: "#1d1d1f", functionKeyBackgroundColor: "#e2e6ee", accentKeyBackgroundColor: "#0071e3", accentKeyTextColor: "#fff" };
+    var activeName = state.activeTheme || "";
+    var html = topbar("主题", true) + '<div class="page">';
+    html += miniKeyboard(c);
+    html += '<div class="card"><div class="row"><span class="row-main"><span class="row-title">当前主题</span>' +
+      '<span class="row-sub">' + esc(themeLabel(activeName)) + (state.prefs && state.prefs.follow_system_dark_mode ? " · 跟随系统深浅色" : "") + '</span></span></div></div>';
+
+    var tiles = themeData.length ? themeData.map(function (t, i) {
+      var sel = t.name === activeName;
+      return '<button class="theme-tile' + (sel ? " sel" : "") + '" onclick="dadaThemePick(' + i + ')">' +
+        swatchHtml(t) +
+        '<span class="theme-info"><span class="theme-name">' + esc(themeLabel(t.name)) + '</span>' +
+        '<span class="theme-meta">' + (t.custom ? "自定义" : "内置") + (t.isDark ? " · 深色" : " · 浅色") + '</span></span>' +
+        (sel ? icon("check", "check") : "") +
+        (t.custom ? '<span class="theme-edit-dot" onclick="event.stopPropagation();dadaThemeEdit(' + i + ')">编辑</span>' : "") +
+        '</button>';
+    }).join("") : '<div class="empty" style="grid-column:1/-1">正在读取主题…</div>';
+    html += group("选择主题", '<div class="theme-grid">' + tiles + '</div>');
+
+    var follow = !!pref("follow_system_dark_mode", true);
+    html += group("主题设置",
+      rowSwitch({ title: "跟随系统深浅色", sub: "开启后按系统深色模式自动切换亮色 / 暗色主题", key: "follow_system_dark_mode", def: true }) +
+      themeSelectRow("light", "亮色模式主题", state.lightTheme || "", !follow) +
+      themeSelectRow("dark", "暗色模式主题", state.darkTheme || "", !follow) +
+      rowSelect({ title: "键盘风格", sub: "键盘候选栏与功能键布局风格", key: "keyboard_style_mod", def: "Yuyan", options: [["Yuyan", "语燕风格"], ["Google", "谷歌风格"], ["Samsung", "三星风格"]] })
+    );
+    html += group("键盘外观",
+      rowSwitch({ title: "键盘字体加粗", sub: "按键字母与候选文字使用粗体", key: "keyboard_font_bold_enable", def: true }) +
+      rowSlider({ title: "键盘字体大小", key: "keyboard_font_size", def: 100, min: 70, max: 170, step: 5, unit: "%" }) +
+      rowSwitch({ title: "显示按键符号", sub: "按键上方显示次级符号", key: "keyboard_symbol_show_enable", def: true }) +
+      rowSelect({ title: "上划输入灵敏度", sub: "上划输入符号时的触发灵敏度", key: "keyboard_symbol_slide_up_mod", def: "MEDIUM", options: [["SHORT", "易触发"], ["MEDIUM", "标准"], ["LONG", "难触发"]] }) +
+      rowSwitch({ title: "启用按键边框", sub: "按键之间保留边框与间距", key: "key_border", def: true }) +
+      rowSlider({ title: "横向按键间距", key: "keyboard_key_margin_x", def: 10, min: 0, max: 100, step: 1, unit: " dp", disabled: !pref("key_border", true) }) +
+      rowSlider({ title: "纵向按键间距", key: "keyboard_key_margin_y", def: 20, min: 0, max: 100, step: 1, unit: " dp", disabled: !pref("key_border", true) }) +
+      rowSlider({ title: "按键圆角半径", key: "key_radius", def: 20, min: 0, max: 60, step: 1, unit: " dp", disabled: !pref("key_border", true) })
+    );
+    html += '<div class="group-label">自定义主题</div><div class="card">' +
+      rowNav({ title: "选图片创建自定义主题", sub: "从相册选图并裁剪为键盘背景", action: "dadaThemeCustom()" }) +
+      rowNav({ title: "复制内置主题", sub: "以内置主题为底稿创建可编辑副本", action: "dadaThemeDupOpen()" }) +
+      '</div>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  window.dadaThemePick = function (i) {
+    var t = themeData[i];
+    if (!t) return;
+    if (pref("follow_system_dark_mode", true)) {
+      openConfirm("跟随系统已开启", "关闭跟随系统并应用「" + themeLabel(t.name) + "」？", "关闭并应用", function () {
+        bridge.setPref("follow_system_dark_mode", "false");
+        if (state && state.prefs) state.prefs.follow_system_dark_mode = false;
+        applyTheme(i);
+      }, false);
+      return;
+    }
+    applyTheme(i);
+  };
+  function applyTheme(i) {
+    var t = themeData[i];
+    if (!t) return;
+    if (state) { state.activeTheme = t.name; state.themeColors = t; }
+    var ok = bridge.setTheme(t.name, "normal");
+    render();
+    if (!ok) toast("主题切换失败");
+    setTimeout(function () { reloadThemes(); refresh(true); }, 160);
+  }
+  window.dadaThemeSlot = function (slot, name) {
+    var ok = bridge.setTheme(name, slot);
+    if (!ok) { toast("主题切换失败"); return; }
+    toast("已更新" + (slot === "light" ? "亮色" : "暗色") + "主题");
+    setTimeout(function () { refresh(true); reloadThemes(); }, 160);
+  };
+  window.dadaThemeCustom = function () {
+    if (!bridge.newCustomTheme()) toast("无法打开自定义主题");
+  };
+  window.dadaThemeEdit = function (i) {
+    var t = themeData[i];
+    if (!t) return;
+    if (!bridge.editCustomTheme(t.name)) toast("无法编辑该主题");
+  };
+  window.dadaThemeDupOpen = function () {
+    var list = themeData.filter(function (t) { return !t.custom; });
+    if (!list.length) { reloadThemes(); list = themeData.filter(function (t) { return !t.custom; }); }
+    themeDuplicateList = list;
+    if (!list.length) { toast("暂无内置主题"); return; }
+    modal = { type: "themeDup" };
+    renderOverlay();
+  };
+  window.dadaThemeDupPick = function (i) {
+    var t = themeDuplicateList[i];
+    if (!t) return;
+    var newName = bridge.duplicateBuiltin(t.name);
+    modal = null;
+    renderOverlay();
+    if (newName) {
+      toast("已创建自定义主题");
+      setTimeout(function () { reloadThemes(); refresh(true); }, 160);
+    } else {
+      toast("创建失败");
+    }
+  };
+
+  // ---------- 按键效果 ----------
+  function soundOn(v) { return !(v >= 5 && v <= 10); }
+  function soundLabel(v) {
+    if (v <= 4) return "系统";
+    if (v <= 10) return "无";
+    if (v <= 20) return "较小";
+    if (v <= 30) return "适中";
+    return "较大";
+  }
+  function vibrateLabel(v) {
+    return ["系统", "无", "较弱", "适中", "较强"][v] || "系统";
+  }
+  function renderFeedback() {
+    var sv = Number(pref("key_press_vibration_amplitude", 0));
+    var sOn = soundOn(sv);
+    var vv = Number(pref("key_press_sound_volume", 0));
+    var vOn = vv !== 1;
+    var html = topbar("按键效果", true) + '<div class="page">';
+    html += '<div class="group-label">按键音效</div><div class="card">' +
+      rowSwitchCustom({
+        title: "按键音效", sub: "按下键盘时播放系统按键音或自定义音效", on: sOn,
+        action: "dadaSoundToggle(" + (!sOn) + ")"
+      }) +
+      '<div class="slider-row' + (sOn ? "" : " disabled") + '">' +
+      '<div class="slider-head"><span class="row-title">按键音量</span><span class="slider-val">' + soundLabel(sv) + '</span></div>' +
+      '<input type="range" min="0" max="40" step="10" value="' + (sOn ? sv : 10) + '" aria-label="按键音量" ' +
+      'onpointerdown="dragging=true" oninput="dadaSoundInput(this.value)" onchange="dragging=false;dadaSoundCommit(this.value)" onpointerup="dragging=false">' +
+      sliderMarks(["系统", "无", "较小", "适中", "较大"]) + '</div></div>';
+    html += '<div class="group-label">触感强度</div><div class="card">' +
+      rowSwitchCustom({
+        title: "振动反馈", sub: "按下键盘时提供触感反馈", on: vOn,
+        action: "dadaVibrateToggle(" + (!vOn) + ")"
+      }) +
+      '<div class="slider-row' + (vOn ? "" : " disabled") + '">' +
+      '<div class="slider-head"><span class="row-title">触感强度</span><span class="slider-val">' + vibrateLabel(vv) + '</span></div>' +
+      '<input type="range" min="0" max="4" step="1" value="' + (vOn ? vv : 1) + '" aria-label="触感强度" ' +
+      'onpointerdown="dragging=true" oninput="dadaVibrateInput(this.value)" onchange="dragging=false;dadaVibrateCommit(this.value)" onpointerup="dragging=false">' +
+      sliderMarks(["系统", "无", "较弱", "适中", "较强"]) + '</div></div>';
+    html += '<div class="group-label">拖动滑块松手后会立即试听或试振当前强度。</div></div>';
+    app.innerHTML = html;
+  }
+  window.dadaSoundToggle = function (on) {
+    setPref("key_press_vibration_amplitude", on ? 0 : 10);
+    if (on) setTimeout(function () { bridge.previewSound(); }, 60);
+  };
+  window.dadaSoundInput = function (v) {
+    var row = document.querySelector(".slider-row .slider-val");
+    if (row) row.textContent = soundLabel(Number(v));
+  };
+  window.dadaSoundCommit = function (v) {
+    var n = Number(v);
+    if (state && state.prefs) state.prefs.key_press_vibration_amplitude = n;
+    bridge.setPref("key_press_vibration_amplitude", String(n));
+    bridge.previewSound();
+    render();
+    setTimeout(function () { refresh(true); }, 160);
+  };
+  window.dadaVibrateToggle = function (on) {
+    setPref("key_press_sound_volume", on ? 0 : 1);
+    if (on) setTimeout(function () { bridge.previewVibrate(); }, 60);
+  };
+  window.dadaVibrateInput = function (v) {
+    var vals = document.querySelectorAll(".slider-row .slider-val");
+    if (vals.length > 1) vals[vals.length - 1].textContent = vibrateLabel(Number(v));
+  };
+  window.dadaVibrateCommit = function (v) {
+    var n = Number(v);
+    if (state && state.prefs) state.prefs.key_press_sound_volume = n;
+    bridge.setPref("key_press_sound_volume", String(n));
+    bridge.previewVibrate();
+    render();
+    setTimeout(function () { refresh(true); }, 160);
+  };
+
+  // ---------- 手写设置 ----------
+  function renderHandwriting() {
+    var html = topbar("手写设置", true) + '<div class="page">';
+    html += group("手写识别",
+      rowSlider({ title: "笔画粗细", key: "hand_writing_width", def: 35, min: 0, max: 100, step: 5, unit: "%", sub: "手写轨迹的显示粗细" }) +
+      rowSlider({ title: "识别灵敏度", key: "hand_writing_speed", def: 500, min: 300, max: 1300, step: 100, unit: " ms", sub: "手写停顿多久开始识别（数值越大等待越久）" })
+    );
+    html += '<div class="group-label">手写输入时，系统会根据停顿时间自动识别当前笔画。</div></div>';
+    app.innerHTML = html;
+  }
+
+  // ---------- 全面屏键盘优化 ----------
+  function renderFullDisplay() {
+    var on = !!pref("full_display_keyboard_enable", true);
+    var html = topbar("全面屏键盘优化", true) + '<div class="page">';
+    html += group("全面屏键盘",
+      rowSwitch({ title: "启用全面屏键盘优化", sub: "在屏幕底部显示可自定义的多功能键盘区域", key: "full_display_keyboard_enable", def: true })
+    );
+    html += group("功能键配置",
+      rowSelect({ title: "左侧功能键", key: "full_display_key_mode_left", def: "SwitchIme", options: FULL_DISPLAY_KEY_MODES, disabled: !on }) +
+      rowSelect({ title: "右侧功能键", key: "full_display_key_mode_right", def: "Clipboard", options: FULL_DISPLAY_KEY_MODES, disabled: !on }) +
+      rowSelect({ title: "中间区域", key: "full_display_center_mode", def: "MoveCursor", options: FULL_DISPLAY_CENTER_MODES, disabled: !on })
+    );
+    html += '<div class="group-label">关闭后键盘使用普通布局；开启后可分别设置左 / 右功能键和中间区域的行为。</div></div>';
+    app.innerHTML = html;
+  }
+
+  // ---------- 剪贴板 ----------
+  function renderClipboard() {
+    var listOn = !!pref("clipboard_enable", true);
+    var suggestOn = !!pref("clipboard_suggestion", true);
+    var paired = !!state.hasPaired;
+    var html = topbar("剪贴板", true) + '<div class="page">';
+    html += group("剪贴板功能",
+      rowSwitch({ title: "记录剪贴板历史", sub: "自动保存复制过的文字、图片与文件", key: "clipboard_enable", def: true }) +
+      rowSwitch({ title: "显示剪贴板提示", sub: "复制内容后键盘上方显示剪贴板建议", key: "clipboard_suggestion", def: true, disabled: !listOn }) +
+      rowSwitch({ title: "跨设备剪贴板同步", sub: paired ? "在已配对设备之间同步复制内容" : "需先与设备配对，才能跨端同步剪贴板", key: "clipboard_sync", def: true, disabled: !listOn || !paired })
+    );
+    html += group("显示与保存",
+      rowSlider({ title: "剪贴板提示超时", key: "clipboard_item_timeout", def: 30, min: 10, max: 200, step: 10, unit: " 秒", sub: "剪贴板建议显示多久后自动收起", disabled: !listOn || !suggestOn }) +
+      rowSlider({ title: "历史记录上限", key: "clipboard_limit", def: 50, min: 10, max: 110, step: 10, unit: " 条", sub: "最多保留多少条剪贴板历史", disabled: !listOn }) +
+      rowSelect({ title: "剪贴板布局", key: "clipboard_layout_mode", def: "ListView", options: [["ListView", "单列布局"], ["GridView", "双列布局"], ["FlexboxView", "紧凑布局"]], disabled: !listOn })
+    );
+    html += '<div class="group-label">跨设备同步需要在「设备配对」中与另一台设备完成配对。</div></div>';
+    app.innerHTML = html;
+  }
+
+  // ---------- 设备配对 ----------
+  function renderPair() {
+    if (document.getElementById("pairName")) return;
+    var html = topbar("设备配对", true) + '<div class="page">';
+    html += '<div class="group-label">本机</div><div class="card">' +
+      '<div class="row"><span class="row-main"><span class="row-title">本机设备名</span></span>' +
+      '<input id="pairName" class="inline-input" placeholder="例如：我的手机" oninput="dadaPairNameInput()" onblur="pairDirty=false;refreshPair()">' +
+      '<button class="mini-btn" onclick="dadaPairSaveName()">保存</button></div>' +
+      '<div class="row"><span class="row-main"><span class="row-title">主导设备</span><span class="row-sub">设为本机为主设备（词库权威源）</span></span>' +
+      '<button id="pairMaster" class="switch" role="switch" onclick="dadaPairMasterToggle()"></button></div>' +
+      '<div class="row"><span class="row-main"><span class="row-title">本机配对码</span><span class="row-sub">另一方发起配对时输入此码</span></span>' +
+      '<span id="pairCode" class="pair-code">----</span>' +
+      '<button class="mini-btn" onclick="dadaPairResetCode()">重新生成</button></div>' +
+      '</div>';
+    html += '<div class="card" style="margin-top:12px"><button id="pairToggle" class="add-btn" style="margin:0;border-radius:0;min-height:50px" onclick="dadaPairToggle()">开始配对</button></div>';
+    html += '<div id="pairPending"></div>';
+    html += '<div class="group-label">已发现设备</div><div class="card"><div id="pairDevices"><div class="empty">正在扫描…</div></div></div>';
+    html += '<div class="group-label">已配对设备</div><div class="card"><div id="pairPaired"><div class="empty">正在读取…</div></div></div>';
+    html += '<div class="group-label" id="pairStatus" style="display:none"></div>';
+    html += '<div class="group-label" id="pairInfo">本机ID: -</div>';
+    html += '<div class="group-label">点击已发现设备，输入对方屏幕上显示的配对码即可发起配对；对方同意后完成配对。</div>';
+    html += '</div>';
+    app.innerHTML = html;
+    updatePairStatic();
+  }
+  function updatePairStatic() {
+    var el = document.getElementById("pairInfo");
+    if (el && pairData) {
+      el.textContent = "本机ID: " + (pairData.device_id || "-") + "   同步端口: " + (pairData.http_port || 15987) + (pairData.in_pairing_mode ? "   [配对中]" : "");
+    }
+    var stEl = document.getElementById("pairStatus");
+    if (stEl) {
+      if (pairStatusMsg) { stEl.textContent = pairStatusMsg; stEl.style.display = ""; }
+      else stEl.style.display = "none";
+    }
+  }
+  function setPairStatus(msg) {
+    pairStatusMsg = msg || "";
+    updatePairStatic();
+  }
+  function stopPairPoll() {
+    if (pairTimer) { clearInterval(pairTimer); pairTimer = 0; }
+  }
+  function startPairPoll() {
+    stopPairPoll();
+    pairTimer = setInterval(function () {
+      if (route === "/pair" && document.visibilityState === "visible" && !isEditing()) refreshPair();
+    }, 2000);
+  }
+  function refreshPair() {
+    if (route !== "/pair") return;
+    var json;
+    try { json = JSON.parse(bridge.pairStatus()); } catch (e) { return; }
+    if (!json || (!json.device_id && !json.device_name && !json.my_pairing_code)) return;
+    pairData = json;
+    var nameEl = document.getElementById("pairName");
+    if (nameEl && !pairDirty && document.activeElement !== nameEl) nameEl.value = json.device_name || "";
+    var masterEl = document.getElementById("pairMaster");
+    if (masterEl) masterEl.classList.toggle("on", !!json.is_master);
+    var codeEl = document.getElementById("pairCode");
+    if (codeEl && json.my_pairing_code) codeEl.textContent = json.my_pairing_code;
+    var toggleEl = document.getElementById("pairToggle");
+    if (toggleEl) toggleEl.textContent = json.in_pairing_mode ? "退出配对" : "开始配对";
+
+    var paired = json.paired || [];
+    var pairedIds = {};
+    paired.forEach(function (p) { pairedIds[p.device_id] = true; });
+    var devices = [];
+    var seenIds = {};
+    (json.devices || []).forEach(function (d) {
+      var id = d.device_id || "";
+      if (id && pairedIds[id]) return;
+      if (id && seenIds[id]) return;
+      if (id) seenIds[id] = true;
+      devices.push(d);
+    });
+    pairDevicesCache = devices;
+    var devEl = document.getElementById("pairDevices");
+    if (devEl) {
+      if (!devices.length) {
+        devEl.innerHTML = '<div class="empty">暂无，请确认两台设备在同一网络且已开启跨端互联</div>';
+      } else {
+        devEl.innerHTML = devices.map(function (d, i) {
+          return '<button class="row" onclick="dadaPairPick(' + i + ')">' +
+            '<span class="row-main"><span class="row-title">' + esc(d.device_name || "Unknown") + '（' + esc(d.device_type || "Other") + '）</span>' +
+            '<span class="row-sub">' + esc(d.addr || "") + ':' + esc(d.port || 15987) + '</span></span>' +
+            icon("chev", "chev") + '</button>';
+        }).join("");
+      }
+    }
+    pairPairedCache = paired;
+    var pairedEl = document.getElementById("pairPaired");
+    if (pairedEl) {
+      if (!paired.length) {
+        pairedEl.innerHTML = '<div class="empty">尚未配对任何设备</div>';
+      } else {
+        pairedEl.innerHTML = paired.map(function (p, i) {
+          return '<div class="row"><span class="row-main"><span class="row-title">' + esc(p.device_name || "Unknown") +
+            (p.is_master ? ' <span class="tag">主设备</span>' : '') + '</span>' +
+            '<span class="row-sub">' + esc(p.device_type || "Other") + '</span></span>' +
+            '<button class="mini-btn" style="color:var(--red);background:rgba(229,72,77,.12)" onclick="dadaPairRemoveAsk(' + i + ')">移除</button></div>';
+        }).join("");
+      }
+    }
+    pairPendingCache = json.pending_requests || [];
+    var pendingEl = document.getElementById("pairPending");
+    if (pendingEl) {
+      pendingEl.innerHTML = pairPendingCache.map(function (pr, i) {
+        return '<div class="pair-req"><div class="pair-req-title">「' + esc(pr.device_name || "Unknown") + '」请求与你配对</div>' +
+          '<div class="pair-req-sub">配对码 ' + esc(pr.code || "") + '，是否同意？</div>' +
+          '<div class="btn-row"><button class="btn btn-secondary" onclick="dadaPairReq(' + i + ',false)">拒绝</button>' +
+          '<button class="btn btn-primary" onclick="dadaPairReq(' + i + ',true)">同意</button></div></div>';
+      }).join("");
+    }
+
+    // 主动发起配对的即时结果
+    var outcome = "";
+    try { outcome = bridge.pairTakeOutcome() || ""; } catch (e) {}
+    if (outcome === "pending") { toast("配对请求已发送，等待对方确认…"); setPairStatus("配对请求已发送，等待对方确认"); }
+    else if (outcome === "paired") { toast("配对完成"); setPairStatus("配对完成"); }
+    else if (outcome) { toast("配对失败：口令不符或无法连接"); setPairStatus("配对失败：口令不符或无法连接"); }
+
+    var res = json.last_pair_result;
+    if (res && res.at && res.at > pairLastResultAt) {
+      pairLastResultAt = res.at;
+      var msg = res.accepted ? "「" + (res.device_name || "") + "」已接受你的配对请求，配对完成"
+        : "「" + (res.device_name || "") + "」拒绝了你的配对请求";
+      toast(msg);
+      setPairStatus(msg);
+    }
+    updatePairStatic();
+  }
+  window.dadaPairNameInput = function () { pairDirty = true; };
+  window.dadaPairSaveName = function () {
+    var el = document.getElementById("pairName");
+    var name = el ? el.value.trim() : "";
+    if (!name) { toast("设备名不能为空"); return; }
+    if (bridge.pairSetName(name)) {
+      pairDirty = false;
+      toast("设备名已保存");
+      setPairStatus("设备名已保存：" + name);
+    } else {
+      toast("设备名保存失败");
+    }
+    refreshPair();
+  };
+  window.dadaPairMasterToggle = function () {
+    var target = !(pairData && pairData.is_master);
+    if (bridge.pairSetMaster(target)) {
+      var msg = "已设为本机" + (target ? "主设备" : "从设备");
+      toast(msg);
+      setPairStatus(msg);
+      if (pairData) pairData.is_master = target;
+      var el = document.getElementById("pairMaster");
+      if (el) el.classList.toggle("on", target);
+    }
+    refreshPair();
+  };
+  window.dadaPairResetCode = function () {
+    var code = bridge.pairResetCode();
+    if (code) {
+      var el = document.getElementById("pairCode");
+      if (el) el.textContent = code;
+      toast("配对码已重新生成");
+      setPairStatus("配对码已重新生成");
+    }
+  };
+  window.dadaPairToggle = function () {
+    var inMode = !!(pairData && pairData.in_pairing_mode);
+    if (inMode) {
+      bridge.pairExit();
+      toast("已退出配对模式");
+      setPairStatus("已退出配对模式");
+    } else {
+      var code = pairData && pairData.my_pairing_code ? pairData.my_pairing_code : "";
+      var el = document.getElementById("pairCode");
+      if (!code && el) code = el.textContent.trim();
+      if (!code || code.length < 4) { toast("配对码至少 4 位"); return; }
+      if (bridge.pairEnter(code)) {
+        toast("已进入配对模式，请在另一端输入此配对码");
+        setPairStatus("已进入配对模式，请在另一端输入此配对码");
+      } else {
+        toast("进入配对模式失败");
+      }
+    }
+    refreshPair();
+  };
+  window.dadaPairPick = function (i) {
+    var d = pairDevicesCache[i];
+    if (!d) return;
+    modal = { type: "pairCode", name: d.device_name || "Unknown", addr: d.addr || "", port: d.port || 15987 };
+    renderOverlay();
+    setTimeout(function () {
+      var el = document.getElementById("pairCodeInput");
+      if (el) el.focus();
+    }, 80);
+  };
+  window.dadaPairSubmitCode = function () {
+    if (!modal) return;
+    var el = document.getElementById("pairCodeInput");
+    var code = el ? el.value.trim() : "";
+    if (code.length < 4) { toast("配对码至少 4 位"); return; }
+    var ok = bridge.pairWith(modal.addr, modal.port, code);
+    var m = modal;
+    modal = null;
+    renderOverlay();
+    if (ok) {
+      toast("配对请求已发送，等待对方确认…");
+      setPairStatus("配对请求已发送，等待对方确认");
+    } else {
+      toast("配对失败：口令不符或无法连接");
+      setPairStatus("配对失败：口令不符或无法连接");
+    }
+    refreshPair();
+  };
+  window.dadaPairReq = function (i, accept) {
+    var pr = pairPendingCache[i];
+    if (!pr) return;
+    var name = pr.device_name || "Unknown";
+    if (accept) {
+      if (bridge.pairAccept(pr.device_id)) {
+        var msg = "已接受「" + name + "」的配对请求，配对完成";
+        toast(msg);
+        setPairStatus(msg);
+      }
+    } else {
+      if (bridge.pairReject(pr.device_id)) {
+        var msg2 = "已拒绝「" + name + "」的配对请求";
+        toast(msg2);
+        setPairStatus(msg2);
+      }
+    }
+    refreshPair();
+  };
+  window.dadaPairRemoveAsk = function (i) {
+    var p = pairPairedCache[i];
+    if (!p) return;
+    openConfirm("移除设备", "确定移除已配对设备「" + (p.device_name || "Unknown") + "」？", "移除", function () {
+      if (bridge.pairRemove(p.device_id)) {
+        toast("已移除设备");
+        setPairStatus("已移除设备：" + (p.device_name || "Unknown"));
+      } else {
+        toast("移除失败");
+      }
+      refreshPair();
+    }, true);
+  };
+
+  // ---------- 词库管理 ----------
+  function dictModeLabel(mode) {
+    if (mode === 1) return "九键";
+    if (mode === 2) return "联想";
+    if (mode === 3) return "英文";
+    return "全拼";
+  }
+  function loadDictSources(force) {
+    if (dictSourcesLoading) return;
+    dictSourcesLoading = true;
+    if (force) dictSourcesData = null;
+    if (route === "/userdict") rerenderKeepScroll();
+    setTimeout(function () {
+      try {
+        dictSourcesData = JSON.parse(bridge.dictSources(!!force));
+      } catch (e) {
+        dictSourcesData = { error: true, sources: [], totalDicts: 0, totalEntries: 0 };
+      }
+      dictSourcesLoading = false;
+      if (route === "/userdict") rerenderKeepScroll();
+    }, 20);
+  }
+  function renderDictSourcesRows() {
+    if (!dictSourcesData) return '<div class="empty">正在读取词库…</div>';
+    if (dictSourcesData.error) return '<div class="empty">读取词库失败<br>点击下方按钮重试</div>';
+    var sources = dictSourcesData.sources || [];
+    if (!sources.length) return '<div class="empty">暂无词库</div>';
+    return sources.map(function (s) {
+      var value = s.present ? (s.count || 0) + " 条词条" : "";
+      var inner = '<span class="tag">' + esc(s.tag || "") + '</span>' +
+        '<span class="row-main"><span class="row-title">' + esc(s.name || "") + '</span>' +
+        '<span class="row-sub">' + esc(s.desc || "") + '</span></span>' +
+        (value ? '<span class="row-value">' + esc(value) + '</span>' : '');
+      if (s.manageable) {
+        return '<button class="row" onclick="dadaGo(\'/userdict/entries\')">' + inner + icon("chev", "chev") + '</button>';
+      }
+      return '<div class="row">' + inner + '</div>';
+    }).join("");
+  }
+  function renderUserDict() {
+    var summary = dictSourcesData && !dictSourcesData.error
+      ? "共 " + (dictSourcesData.totalDicts || 0) + " 个词库 · 共 " + (dictSourcesData.totalEntries || 0) + " 条"
+      : (dictSourcesLoading ? "正在读取词库…" : "词库统计");
+    var html = topbar("词库管理", true) + '<div class="page">';
+    html += '<div class="group-label">词库</div><div class="card"><div class="row" style="display:block">' +
+      '<span class="row-sub" style="margin-top:0">个人词库记录你打字时选过的词，用来让候选更贴合你的习惯。内置词库为静态只读词库，不提供逐条管理。</span></div></div>';
+    html += '<div class="group-label" id="dictSummary">' + esc(summary) + '</div>';
+    html += '<div class="card" id="dictSources">' + renderDictSourcesRows() + '</div>';
+    html += '<div class="group-label">工具</div><div class="card">' +
+      rowNav({ title: "导出个人词库", sub: "备份 user_dict.txt", action: "dadaDictExport()" }) +
+      rowNav({ title: "导入个人词库", sub: "与现有个人词库合并", action: "dadaDictImport()" }) +
+      rowNav({ title: "重置个人词库", sub: "清空全部自学习词条（不可恢复）", action: "dadaDictResetAsk()" }) +
+      '</div>';
+    html += '<button class="add-btn" onclick="dadaDictReload()">刷新词条数</button>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  window.dadaDictReload = function () { loadDictSources(true); };
+  window.dadaDictExport = function () { bridge.exportUserDict(); };
+  window.dadaDictImport = function () { bridge.importUserDict(); };
+  window.dadaDictResetAsk = function () {
+    openConfirm("重置个人词库", "确定重置个人词库？此操作会清空你的自学习词库（不可恢复）。", "重置", function () {
+      var ok = bridge.userDictReset();
+      if (ok) {
+        dictSourcesData = null;
+        dictPage = null;
+        toast("个人词库已重置");
+        if (route === "/userdict") loadDictSources(true);
+      } else {
+        toast("重置失败");
+      }
+    }, true);
+  };
+
+  // 词条浏览
+  function renderDictChips() {
+    var items = [[-1, "全部"], [0, "全拼"], [1, "九键"], [2, "联想"], [3, "英文"]];
+    return items.map(function (it) {
+      return '<button class="chip' + (dictFilter === it[0] ? " on" : "") + '" onclick="dadaDictFilter(' + it[0] + ')">' + it[1] + '</button>';
+    }).join("");
+  }
+  function renderDictPageHead() {
+    if (!dictPage) return '<span class="row-sub">正在读取个人词库…</span>';
+    if (dictPage.error) return '<span class="row-sub">读取失败，请点击刷新重试</span>';
+    var total = dictPage.total || 0;
+    if (!total) return '<span class="row-sub">暂未学到任何词条：打字选词后会自动记录到这里</span>';
+    var c = dictPage.counts || {};
+    var s = "共 " + total + " 条：全拼 " + (c.pinyin || 0) + " · 九键 " + (c.t9 || 0) +
+      " · 联想 " + (c.assoc || 0) + " · 英文 " + (c.english || 0);
+    if (dictPage.shown !== total) s += "  ·  显示 " + (dictPage.shown || 0) + " 条";
+    return '<span class="row-sub">' + esc(s) + '</span>';
+  }
+  function renderDictEntriesRows() {
+    if (!dictPage) return '<div class="empty">正在读取个人词库…</div>';
+    if (dictPage.error) return '<div class="empty">读取个人词库失败<br>点击下方按钮重试</div>';
+    var items = dictPage.items || [];
+    if (!items.length) {
+      var emptyMsg = (dictQuery || dictFilter !== -1) ? "没有匹配的词条" : "暂未学到任何词条：打字选词后会自动记录到这里";
+      return '<div class="empty">' + emptyMsg + '</div>';
+    }
+    var html = items.map(function (e, i) {
+      var meta = e.mode === 2
+        ? esc(e.key) + " → " + esc(e.word) + " · 联想 · " + e.count + " 次"
+        : esc(e.key) + " · " + dictModeLabel(e.mode) + " · " + e.count + " 次";
+      return '<div class="row"><span class="row-main"><span class="row-title">' + esc(e.word) + '</span>' +
+        '<span class="row-sub">' + meta + '</span></span>' +
+        '<button class="phrase-del" aria-label="删除" onclick="dadaDictEntryDelete(' + i + ')">' + icon("trash") + '</button></div>';
+    }).join("");
+    if (dictPage.truncated) {
+      html += '<div class="empty">仅显示前 ' + items.length + ' 条，可用筛选或搜索缩小范围</div>';
+    }
+    return html;
+  }
+  function updateDictEntriesDom() {
+    var head = document.getElementById("dictPageHead");
+    if (head) head.innerHTML = renderDictPageHead();
+    var chips = document.getElementById("dictChips");
+    if (chips) chips.innerHTML = renderDictChips();
+    var box = document.getElementById("dictEntries");
+    if (box) box.innerHTML = renderDictEntriesRows();
+  }
+  function renderUserDictEntries() {
+    var html = topbar("我的词条", true, "/userdict") + '<div class="page">';
+    html += '<div class="group-label" id="dictPageHead">' + renderDictPageHead() + '</div>';
+    html += '<div class="chips" id="dictChips">' + renderDictChips() + '</div>';
+    html += '<div class="search-wrap" style="margin:10px 0">' + icon("search", "search-icon") +
+      '<input id="dictSearch" class="search" type="search" placeholder="搜索词条或编码" value="' + esc(dictQuery) + '" oninput="dadaDictSearchInput(this.value)"></div>';
+    html += '<div class="card" id="dictEntries">' + renderDictEntriesRows() + '</div>';
+    html += '<button class="add-btn" onclick="dadaDictEntriesReload()">刷新</button>';
+    html += '<div class="group-label">删除后该词会立刻从候选中消失（若基础词库仍有该词，不再被自学习置顶）。列表按使用次数从高到低显示。</div>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  function loadDictPage() {
+    dictLoading = true;
+    setTimeout(function () {
+      try {
+        dictPage = JSON.parse(bridge.userDictPage(dictFilter, dictQuery, 300));
+      } catch (e) {
+        dictPage = { error: true, items: [], total: 0, shown: 0, counts: {} };
+      }
+      dictLoading = false;
+      if (route === "/userdict/entries") updateDictEntriesDom();
+    }, 10);
+  }
+  window.dadaDictEntriesReload = function () { loadDictPage(); };
+  window.dadaDictFilter = function (m) {
+    dictFilter = m;
+    dictPage = null;
+    updateDictEntriesDom();
+    loadDictPage();
+  };
+  window.dadaDictSearchInput = function (v) {
+    dictQuery = v;
+    clearTimeout(dictSearchTimer);
+    dictSearchTimer = setTimeout(function () { loadDictPage(); }, 160);
+  };
+  window.dadaDictEntryDelete = function (i) {
+    if (!dictPage || !dictPage.items || !dictPage.items[i]) return;
+    var e = dictPage.items[i];
+    openConfirm("删除词条", "删除词条「" + e.word + "」？\n\n删除后它会立刻从候选中消失（该词若在基础词库里仍可能出现，但不再被自学习置顶）。", "删除", function () {
+      var ok = bridge.userDictDelete(e.mode, e.key, e.word);
+      if (ok) {
+        toast("已删除「" + e.word + "」");
+        dictSourcesData = null;
+        loadDictPage();
+      } else {
+        toast("删除失败");
+      }
+    }, true);
+  };
+
+  // ---------- 其他设置 / 密码保险箱 ----------
+  function loadVault() {
+    try { vault = JSON.parse(bridge.vaultStatus()); } catch (e) { vault = { exists: false, unlocked: false, entry_count: 0 }; }
+    if (route === "/other") rerenderKeepScroll();
+  }
+  function vaultSummary() {
+    if (!vault) return "u 键入口 · kdbx 加密存储";
+    if (vault.unlocked) return "已解锁 · " + (vault.entry_count || 0) + " 条 · 点击管理";
+    if (vault.exists) return "已设置主密码 · 点击解锁";
+    return "未创建 · 点击设置主密码";
+  }
+  function renderOther() {
+    var html = topbar("其他设置", true) + '<div class="page">';
+    html += group("杂项",
+      rowSwitch({ title: "隐藏应用图标", sub: "启动器不显示图标，部分机型无效", key: "ime_hide_icon_enable", def: false })
+    );
+    html += group("安全",
+      rowNav({ title: "密码保险箱", sub: vaultSummary(), action: "dadaVaultOpen()" })
+    );
+    html += group("数据备份",
+      rowNav({ title: "导出用户数据", sub: "导出设置、词库与输入历史备份（zip）", action: "dadaUserDataExport()" }) +
+      rowNav({ title: "导入用户数据", sub: "从备份文件恢复，导入后需要重启", action: "dadaUserDataImportAsk()" })
+    );
+    html += '<div class="group-label">导入用户数据会覆盖本地设置与输入历史，导入完成后应用会自动退出，重新打开即可生效。</div></div>';
+    app.innerHTML = html;
+  }
+  window.dadaVaultOpen = function () {
+    try { vault = JSON.parse(bridge.vaultStatus()); } catch (e) {}
+    modal = { type: "vault", vault: vault || {} };
+    renderOverlay();
+    setTimeout(function () {
+      var el = document.getElementById("vaultPw");
+      if (el) el.focus();
+    }, 80);
+  };
+  window.dadaVaultSubmit = function () {
+    if (!modal || !modal.vault) return;
+    var el = document.getElementById("vaultPw");
+    var pw = el ? el.value : "";
+    if (pw.length < 4) { toast("主密码至少 4 位"); return; }
+    var exists = !!modal.vault.exists;
+    var ok = exists ? bridge.vaultUnlock(pw) : bridge.vaultCreate(pw);
+    if (ok) {
+      modal = null;
+      renderOverlay();
+      toast(exists ? "解锁成功" : "保险箱已创建并解锁");
+      loadVault();
+    } else {
+      toast("操作失败：主密码错误或保险箱已解锁");
+    }
+  };
+  window.dadaVaultLock = function () {
+    bridge.vaultLock();
+    modal = null;
+    renderOverlay();
+    toast("保险箱已锁定");
+    loadVault();
+  };
+  window.dadaUserDataExport = function () { bridge.exportUserData(); };
+  window.dadaUserDataImportAsk = function () {
+    openConfirm("导入用户数据", "导入用户数据会覆盖本地设置与输入历史，并且在重启应用后才能生效。继续吗？", "继续", function () {
+      bridge.importUserData();
+    }, false);
+  };
+
+  // ---------- 关于 ----------
+  function loadAbout() {
+    try { about = JSON.parse(bridge.aboutInfo()); } catch (e) { about = null; }
+    if (route === "/about") rerenderKeepScroll();
+  }
+  function renderAbout() {
+    var a = about || { version: "", commit: "", buildTime: "", licenseName: "", upstreamLicenseName: "" };
+    var html = topbar("关于", true) + '<div class="page">';
+    html += '<div class="hero" style="flex-direction:column;text-align:center;justify-content:center;gap:6px;padding-bottom:6px">' +
+      '<div class="hero-logo" style="width:64px;height:64px;font-size:32px">哒</div>' +
+      '<div><div class="hero-name">哒哒输入法</div><div class="hero-sub">版本 ' + esc(a.version || "") + '</div></div></div>';
+    html += group("关于",
+      rowNav({ title: "隐私政策", sub: "权限说明与隐私承诺", action: "dadaAboutPrivacy()" }) +
+      rowNav({ title: "源代码", sub: "LiuFenCN/Dada-Input-Method", action: "dadaAboutOpen('repo')" }) +
+      rowNav({ title: "许可", value: esc(a.licenseName || ""), action: "dadaAboutLicense('dada','许可')" }) +
+      rowNav({ title: "上游项目", value: esc(a.upstreamLicenseName || ""), action: "dadaAboutLicense('upstream','上游项目')" }) +
+      rowNav({ title: "第三方组件与数据源", sub: "词库数据来源与开源许可声明", action: "dadaAboutLicense('thirdparty','第三方组件与数据源')" })
+    );
+    html += group("应用版本",
+      rowNav({ title: "版本", value: "v" + esc(a.version || ""), action: "dadaAboutOpen('latest')" }) +
+      rowNav({ title: "构建哈希", value: esc(String(a.commit || "").split("-")[0]), action: "dadaAboutOpen('commit')" }) +
+      '<div class="row"><span class="row-main"><span class="row-title">构建时间</span></span><span class="row-value" style="max-width:60%">' + esc(a.buildTime || "") + '</span></div>'
+    );
+    html += group("应用日志",
+      rowNav({ title: "导出崩溃日志", sub: "打包应用日志为 zip 文件", action: "dadaAboutCrash()" })
+    );
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  window.dadaAboutOpen = function (kind) {
+    if (!about) { try { about = JSON.parse(bridge.aboutInfo()); } catch (e) { toast("无法读取版本信息"); return; } }
+    var repo = about.repo || "";
+    if (kind === "repo") bridge.openUrl(repo);
+    else if (kind === "latest") bridge.openUrl(repo + "/releases/latest");
+    else if (kind === "commit") {
+      var c = String(about.commit || "").split("-")[0];
+      if (c) bridge.openUrl(repo + "/commit/" + c);
+    }
+  };
+  window.dadaAboutLicense = function (kind, title) {
+    var text = bridge.licenseText(kind) || "";
+    var repo = "";
+    if (!about) { try { about = JSON.parse(bridge.aboutInfo()); } catch (e) {} }
+    if (kind === "dada" && about) repo = about.repo || "";
+    if (kind === "upstream") repo = (about && about.upstreamRepo) || "https://github.com/gurecn/YuyanIme";
+    modal = { type: "text", title: title, text: text, repoUrl: repo };
+    renderOverlay();
+  };
+  window.dadaAboutPrivacy = function () {
+    var text = bridge.privacyPolicy() || "";
+    modal = { type: "text", title: "隐私政策", text: text, repoUrl: "" };
+    renderOverlay();
+  };
+  window.dadaAboutCrash = function () { bridge.exportCrashLogs(); };
+
+  // ---------- 页面调度 ----------
   function render() {
     if (!state) return;
     if (route === "/input") renderInput();
     else if (route === "/keyboard") renderKeyboard();
     else if (route === "/phrases") renderPhrases();
+    else if (route === "/theme") renderTheme();
+    else if (route === "/feedback") renderFeedback();
+    else if (route === "/handwriting") renderHandwriting();
+    else if (route === "/fulldisplay") renderFullDisplay();
+    else if (route === "/clipboard") renderClipboard();
+    else if (route === "/pair") renderPair();
+    else if (route === "/userdict") renderUserDict();
+    else if (route === "/userdict/entries") renderUserDictEntries();
+    else if (route === "/other") renderOther();
+    else if (route === "/about") renderAbout();
     else renderHome();
   }
 
-  // ---------- 弹层（常用语编辑） ----------
+  // ---------- 弹层 ----------
+  function openConfirm(title, message, okLabel, onOk, danger) {
+    modal = { type: "confirm", title: title, message: message, okLabel: okLabel || "确定", danger: !!danger, onOk: onOk };
+    renderOverlay();
+  }
   function renderOverlay() {
     if (!modal) {
       overlay.innerHTML = "";
       document.body.style.overflow = "";
       return;
     }
+    document.body.style.overflow = "hidden";
     if (modal.type === "phrase") {
       var p = modal.index >= 0 && phrases[modal.index] ? phrases[modal.index] : { text: "", keyword: "" };
       var isEdit = modal.index >= 0;
@@ -633,7 +1746,70 @@ textarea.field { min-height: 88px; }
         '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
         '<button class="btn btn-primary" onclick="dadaPhraseSave()">保存</button>' +
         '</div></div></div>';
-      document.body.style.overflow = "hidden";
+    } else if (modal.type === "confirm") {
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">' + esc(modal.title) + '</div>' +
+        '<div class="confirm-msg">' + esc(modal.message) + '</div>' +
+        '<div class="sheet-actions">' +
+        '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
+        '<button class="btn ' + (modal.danger ? "btn-danger" : "btn-primary") + '" onclick="dadaModalOk()">' + esc(modal.okLabel) + '</button>' +
+        '</div></div></div>';
+    } else if (modal.type === "text") {
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet sheet-tall"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">' + esc(modal.title) + '</div>' +
+        '<pre class="license-text">' + esc(modal.text) + '</pre>' +
+        '<div class="sheet-actions">' +
+        (modal.repoUrl ? '<button class="btn btn-secondary" onclick="dadaModalOpenRepo()">打开仓库</button>' : '') +
+        '<button class="btn btn-primary" onclick="dadaCloseModal()">关闭</button>' +
+        '</div></div></div>';
+    } else if (modal.type === "pairCode") {
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">输入「' + esc(modal.name) + '」的配对码</div>' +
+        '<div class="field-label">对方设备上显示的配对码</div>' +
+        '<input id="pairCodeInput" class="field" inputmode="numeric" autocomplete="off" placeholder="请输入 4 位以上配对码">' +
+        '<div class="sheet-actions">' +
+        '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
+        '<button class="btn btn-primary" onclick="dadaPairSubmitCode()">发起配对</button>' +
+        '</div></div></div>';
+    } else if (modal.type === "themeDup") {
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">复制内置主题</div>' +
+        '<div class="sheet-list">' + themeDuplicateList.map(function (t, i) {
+          return '<button class="row" onclick="dadaThemeDupPick(' + i + ')">' +
+            swatchHtml(t) +
+            '<span class="row-main"><span class="row-title">' + esc(themeLabel(t.name)) + '</span>' +
+            '<span class="row-sub">' + (t.isDark ? "深色主题" : "浅色主题") + '</span></span>' +
+            icon("chev", "chev") + '</button>';
+        }).join("") + '</div>' +
+        '<div class="sheet-actions"><button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button></div>' +
+        '</div></div>';
+    } else if (modal.type === "vault") {
+      var v = modal.vault || {};
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">密码保险箱' + (v.unlocked ? '（已解锁 · ' + (v.entry_count || 0) + ' 条）' : '') + '</div>' +
+        '<div class="confirm-msg">' + (v.unlocked
+          ? '已解锁，点击「锁定」可收起；再次使用需输入主密码'
+          : (v.exists
+            ? '输入主密码解锁后，即可在输入 u 时用数字键选择密钥填充'
+            : '首次使用请设置主密码。多端同步需所有设备主密码一致。')) + '</div>' +
+        (!v.unlocked ? '<div class="field-label">主密码</div>' +
+          '<input id="vaultPw" class="field" type="password" placeholder="' + (v.exists ? '输入主密码解锁' : '设置主密码（至少 4 位）') + '">' : '') +
+        '<div class="sheet-actions">' +
+        '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
+        (v.unlocked
+          ? '<button class="btn btn-danger" onclick="dadaVaultLock()">锁定</button>'
+          : '<button class="btn btn-primary" onclick="dadaVaultSubmit()">' + (v.exists ? '解锁' : '创建并解锁') + '</button>') +
+        '</div></div></div>';
     }
   }
   function openPhraseModal(index) {
@@ -641,7 +1817,7 @@ textarea.field { min-height: 88px; }
     modal = { type: "phrase", index: index, text: p.text, keyword: p.keyword, autoKeyword: p.keyword };
     renderOverlay();
     setTimeout(function () {
-      var el = document.getElementById(index >= 0 ? "phText" : "phText");
+      var el = document.getElementById("phText");
       if (el) el.focus();
     }, 80);
   }
@@ -665,6 +1841,30 @@ textarea.field { min-height: 88px; }
   window.dadaSlideCommit = function (key, val) { setPref(key, Number(val)); };
   window.dadaPhraseEdit = function (i) { openPhraseModal(i); };
   window.dadaCloseModal = function () { modal = null; renderOverlay(); };
+  window.dadaModalOk = function () {
+    if (!modal || !modal.onOk) return;
+    var fn = modal.onOk;
+    modal = null;
+    renderOverlay();
+    fn();
+  };
+  window.dadaModalOpenRepo = function () {
+    if (modal && modal.repoUrl) bridge.openUrl(modal.repoUrl);
+  };
+  window.dadaNativeResult = function (kind, ok, msg) {
+    if (msg) toast(msg);
+    if (kind === "theme") {
+      reloadThemes();
+      refresh(true);
+    } else if (kind === "userdict_export" || kind === "userdict_import") {
+      dictSourcesData = null;
+      dictPage = null;
+      if (route === "/userdict") loadDictSources(true);
+      else if (route === "/userdict/entries") loadDictPage();
+    } else if (kind === "userdata_export" || kind === "userdata_import" || kind === "crash_export") {
+      if (route === "/other") loadVault();
+    }
+  };
   window.dadaPhraseTextInput = function (v) {
     if (!modal) return;
     modal.text = v;
@@ -707,14 +1907,24 @@ textarea.field { min-height: 88px; }
   };
 
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) refresh(true);
+    if (!document.hidden && !modal) {
+      refresh(true);
+      if (route === "/pair") refreshPair();
+    }
   });
   setInterval(function () {
-    if (document.visibilityState === "visible" && !dragging) refresh(false);
-  }, 1200);
+    if (document.visibilityState !== "visible" || dragging || modal) return;
+    if (isEditing()) return;
+    if (route === "/pair" || route === "/userdict/entries") return;
+    refresh(false);
+  }, 2500);
 
-  refresh(true);
-  onRoute();
+  // 启动：先按当前 hash 渲染一次，避免重复重绘
+  route = parseRoute();
+  if (route === "/phrases") loadPhrases();
+  applyState(bridge.getState());
+  render();
+  enterRoute();
 })();
 </script>
 </body>

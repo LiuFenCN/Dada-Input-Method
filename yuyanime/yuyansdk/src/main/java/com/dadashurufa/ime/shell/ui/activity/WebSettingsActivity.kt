@@ -1,52 +1,227 @@
 package com.dadashurufa.ime.shell.ui.activity
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import com.dadashurufa.ime.DecoderNative
+import com.dadashurufa.ime.ImeCore
 import com.dadashurufa.ime.engine.PhraseStore
 import com.dadashurufa.ime.engine.core.Kernel
+import com.dadashurufa.ime.shell.BuildConfig
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.application.CustomConstant
+import com.dadashurufa.ime.shell.data.theme.Theme
+import com.dadashurufa.ime.shell.data.theme.ThemeManager
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
+import com.dadashurufa.ime.shell.manager.UserDataManager
 import com.dadashurufa.ime.shell.prefs.AppPrefs
 import com.dadashurufa.ime.shell.prefs.behavior.DoublePinyinSchemaMode
 import com.dadashurufa.ime.shell.service.ImeService
+import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
+import com.dadashurufa.ime.shell.ui.fragment.theme.CustomThemeActivity
 import com.dadashurufa.ime.shell.ui.setup.SetupActivity
+import com.dadashurufa.ime.shell.utils.AppUtil
+import com.dadashurufa.ime.shell.utils.DevicesUtils
 import com.dadashurufa.ime.shell.utils.KeyboardLoaderUtil
+import com.dadashurufa.ime.shell.utils.TimeUtils
+import com.dadashurufa.ime.shell.utils.queryFileName
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.OutputStream
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
- * 安卓设置 WebView 壳（换壳第二阶段）：
- * 主页 / 输入设置 / 键盘设置 / 常用语由同一份自包含 HTML 渲染，视觉与 Win 设置对齐；
- * 主题（带实时键盘预览）、剪贴板、设备配对、词库等仍跳转既有原生页，后续逐页迁移。
+ * 安卓设置 WebView 壳：
+ * 主页 / 输入设置 / 键盘设置 / 常用语 / 主题 / 按键效果 / 手写 / 全面屏 / 剪贴板 /
+ * 设备配对 / 词库管理 / 其他 / 关于 都由同一份自包含 HTML 渲染，视觉与 Win 设置对齐。
+ * 全部二级页改为 hash 路由，不再启动原生 SettingsActivity，解决跳转慢的问题。
  */
 @SuppressLint("SetJavaScriptEnabled")
 open class WebSettingsActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var root: FrameLayout
+
+    private data class UserDictEntry(
+        val mode: Int,
+        val key: String,
+        val word: String,
+        val count: Long,
+    )
+
+    private val dictLock = Any()
+    private var userDictCache: List<UserDictEntry>? = null
+    private var dictSourcesJson: String? = null
+
+    // ---------------- SAF / Activity result launchers ----------------
+
+    private val themeLauncher = registerForActivityResult(CustomThemeActivity.Contract()) { result ->
+        if (result == null) return@registerForActivityResult
+        when (result) {
+            is CustomThemeActivity.BackgroundResult.Created -> {
+                ThemeManager.saveTheme(result.theme)
+                if (!ThemeManager.prefs.followSystemDayNightTheme.getValue()) {
+                    ThemeManager.setNormalModeTheme(result.theme)
+                }
+                refreshThemeRuntime()
+                notifyWeb("theme", true, "已创建自定义主题")
+            }
+            is CustomThemeActivity.BackgroundResult.Updated -> {
+                ThemeManager.saveTheme(result.theme)
+                refreshThemeRuntime()
+                notifyWeb("theme", true, "主题已更新")
+            }
+            is CustomThemeActivity.BackgroundResult.Deleted -> {
+                ThemeManager.deleteTheme(result.name)
+                refreshThemeRuntime()
+                notifyWeb("theme", true, "主题已删除")
+            }
+        }
+    }
+
+    private val userDictExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("userdict_export", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            val src = File(filesDir, "user_dict.txt")
+            if (!src.exists()) {
+                notifyWeb("userdict_export", false, "暂无个人词库可导出")
+                return@Thread
+            }
+            val ok = writeUri(uri, src)
+            notifyWeb(
+                "userdict_export", ok,
+                if (ok) "个人词库已导出" else "导出失败"
+            )
+        }.start()
+    }
+
+    private val userDictImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("userdict_import", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            val tmp = File(cacheDir, "user_dict_import.txt")
+            if (!readUri(uri, tmp)) {
+                notifyWeb("userdict_import", false, "导入失败")
+                return@Thread
+            }
+            val added = runCatching { DecoderNative.importRimeDictSafe(tmp.absolutePath) }.getOrElse { -1 }
+            DecoderNative.saveUserDictSafe()
+            synchronized(dictLock) {
+                userDictCache = null
+                dictSourcesJson = null
+            }
+            if (added >= 0) {
+                notifyWeb("userdict_import", true, "已导入并合并 $added 条")
+            } else {
+                notifyWeb("userdict_import", false, "导入失败")
+            }
+        }.start()
+    }
+
+    private val userDataExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("userdata_export", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            try {
+                contentResolver.openOutputStream(uri)?.use { os ->
+                    UserDataManager.export(os).getOrThrow()
+                }
+                notifyWeb("userdata_export", true, "用户数据已导出")
+            } catch (e: Exception) {
+                notifyWeb("userdata_export", false, "导出失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }.start()
+    }
+
+    private val userDataImportLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("userdata_import", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            try {
+                val name = contentResolver.queryFileName(uri) ?: ""
+                if (!name.endsWith(".zip")) {
+                    notifyWeb("userdata_import", false, "文件的拓展名不是备份数据")
+                    return@Thread
+                }
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("无法读取文件")
+                UserDataManager.import(input).getOrThrow()
+                notifyWeb("userdata_import", true, "已导入数据，请重启")
+                runOnUiThread {
+                    runCatching { AppUtil.showRestartNotification(this) }
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        runCatching { AppUtil.exit() }
+                    }, 400L)
+                }
+            } catch (e: Exception) {
+                notifyWeb("userdata_import", false, "导入失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }.start()
+    }
+
+    private val crashLogExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("crash_export", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            try {
+                contentResolver.openOutputStream(uri)?.use { os -> exportCrashLogs(os) }
+                notifyWeb("crash_export", true, "崩溃日志已导出")
+            } catch (e: Exception) {
+                notifyWeb("crash_export", false, "导出失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }.start()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,6 +304,15 @@ open class WebSettingsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                AppPrefs.getInstance().syncToDeviceEncryptedStorage()
+            }
+        }
+    }
+
     override fun onDestroy() {
         if (::webView.isInitialized) {
             webView.removeJavascriptInterface("DadaSettings")
@@ -138,7 +322,7 @@ open class WebSettingsActivity : AppCompatActivity() {
     }
 
     private fun <T> onUi(block: () -> T): T {
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return block()
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
         val latch = CountDownLatch(1)
         val ref = AtomicReference<T>()
         runOnUiThread {
@@ -152,6 +336,136 @@ open class WebSettingsActivity : AppCompatActivity() {
         }
         latch.await(2, TimeUnit.SECONDS)
         return ref.get()
+    }
+
+    private fun refreshThemeRuntime() {
+        try {
+            EnvironmentSingleton.instance.initData()
+            KeyboardLoaderUtil.instance.clearKeyboardMap()
+            KeyboardManager.instance.clearKeyboard()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun notifyWeb(kind: String, ok: Boolean, msg: String) {
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                try {
+                    webView.evaluateJavascript(
+                        "window.dadaNativeResult && window.dadaNativeResult(" +
+                            JSONObject.quote(kind) + "," +
+                            (if (ok) "true" else "false") + "," +
+                            JSONObject.quote(msg) + ")",
+                        null
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun writeUri(uri: Uri, src: File): Boolean = try {
+        contentResolver.openOutputStream(uri)?.use { os ->
+            src.inputStream().use { it.copyTo(os) }
+        }
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun readUri(uri: Uri, dst: File): Boolean = try {
+        contentResolver.openInputStream(uri)?.use { input ->
+            dst.outputStream().use { input.copyTo(it) }
+        }
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun exportCrashLogs(dest: OutputStream) {
+        val outputDir = File(filesDir, "crash_logs")
+        ZipOutputStream(dest.buffered()).use { zipStream ->
+            if (outputDir.exists()) {
+                outputDir.walkTopDown().forEach { f ->
+                    val related = f.relativeTo(outputDir)
+                    if (related.path.isNotEmpty()) {
+                        if (f.isDirectory) {
+                            zipStream.putNextEntry(ZipEntry("${related.path}/"))
+                        } else if (f.isFile) {
+                            zipStream.putNextEntry(ZipEntry(related.path))
+                            f.inputStream().use { it.copyTo(zipStream) }
+                        }
+                        zipStream.closeEntry()
+                    }
+                }
+            } else {
+                zipStream.putNextEntry(ZipEntry(".keep"))
+                zipStream.closeEntry()
+            }
+        }
+    }
+
+    private fun cssColor(c: Int): String {
+        val a = (c ushr 24) and 0xFF
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        return if (a == 255) {
+            String.format(Locale.US, "#%02x%02x%02x", r, g, b)
+        } else {
+            String.format(Locale.US, "rgba(%d,%d,%d,%.3f)", r, g, b, a / 255f)
+        }
+    }
+
+    private fun themeJson(theme: Theme): JSONObject {
+        val o = JSONObject()
+        o.put("name", theme.name)
+        o.put("isDark", theme.isDark)
+        o.put("custom", theme is Theme.Custom)
+        o.put("glass", theme.glass)
+        o.put("barColor", cssColor(theme.barColor))
+        o.put("keyboardColor", cssColor(theme.keyboardColor))
+        o.put("keyBackgroundColor", cssColor(theme.keyBackgroundColor))
+        o.put("keyTextColor", cssColor(theme.keyTextColor))
+        o.put("keyPressHighlightColor", cssColor(theme.keyPressHighlightColor))
+        o.put("functionKeyBackgroundColor", cssColor(theme.functionKeyBackgroundColor))
+        o.put("accentKeyBackgroundColor", cssColor(theme.accentKeyBackgroundColor))
+        o.put("accentKeyTextColor", cssColor(theme.accentKeyTextColor))
+        o.put("popupBackgroundColor", cssColor(theme.popupBackgroundColor))
+        return o
+    }
+
+    private fun loadUserDict(): List<UserDictEntry> = synchronized(dictLock) {
+        userDictCache ?: parseUserDict(DecoderNative.userDictSnapshotSafe()).also { userDictCache = it }
+    }
+
+    private fun parseUserDict(json: String): List<UserDictEntry> {
+        val out = ArrayList<UserDictEntry>()
+        runCatching {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val word = o.optString("word")
+                if (word.isEmpty()) continue
+                out.add(
+                    UserDictEntry(
+                        mode = o.optInt("mode", 0),
+                        key = o.optString("key"),
+                        word = word,
+                        count = o.optLong("count", 1L),
+                    )
+                )
+            }
+        }
+        out.sortByDescending { it.count }
+        return out
+    }
+
+    private fun invalidateDictData() {
+        synchronized(dictLock) {
+            userDictCache = null
+            dictSourcesJson = null
+        }
     }
 
     inner class Bridge(private val activity: WebSettingsActivity) {
@@ -174,16 +488,68 @@ open class WebSettingsActivity : AppCompatActivity() {
             "keyboard_menu_lock_english_enable" to false,
             "keyboard_abc_number_line_enable" to false,
             "show_virtual_keyboard_with_external" to false,
+            // 主题 / 外观
+            "keyboard_font_bold_enable" to true,
+            "keyboard_symbol_show_enable" to true,
+            "key_border" to true,
+            "follow_system_dark_mode" to true,
+            // 全面屏 / 剪贴板 / 其他
+            "full_display_keyboard_enable" to true,
+            "clipboard_enable" to true,
+            "clipboard_suggestion" to true,
+            "clipboard_sync" to true,
+            "ime_hide_icon_enable" to false,
         )
         private val intKeys = listOf(
             "candidate_size" to 55,
             "long_press_timeout" to 400,
             "swipe_move_cursor_speed" to 10,
+            // 主题 / 外观
+            "keyboard_font_size" to 100,
+            "keyboard_key_margin_x" to 10,
+            "keyboard_key_margin_y" to 20,
+            "key_radius" to 20,
+            // 手写
+            "hand_writing_width" to 35,
+            "hand_writing_speed" to 500,
+            // 剪贴板
+            "clipboard_limit" to 50,
+            "clipboard_item_timeout" to 30,
+            // 按键反馈
+            "key_press_vibration_amplitude" to 0,
+            "key_press_sound_volume" to 0,
         )
         private val stringKeys = listOf(
             "page_key_mode" to "NONE",
             "half_width_symbols_tips" to "All",
             "keyboard_one_handed_mod" to "LEFT",
+            // 主题 / 外观
+            "keyboard_style_mod" to "Yuyan",
+            "keyboard_symbol_slide_up_mod" to "MEDIUM",
+            // 全面屏
+            "full_display_key_mode_left" to "SwitchIme",
+            "full_display_key_mode_right" to "Clipboard",
+            "full_display_center_mode" to "MoveCursor",
+            // 剪贴板
+            "clipboard_layout_mode" to "ListView",
+        )
+        private val kernelOptionKeys = setOf(
+            "chinese_jian_fan_enable",
+            "emoji_input_enable",
+            "symbol_pair_input_enable",
+            "abc_auto_capitalize_enable",
+            "abc_space_auto_enable",
+            "search_english_cell_enable",
+        )
+        private val themeKeys = setOf(
+            "keyboard_font_bold_enable",
+            "keyboard_font_size",
+            "keyboard_symbol_show_enable",
+            "keyboard_symbol_slide_up_mod",
+            "key_border",
+            "keyboard_key_margin_x",
+            "keyboard_key_margin_y",
+            "key_radius",
         )
         private val keyboardKeys = setOf(
             "keyboard_balloon_show_enable",
@@ -199,6 +565,16 @@ open class WebSettingsActivity : AppCompatActivity() {
             "show_virtual_keyboard_with_external",
             "candidate_size",
             "long_press_timeout",
+            "full_display_keyboard_enable",
+            "full_display_key_mode_left",
+            "full_display_key_mode_right",
+            "full_display_center_mode",
+            "clipboard_enable",
+            "clipboard_limit",
+            "clipboard_suggestion",
+            "clipboard_sync",
+            "clipboard_item_timeout",
+            "clipboard_layout_mode",
         )
 
         private val sp get() = androidx.preference.PreferenceManager
@@ -234,13 +610,27 @@ open class WebSettingsActivity : AppCompatActivity() {
             } catch (_: Throwable) {
                 json.put("version", "")
             }
+            json.put("hasPaired", runCatching { ImeCore.hasPairedDeviceSafe() }.getOrDefault(false))
 
             val p = JSONObject()
             for ((k, d) in boolKeys) p.put(k, sp.getBoolean(k, d))
             for ((k, d) in intKeys) p.put(k, sp.getInt(k, d))
             for ((k, d) in stringKeys) p.put(k, sp.getString(k, d) ?: d)
             json.put("prefs", p)
-            json.put("phraseCount", PhraseStore.all().size)
+
+            try {
+                val active = ThemeManager.activeTheme
+                json.put("activeTheme", active.name)
+                json.put("themeColors", themeJson(active))
+                json.put("lightTheme", ThemeManager.prefs.lightModeTheme.getValue().name)
+                json.put("darkTheme", ThemeManager.prefs.darkModeTheme.getValue().name)
+            } catch (_: Throwable) {
+            }
+            try {
+                json.put("phraseCount", PhraseStore.all().size)
+            } catch (_: Throwable) {
+                json.put("phraseCount", 0)
+            }
             return json.toString()
         }
 
@@ -265,18 +655,26 @@ open class WebSettingsActivity : AppCompatActivity() {
             editor.apply()
             activity.runOnUiThread {
                 try {
-                    if (key in setOf(
-                            "chinese_jian_fan_enable",
-                            "emoji_input_enable",
-                            "symbol_pair_input_enable",
-                            "abc_auto_capitalize_enable",
-                            "abc_space_auto_enable",
-                            "search_english_cell_enable",
-                        )
-                    ) {
+                    if (key in kernelOptionKeys) {
                         Kernel.nativeUpdateImeOption()
                     }
-                    if (key in keyboardKeys) {
+                    if (key == "ime_hide_icon_enable") {
+                        val hide = sp.getBoolean("ime_hide_icon_enable", false)
+                        val componentName = ComponentName(packageName, LauncherActivity::class.java.name)
+                        packageManager.setComponentEnabledSetting(
+                            componentName,
+                            if (hide) PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                            else PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
+                    if (key == "keyboard_style_mod") {
+                        val style = sp.getString("keyboard_style_mod", "Yuyan")
+                        sp.edit().putBoolean("keyboard_abc_number_line_enable", style == "Samsung").apply()
+                        refreshThemeRuntime()
+                    } else if (key in themeKeys) {
+                        refreshThemeRuntime()
+                    } else if (key in keyboardKeys) {
                         KeyboardLoaderUtil.instance.clearKeyboardMap()
                         KeyboardManager.instance.clearKeyboard()
                     }
@@ -285,6 +683,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             }
             return true
         }
+
+        // ---------------- 输入方案 / 常用语（已有） ----------------
 
         @JavascriptInterface
         fun setScheme(scheme: String): Boolean {
@@ -391,6 +791,409 @@ open class WebSettingsActivity : AppCompatActivity() {
         @JavascriptInterface
         fun pinyinHead(text: String): String =
             runCatching { DecoderNative.pinyinHeadSafe(text, 4) }.getOrDefault("")
+
+        // ---------------- 主题 ----------------
+
+        @JavascriptInterface
+        fun themesList(): String {
+            val arr = JSONArray()
+            for (t in ThemeManager.getAllThemes()) {
+                arr.put(themeJson(t))
+            }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun setTheme(name: String, slot: String): Boolean {
+            val theme = ThemeManager.getTheme(name) ?: return false
+            return onUi {
+                try {
+                    when (slot) {
+                        "light" -> {
+                            ThemeManager.prefs.lightModeTheme.setValue(theme)
+                            ThemeManager.prefs.lightModeTheme.fireChange()
+                        }
+                        "dark" -> {
+                            ThemeManager.prefs.darkModeTheme.setValue(theme)
+                            ThemeManager.prefs.darkModeTheme.fireChange()
+                        }
+                        else -> ThemeManager.setNormalModeTheme(theme)
+                    }
+                    refreshThemeRuntime()
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            } ?: false
+        }
+
+        @JavascriptInterface
+        fun duplicateBuiltin(name: String): String {
+            val builtin = ThemeManager.BuiltinThemes.firstOrNull { it.name == name } ?: return ""
+            val newTheme = builtin.deriveCustomNoBackground(UUID.randomUUID().toString())
+            return onUi {
+                try {
+                    ThemeManager.saveTheme(newTheme)
+                    if (!ThemeManager.prefs.followSystemDayNightTheme.getValue()) {
+                        ThemeManager.setNormalModeTheme(newTheme)
+                    }
+                    refreshThemeRuntime()
+                    newTheme.name
+                } catch (_: Throwable) {
+                    ""
+                }
+            } ?: ""
+        }
+
+        @JavascriptInterface
+        fun newCustomTheme(): Boolean {
+            return onUi {
+                try {
+                    themeLauncher.launch(null)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            } ?: false
+        }
+
+        @JavascriptInterface
+        fun editCustomTheme(name: String): Boolean {
+            val custom = ThemeManager.getAllThemes().firstOrNull { it.name == name } as? Theme.Custom
+                ?: return false
+            return onUi {
+                try {
+                    themeLauncher.launch(custom)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            } ?: false
+        }
+
+        // ---------------- 按键反馈 ----------------
+
+        @JavascriptInterface
+        fun previewSound(): Boolean = onUi {
+            try {
+                DevicesUtils.tryPlayKeyDown()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        @JavascriptInterface
+        fun previewVibrate(): Boolean = onUi {
+            try {
+                DevicesUtils.tryVibrate(root)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        // ---------------- 设备配对 ----------------
+
+        @JavascriptInterface
+        fun pairStatus(): String = runCatching { ImeCore.getSyncStatusFullSafe() }.getOrDefault("{}")
+
+        @JavascriptInterface
+        fun pairSetName(name: String): Boolean =
+            runCatching { ImeCore.setDeviceNameSafe(name.trim()) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairSetMaster(master: Boolean): Boolean =
+            runCatching { ImeCore.setMasterSafe(master) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairResetCode(): String =
+            runCatching { ImeCore.resetMyPairingCodeSafe() }.getOrDefault("")
+
+        @JavascriptInterface
+        fun pairEnter(code: String): Boolean =
+            runCatching {
+                code.trim().length >= 4 && ImeCore.enterPairingSafe(code.trim())
+            }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairExit(): Boolean =
+            runCatching { ImeCore.exitPairingSafe() }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairWith(addr: String, port: Int, code: String): Boolean =
+            runCatching {
+                code.trim().length >= 4 && ImeCore.pairWithSafe(addr, port, code.trim())
+            }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairAccept(id: String): Boolean =
+            runCatching { ImeCore.acceptPairRequestSafe(id) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairReject(id: String): Boolean =
+            runCatching { ImeCore.rejectPairRequestSafe(id) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairRemove(id: String): Boolean =
+            runCatching { ImeCore.removePairedSafe(id) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun pairTakeOutcome(): String =
+            runCatching { ImeCore.takePairOutcomeSafe() }.getOrNull() ?: ""
+
+        // ---------------- 词库管理 ----------------
+
+        @JavascriptInterface
+        fun dictSources(force: Boolean): String {
+            if (!force) {
+                synchronized(dictLock) {
+                    dictSourcesJson?.let { return it }
+                }
+            }
+            val countsJson = DecoderNative.dictFileCountsSafe(dictDir())
+            val learned = loadUserDict().size
+            val sources = JSONArray()
+            val learnedObj = JSONObject()
+            learnedObj.put("id", "")
+            learnedObj.put("name", "自学习词库")
+            learnedObj.put("tag", "个人")
+            learnedObj.put("desc", "你打字时选过的词 · 可逐条管理")
+            learnedObj.put("count", learned)
+            learnedObj.put("present", true)
+            learnedObj.put("manageable", true)
+            sources.put(learnedObj)
+            var totalEntries = learned
+            runCatching {
+                val arr = JSONArray(countsJson)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val present = o.optBoolean("present", true)
+                    val rare = o.optBoolean("rare", false)
+                    val count = o.optInt("count", 0)
+                    val desc = when {
+                        !present -> "未随包提供"
+                        rare -> "只读 · 生僻字（扩展静态词库）"
+                        else -> "只读 · 静态词库"
+                    }
+                    val item = JSONObject()
+                    item.put("id", o.optString("id"))
+                    item.put("name", o.optString("name"))
+                    item.put("tag", "自研")
+                    item.put("desc", desc)
+                    item.put("count", count)
+                    item.put("present", present)
+                    item.put("manageable", false)
+                    sources.put(item)
+                    totalEntries += count
+                }
+            }
+            val out = JSONObject()
+            out.put("sources", sources)
+            out.put("totalDicts", sources.length())
+            out.put("totalEntries", totalEntries)
+            val str = out.toString()
+            synchronized(dictLock) { dictSourcesJson = str }
+            return str
+        }
+
+        private fun dictDir(): String =
+            activity.getExternalFilesDir("decoder")?.absolutePath
+                ?: (activity.filesDir.absolutePath + "/decoder")
+
+        @JavascriptInterface
+        fun userDictPage(filterMode: Int, query: String, limit: Int): String {
+            val all = loadUserDict()
+            val q = query.trim()
+            var pinyin = 0
+            var t9 = 0
+            var assoc = 0
+            var english = 0
+            for (e in all) {
+                when (e.mode) {
+                    0 -> pinyin++
+                    1 -> t9++
+                    2 -> assoc++
+                    3 -> english++
+                }
+            }
+            val filtered = if (filterMode == -1 && q.isEmpty()) {
+                all
+            } else {
+                all.filter { e ->
+                    (filterMode == -1 || e.mode == filterMode) &&
+                        (q.isEmpty() || e.word.contains(q, true) || e.key.contains(q, true))
+                }
+            }
+            val max = limit.coerceIn(1, 1000)
+            val arr = JSONArray()
+            val end = minOf(max, filtered.size)
+            for (i in 0 until end) {
+                val e = filtered[i]
+                val o = JSONObject()
+                o.put("mode", e.mode)
+                o.put("key", e.key)
+                o.put("word", e.word)
+                o.put("count", e.count)
+                arr.put(o)
+            }
+            val counts = JSONObject()
+            counts.put("pinyin", pinyin)
+            counts.put("t9", t9)
+            counts.put("assoc", assoc)
+            counts.put("english", english)
+            val out = JSONObject()
+            out.put("total", all.size)
+            out.put("shown", filtered.size)
+            out.put("truncated", filtered.size > end)
+            out.put("counts", counts)
+            out.put("items", arr)
+            return out.toString()
+        }
+
+        @JavascriptInterface
+        fun userDictDelete(mode: Int, key: String, word: String): Boolean {
+            val ok = runCatching {
+                DecoderNative.removeUserDictEntrySafe(mode, key, word)
+            }.getOrDefault(false)
+            if (ok) invalidateDictData()
+            return ok
+        }
+
+        @JavascriptInterface
+        fun userDictReset(): Boolean {
+            return try {
+                DecoderNative.resetUserDictSafe()
+                DecoderNative.saveUserDictSafe()
+                invalidateDictData()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun exportUserDict(): Boolean = onUi {
+            val src = File(activity.filesDir, "user_dict.txt")
+            if (!src.exists()) {
+                Toast.makeText(activity, "暂无个人词库可导出", Toast.LENGTH_SHORT).show()
+                false
+            } else {
+                try {
+                    userDictExportLauncher.launch("user_dict.txt")
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        } ?: false
+
+        @JavascriptInterface
+        fun importUserDict(): Boolean = onUi {
+            try {
+                userDictImportLauncher.launch(arrayOf("text/plain", "*/*"))
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        // ---------------- 密码保险箱 / 其他 ----------------
+
+        @JavascriptInterface
+        fun vaultStatus(): String = runCatching { ImeCore.vaultStatusSafe() }.getOrDefault("{}")
+
+        @JavascriptInterface
+        fun vaultCreate(password: String): Boolean =
+            if (password.length < 4) false else runCatching { ImeCore.vaultCreateSafe(password) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun vaultUnlock(password: String): Boolean =
+            if (password.length < 4) false else runCatching { ImeCore.vaultUnlockSafe(password) }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun vaultLock(): Boolean = runCatching { ImeCore.vaultLockSafe() }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun exportUserData(): Boolean = onUi {
+            try {
+                val ts = TimeUtils.iso8601UTCDateTime().replace(":", "-")
+                userDataExportLauncher.launch("yuyanIme_${ts}.zip")
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        @JavascriptInterface
+        fun importUserData(): Boolean = onUi {
+            try {
+                userDataImportLauncher.launch("application/zip")
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        // ---------------- 关于 ----------------
+
+        @JavascriptInterface
+        fun aboutInfo(): String {
+            val o = JSONObject()
+            o.put("version", BuildConfig.versionName)
+            o.put("commit", BuildConfig.AppCommitHead)
+            o.put("buildTime", BuildConfig.AppBuildTime)
+            o.put("repo", CustomConstant.YUYAN_IME_REPO)
+            o.put("upstreamRepo", CustomConstant.UPSTREAM_REPO)
+            o.put("licenseName", CustomConstant.LICENSE_NAME)
+            o.put("upstreamLicenseName", CustomConstant.UPSTREAM_LICENSE_NAME)
+            o.put("feedbackRepo", CustomConstant.FEEDBACK_TXC_REPO)
+            return o.toString()
+        }
+
+        @JavascriptInterface
+        fun licenseText(kind: String): String {
+            val rawId = when (kind) {
+                "dada" -> R.raw.dada_license
+                "upstream" -> R.raw.upstream_license
+                "thirdparty" -> R.raw.third_party_license
+                else -> return ""
+            }
+            return runCatching {
+                resources.openRawResource(rawId).bufferedReader().use { it.readText().replace("**", "") }
+            }.getOrElse { "许可文本读取失败" }
+        }
+
+        @JavascriptInterface
+        fun privacyPolicy(): String {
+            return runCatching {
+                val text = resources.openRawResource(R.raw.privacypolicy)
+                    .bufferedReader().use { it.readText() }
+                val arr = JSONArray(text)
+                val sb = StringBuilder()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name", "")
+                    val desc = o.optString("description", "")
+                    if (name.isNotEmpty()) sb.append("【").append(name).append("】\n")
+                    if (desc.isNotEmpty()) sb.append(desc).append("\n\n")
+                }
+                sb.toString().trim()
+            }.getOrElse { "隐私政策读取失败" }
+        }
+
+        @JavascriptInterface
+        fun exportCrashLogs(): Boolean = onUi {
+            try {
+                val ts = TimeUtils.iso8601UTCDateTime().replace(":", "-")
+                crashLogExportLauncher.launch("yuyanIme_crash_log${ts}.zip")
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        // ---------------- 通用 ----------------
 
         @JavascriptInterface
         fun openNative(page: String): Boolean {
