@@ -202,46 +202,22 @@ class KeyboardLoaderUtil private constructor() {
                 keyBeans = lastRows(skbValue)
                 rows.add(keyBeans)
             }
-            InputModeSwitcher.MASK_SKB_LAYOUT_LX17 -> {     // 6000 乱序17键盘
+            InputModeSwitcher.MASK_SKB_LAYOUT_LX17 -> {     // 6000 乱序17键盘（已无用户入口，保留内部布局）
                 var keyBeans: MutableList<SoftKey> = LinkedList()
-                if(AppPrefs.getInstance().keyboardSetting.lx17WithLeftPrefix.getValue()) {
-                    val keys = KeyboardData.layoutLX17CnWithLeftPrefix[skbStyleMode]!!
-                    var lX17Keys = createLX17Keys(keys[0])
-                    lX17Keys.first().apply {
-                        widthF = 0.1457f
-                        heightF = 0.75f
-                    }
-                    lX17Keys[1].mLeftF = 0.1457f
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = LinkedList()
-                    lX17Keys = createLX17Keys(keys[1])
-                    lX17Keys.first().mLeftF = 0.1457f
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = LinkedList()
-                    lX17Keys = createLX17Keys(keys[2])
-                    lX17Keys.first().mLeftF = 0.1457f
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = lastRows(skbValue)
-                    rows.add(keyBeans)
-                } else {
-                    val keys =  KeyboardData.layoutLX17Cn[skbStyleMode]!!
-                    var lX17Keys = createLX17Keys(keys[0], 0.165f)
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = LinkedList()
-                    lX17Keys = createLX17Keys(keys[1], 0.165f)
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = LinkedList()
-                    lX17Keys = createLX17Keys(keys[2], 0.165f)
-                    keyBeans.addAll(lX17Keys)
-                    rows.add(keyBeans)
-                    keyBeans = lastRows(skbValue)
-                    rows.add(keyBeans)
-                }
+                val keys = KeyboardData.layoutLX17Cn[skbStyleMode]!!
+                var lX17Keys = createLX17Keys(keys[0], 0.165f)
+                keyBeans.addAll(lX17Keys)
+                rows.add(keyBeans)
+                keyBeans = LinkedList()
+                lX17Keys = createLX17Keys(keys[1], 0.165f)
+                keyBeans.addAll(lX17Keys)
+                rows.add(keyBeans)
+                keyBeans = LinkedList()
+                lX17Keys = createLX17Keys(keys[2], 0.165f)
+                keyBeans.addAll(lX17Keys)
+                rows.add(keyBeans)
+                keyBeans = lastRows(skbValue)
+                rows.add(keyBeans)
             }
             InputModeSwitcher.MASK_SKB_LAYOUT_STROKE -> {  // 7000  笔画键盘
                 var keyBeans: MutableList<SoftKey> = LinkedList()

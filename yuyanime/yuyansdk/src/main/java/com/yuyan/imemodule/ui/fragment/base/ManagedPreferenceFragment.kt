@@ -25,11 +25,15 @@ abstract class ManagedPreferenceFragment(private vararg val preferenceProvider: 
 
     open fun onPreferenceUiCreated(screen: PreferenceScreen) {}
 
+    /** 子类可在托管分组之前追加自定义分组（用于与其它端对齐的固定入口）。 */
+    open fun onPreferenceScreenCreating(screen: PreferenceScreen) {}
+
     @CallSuper
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         evaluator.evaluateVisibility()
         preferenceScreen =
             preferenceManager.createPreferenceScreen(preferenceManager.context).also { screen ->
+                onPreferenceScreenCreating(screen)
                 for (provider in preferenceProvider) {
                     provider.createUi(screen)
                 }

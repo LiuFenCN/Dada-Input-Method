@@ -19,6 +19,7 @@ import com.yuyan.imemodule.prefs.behavior.HalfWidthSymbolsMode
 import com.yuyan.imemodule.prefs.behavior.KeyboardOneHandedMod
 import com.yuyan.imemodule.prefs.behavior.PageKeyMode
 import com.yuyan.imemodule.utils.DevicesUtils
+import com.yuyan.imemodule.view.preference.ManagedPreference
 
 
 class AppPrefs(private val sharedPreferences: SharedPreferences) {
@@ -61,31 +62,14 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.setting_jian_fan, "chinese_jian_fan_enable", false
         )
 
-        val doublePYSchemaMode =
-            list(
-                R.string.double_pinyin_schema_mode,
-                "double_pinyin_schema_mode",
-                DoublePinyinSchemaMode.flypy,
-                DoublePinyinSchemaMode,
-                listOf(
-                    DoublePinyinSchemaMode.flypy,
-                    DoublePinyinSchemaMode.natural,
-                    DoublePinyinSchemaMode.abc,
-                    DoublePinyinSchemaMode.mspy,
-                    DoublePinyinSchemaMode.sogou,
-                    DoublePinyinSchemaMode.ziguang,
-                    DoublePinyinSchemaMode.shoudao,
-                ),
-                listOf(
-                    R.string.double_pinyin_flypy_plus,
-                    R.string.double_pinyin_natural,
-                    R.string.double_pinyin_abc,
-                    R.string.double_pinyin_mspy,
-                    R.string.double_pinyin_sougou,
-                    R.string.double_pinyin_ziguang,
-                    R.string.double_pinyin_shoudao,
-                )
-            )
+        // 双拼键位方案：由「输入设置 → 输入方案」的自定义卡片渲染（全拼 / 双拼 + 键位方案 / 其他方案），
+        // 这里只注册偏好本体，不再自动生成一个平铺的 ListPreference，避免与 Win 输入方案分类不一致。
+        val doublePYSchemaMode = ManagedPreference.PStringLike(
+            sharedPreferences,
+            "double_pinyin_schema_mode",
+            DoublePinyinSchemaMode.flypy,
+            DoublePinyinSchemaMode
+        ).also { it.register() }
 
         val chinesePrediction = switch(
             R.string.chinese_association, "chinese_association_enable", true
@@ -237,8 +221,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val titleKeyboardPhysical = category(R.string.keyboard_physical_setting)
 
         val abcNumberLine = switch(R.string.engish_full_keyboard, "keyboard_abc_number_line_enable", false)
-
-        val lx17WithLeftPrefix = switch(R.string.lx17_with_left_prefix, "lx17_with_left_prefix_enable", true)
 
         val showVirtualKeyboardOnPhysicalKeyboard = switch(R.string.show_virtual_keyboard_with_external, "show_virtual_keyboard_with_external", false)
     }

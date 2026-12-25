@@ -30,7 +30,9 @@ class ImeSettingsFragment : PreferenceFragmentCompat() {
     }
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext()).apply {
-            addCategory(R.string.input_methods) {
+            // 分组与 Windows 设置导航对齐：输入 / 工具 / 其他；
+            // 只保留安卓端真实可用的能力（主题、按键效果、手写、全面屏键盘优化等）。
+            addCategory(R.string.setting_group_input) {
                 isIconSpaceReserved = false
 
                 if (SetupActivity.shouldShowUp()) {
@@ -46,13 +48,15 @@ class ImeSettingsFragment : PreferenceFragmentCompat() {
                     R.id.action_settingsFragment_to_inputSettingsFragment
                 )
                 addDestinationPreference(
-                    R.string.ime_settings_handwriting,
-                    R.drawable.ic_menu_handwriting,
-                    R.id.action_settingsFragment_to_handwritingSettingsFragment
+                    R.string.phrase,
+                    R.drawable.ic_menu_edit,
+                    R.id.action_settingsFragment_to_phraseSettingsFragment
                 )
-            }
-            addCategory(R.string.keyboard) {
-                isIconSpaceReserved = false
+                addDestinationPreference(
+                    R.string.setting_ime_keyboard,
+                    R.drawable.ic_menu_keyboard,
+                    R.id.action_settingsFragment_to_keyboardSettingFragment
+                )
                 addDestinationPreference(
                     R.string.theme,
                     R.drawable.ic_menu_theme,
@@ -64,28 +68,17 @@ class ImeSettingsFragment : PreferenceFragmentCompat() {
                     R.id.action_settingsFragment_to_keyboardFeedbackFragment
                 )
                 addDestinationPreference(
-                    R.string.setting_ime_keyboard,
-                    R.drawable.ic_menu_keyboard,
-                    R.id.action_settingsFragment_to_keyboardSettingFragment
+                    R.string.ime_settings_handwriting,
+                    R.drawable.ic_menu_handwriting,
+                    R.id.action_settingsFragment_to_handwritingSettingsFragment
                 )
-                addDestinationPreference(
-                    R.string.phrase,
-                    R.drawable.ic_menu_edit,
-                    R.id.action_settingsFragment_to_phraseSettingsFragment
-                )
-                addDestinationPreference(
-                    R.string.user_dict_manager,
-                    R.drawable.ic_menu_edit,
-                    R.id.action_settingsFragment_to_userDictSettingsFragment
-                )
-
                 addDestinationPreference(
                     R.string.full_display_keyboard,
                     R.drawable.ic_menu_keyboard_full,
                     R.id.action_settingsFragment_to_fullDisplayKeyboardFragment
                 )
             }
-            addCategory(R.string.cross_device_category) {
+            addCategory(R.string.setting_group_tools) {
                 isIconSpaceReserved = false
                 addDestinationPreference(
                     R.string.clipboard_sync_entry,
@@ -97,11 +90,16 @@ class ImeSettingsFragment : PreferenceFragmentCompat() {
                     R.drawable.ic_menu_language,
                     R.id.action_settingsFragment_to_devicePairingFragment
                 )
+                addDestinationPreference(
+                    R.string.user_dict_manager,
+                    R.drawable.ic_menu_edit,
+                    R.id.action_settingsFragment_to_userDictSettingsFragment
+                )
             }
-            addCategory(R.string.advanced) {
+            addCategory(R.string.setting_group_more) {
                 isIconSpaceReserved = false
                 addDestinationPreference(
-                    R.string.setting_ime_other,
+                    R.string.other_settings,
                     R.drawable.ic_menu_more_horiz,
                     R.id.action_settingsFragment_to_otherSettingsFragment
                 )

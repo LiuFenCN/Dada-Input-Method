@@ -7,6 +7,21 @@
     <string name="setting_ime_input">输入设置</string>
     <string name="setting_ime_other">其他</string>
     <string name="setting_ime_keyboard">键盘设置</string>
+    <!-- 设置主页分组，与 Windows 端导航分组对齐 -->
+    <string name="setting_group_input">输入</string>
+    <string name="setting_group_tools">工具</string>
+    <string name="setting_group_more">其他</string>
+    <string name="other_settings">其他设置</string>
+    <!-- 输入方案（全拼 / 双拼 + 键位方案 / 其他方案） -->
+    <string name="input_scheme">输入方案</string>
+    <string name="input_scheme_full">全拼</string>
+    <string name="input_scheme_full_desc">标准全拼输入</string>
+    <string name="input_scheme_double">双拼</string>
+    <string name="input_scheme_double_desc">两键一字，再选键位方案</string>
+    <string name="double_pinyin_scheme_group">双拼键位方案</string>
+    <string name="other_input_scheme">其他方案</string>
+    <string name="scheme_current">当前</string>
+    <string name="scheme_current_with_name">当前 · %1$s</string>
     <string name="setting_ime_prefixs">侧边栏</string>
     <string name="theme_select">主题选择</string>
     <string name="setting_ime_keyboard_show">键盘效果</string>
@@ -120,7 +135,6 @@
     <string name="transfer_ip">本机 IP：%s</string>
     <string name="EnglishInput">英文输入</string>
     <string name="engish_full_keyboard">数字行</string>
-    <string name="lx17_with_left_prefix">乱序17键盘显示拼音选择</string>
     <string name="space_auto">英文单词自动追加空格</string>
     <string name="emoji_setting">表情输入</string>
     <string name="emoji_input">候选词中显示Emoji表情</string>
@@ -226,7 +240,7 @@
     <string name="cross_device_self_id">本机ID:</string>
     <string name="cross_device_port">同步端口:</string>
     <string name="cross_device_pairing_mode">配对中</string>
-    <string name="clipboard_sync_entry">剪贴板同步</string>
+    <string name="clipboard_sync_entry">剪贴板</string>
     <string name="device_pairing">设备配对</string>
     <string name="device_pairing_desc">在同一局域网内，多台设备通过口令配对后可互传剪贴板（文字/图片/文件）。主设备的词库与自学习数据作为权威源，从设备优先接收。剪贴板同步开关在「剪贴板同步」页。</string>
     <string name="my_pairing_code_label">本机配对码</string>
@@ -332,8 +346,7 @@
     <string name="double_pinyin_ziguang">紫光双拼</string>
     <string name="double_pinyin_shoudao">首道双拼</string>
 
-    <string name="keyboard_name_pinyin_lx_17">乱序17</string>
-    <string name="keyboard_iv_menu_close">关闭键盘</string>
+        <string name="keyboard_iv_menu_close">关闭键盘</string>
     <string name="space_swipe_move_cursor">滑动空格键移动光标</string>
     <string name="swipe_move_cursor_speed">触发移动光标所需距离</string>
     <string name="keyboard_menu_float">悬浮键盘</string>

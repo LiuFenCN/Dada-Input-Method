@@ -119,7 +119,7 @@
     <fragment
         android:id="@+id/otherSettingsFragment"
         android:name="com.yuyan.imemodule.ui.fragment.OtherSettingsFragment"
-        android:label="@string/setting_ime_other" />
+        android:label="@string/other_settings" />
     <activity
         android:id="@+id/setupActivity"
         android:name="com.yuyan.imemodule.ui.setup.SetupActivity"
