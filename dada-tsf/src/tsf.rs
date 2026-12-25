@@ -4880,7 +4880,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v390 2026-12-24 game-compat (①组词中 Ctrl+Space 切英文并上屏当前拼音；选词后残余拼音按退格只删最后一个字母，不回溯整串 ②游戏内中文输入兼容：Enter/鼠标点击输入框进入输入通道、候选方向键/Tab/鼠标导航、内联拼音、发送后软恢复、布防 8s→15s、反作弊游戏自动识别 ③游戏候选窗共用注册表主题随设置实时生效; 另含 v389 blackout-fix)";
+pub const DLL_VERSION: &str = "v391 2026-12-25 first-input-fix (修复部分软件首次激活无法打字、切一轮输入法回来才可打：①ActivateEx 不再因 OnSetFocus 预注册而跳过 KeyEventSink，激活后无条件清旧注册并重新注册 ②未激活态不再提前注册 key sink，避免写脏 key_sink_thread ③Advise 失败仍即时 heal; 另含 v390 game-compat)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5093,40 +5093,13 @@ impl DadaTsf_Impl {
             let _ = self.request(TsfRequest::ReloadConfig);
             dlog("sent ReloadConfig to daemon");
         }
-        // 【v72 weasel 式内联注册】ActivateEx 栈内直接 AdviseKeyEventSink。
-        // v71 实测：切换回来后即使 Deactivate 注销 + 焦点回调干净重 Advise（ok），
-        // msctf 仍不路由按键——路由在 ActivateEx 时定型，晚注册无效。
-        // weasel 即在 ActivateEx 内 AdviseKeyEventSink（TF_E_LOCKED 说法对
-        // ITfKeystrokeMgr 不适用，那是 edit session 锁）。
-        let cur_tid = GetCurrentThreadId();
-        if self.this.key_sink_thread.load(Ordering::SeqCst) != cur_tid
-            && self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-        {
-            let ks: windows::core::ComObject<KeyEventSink> = KeyEventSink {
-                owner: self as *const DadaTsf_Impl,
-            }
-            .into();
-            if let Ok(ksm) = tm.cast::<ITfKeystrokeMgr>() {
-                let sink: ITfKeyEventSink = ks.to_interface();
-                let cid = self.this.client_id.load(Ordering::SeqCst);
-                match ksm.AdviseKeyEventSink(cid, &sink, true) {
-                    Ok(()) => {
-                        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
-                        self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
-                        dlog(&format!("ActivateEx inline advise KeyEventSink ok (tid={})", cur_tid));
-                    }
-                    Err(e) => {
-                        // 【v389】旧代码只记日志等下一次焦点回调来 heal —— 实测
-                        // 空窗可达 36 秒（期间按键全数不进 TSF：切回哒哒后中文
-                        // 打不出任何字）。现在立刻投递消息窗自愈（脱离本栈执行）。
-                        dlog(&format!("ActivateEx inline advise KeyEventSink FAIL {:?}, post heal", e));
-                        if !crate::box_translate::post_heal_key_sink() {
-                            dlog("v389 post_heal_key_sink skipped (msg window missing)");
-                        }
-                    }
-                }
-            }
-        }
+        // 【v72 weasel 式内联注册】ActivateEx 栈内直接注册 KeyEventSink。
+        // 【v391】不再以 `key_sink_thread == 当前线程` 短路：Deactivate 之后、
+        // 下一次 ActivateEx 之前，宿主常会先发 OnSetFocus；旧代码会在未激活态
+        // 把 key sink 挂上并记下线程号，等真正 ActivateEx 时误以为“已注册”跳过，
+        // 但 msctf 的按键路由在激活时已重置——表现就是「第一次打不了字，切一轮
+        // 输入法回来才能打」。激活后无条件重新确保注册。
+        self._advise_key_sink_after_activate("ActivateEx");
         Ok(())
     }
     }
@@ -5164,10 +5137,82 @@ impl DadaTsf_Impl {
     }
     }
 
+    /// 【v391】激活后强制确保 KeyEventSink 注册在当前 UI 线程上。
+    ///
+    /// 旧实现会在 ActivateEx 栈内检查 `key_sink_thread == 当前线程` 来跳过注册。
+    /// 但 Deactivate 后、下一次 ActivateEx 之前，宿主常先发一次 OnSetFocus，
+    /// `_register_key_sink()` 会在**尚未激活**时把 sink 挂上并记下线程号；
+    /// 等真正 ActivateEx 到来时旧代码误判“已注册”直接跳过，而 msctf 的按键
+    /// 路由在激活时已经重置。用户看到的就是「第一次打不了字，切一轮输入法回来
+    /// 才能打」。这里在激活栈内不再短路：先清掉旧注册，再向当前线程重新注册。
+    fn _advise_key_sink_after_activate(&self, why: &str) {
+    unsafe {
+        let tm = self.this.thread_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tm) = tm else {
+            dlog(&format!("v391 {why}: no thread_mgr, skip key sink"));
+            return;
+        };
+        let Ok(ksm) = tm.cast::<ITfKeystrokeMgr>() else {
+            dlog(&format!("v391 {why}: cast ITfKeystrokeMgr FAIL"));
+            return;
+        };
+        let cur_tid = GetCurrentThreadId();
+        let cid = self.this.client_id.load(Ordering::SeqCst);
+        // 先取走旧 sink 对象，保证 Unadvise 前它仍活着；否则 msctf 可能还持有
+        // 旧指针时对象已经被 Drop。
+        let old_sink = self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if old_sink.is_some() {
+            let _ = ksm.UnadviseKeyEventSink(cid);
+        }
+        let ks: windows::core::ComObject<KeyEventSink> = KeyEventSink {
+            owner: self as *const DadaTsf_Impl,
+        }
+        .into();
+        let sink: ITfKeyEventSink = ks.to_interface();
+        match ksm.AdviseKeyEventSink(cid, &sink, true) {
+            Ok(()) => {
+                *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
+                self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
+                dlog(&format!("v391 {why}: advise KeyEventSink ok after activate (tid={cur_tid})"));
+            }
+            Err(e) => {
+                // Deactivate 时故意不 Unadvise（规避 Chromium 重入崩溃）会留下
+                // msctf 侧旧注册，或上一条激活路径有残留：清坑后重试一次。
+                dlog(&format!("v391 {why}: advise KeyEventSink FAIL {:?}, heal: Unadvise+retry", e));
+                let _ = ksm.UnadviseKeyEventSink(cid);
+                match ksm.AdviseKeyEventSink(cid, &sink, true) {
+                    Ok(()) => {
+                        *self.this.key_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(ks);
+                        self.this.key_sink_thread.store(cur_tid, Ordering::SeqCst);
+                        dlog(&format!("v391 {why}: advise KeyEventSink ok after heal (tid={cur_tid})"));
+                    }
+                    Err(e2) => {
+                        self.this.key_sink_thread.store(0, Ordering::SeqCst);
+                        dlog(&format!("v391 {why}: advise KeyEventSink FAIL2 {:?}", e2));
+                        if crate::box_translate::post_heal_key_sink() {
+                            dlog(&format!("v391 {why}: posted heal_key_sink"));
+                        } else {
+                            dlog(&format!("v391 {why}: post_heal_key_sink skipped (msg window missing)"));
+                        }
+                    }
+                }
+            }
+        }
+        drop(old_sink);
+    }
+    }
+
     /// 娉ㄥ唽 KeyEventSink锛堝繀椤荤敤 ITfKeystrokeMgr::AdviseKeyEventSink锛?
     /// ITfSource::AdviseSink 涓嶆敮鎸佽 IID 鈫?TF_E_NOOBJECT 0x80040202锛?
     fn _register_key_sink(&self) {
     unsafe {
+        // 【v391】未激活态（Deactivate 之后、下次 ActivateEx 之前）宿主仍可能
+        // 发 OnSetFocus；此时挂上的 sink 不参与下一次激活后的按键路由，还会把
+        // key_sink_thread 写脏，导致 ActivateEx 误跳过注册。激活态才允许挂。
+        if !TIP_ACTIVE.load(Ordering::SeqCst) {
+            dlog("v391 _register_key_sink skipped: TIP not active (wait ActivateEx)");
+            return;
+        }
         // 绾跨▼鎰熺煡锛欼TfKeystrokeMgr 鏄嚎绋嬪璞★紝鎸夐敭鍙矾鐢卞埌"鐒︾偣绾跨▼"娉ㄥ唽鐨?sink銆?
         // 鍚岀嚎绋嬪凡娉ㄥ唽鍒欒烦杩囷紱绾跨▼鐒︾偣鍙樺寲锛圤nSetThreadFocus锛夋椂鍦ㄦ柊绾跨▼閲嶆柊娉ㄥ唽銆?
         let cur_tid = GetCurrentThreadId();
