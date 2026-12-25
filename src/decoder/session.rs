@@ -2792,6 +2792,43 @@ mod tests {
             &cands.iter().take(6).collect::<Vec<_>>());
     }
 
+    /// 单字偏好自学习：duan→端 选中后必须升至首位，写盘重载后仍保留。
+    /// （v400 初版把全部单字学习当「单音节单字噪声」丢弃，导致 端 怎么选都升不上去。）
+    #[test]
+    fn test_single_char_duan_learning_raises_rank_and_persists() {
+        let mut ss = DecoderSession::new(load_dict());
+        ss.input_pinyin("duan");
+        let before = ss.pinyin_candidates();
+        let pos_before = before.iter().position(|w| w == "端").unwrap_or(usize::MAX);
+        ss.record_user_choice(0, "duan", "端", "duan");
+        assert!(
+            ss.user_dict.pinyin.get("duan").and_then(|m| m.get("端")) == Some(&1),
+            "duan→端 必须保留在用户词库中"
+        );
+        ss.input_pinyin("duan");
+        let after = ss.pinyin_candidates();
+        let pos_after = after.iter().position(|w| w == "端").unwrap_or(usize::MAX);
+        assert!(
+            pos_after < pos_before,
+            "端 自学习后应上升: before={pos_before} after={pos_after} top={:?}",
+            &after[..6.min(after.len())]
+        );
+        assert_eq!(&after[0], "端", "选中后应升至首位: {:?}", &after[..6.min(after.len())]);
+
+        let dir = std::env::temp_dir().join("dada_test_duan_user_dict.yaml");
+        ss.user_dict_path = Some(dir.to_string_lossy().to_string());
+        ss.save_user_dict();
+        let mut ss2 = DecoderSession::new(load_dict());
+        ss2.load_user_dict(&dir.to_string_lossy());
+        ss2.input_pinyin("duan");
+        assert_eq!(&ss2.pinyin_candidates()[0], "端", "重载后 端 仍应在首位");
+        let _ = std::fs::remove_file(&dir);
+        // 单字母噪声（a→啊）仍然拒收
+        let mut ss3 = DecoderSession::new(load_dict());
+        ss3.record_user_choice(0, "a", "啊", "");
+        assert!(!ss3.user_dict.pinyin.get("a").map_or(false, |m| m.contains_key("啊")));
+    }
+
     /// 回归：九键自学习必须校验词读音键 == 数字键（防错词污染）。
     /// 错词「是机好图」(7445442688) 记到 744542688 必须被拒；
     /// 「实际凹凸」(744542688) 必须正常记录。

@@ -83,9 +83,14 @@ pub fn is_repeated_cjk_word(word: &str) -> bool {
 /// 【v400】拆分标签里一条记录最多保留几种切法（防索引膨胀）。
 pub(crate) const MAX_SPLIT_VARIANTS: usize = 6;
 
-/// 单音节 → 单字条目（旧版默认首选噪声）：加载、合并、记忆层统一丢弃/拒收。
+/// 【v400】噪声条目：单字母音节 → 单字（如 a→啊、o→哦）。这类条目只是单键默认首字，
+/// 学习无意义且会刷出「啊」类噪声，加载、合并、记忆层统一丢弃/拒收。
+///
+/// 注意：**不能**把多字母完整音节（duan→端、shi→是）当成噪声 —— 单字偏好完全靠这些
+/// 条目持久化并抬高 char_by_syll 权重；v400 初版误删全部单字学习，导致「duan 端」
+/// 选多少次都升不上去且重启后清零（用户真机反馈）。
 pub fn is_single_syllable_single_char(key: &str, word: &str) -> bool {
-    !key.contains(' ') && word.chars().count() == 1
+    key.chars().count() == 1 && word.chars().count() == 1
 }
 
 /// 规范化并校验一条拆分方案：片段非空、至少两段、拼起来恰好等于词本身。

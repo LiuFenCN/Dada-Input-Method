@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import com.dadashurufa.ime.DecoderNative
 import com.dadashurufa.ime.ImeCore
 import com.yuyan.imemodule.application.CustomConstant
+import com.yuyan.imemodule.prefs.AppPrefs
 import com.yuyan.imemodule.utils.thread.ThreadPoolUtils
 import com.yuyan.inputmethod.core.CandidateListItem
 import org.json.JSONArray
@@ -1121,15 +1122,24 @@ object DecoderEngine {
         return ch.lowercaseChar()
     }
 
+    /** 双拼组字串显示：【设置→键盘→双拼显示完整拼音】开=展开全拼（nihc→ni'hao），关=原始双拼码。 */
+    private fun dpCompositionForDisplay(): String {
+        val showFull = try {
+            AppPrefs.getInstance().keyboardSetting.keyboardDoubleInputKey.getValue()
+        } catch (_: Throwable) {
+            true
+        }
+        return if (showFull) DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
+        else dpBuffer.toString()
+    }
+
     private fun onDoublePinyin(event: KeyEvent) {
         val ch = letterOf(event) ?: return
         // 字母（双拼码）+ 分号（部分方案 ing 键，如 ABC/紫光/微软）
         if (ch !in 'a'..'z' && ch !in 'A'..'Z' && ch != ';') return
         dpBuffer.append(ch.lowercaseChar())
         DecoderNative.inputDoublePinyinSafe(dpBuffer.toString())
-        // 顶部显示【展开后的全拼】(nihc -> ni'hao)：原始双拼码用户看不懂，
-        // 也就发现不了自己还剩半截音节没打完。
-        showComposition = DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
+        showComposition = dpCompositionForDisplay()
         showCandidates = pinyinCandidatesWithComments()
         prefixsArr = emptyArray()
         preCommitText = ""
@@ -1143,7 +1153,7 @@ object DecoderEngine {
                 showCandidates = emptyList(); showComposition = ""
             } else {
                 DecoderNative.inputDoublePinyinSafe(dpBuffer.toString())
-                showComposition = DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
+                showComposition = dpCompositionForDisplay()
                 showCandidates = pinyinCandidatesWithComments()
             }
         }

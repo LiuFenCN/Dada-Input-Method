@@ -196,7 +196,10 @@ open class SettingsActivity : AppCompatActivity() {
         rv.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (!decoratedGroups.contains(rv)) {
             decoratedGroups.add(rv)
-            rv.addItemDecoration(GroupCardDecoration(rv))
+            val deco = GroupCardDecoration(rv)
+            // 数据变化（增删/切换）时让分组缓存失效；平时滚动不再逐帧重建
+            try { rv.adapter?.registerAdapterDataObserver(deco.dataObserver) } catch (_: Throwable) {}
+            rv.addItemDecoration(deco)
         }
         rv.addOnChildAttachStateChangeListener(
             object : androidx.recyclerview.widget.RecyclerView.OnChildAttachStateChangeListener {
@@ -237,6 +240,19 @@ open class SettingsActivity : AppCompatActivity() {
         private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         private val dividerPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         private val rect = android.graphics.RectF()
+        // 【v400 卡顿修复】位置→分组号原先在 onDraw 里每帧用反射 getItem 重建 O(N) HashMap，
+        // 设置页条目多时滚动掉帧。改为缓存，只在 adapter 数据变化时失效重算。
+        private var cachedGroupOfPos: HashMap<Int, Int?>? = null
+        private var cachedAdapter: androidx.recyclerview.widget.RecyclerView.Adapter<*>? = null
+        private var cachedItemCount = -1
+        private var getItemMethod: java.lang.reflect.Method? = null
+        val dataObserver = object : androidx.recyclerview.widget.RecyclerView.AdapterDataObserver() {
+            override fun onChanged() { cachedGroupOfPos = null }
+            override fun onItemRangeChanged(positionStart: Int, itemCount: Int) { cachedGroupOfPos = null }
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) { cachedGroupOfPos = null }
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) { cachedGroupOfPos = null }
+            override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) { cachedGroupOfPos = null }
+        }
 
         override fun onDraw(
             c: android.graphics.Canvas,
@@ -261,7 +277,16 @@ open class SettingsActivity : AppCompatActivity() {
                 // （`ManagedPreferenceCategory.createUi` 逐条 addPreference，标题只是另一个
                 // PreferenceCategory），它们的 parent 全是同一个 PreferenceScreen，
                 // 按 parent 分组会把整页并成一张卡，看上去像"卡片没了"。
-                val groupOfPos = groupIndex(adapter)
+                val groupOfPos =
+                    cachedGroupOfPos?.takeIf { cachedAdapter === adapter && cachedItemCount == adapter.itemCount }
+                        ?: run {
+                            if (cachedAdapter !== adapter) getItemMethod = null
+                            groupIndex(adapter).also {
+                                cachedGroupOfPos = it
+                                cachedAdapter = adapter
+                                cachedItemCount = adapter.itemCount
+                            }
+                        }
 
                 // 把可见行按所属分组归并成纵向区间
                 val groups = LinkedHashMap<Int, IntArray>() // groupKey -> [top, bottom]
@@ -332,7 +357,8 @@ open class SettingsActivity : AppCompatActivity() {
             adapter: androidx.recyclerview.widget.RecyclerView.Adapter<*>,
             pos: Int
         ): Any? = try {
-            val m = adapter.javaClass.getMethod("getItem", java.lang.Integer.TYPE)
+            val m = getItemMethod
+                ?: adapter.javaClass.getMethod("getItem", java.lang.Integer.TYPE).also { getItemMethod = it }
             m.invoke(adapter, pos)
         } catch (_: Throwable) {
             null
