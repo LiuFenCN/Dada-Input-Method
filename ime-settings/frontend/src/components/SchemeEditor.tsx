@@ -113,6 +113,9 @@ export default function SchemeEditor({
   const [editing, setEditing] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string>("");
+  const [newOpen, setNewOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [creating, setCreating] = useState(false);
 
   // 拉取全部方案（含每个颜色的当前值）
   useEffect(() => {
@@ -174,8 +177,75 @@ export default function SchemeEditor({
     }
   };
 
+  const create = async () => {
+    const name = newName.trim();
+    if (!name || creating) return;
+    setCreating(true);
+    setMsg("");
+    try {
+      // 以当前编辑中的整套颜色为底稿，另存为一个新的自定义方案
+      const created = await api.createScheme(name, previewColors);
+      const list = await api.schemes();
+      setSchemes(list);
+      setSelected(created.id);
+      const fresh = list.find((s) => s.id === created.id);
+      setEditing({ ...(fresh ? fresh.colors : previewColors) });
+      setNewOpen(false);
+      setNewName("");
+      onApply(created.id);
+      setMsg(`已新增配色「${name}」并应用`);
+      window.setTimeout(() => setMsg(""), 2500);
+    } catch {
+      setMsg("新增配色失败");
+    } finally {
+      setCreating(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs text-muted-foreground">
+          点击方案卡片切换；编辑颜色后点「保存配色」保存到该方案
+        </div>
+        {!newOpen && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setNewOpen(true);
+              setNewName("");
+            }}
+          >
+            ＋ 新增配色
+          </Button>
+        )}
+      </div>
+      {newOpen && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed p-2.5">
+          <span className="text-xs text-muted-foreground">新增配色</span>
+          <Input
+            autoFocus
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") create();
+              if (e.key === "Escape") setNewOpen(false);
+            }}
+            placeholder="输入配色名称，如 我的微信绿"
+            className="h-7 min-w-0 flex-1 text-xs"
+          />
+          <Button size="sm" onClick={create} disabled={!newName.trim() || creating}>
+            {creating ? "创建中…" : "从当前颜色新建并应用"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setNewOpen(false)} disabled={creating}>
+            取消
+          </Button>
+          <div className="w-full text-[11px] text-muted-foreground">
+            会复制上方当前编辑的全部颜色作为新方案，创建后可继续调整并保存。
+          </div>
+        </div>
+      )}
       {/* 方案选择卡片（带预览），限高滚动 */}
       <div className="max-h-[460px] overflow-y-auto rounded-lg border border-input pr-1">
         <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2">

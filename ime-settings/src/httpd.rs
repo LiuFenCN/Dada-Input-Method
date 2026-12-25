@@ -147,6 +147,12 @@ struct ColorSchemeReq {
     colors: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct NewColorSchemeReq {
+    name: String,
+    colors: std::collections::BTreeMap<String, String>,
+}
+
 /// 【v195】生僻字词库开关请求
 #[derive(Deserialize)]
 struct RareDictReq {
@@ -583,6 +589,7 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             }
         }
         // ---- 配色方案 ----
+        (Method::Get, "/api/fonts") => ok_resp(config::installed_fonts()),
         (Method::Get, "/api/schemes") => ok_resp(config::color_scheme_data()),
         (Method::Put, "/api/schemes") => {
             let body = read_body(req, 1 << 16);
@@ -598,6 +605,16 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         fail_resp(200, "配色方案不存在或写入失败")
                     }
                 }
+                None => fail_resp(400, "JSON 解析失败"),
+            }
+        }
+        (Method::Post, "/api/schemes") => {
+            let body = read_body(req, 1 << 16);
+            match body.and_then(|b| serde_json::from_str::<NewColorSchemeReq>(&b).ok()) {
+                Some(s) => match config::create_color_scheme(&s.name, &s.colors) {
+                    Some(id) => ok_resp(serde_json::json!({ "id": id })),
+                    None => fail_resp(200, "配色名称不能为空或写入失败"),
+                },
                 None => fail_resp(400, "JSON 解析失败"),
             }
         }

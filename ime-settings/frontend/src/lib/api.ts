@@ -140,12 +140,20 @@ export const api = {
   }) =>
     request<void>("/api/shortcuts", { method: "PUT", body: JSON.stringify(s) }),
 
+  // 系统已安装字体
+  fonts: () => request<string[]>("/api/fonts"),
+
   // 配色方案
   schemes: () => request<ColorScheme[]>("/api/schemes"),
   saveScheme: (id: string, colors: Record<string, string>) =>
     request<void>("/api/schemes", {
       method: "PUT",
       body: JSON.stringify({ id, colors }),
+    }),
+  createScheme: (name: string, colors: Record<string, string>) =>
+    request<{ id: string }>("/api/schemes", {
+      method: "POST",
+      body: JSON.stringify({ name, colors }),
     }),
 
   // 剪贴板

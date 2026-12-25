@@ -1550,6 +1550,62 @@ pub fn save_color_scheme(id: &str, colors: &std::collections::BTreeMap<String, S
     true
 }
 
+/// 【v397】新增一套自定义配色方案（复制当前编辑的颜色，另起名称保存）。
+/// id 由后端生成 `custom_<毫秒时间戳>`，避免与内置方案冲突；写入 weasel.yaml 后
+/// 返回新 id，前端再调用外观应用接口把它设为当前方案。
+pub fn create_color_scheme(
+    name: &str,
+    colors: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    use serde_yaml::Mapping;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut root = load_yaml(&weasel_yaml());
+    if !root.is_mapping() {
+        root = Value::Mapping(Mapping::new());
+    }
+    let root_map = root.as_mapping_mut()?;
+    let preset = root_map
+        .entry(Value::String("preset_color_schemes".into()))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !preset.is_mapping() {
+        *preset = Value::Mapping(Mapping::new());
+    }
+    let m = preset.as_mapping_mut()?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut id = format!("custom_{millis}");
+    let mut seq = 1u32;
+    while m.contains_key(&Value::String(id.clone())) {
+        id = format!("custom_{millis}_{seq}");
+        seq += 1;
+    }
+    // 以微信风内置的完整 16 色为兜底，用户没传到的字段也有合法颜色
+    let mut sm = Mapping::new();
+    sm.insert(Value::String("name".into()), Value::String(name.to_string()));
+    if let Some(b) = builtin_scheme("dada_wechat") {
+        for (k, v) in &b.colors {
+            sm.insert(Value::String(k.clone()), Value::String(css_to_hex(v)));
+        }
+    }
+    for (fk, css) in colors {
+        let css = css.trim();
+        let css = css.strip_prefix('#').unwrap_or(css);
+        if css.len() == 6 && css.chars().all(|c| c.is_ascii_hexdigit()) {
+            sm.insert(Value::String(fk.clone()), Value::String(css_to_hex(css)));
+        }
+    }
+    m.insert(Value::String(id.clone()), Value::Mapping(sm));
+    if !save_yaml(&weasel_yaml(), &root) {
+        return None;
+    }
+    Some(id)
+}
+
 // ============ 读取：快捷键 / 剪贴板 ============
 
 pub fn shortcut_cn_en() -> bool {
@@ -2988,4 +3044,57 @@ pub fn state() -> AppState {
         dict_prompt_template: DICT_PROMPT_TEMPLATE.to_string(),
         data_dir: data_dir().to_string_lossy().into_owned(),
     }
+}
+
+/// 【v397】枚举本机已安装的全部字体族（GDI）。去掉 '@' 开头的竖排别名并去重。
+/// 设置页「候选窗字体」下拉不再用写死的 10 个字体，而是展示系统实际装了的字体。
+pub fn installed_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    };
+    unsafe extern "system" fn collect(
+        lf: *const LOGFONTW,
+        _tm: *const TEXTMETRICW,
+        _ft: u32,
+        lparam: isize,
+    ) -> i32 {
+        if lf.is_null() || lparam == 0 {
+            return 1;
+        }
+        let logfont = unsafe { &*lf };
+        let len = logfont
+            .lfFaceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(logfont.lfFaceName.len());
+        let name = String::from_utf16_lossy(&logfont.lfFaceName[..len])
+            .trim()
+            .to_string();
+        if !name.is_empty() && !name.starts_with('@') {
+            let set = unsafe { &mut *(lparam as *mut BTreeSet<String>) };
+            set.insert(name);
+        }
+        1
+    }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return Vec::new();
+        }
+        let mut lf: LOGFONTW = std::mem::zeroed();
+        lf.lfCharSet = DEFAULT_CHARSET;
+        let _ = EnumFontFamiliesExW(
+            hdc,
+            &lf,
+            Some(collect),
+            &mut set as *mut _ as isize,
+            0,
+        );
+        ReleaseDC(std::ptr::null_mut(), hdc);
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
 }

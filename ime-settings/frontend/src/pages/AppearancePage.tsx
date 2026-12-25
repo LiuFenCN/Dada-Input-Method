@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CardContent, CollapsibleCard } from "@/components/ui/card";
+import { FontPicker } from "@/components/ui/font-picker";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
 import { Select } from "@/components/ui/select";
@@ -114,6 +115,19 @@ export default function AppearancePage({
   const [horizontal, setHorizontal] = useState(state.horizontal);
   const [fontPoint, setFontPoint] = useState(state.font_point);
   const [fontFace, setFontFace] = useState(state.font_face || "微软雅黑");
+  const [fontFaces, setFontFaces] = useState<string[]>(FONT_FACES);
+  useEffect(() => {
+    let alive = true;
+    api
+      .fonts()
+      .then((list) => {
+        if (alive && Array.isArray(list) && list.length > 0) setFontFaces(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
   const [colorScheme, setColorScheme] = useState(state.color_scheme);
   // 外观增强
   // 【v247】「回车选择候选词」开关已删除：回车固定原样输出拼音，
@@ -551,14 +565,17 @@ export default function AppearancePage({
             </div>
           </Row>
 
-          <Row title="字体" desc="候选窗使用的字体">
-            <Select
-              className="w-48"
-              options={FONT_FACES.map((f) => ({ value: f, label: f }))}
+          <Row title="字体" desc="候选窗使用的字体（已读取系统已安装字体，可滚轮或搜索）">
+            <FontPicker
               value={fontFace}
-              onChange={(e) => {
-                setFontFace(e.target.value);
-                saveAppearance({ font_face: e.target.value });
+              fonts={
+                fontFaces.includes(fontFace)
+                  ? fontFaces
+                  : [fontFace, ...fontFaces]
+              }
+              onChange={(v) => {
+                setFontFace(v);
+                saveAppearance({ font_face: v });
               }}
             />
           </Row>

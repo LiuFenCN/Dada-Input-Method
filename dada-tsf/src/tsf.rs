@@ -3929,6 +3929,8 @@ impl DadaTsf {
     }
 
     pub fn handle_key(&self, vkey: u32, ch: char, ctrl: bool, shift: bool, alt: bool, scan: u32) -> bool {
+        // 【v397】能收到 TSF 按键 = 本进程当前确实是焦点输入方（含宿主没补发焦点事件的情况）
+        TIP_FOCUSED.store(true, Ordering::SeqCst);
         // 【v395】新按键到达：作废尚未写入的残余拼音延迟任务。
         // 这一键的响应会带着最新 preedit 自己走 sync_composition，旧的别再覆盖。
         PENDING_RESIDUAL.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -4949,7 +4951,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v396 2026-12-25 settings-exe-path-fix (语言栏设置入口改用安装包同名的 ime_settings.exe，避免打开旧版连字符 ime-settings.exe 导致配色保存失败; 含 v395 deferred-residual-sync, v393 disable-backspace-undo-commit, v391 first-input-fix)";
+pub const DLL_VERSION: &str = "v397 2026-12-25 wechat-ctrl-space-focus-gate (微信父子多进程宿主中只有持有焦点的 TIP 实例可接管 Ctrl+Space，避免失焦的 WeChatAppEx 子进程钩子吞键; 含 v396 settings-exe-path-fix, v395 deferred-residual-sync, v393 disable-backspace-undo-commit, v391 first-input-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -4981,6 +4983,7 @@ impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
         }
         // 【v330】激活态 + 预建消息窗口
         TIP_ACTIVE.store(true, Ordering::SeqCst);
+        TIP_FOCUSED.store(true, Ordering::SeqCst);
         if !sh {
             crate::box_translate::prepare_msg_window();
             // 【v342】激活就代表「这个进程此刻在前台、随时会打字」，装一份钩子
@@ -5009,6 +5012,7 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         }
         // 【v330】标记「本进程输入法已激活」：Ctrl+Space 钩子靠它判断该不该接管。
         TIP_ACTIVE.store(true, Ordering::SeqCst);
+        TIP_FOCUSED.store(true, Ordering::SeqCst);
         // 消息窗口在 TSF 线程上预建一次，钩子线程才有地方投递语言栏重画。
         if !sh {
             crate::box_translate::prepare_msg_window();
@@ -5027,6 +5031,7 @@ impl ITfTextInputProcessor_Impl for DadaTsf_Impl {
         // 【v330】先撤激活态：Ctrl+Space 钩子的作用域闸门，晚一步就会在别的窗口
         // 抢键（停用后这个进程不该再吃任何 Ctrl+Space）。
         TIP_ACTIVE.store(false, Ordering::SeqCst);
+        TIP_FOCUSED.store(false, Ordering::SeqCst);
         // 【v212】三空格翻译飞行中（读/在线翻译/替换）直接作废：焦点即将改变，
         // 替换阶段的焦点复核必失败；在此显式收尾，避免 stage 卡在非 0 挡住
         // 后续所有三连空格，同时销毁消息窗口（下一轮触发会重建）。
@@ -5387,6 +5392,7 @@ impl ITfThreadMgrEventSink_Impl for DadaTsf_Impl {
     ) -> Result<()> {
         // 【v342】本进程的文档拿到焦点 ⇒ 这个进程可能马上要打字，把全局钩子装上。
         // 只装这一份；别的进程在前台时它们的钩子会在几个键内自己卸掉。
+        TIP_FOCUSED.store(true, Ordering::SeqCst);
         if !self.this.searchhost.load(Ordering::SeqCst) {
             hook_install();
         }
@@ -5638,6 +5644,8 @@ impl ITfTextEditSink_Impl for DadaTsf_Impl {
 // ============ ITfThreadFocusSink ============
 impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
+        // 【v397】线程焦点回到本进程：恢复“当前输入方”资格
+        TIP_FOCUSED.store(true, Ordering::SeqCst);
         // 绾跨▼鐒︾偣鍙樺寲锛氬湪鏂扮劍鐐圭嚎绋嬫敞鍐?KeyEventSink銆?
         // 涓嶅悓 UI 绾跨▼鏈夎嚜宸辩殑 KeystrokeMgr锛岃嫢涓嶉噸鏂版敞鍐岋紝
         // 鐒︾偣绾跨▼鍒囨崲鍚庢寜閿洿閫氱郴缁燂紙琛ㄧ幇涓?鎵撳畬涓€涓瓧鍚庡叏閮ㄥけ鐏?锛夈€?
@@ -5672,6 +5680,9 @@ impl ITfThreadFocusSink_Impl for DadaTsf_Impl {
             .unwrap_or_default()
             .as_millis() as u64;
         self.this.focus_lost_ms.store(now, Ordering::SeqCst);
+        // 【v397】失去线程焦点：撤销“当前输入方”资格，父子多进程宿主里别的 TIP 才不会被
+        // 这份已失焦的钩子抢走 Ctrl+Space（微信 WeChatAppEx 抢键的根因）。
+        TIP_FOCUSED.store(false, Ordering::SeqCst);
         dlog(&format!(
             "OnKillThreadFocus keep cand composing={}",
             self.this.composing.load(Ordering::SeqCst)
@@ -6580,6 +6591,16 @@ fn hook_now_ms() -> usize {
 /// 一个还停在激活态、但焦点已经不在它窗口上的老进程会把别的程序的 Ctrl+Space
 /// 抢走。
 pub static TIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 【v397】本进程的 TIP 当前是否真的持有输入焦点（激活 + 收到 OnSetFocus/OnSetThreadFocus/按键，
+/// OnKillThreadFocus/Deactivate 清零）。
+///
+/// 为什么不能只靠 TIP_ACTIVE + 父子进程判断：微信主窗口（Weixin.exe）和它的内置浏览器/小程序
+/// 子进程（WeChatAppEx.exe）各自有一份本 DLL。子进程激活过一次后 TIP_ACTIVE 永久为 true，
+/// 焦点回到主窗口时其 OnKillThreadFocus 不会清 TIP_ACTIVE；钩子里“前台是父进程”又放行，
+/// 于是子进程的钩子把 Ctrl+Space 吞掉并只翻自己那份 ascii，真正打字的父进程完全没切到，
+/// 表现就是「微信里 Ctrl+Space 有时没反应、别的窗口正常」。父子结构里只有当前持有焦点的
+/// 那一份 TIP 才允许接管热键。
+pub static TIP_FOCUSED: AtomicBool = AtomicBool::new(false);
 /// Ctrl+Space 下键边沿（防长按 auto-repeat 连翻中英）
 static CSPACE_HOOK_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -6702,7 +6723,8 @@ unsafe extern "system" fn caps_hook_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 // 闸门挡住时也留一行：下一轮排查能直接看出是「钩子没跑」「本进程没激活」
                 // 「前台窗口不认得」还是「正在组词」，不用再猜。
                 dlog(&format!(
-                    "hook Ctrl+Space skipped (active={active} fg_ok={fg_ok} fg_pid={} self={} enabled={enabled} composing={composing})",
+                    "hook Ctrl+Space skipped (active={active} focused={} fg_ok={fg_ok} fg_pid={} self={} enabled={enabled} composing={composing})",
+                    TIP_FOCUSED.load(Ordering::SeqCst),
                     foreground_pid(),
                     std::process::id()
                 ));
@@ -6818,7 +6840,13 @@ fn foreground_is_ime_host() -> bool {
         return true;
     }
     ensure_self_parent_pid();
-    fg == SELF_PARENT_PID.load(Ordering::SeqCst)
+    if fg != SELF_PARENT_PID.load(Ordering::SeqCst) {
+        return false;
+    }
+    // 【v397】父进程前台不等于本子进程在接管输入：微信等宿主里父进程自己也挂着本 DLL，
+    // 子进程失焦后 TIP_ACTIVE 仍是 true；必须确认本进程当前确实持有焦点/在收按键，
+    // 否则子进程钩子会先吞掉 Ctrl+Space，真正打字的父进程永远切不了中英。
+    TIP_FOCUSED.load(Ordering::SeqCst)
 }
 
 /// 【v343】残留候选窗治理：**失焦后如果前台已经不是本进程，直接抹掉候选窗**。
