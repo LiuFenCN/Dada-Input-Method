@@ -3063,25 +3063,34 @@ impl DadaTsf {
         // 【v390】还有残余拼音在组词里（例：打 biruwo 选「比如」后剩 `wo`）：
         // 退格应当删残余拼音的最后一个字母（`wo`→`w`），**绝不能**把已经上屏的
         // 「比如」撤回、把整串 `biruwo` 重新拽回候选区（用户 2026-12-24 明确否定）。
-        // 这里只把本地 preedit/组词状态补齐（宿主可能在选词后清过 composing），
-        // 返回 false 让下面的常规退格路径把这一键送给引擎删字母。
-        if !st.preedit.is_empty() {
-            if self
+        //
+        // 【v392】不能只看 `st.preedit` 是否非空：选词留下残余时，引擎 `pinyin`
+        // 非空（`composing=true`）但 `preedit_cache` 可能还是空的（实测打 shuruf
+        // 选「输入」剩 f，GetState 返回 composing=true / preedit=""）。旧判据漏掉
+        // 这种态，直接走整串回溯，把「输入」删掉后把 `shuruf` 重新塞回正文
+        // （用户报障：打「输入」后退格变成 `shuru`）。只要 composing 为真或
+        // preedit 非空，都算残余，交常规退格路径删最后一个字母。
+        // 本地 preedit/组词状态可能被宿主清过，这里只补齐、不覆盖已有显示。
+        if st.composing || !st.preedit.is_empty() {
+            let local_has_preedit = !self
                 .last_preedit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            {
-                *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = st.preedit.clone();
-                self.preedit_len
-                    .store(st.preedit.chars().count() as i32, Ordering::SeqCst);
-                LAST_PREEDIT_MS.store(now_ms(), Ordering::SeqCst);
+                .is_empty();
+            if !st.preedit.is_empty() {
+                if !local_has_preedit {
+                    *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) =
+                        st.preedit.clone();
+                    self.preedit_len
+                        .store(st.preedit.chars().count() as i32, Ordering::SeqCst);
+                    LAST_PREEDIT_MS.store(now_ms(), Ordering::SeqCst);
+                }
             }
             self.composing.store(true, Ordering::SeqCst);
             ANY_COMPOSING.store(true, Ordering::SeqCst);
             dlog(&format!(
-                "v390 undo skipped: residual preedit={:?} -> delete last letter",
-                st.preedit
+                "v392 undo skipped: residual composing={} preedit={:?} -> delete last letter",
+                st.composing, st.preedit
             ));
             return false;
         }
@@ -4880,7 +4889,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v391 2026-12-25 first-input-fix (修复部分软件首次激活无法打字、切一轮输入法回来才可打：①ActivateEx 不再因 OnSetFocus 预注册而跳过 KeyEventSink，激活后无条件清旧注册并重新注册 ②未激活态不再提前注册 key sink，避免写脏 key_sink_thread ③Advise 失败仍即时 heal; 另含 v390 game-compat)";
+pub const DLL_VERSION: &str = "v392 2026-12-25 first-input-and-backspace-fix (①部分软件首次激活无法打字、切一轮输入法回来才可打：ActivateEx 无条件重注册 KeyEventSink，未激活态不预注册 ②部分选词剩残余拼音时按退格误把已上屏文字撤回成整串拼音（输入→shuru）：GetState composing=true/preedit空 也按残余拼音处理，只删最后一个字母; 另含 v390 game-compat, v391 first-input-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {

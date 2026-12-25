@@ -8,13 +8,13 @@
 
 ## 📦 下载
 
-三端安装包统一发布在同一个 [GitHub Release · v390](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v390)：
+三端安装包统一发布在同一个 [GitHub Release · v392](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v392)：
 
 | 平台 | 安装包 | 版本 |
 |---|---|---|
-| Windows 10 / 11 | [`DadaSetup.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/DadaSetup.exe) | v390 |
-| Android | [`dadashurufa-ime_12180700_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/dadashurufa-ime_12180700_release.apk) | 12180700 |
-| Linux（Fedora 45 x86_64 · KDE Wayland / IBus） | [`dadashurufa-0.1.4-1.fc45.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v390/dadashurufa-0.1.4-1.fc45.x86_64.rpm) | 0.1.4 |
+| Windows 10 / 11 | [`DadaSetup.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v392/DadaSetup.exe) | v392 |
+| Android | [`dadashurufa-ime_12180700_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v392/dadashurufa-ime_12180700_release.apk) | 12180700 |
+| Linux（Fedora 45 x86_64 · KDE Wayland / IBus） | [`dadashurufa-0.1.4-1.fc45.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v392/dadashurufa-0.1.4-1.fc45.x86_64.rpm) | 0.1.4 |
 
 Linux 安装：`sudo dnf install ./dadashurufa-0.1.4-1.fc45.x86_64.rpm`（或 `sudo rpm -Uvh …`），装完重启 IBus 或注销重登生效。
 
