@@ -402,7 +402,9 @@ pub fn data_dir() -> std::path::PathBuf {
 /// 启动设置程序（语言栏右键 / ITfFnConfigure 属性入口共用）
 pub fn launch_settings() {
     // CREATE_NO_WINDOW：设置程序是 GUI，标志无害；spawn 不阻塞调用线程
-    let _ = std::process::Command::new(install_dir().join("ime-settings.exe"))
+    // 【v396】必须与安装包/构建产物同名（下划线 ime_settings.exe）。
+    // 历史遗留的 ime-settings.exe（连字符）不会被安装包更新，曾导致设置页一直是旧程序。
+    let _ = std::process::Command::new(install_dir().join("ime_settings.exe"))
         .creation_flags(0x08000000)
         .spawn();
 }
@@ -4947,7 +4949,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v395 2026-12-25 deferred-residual-sync (部分选词后残余拼音延迟到 commit1/commit2 收尾后由消息窗定时器写入，避免微信/CEF 三方编辑会话竞态把整串拼音固化成正文; 含 v393 disable-backspace-undo-commit, v391 first-input-fix, v392 residual-backspace-fix)";
+pub const DLL_VERSION: &str = "v396 2026-12-25 settings-exe-path-fix (语言栏设置入口改用安装包同名的 ime_settings.exe，避免打开旧版连字符 ime-settings.exe 导致配色保存失败; 含 v395 deferred-residual-sync, v393 disable-backspace-undo-commit, v391 first-input-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
