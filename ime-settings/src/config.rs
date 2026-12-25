@@ -1211,11 +1211,12 @@ fn builtin_scheme(id: &str) -> Option<ColorScheme> {
                 ("border_color", "#3A3F4B"),
                 ("shadow_color", "#10151C"),
                 ("hilited_text_color", "#FFFFFF"),
-                ("hilited_back_color", "#2C313B"),
-                ("hilited_candidate_text_color", "#12151B"),
-                ("hilited_candidate_back_color", "#F28C28"),
-                ("hilited_label_text_color", "#12151B"),
-                ("hilited_comment_text_color", "#12151B"),
+                ("hilited_back_color", "#203A2C"),
+                // 微信输入法标志性的高亮绿（微信品牌绿 #07C160），白字
+                ("hilited_candidate_text_color", "#FFFFFF"),
+                ("hilited_candidate_back_color", "#07C160"),
+                ("hilited_label_text_color", "#FFFFFF"),
+                ("hilited_comment_text_color", "#E8FFF2"),
                 ("label_color", "#7A8290"),
                 ("comment_text_color", "#7A8290"),
                 ("prevpage_color", "#7A8290"),
@@ -1396,15 +1397,29 @@ pub fn color_scheme_data() -> Vec<ColorScheme> {
                 colors.insert(fk.clone(), css);
             }
         }
-        let name = match cmap.get(&Value::String("name".into())) {
-            Some(Value::String(n)) => n.clone(),
-            _ => id.clone(),
+        let yaml_name = match cmap.get(&Value::String("name".into())) {
+            Some(Value::String(n)) if !n.is_empty() => Some(n.clone()),
+            _ => None,
         };
-        out.push(ColorScheme {
-            id: id.clone(),
-            name,
-            colors,
-        });
+        // 保存过的内置方案会落到 yaml：同名时以 yaml 自定义颜色覆盖内置默认，
+        // 不重复插入一条（否则下拉列表会出现两个 dada_wechat）；缺失字段用内置值补齐。
+        if let Some(existing) = out.iter_mut().find(|s| &s.id == id) {
+            if let Some(b) = builtin_scheme(id) {
+                for (fk, fv) in b.colors {
+                    existing.colors.entry(fk).or_insert(fv);
+                }
+            }
+            existing.colors.extend(colors);
+            if let Some(n) = yaml_name {
+                existing.name = n;
+            }
+        } else {
+            out.push(ColorScheme {
+                id: id.clone(),
+                name: yaml_name.unwrap_or_else(|| id.clone()),
+                colors,
+            });
+        }
     }
     // 【v294】自愈兜底：`data\weasel.yaml` 缺失时（本次事故就是它被部署覆盖掉了），
     // 上面一个方案都取不到 → 设置页「配色方案」列表整块消失，用户看到的是
@@ -1468,22 +1483,55 @@ pub fn color_scheme_resolved() -> String {
 }
 
 /// 把修改后的配色写回 weasel.yaml 的 preset_color_schemes[id]，成功返回 true。
+///
+/// 【v396】之前只处理 yaml 里**已有**的方案，而 7 套内置方案只存在于代码
+/// `builtin_scheme()` 里、weasel.yaml 往往根本不生成 ⇒ 点「保存配色」必失败。
+/// 现在缺失 yaml / 缺失 preset_color_schemes / 缺失该内置 id 都会按内置值补建，
+/// 写入后同步刷新注册表 ColorData（当前方案/日夜配色），候选窗立即换色。
 pub fn save_color_scheme(id: &str, colors: &std::collections::BTreeMap<String, String>) -> bool {
+    use serde_yaml::Mapping;
     let mut root = load_yaml(&weasel_yaml());
-    let Some(preset) = root.get_mut("preset_color_schemes") else {
-        return false;
-    };
-    let Some(m) = preset.as_mapping_mut() else {
-        return false;
-    };
+    if !root.is_mapping() {
+        root = Value::Mapping(Mapping::new());
+    }
+    let root_map = root.as_mapping_mut().unwrap();
+    let preset = root_map
+        .entry(Value::String("preset_color_schemes".into()))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !preset.is_mapping() {
+        *preset = Value::Mapping(Mapping::new());
+    }
+    let m = preset.as_mapping_mut().unwrap();
     let key = Value::String(id.to_string());
-    let Some(scheme) = m.get_mut(&key) else {
-        return false;
-    };
+    let builtin = builtin_scheme(id);
+    if !m.contains_key(&key) {
+        let Some(b) = builtin.as_ref() else {
+            return false;
+        };
+        let mut sm = Mapping::new();
+        sm.insert(Value::String("name".into()), Value::String(b.name.clone()));
+        for (k, v) in &b.colors {
+            sm.insert(Value::String(k.clone()), Value::String(css_to_hex(v)));
+        }
+        m.insert(key.clone(), Value::Mapping(sm));
+    }
+    let Some(scheme) = m.get_mut(&key) else { return false };
     if !scheme.is_mapping() {
         return false;
     }
     let sm = scheme.as_mapping_mut().unwrap();
+    // 老 yaml 里若只有部分字段，先用内置值补齐缺失项，避免保存后仍有空字段
+    if let Some(b) = builtin.as_ref() {
+        for (k, v) in &b.colors {
+            let kk = Value::String(k.clone());
+            if !sm.contains_key(&kk) {
+                sm.insert(kk, Value::String(css_to_hex(v)));
+            }
+        }
+        if !sm.contains_key(&Value::String("name".into())) {
+            sm.insert(Value::String("name".into()), Value::String(b.name.clone()));
+        }
+    }
     for (fk, css) in colors {
         let css = css.trim();
         let css = css.strip_prefix('#').unwrap_or(css);
@@ -1491,7 +1539,15 @@ pub fn save_color_scheme(id: &str, colors: &std::collections::BTreeMap<String, S
             sm.insert(Value::String(fk.clone()), Value::String(css_to_hex(css)));
         }
     }
-    save_yaml(&weasel_yaml(), &root)
+    if !save_yaml(&weasel_yaml(), &root) {
+        return false;
+    }
+    // 立即镜像到注册表：候选窗（dada-tsf）只认 ColorData，不等部署/重启输入法
+    if color_scheme() == id {
+        reg_write_str("ColorData", &resolve_color_data(id));
+    }
+    let _ = sync_day_night_color_data();
+    true
 }
 
 // ============ 读取：快捷键 / 剪贴板 ============
