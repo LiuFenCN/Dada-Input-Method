@@ -130,7 +130,7 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
 
       <CollapsibleCard
         title="输入行为"
-        desc="切换窗口时的中/英状态，以及退格的作用方式"
+        desc="切换窗口时的中/英状态"
       >
         <CardContent className="divide-y">
           <Row
@@ -139,13 +139,6 @@ export default function ShortcutsPage({ state }: { state: AppState }) {
             switchable
             checked={vals.remember_window_mode}
             onChange={(v) => update("remember_window_mode", v)}
-          />
-          <Row
-            title="退格回溯上一次输入"
-            desc="开着：字上屏后按退格，若这一段还有拼音没上完，把整串退回候选区重选。关掉：退格只删正文，不弹旧拼音。整段已经输出完了按退格不会回溯"
-            switchable
-            checked={vals.backspace_undo_commit}
-            onChange={(v) => update("backspace_undo_commit", v)}
           />
         </CardContent>
       </CollapsibleCard>

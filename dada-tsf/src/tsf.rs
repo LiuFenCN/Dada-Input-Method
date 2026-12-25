@@ -2882,6 +2882,7 @@ impl DadaTsf {
     ///
     /// 删除必须**核实长度**：`ShiftStart` 移动的字符数不等于要删的数量就整体放弃，
     /// 绝不在错位置上写拼音（与 v253 的"核实后收缩"同一口径）。
+    #[allow(dead_code)]
     fn undo_commit_to_preedit(&self, del_units: i32, preedit: &str) {
         let owned = preedit.to_string();
         self.request_edit_session(move |ec| {
@@ -3019,6 +3020,8 @@ impl DadaTsf {
     ///
     /// 残余拼音不用手动清：`SetPreedit` 会把引擎缓冲整体替换成整串，DLL 侧下面
     /// 的 `undo_commit_to_preedit` 直接重建组词，旧的残余组词会被新组词覆盖。
+    /// 【v393】已停用：退格不再调用 `try_undo_commit`，保留代码备查。
+    #[allow(dead_code)]
     fn try_undo_commit(&self) -> bool {
         // 【v372】功能开关，默认开（v373 起判据修好了）。
         // 用户 2026-12-06 报「前边的字已经上屏输出，退格仍然回溯已经输出完毕的结果」——
@@ -4391,13 +4394,11 @@ impl DadaTsf {
         // 候选窗跟着回到上一个拼音状态 —— 这才是用户按退格的预期。
         if vkey == 0x08 {
             // 【v361】退格一切照旧：不做任何组合键扩展，Ctrl+退格也不拦。
-            // 【v349】先问一句「这一键是不是要撤回刚才上屏的字」。
-            // 用户预期：打错字、字已经上屏了，按退格应该把它退回候选区重选，
-            // 而不是让宿主把字删掉、候选再也回不来。
-            if self.try_undo_commit() {
-                dlog("v349 backspace consumed by undo-commit");
-                return true;
-            }
+            // 【v393】停用「退格整串回溯上一次上屏」（v349~v392）：该功能原本用于
+            // 输入被窗口突然打断后撤回重选，但实测多次误伤正常退格（把已上屏的字
+            // 删掉、把整串拼音塞回正文），用户 2026-12-25 明确要求先不要了。
+            // 现在退格一律走常规路径：组词中删最后一个拼音字母，未组词放行给宿主删正文。
+            // （原调用：`if self.try_undo_commit() { ... }`，函数保留但不再接入退格。）
             let live_preedit = !self
                 .last_preedit
                 .lock()
@@ -4889,7 +4890,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v392 2026-12-25 first-input-and-backspace-fix (①部分软件首次激活无法打字、切一轮输入法回来才可打：ActivateEx 无条件重注册 KeyEventSink，未激活态不预注册 ②部分选词剩残余拼音时按退格误把已上屏文字撤回成整串拼音（输入→shuru）：GetState composing=true/preedit空 也按残余拼音处理，只删最后一个字母; 另含 v390 game-compat, v391 first-input-fix)";
+pub const DLL_VERSION: &str = "v393 2026-12-25 disable-backspace-undo-commit (停用退格整串回溯上一次上屏：退格只按常规删拼音或放行给宿主删正文，不再撤回已上屏文字; 含 v390 game-compat, v391 first-input-fix, v392 residual-backspace-fix)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
