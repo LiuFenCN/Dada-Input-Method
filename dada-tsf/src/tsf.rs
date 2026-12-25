@@ -58,6 +58,14 @@ static CONN: std::sync::Mutex<Option<PipeStream>> = std::sync::Mutex::new(None);
 /// 【A2】当前上下文是否已被判定为敏感输入框（密码/私有/PIN）。
 /// 只用于日志去重；实际真假每次按键按当前 ITfContext 重新读取。
 static SENSITIVE_CTX_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 【v403】OnTestKeyDown → OnKeyDown 的敏感探测结果缓存：
+/// msctf 对同一个键通常先调 OnTestKeyDown 再调 OnKeyDown，旧实现在两处各做一次
+/// `RequestEditSession(TF_ES_READ|TF_ES_SYNC)` 同步编辑会话，正常打字每个键平白
+/// 多一次跨线程往返。这里把同一键（80ms 内）的结果带给 OnKeyDown；只有宿主跳过
+/// OnTestKeyDown 时 OnKeyDown 才自己探测（原来的兜底语义保留）。
+static LAST_GUARD_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_GUARD_VKEY: AtomicU64 = AtomicU64::new(0);
+static LAST_GUARD_HIT: AtomicBool = AtomicBool::new(false);
 /// 只读 InputScope 探测失败时的日志限频（避免宿主拒绝同步会话时每个键刷日志）。
 static LAST_SCOPE_FAIL_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -6072,7 +6080,11 @@ fn on_test_key_down_impl(
         || owner.this.cand_window_visible()
     {
         if let Some(ctx) = pic.cloned() {
-            if owner.this.guard_sensitive_context(&ctx) {
+            let hit = owner.this.guard_sensitive_context(&ctx);
+            LAST_GUARD_MS.store(now_ms(), Ordering::SeqCst);
+            LAST_GUARD_VKEY.store(vkey as u64, Ordering::SeqCst);
+            LAST_GUARD_HIT.store(hit, Ordering::SeqCst);
+            if hit {
                 return Ok(BOOL::from(false));
             }
         }
@@ -6480,10 +6492,20 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
         || owner.this.composing.load(Ordering::SeqCst)
         || owner.this.cand_window_visible()
     {
-        if let Some(ctx) = pic.cloned() {
-            if owner.this.guard_sensitive_context(&ctx) {
-                return Ok(BOOL::from(false));
-            }
+        // 【v403】OnTestKeyDown 刚对同一键探测过（80ms 内）就直接复用结果，
+        // 不再重复发一次同步只读编辑会话；只有宿主跳过 OnTestKeyDown 才自己探。
+        let now = now_ms();
+        let cached = now.saturating_sub(LAST_GUARD_MS.load(Ordering::SeqCst)) <= 80
+            && LAST_GUARD_VKEY.load(Ordering::SeqCst) == vkey_guard as u64;
+        let hit = if cached {
+            LAST_GUARD_HIT.load(Ordering::SeqCst)
+        } else if let Some(ctx) = pic.cloned() {
+            owner.this.guard_sensitive_context(&ctx)
+        } else {
+            false
+        };
+        if hit {
+            return Ok(BOOL::from(false));
         }
     }
     // OnKeyDown 前：offline 时快速探测重连（msctf 可能不调 OnTestKeyDown，防 offline 粘住直通）

@@ -9,7 +9,7 @@
       android:scaleType="centerInside"
       tools:ignore="contentDescription"
       />
-  <com.yuyan.imemodule.libs.cropper.CropOverlayView
+  <com.dadashurufa.ime.shell.libs.cropper.CropOverlayView
       android:id="@+id/CropOverlayView"
       android:layout_width="match_parent"
       android:layout_height="match_parent"

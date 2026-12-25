@@ -22,7 +22,7 @@ static def getAppBuildTime() {
 android {
     compileSdk 36
     ndkVersion '25.1.8937393'
-    namespace 'com.yuyan.imemodule'
+    namespace 'com.dadashurufa.ime.shell'
     defaultConfig {
         minSdk 23
         targetSdk 35
