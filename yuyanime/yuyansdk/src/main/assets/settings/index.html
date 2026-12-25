@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<title>哒哒输入法 设置</title>
+<style>
+:root {
+  --bg: #f2f2f7;
+  --group: rgba(255, 255, 255, .92);
+  --card: #ffffff;
+  --text: #1d1d1f;
+  --muted: #6e6e73;
+  --line: rgba(60, 60, 67, .14);
+  --blue: #0071e3;
+  --green: #1d9a55;
+  --red: #e5484d;
+  --fill: rgba(118, 118, 128, .12);
+  --topbar: rgba(242, 242, 247, .82);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 8px 24px -18px rgba(0, 0, 0, .22);
+}
+:root[data-dark="1"] {
+  --bg: #000000;
+  --group: rgba(28, 28, 30, .9);
+  --card: #1c1c1e;
+  --text: #f5f5f7;
+  --muted: #98989d;
+  --line: rgba(255, 255, 255, .12);
+  --blue: #0a84ff;
+  --green: #30d158;
+  --red: #ff453a;
+  --fill: rgba(118, 118, 128, .24);
+  --topbar: rgba(0, 0, 0, .78);
+  --shadow: none;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", sans-serif;
+  font-size: 16px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  transition: background .2s, color .2s;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+button { border: 0; background: none; padding: 0; cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+
+.topbar {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  height: 52px; padding: 0 8px;
+  background: var(--topbar);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: .5px solid transparent;
+}
+.topbar.bordered { border-bottom-color: var(--line); }
+.topbar-title { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+.topbar-back {
+  position: absolute; left: 4px; top: 50%; transform: translateY(-50%);
+  width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
+  color: var(--blue); border-radius: 12px;
+}
+.topbar-back:active { background: var(--fill); }
+.page { max-width: 640px; margin: 0 auto; padding: 8px 16px 48px; }
+.page-home { padding-top: 4px; }
+
+.hero {
+  display: flex; align-items: center; gap: 14px;
+  padding: 8px 4px 18px;
+}
+.hero-logo {
+  width: 56px; height: 56px; border-radius: 14px;
+  background: linear-gradient(180deg, #2ac769, #12a150);
+  color: #fff; font-size: 28px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 8px 18px -8px rgba(18, 161, 80, .55), inset 0 1px 0 rgba(255,255,255,.35);
+}
+.hero-name { font-size: 24px; font-weight: 700; letter-spacing: -.02em; }
+.hero-sub { margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+
+.search-wrap { position: relative; margin: 0 0 4px; }
+.search {
+  width: 100%; height: 38px; border-radius: 11px; border: 1px solid transparent;
+  background: var(--fill); padding: 0 12px 0 36px; font-size: 15px; outline: none;
+}
+.search::placeholder { color: var(--muted); }
+.search:focus { border-color: rgba(0, 113, 227, .55); background: var(--card); }
+.search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); width: 16px; height: 16px; }
+
+.banner {
+  margin-top: 14px; padding: 12px 14px; border-radius: 14px;
+  background: rgba(255, 159, 10, .14); border: 1px solid rgba(255, 159, 10, .28);
+  display: flex; align-items: center; gap: 12px;
+}
+.banner-text { flex: 1; font-size: 13.5px; }
+.banner-text b { display: block; font-size: 14.5px; margin-bottom: 1px; }
+.banner-btn {
+  padding: 7px 12px; border-radius: 9px; background: #ff9f0a; color: #fff;
+  font-size: 13px; font-weight: 600;
+}
+
+.group-label { margin: 20px 12px 7px; font-size: 13px; color: var(--muted); font-weight: 500; }
+.card { background: var(--group); border-radius: 15px; overflow: hidden; box-shadow: var(--shadow); }
+:root[data-dark="1"] .card { border: .5px solid var(--line); }
+.row {
+  position: relative; display: flex; align-items: center; gap: 12px;
+  width: 100%; min-height: 54px; padding: 10px 14px; text-align: left;
+  background: transparent;
+}
+.row + .row::before {
+  content: ""; position: absolute; left: 14px; right: 0; top: 0; height: .5px; background: var(--line);
+}
+.row.has-icon + .row.has-icon::before { left: 55px; }
+button.row:active { background: var(--fill); }
+.row-main { flex: 1; min-width: 0; }
+.row-title { display: block; font-size: 16px; font-weight: 450; letter-spacing: -.01em; }
+.row-sub { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); line-height: 1.35; }
+.row-value { font-size: 13.5px; color: var(--muted); white-space: nowrap; max-width: 44%; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.chev { width: 16px; height: 16px; color: var(--muted); opacity: .65; flex: none; }
+
+.tile {
+  width: 30px; height: 30px; border-radius: 8px; flex: none;
+  display: flex; align-items: center; justify-content: center; color: #fff;
+}
+.tile svg { width: 17px; height: 17px; }
+.t-blue { background: linear-gradient(180deg, #3ea3ff, #0071e3); }
+.t-green { background: linear-gradient(180deg, #35c675, #1d9a55); }
+.t-purple { background: linear-gradient(180deg, #9578ff, #7c5cff); }
+.t-orange { background: linear-gradient(180deg, #ffb340, #e08600); }
+.t-pink { background: linear-gradient(180deg, #ff7b95, #e5486b); }
+.t-cyan { background: linear-gradient(180deg, #3bc7e0, #0891b2); }
+.t-indigo { background: linear-gradient(180deg, #6d86ff, #4f6bed); }
+.t-gray { background: linear-gradient(180deg, #8795a5, #5b6b7c); }
+.t-red { background: linear-gradient(180deg, #ff6b6e, #e5484d); }
+
+.switch {
+  position: relative; width: 50px; height: 30px; border-radius: 15px;
+  background: var(--fill); flex: none; transition: background .18s;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px;
+  border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.22);
+  transition: transform .18s;
+}
+.switch.on { background: var(--green); }
+.switch.on::after { transform: translateX(20px); }
+.row.disabled { opacity: .45; pointer-events: none; }
+
+.check { width: 20px; height: 20px; color: var(--blue); flex: none; }
+.badge {
+  font-size: 11.5px; font-weight: 600; color: var(--blue);
+  background: rgba(0, 113, 227, .12); border-radius: 999px; padding: 3px 8px; white-space: nowrap;
+}
+.kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  color: var(--muted); background: var(--fill); border-radius: 6px; padding: 2px 7px;
+}
+
+.slider-row { display: block; padding: 12px 14px; position: relative; }
+.slider-row + .slider-row::before, .slider-row + .row::before {
+  content: ""; position: absolute; left: 14px; right: 0; top: 0; height: .5px; background: var(--line);
+}
+.slider-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.slider-val { font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+input[type=range] {
+  width: 100%; margin: 12px 0 2px; accent-color: var(--blue); height: 4px;
+}
+.select {
+  border: 0; background: var(--fill); border-radius: 8px; padding: 6px 26px 6px 10px;
+  font-size: 13.5px; color: var(--text); outline: none;
+  -webkit-appearance: none; appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6e73' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 8px center;
+}
+:root[data-dark="1"] .select { background-color: var(--fill); }
+
+.add-btn {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; min-height: 46px; border-radius: 13px; margin-top: 12px;
+  background: rgba(0, 113, 227, .12); color: var(--blue); font-size: 15px; font-weight: 600;
+}
+.add-btn svg { width: 18px; height: 18px; flex: none; }
+.phrase-del svg { width: 19px; height: 19px; }
+.add-btn:active { background: rgba(0, 113, 227, .2); }
+.empty { padding: 32px 16px; text-align: center; color: var(--muted); font-size: 14px; }
+.phrase-text { font-size: 15.5px; white-space: pre-wrap; word-break: break-word; }
+.phrase-key { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+.phrase-del {
+  width: 32px; height: 32px; border-radius: 9px; display: flex; align-items: center; justify-content: center;
+  color: var(--red); flex: none;
+}
+.phrase-del:active { background: var(--fill); }
+
+.sheet-mask {
+  position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, .38);
+  display: flex; align-items: flex-end; justify-content: center;
+  animation: fade .18s ease;
+}
+.sheet {
+  width: 100%; max-width: 640px; background: var(--bg); border-radius: 20px 20px 0 0;
+  padding: 10px 16px 24px; box-shadow: 0 -12px 40px rgba(0,0,0,.24);
+  animation: up .22s cubic-bezier(.2,.8,.2,1);
+}
+.sheet-grab { width: 38px; height: 5px; border-radius: 3px; background: var(--line); margin: 2px auto 12px; }
+.sheet-title { font-size: 18px; font-weight: 700; margin: 0 2px 12px; }
+.field-label { font-size: 12.5px; color: var(--muted); margin: 10px 2px 6px; }
+.field {
+  width: 100%; border: 1px solid var(--line); border-radius: 11px; background: var(--card);
+  padding: 11px 12px; font-size: 15px; outline: none; resize: none;
+}
+.field:focus { border-color: var(--blue); }
+textarea.field { min-height: 88px; }
+.sheet-actions { display: flex; gap: 10px; margin-top: 16px; }
+.btn {
+  flex: 1; height: 46px; border-radius: 12px; font-size: 15.5px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+.btn-primary { background: var(--blue); color: #fff; }
+.btn-secondary { background: var(--fill); color: var(--text); }
+.btn-danger { color: var(--red); background: rgba(229, 72, 77, .12); }
+
+.toast {
+  position: fixed; left: 50%; bottom: 34px; z-index: 80; transform: translate(-50%, 16px);
+  max-width: 82vw; padding: 10px 16px; border-radius: 12px;
+  background: rgba(28, 28, 30, .92); color: #fff; font-size: 14px;
+  opacity: 0; pointer-events: none; transition: all .2s;
+}
+:root[data-dark="1"] .toast { background: rgba(238, 238, 242, .94); color: #111; }
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+@keyframes fade { from { opacity: 0; } }
+@keyframes up { from { transform: translateY(30px); opacity: .6; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="overlay"></div>
+<div id="toast" class="toast"></div>
+<script>
+(function () {
+  "use strict";
+
+  var SVG = {
+    sliders: "M4 7h16M4 17h16M8 4v6m8 4v6",
+    chat: "M4 4h16v12H9l-5 4z M8 8h8m-8 4h5",
+    keyboard: "M3 6h18v12H3z M6 10h1m3 0h1m3 0h1m3 0h.1M7 14h10",
+    palette: "M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H13a2 2 0 0 1 0-4h3a5 5 0 0 0 0-10h-4z M7.5 10.5h.01M10.5 7.5h.01M14.5 8.5h.01",
+    bell: "M6 9a6 6 0 1 1 12 0c0 4 1.5 5 2 6H4c.5-1 2-2 2-6z M10 19a2 2 0 0 0 4 0",
+    pen: "M4 20l4.5-1 10-10-3.5-3.5-10 10z M13.5 6.5l4 4",
+    grid: "M4 5h16v14H4z M4 10h16M4 15h16M9 5v14",
+    clipboard: "M9 5H5v16h14V5h-4 M9 3h6v4H9z M8 12h8m-8 4h5",
+    globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c3 3 3 15 0 18 M12 3c-3 3-3 15 0 18",
+    book: "M12 6c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1zm0 0v14",
+    more: "M5 12h.01M12 12h.01M19 12h.01",
+    info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 11v6 M12 7h.01",
+    chev: "m9 6 6 6-6 6",
+    check: "m5 12 4.5 4.5L19 7",
+    back: "m15 5-7 7 7 7",
+    search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z m5.5 12.5L20 20",
+    trash: "M5 7h14 M9 7V5h6v2 M7 7l1 13h8l1-13 M10 11v5m4-5v5",
+    plus: "M12 5v14M5 12h14"
+  };
+
+  var DP_SCHEMES = [
+    ["flypy", "小鹤双拼", "双拼键位 · 小鹤双拼"],
+    ["natural", "自然码", "双拼键位 · 自然码"],
+    ["abc", "智能ABC", "双拼键位 · 智能ABC"],
+    ["mspy", "微软双拼", "双拼键位 · 微软双拼"],
+    ["sogou", "搜狗双拼", "双拼键位 · 搜狗双拼"],
+    ["ziguang", "紫光双拼", "双拼键位 · 紫光双拼"],
+    ["shoudao", "首道双拼", "双拼键位 · 首道双拼"]
+  ];
+
+  function icon(name, cls) {
+    var p = SVG[name] || "";
+    return '<svg class="' + (cls || "") + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + p + '"/></svg>';
+  }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // 浏览器预览用的最小 mock；真机由 Android WebView 注入 window.DadaSettings
+  function makeMock() {
+    var s = {
+      scheme: "double", doubleScheme: "flypy", dark: false, isDefault: true, version: "20261226.0033",
+      prefs: {
+        chinese_jian_fan_enable: false, chinese_association_enable: true, chinese_association_date_enable: true,
+        page_key_mode: "NONE", search_english_cell_enable: true, abc_auto_capitalize_enable: false,
+        abc_space_auto_enable: false, emoji_input_enable: true, symbol_pair_input_enable: true,
+        candidate_size: 55, keyboard_balloon_show_enable: false, long_press_timeout: 400,
+        keyboard_double_input_pinyin_enable: true, keyboard_mnemonic_show_enable: false,
+        space_swipe_move_cursor: true, swipe_move_cursor_speed: 10, keyboard_one_handed_mod_enable: false,
+        keyboard_one_handed_mod: "LEFT", half_width_symbols_tips: "All",
+        keyboard_menu_lock_english_enable: false, keyboard_abc_number_line_enable: false,
+        show_virtual_keyboard_with_external: false
+      },
+      phrases: [{ text: "北京市朝阳区建国路 88 号", keyword: "dz" }, { text: "我的电话 13800000000", keyword: "wddh" }]
+    };
+    return {
+      getState: function () { return JSON.stringify({ scheme: s.scheme, doubleScheme: s.doubleScheme, rime: "", dark: s.dark, isDefault: s.isDefault, version: s.version, prefs: s.prefs, phraseCount: s.phrases.length }); },
+      setPref: function (k, v) { s.prefs[k] = v; return true; },
+      setScheme: function (v) { s.scheme = v; return true; },
+      setDoubleScheme: function (v) { s.doubleScheme = v; s.scheme = "double"; return true; },
+      phrasesList: function () { return JSON.stringify(s.phrases); },
+      phraseAdd: function (t, k) { s.phrases.push({ text: t, keyword: k }); return true; },
+      phraseUpdate: function (i, t, k) { if (s.phrases[i]) s.phrases[i] = { text: t, keyword: k }; return true; },
+      phraseRemove: function (i) { s.phrases.splice(i, 1); return true; },
+      pinyinHead: function (t) { return String(t || "").slice(0, 4); },
+      openNative: function (p) { toast("预览模式：打开原生页 " + p); return true; },
+      openSetup: function () { toast("预览模式：去启用输入法"); return true; },
+      openUrl: function (u) { toast("预览模式：" + u); return true; }
+    };
+  }
+
+  var bridge = window.DadaSettings || makeMock();
+  var state = null;
+  var lastStateJson = "";
+  var phrases = [];
+  var route = "/";
+  var query = "";
+  var dragging = false;
+  var modal = null;
+
+  var app = document.getElementById("app");
+  var overlay = document.getElementById("overlay");
+  var toastEl = document.getElementById("toast");
+  var toastTimer = 0;
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 1800);
+  }
+  function pref(k, fallback) {
+    if (!state || !state.prefs) return fallback;
+    return state.prefs[k] === undefined ? fallback : state.prefs[k];
+  }
+  function dpName(id) {
+    for (var i = 0; i < DP_SCHEMES.length; i++) if (DP_SCHEMES[i][0] === id) return DP_SCHEMES[i][1];
+    return "小鹤双拼";
+  }
+  function schemeLabel(st) {
+    if (!st) return "";
+    if (st.scheme === "full") return "全拼";
+    if (st.scheme === "double") return "双拼 · " + dpName(st.doubleScheme);
+    if (st.scheme === "wubi") return "五笔86";
+    if (st.scheme === "t9") return "中文9键";
+    if (st.scheme === "stroke") return "笔画键盘";
+    if (st.scheme === "hand") return "手写输入";
+    return "";
+  }
+
+  function refresh(force) {
+    var raw = bridge.getState();
+    if (!force && raw === lastStateJson) return;
+    lastStateJson = raw;
+    state = JSON.parse(raw);
+    document.documentElement.setAttribute("data-dark", state.dark ? "1" : "0");
+    document.documentElement.style.background = state.dark ? "#000" : "#f2f2f7";
+    if (route === "/phrases") loadPhrases();
+    render();
+  }
+  function loadPhrases() {
+    try { phrases = JSON.parse(bridge.phrasesList()); } catch (e) { phrases = []; }
+  }
+
+  function parseRoute() {
+    var h = location.hash || "#/";
+    if (h.indexOf("#/") !== 0) return "/";
+    return h.slice(1);
+  }
+  function onRoute() {
+    route = parseRoute();
+    query = "";
+    modal = null;
+    renderOverlay();
+    if (route === "/phrases") loadPhrases();
+    render();
+    window.scrollTo(0, 0);
+  }
+  window.addEventListener("hashchange", onRoute);
+
+  function setPref(k, v) {
+    if (state && state.prefs) state.prefs[k] = v;
+    bridge.setPref(k, String(v));
+    render();
+    setTimeout(function () { refresh(true); }, 180);
+  }
+  function setScheme(v) {
+    if (state) state.scheme = v;
+    bridge.setScheme(v);
+    render();
+    setTimeout(function () { refresh(true); }, 220);
+  }
+  function setDoubleScheme(v) {
+    if (state) { state.doubleScheme = v; state.scheme = "double"; }
+    bridge.setDoubleScheme(v);
+    render();
+    setTimeout(function () { refresh(true); }, 220);
+  }
+  window.dadaRefresh = function () { refresh(true); };
+
+  // ---------- 通用控件 ----------
+  function topbar(title, back) {
+    return '<div class="topbar' + (back ? " bordered" : "") + '">' +
+      (back ? '<button class="topbar-back" onclick="dadaGo(\'/\')" aria-label="返回">' + icon("back") + '</button>' : '') +
+      '<div class="topbar-title">' + esc(title) + '</div></div>';
+  }
+  function rowNav(o) {
+    return '<button class="row' + (o.tile ? " has-icon" : "") + '" onclick="' + o.action + '" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
+      (o.tile ? '<span class="tile ' + o.tile + '">' + icon(o.icon) + '</span>' : '') +
+      '<span class="row-main"><span class="row-title">' + o.title + '</span>' +
+      (o.sub ? '<span class="row-sub">' + o.sub + '</span>' : '') + '</span>' +
+      (o.value ? '<span class="row-value">' + o.value + '</span>' : '') +
+      (o.check ? icon("check", "check") : (o.noChev ? "" : icon("chev", "chev"))) + '</button>';
+  }
+  function rowSwitch(o) {
+    var on = !!pref(o.key, o.def);
+    var disabled = !!o.disabled;
+    return '<div class="row' + (disabled ? " disabled" : "") + '" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
+      (o.tile ? '<span class="tile ' + o.tile + '">' + icon(o.icon) + '</span>' : '') +
+      '<span class="row-main"><span class="row-title">' + o.title + '</span>' +
+      (o.sub ? '<span class="row-sub">' + o.sub + '</span>' : '') + '</span>' +
+      '<button class="switch' + (on ? " on" : "") + '" role="switch" aria-checked="' + on + '" aria-label="' + esc(o.title) + '" ' +
+      'onclick="dadaToggle(\'' + o.key + '\',' + (!on) + ')"></button></div>';
+  }
+  function rowSelect(o) {
+    var cur = pref(o.key, o.def);
+    return '<div class="row" data-search="' + esc((o.title + " " + (o.sub || "")).toLowerCase()) + '">' +
+      '<span class="row-main"><span class="row-title">' + o.title + '</span>' +
+      (o.sub ? '<span class="row-sub">' + o.sub + '</span>' : '') + '</span>' +
+      '<select class="select" onchange="dadaSelect(\'' + o.key + '\',this.value)">' +
+      o.options.map(function (opt) {
+        return '<option value="' + opt[0] + '"' + (String(cur) === String(opt[0]) ? " selected" : "") + '>' + opt[1] + '</option>';
+      }).join("") + '</select></div>';
+  }
+  function rowSlider(o) {
+    var cur = pref(o.key, o.def);
+    var disabled = !!o.disabled;
+    return '<div class="slider-row' + (disabled ? " disabled" : "") + '" data-search="' + esc(o.title).toLowerCase() + '">' +
+      '<div class="slider-head"><span class="row-title">' + o.title + '</span><span class="slider-val" id="v_' + o.key + '">' + cur + (o.unit || "") + '</span></div>' +
+      (o.sub ? '<div class="row-sub">' + o.sub + '</div>' : '') +
+      '<input type="range" min="' + o.min + '" max="' + o.max + '" step="' + o.step + '" value="' + cur + '" ' +
+      'aria-label="' + esc(o.title) + '" ' +
+      'onpointerdown="dragging=true" oninput="dadaSlideInput(\'' + o.key + '\',this.value,' + o.max + ',' + o.min + ',\'' + (o.unit || "") + '\')" ' +
+      'onchange="dragging=false;dadaSlideCommit(\'' + o.key + '\',this.value)" onpointerup="dragging=false"></div>';
+  }
+  function group(label, rowsHtml, id) {
+    return '<div class="group-label">' + label + '</div><div class="card"' + (id ? ' id="' + id + '"' : '') + '>' + rowsHtml + '</div>';
+  }
+
+  // ---------- 页面 ----------
+  function renderHome() {
+    var st = state;
+    var groups = [
+      {
+        label: "输入",
+        items: [
+          { title: "输入设置", sub: "输入方案、双拼与中英文选项", tile: "t-blue", icon: "sliders", action: "dadaGo('/input')", value: schemeLabel(st) },
+          { title: "常用语", sub: st.phraseCount ? st.phraseCount + " 条常用语" : "添加快捷短语与自动补全", tile: "t-green", icon: "chat", action: "dadaGo('/phrases')" },
+          { title: "键盘设置", sub: "双拼提示、键盘外观与按键行为", tile: "t-indigo", icon: "keyboard", action: "dadaGo('/keyboard')" },
+          { title: "主题", sub: "键盘配色与实时预览", tile: "t-purple", icon: "palette", action: "dadaNative('theme')" },
+          { title: "按键效果", sub: "按键音效与振动反馈", tile: "t-pink", icon: "bell", action: "dadaNative('feedback')" },
+          { title: "手写设置", sub: "手写识别范围与速度", tile: "t-orange", icon: "pen", action: "dadaNative('handwriting')" },
+          { title: "全面屏键盘优化", sub: "左右功能键与中间区域", tile: "t-gray", icon: "grid", action: "dadaNative('fulldisplay')" }
+        ]
+      },
+      {
+        label: "工具",
+        items: [
+          { title: "剪贴板", sub: "剪贴板历史与跨端同步", tile: "t-cyan", icon: "clipboard", action: "dadaNative('clipboard')" },
+          { title: "设备配对", sub: "局域网设备配对与词库同步", tile: "t-indigo", icon: "globe", action: "dadaNative('pair')" },
+          { title: "词库管理", sub: "用户词库与拆分标签", tile: "t-gray", icon: "book", action: "dadaNative('userdict')" }
+        ]
+      },
+      {
+        label: "其他",
+        items: [
+          { title: "其他设置", sub: "隐藏状态栏图标等杂项", tile: "t-gray", icon: "more", action: "dadaNative('other')" },
+          { title: "吐槽与反馈", sub: "在 GitHub 提交问题与建议", tile: "t-blue", icon: "pen", action: "dadaFeedback()" },
+          { title: "关于", sub: "版本、开源许可与隐私政策", tile: "t-gray", icon: "info", action: "dadaNative('about')", value: "v" + (st.version || "") }
+        ]
+      }
+    ];
+    var html = topbar("设置", false) +
+      '<div class="page page-home">' +
+      '<div class="hero"><div class="hero-logo">哒</div><div><div class="hero-name">哒哒输入法</div>' +
+      '<div class="hero-sub">设置 · 版本 ' + esc(st.version || "") + '</div></div></div>' +
+      '<div class="search-wrap">' + icon("search", "search-icon") +
+      '<input id="searchBox" class="search" type="search" placeholder="搜索设置" value="' + esc(query) + '" oninput="dadaSearch(this.value)"></div>';
+    if (!st.isDefault) {
+      html += '<div class="banner"><div class="banner-text"><b>哒哒输入法尚未启用</b>当前不是默认输入法</div>' +
+        '<button class="banner-btn" onclick="dadaSetup()">去启用</button></div>';
+    }
+    groups.forEach(function (g) {
+      html += '<div class="group-label">' + g.label + '</div><div class="card">' +
+        g.items.map(rowNav).join("") + '</div>';
+    });
+    html += '</div>';
+    app.innerHTML = html;
+    filterHome();
+  }
+
+  function filterHome() {
+    var q = query.trim().toLowerCase();
+    var cards = app.querySelectorAll(".page .card");
+    cards.forEach(function (card) {
+      var rows = card.querySelectorAll("[data-search]");
+      var visible = 0;
+      rows.forEach(function (r) {
+        var hit = !q || (r.getAttribute("data-search") || "").indexOf(q) >= 0;
+        r.style.display = hit ? "" : "none";
+        if (hit) visible++;
+      });
+      card.style.display = visible ? "" : "none";
+      var label = card.previousElementSibling;
+      if (label && label.classList.contains("group-label")) label.style.display = visible ? "" : "none";
+    });
+  }
+  function renderInput() {
+    var st = state;
+    var isDouble = st.scheme === "double";
+    var isFull = st.scheme === "full";
+    var html = topbar("输入设置", true) + '<div class="page">';
+    html += group("输入方案",
+      rowNav({ title: "全拼", sub: isFull ? "当前输入方案" : "标准拼音全键输入", action: "dadaScheme('full')", check: isFull, noChev: true }) +
+      rowNav({ title: "双拼", sub: isDouble ? "当前：" + dpName(st.doubleScheme) : "按双拼键位输入，可在下方选择键位方案", action: "dadaScheme('double')", check: isDouble, noChev: true })
+    );
+    html += group("双拼键位方案", DP_SCHEMES.map(function (d) {
+      var cur = isDouble && st.doubleScheme === d[0];
+      return rowNav({ title: d[1], sub: cur ? "当前使用" : "", value: "", action: "dadaDoubleScheme('" + d[0] + "')", check: cur, noChev: true });
+    }).join(""));
+    html += group("其他方案",
+      rowNav({ title: "中文9键", sub: st.scheme === "t9" ? "当前输入方案" : "九宫格拼音输入", action: "dadaScheme('t9')", check: st.scheme === "t9", noChev: true }) +
+      rowNav({ title: "五笔86", sub: st.scheme === "wubi" ? "当前输入方案" : "五笔字型 86 版", action: "dadaScheme('wubi')", check: st.scheme === "wubi", noChev: true }) +
+      rowNav({ title: "笔画键盘", sub: st.scheme === "stroke" ? "当前输入方案" : "横竖撇捺折五笔画", action: "dadaScheme('stroke')", check: st.scheme === "stroke", noChev: true }) +
+      rowNav({ title: "手写输入", sub: st.scheme === "hand" ? "当前输入方案" : "手写识别输入", action: "dadaScheme('hand')", check: st.scheme === "hand", noChev: true })
+    );
+    html += group("中文输入",
+      rowSwitch({ title: "简繁切换", sub: "候选与上屏转为繁体", key: "chinese_jian_fan_enable", def: false }) +
+      rowSwitch({ title: "上屏后联想", sub: "上屏后继续推荐相关候选词", key: "chinese_association_enable", def: true }) +
+      rowSwitch({ title: "联想日期", sub: "输入日期相关词时联想日期", key: "chinese_association_date_enable", def: true }) +
+      rowSelect({ title: "实体键盘翻页键", sub: "外接键盘时候选翻页方式", key: "page_key_mode", def: "NONE", options: [["NONE", "不拦截"], ["COMMA_PERIOD", "逗号 / 句号"], ["BRACKET", "方括号"]] })
+    );
+    html += group("英文输入",
+      rowSwitch({ title: "英文补全", sub: "输出英文单词候选", key: "search_english_cell_enable", def: true }) +
+      rowSwitch({ title: "首字母自动大写", sub: "英文候选首字母自动大写", key: "abc_auto_capitalize_enable", def: false }) +
+      rowSwitch({ title: "空格自动补全", sub: "英文输入时空格确认候选（需开启英文补全）", key: "abc_space_auto_enable", def: false, disabled: !pref("search_english_cell_enable", true) })
+    );
+    html += group("表情与符号",
+      rowSwitch({ title: "表情输入", sub: "输入表情关键词时显示 emoji 候选", key: "emoji_input_enable", def: true }) +
+      rowSwitch({ title: "符号配对", sub: "自动补全括号、引号等成对符号", key: "symbol_pair_input_enable", def: true })
+    );
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  function renderKeyboard() {
+    var html = topbar("键盘设置", true) + '<div class="page">';
+    html += group("键盘外观",
+      rowSlider({ title: "候选字号", key: "candidate_size", def: 55, min: 25, max: 100, step: 1, unit: "%", sub: "候选文字的显示大小" }) +
+      rowSwitch({ title: "按键气泡", sub: "按下按键时显示放大气泡", key: "keyboard_balloon_show_enable", def: false })
+    );
+    html += group("键盘行为",
+      rowSlider({ title: "长按时间", key: "long_press_timeout", def: 400, min: 100, max: 700, step: 50, unit: " ms", sub: "长按弹出符号或次级字符所需时间" }) +
+      rowSwitch({ title: "双拼显示完整拼音", sub: "双拼输入时组字栏展开显示完整拼音", key: "keyboard_double_input_pinyin_enable", def: true }) +
+      rowSwitch({ title: "双拼键位提示", sub: "在双拼键盘按键下方显示韵母提示", key: "keyboard_mnemonic_show_enable", def: false }) +
+      rowSwitch({ title: "空格滑动移动光标", sub: "按住空格左右滑动移动光标", key: "space_swipe_move_cursor", def: true }) +
+      rowSlider({ title: "滑动灵敏度", key: "swipe_move_cursor_speed", def: 10, min: 1, max: 50, step: 1, unit: " px", sub: "空格滑动时的光标移动速度", disabled: !pref("space_swipe_move_cursor", true) }) +
+      rowSwitch({ title: "单手模式", sub: "键盘偏向一侧显示", key: "keyboard_one_handed_mod_enable", def: false }) +
+      rowSelect({ title: "单手方向", key: "keyboard_one_handed_mod", def: "LEFT", options: [["LEFT", "左侧"], ["RIGHT", "右侧"]] }) +
+      rowSelect({ title: "半宽符号提示", key: "half_width_symbols_tips", def: "All", options: [["All", "全部显示"], ["OnlyUsed", "仅常用"], ["None", "关闭"]] }) +
+      rowSwitch({ title: "锁定英文键盘", sub: "切到英文键盘后，下次弹出仍为英文模式", key: "keyboard_menu_lock_english_enable", def: false })
+    );
+    html += group("实体键盘",
+      rowSwitch({ title: "英文键盘数字行", sub: "英文全键键盘顶部显示数字行", key: "keyboard_abc_number_line_enable", def: false }) +
+      rowSwitch({ title: "外接键盘显示虚拟键盘", sub: "连接实体键盘时仍显示屏幕键盘", key: "show_virtual_keyboard_with_external", def: false })
+    );
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  function renderPhrases() {
+    var html = topbar("常用语", true) + '<div class="page">';
+    if (!phrases.length) {
+      html += '<div class="card"><div class="empty">还没有常用语<br>添加后输入快捷码即可自动补全</div></div>';
+    } else {
+      html += '<div class="card">' + phrases.map(function (p, i) {
+        return '<div class="row"><button class="row-main" style="text-align:left" onclick="dadaPhraseEdit(' + i + ')">' +
+          '<span class="phrase-text">' + esc(p.text) + '</span>' +
+          '<span class="phrase-key">快捷码 <span class="kbd">' + esc(p.keyword) + '</span></span></button>' +
+          '<button class="phrase-del" aria-label="删除" onclick="dadaPhraseDelete(' + i + ')">' + icon("trash") + '</button></div>';
+      }).join("") + '</div>';
+    }
+    html += '<button class="add-btn" onclick="dadaPhraseEdit(-1)">' + icon("plus") + ' 新增常用语</button>';
+    html += '<div class="group-label">快捷码匹配输入前缀，上屏后也可按内容开头联想补全。</div>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  function render() {
+    if (!state) return;
+    if (route === "/input") renderInput();
+    else if (route === "/keyboard") renderKeyboard();
+    else if (route === "/phrases") renderPhrases();
+    else renderHome();
+  }
+
+  // ---------- 弹层（常用语编辑） ----------
+  function renderOverlay() {
+    if (!modal) {
+      overlay.innerHTML = "";
+      document.body.style.overflow = "";
+      return;
+    }
+    if (modal.type === "phrase") {
+      var p = modal.index >= 0 && phrases[modal.index] ? phrases[modal.index] : { text: "", keyword: "" };
+      var isEdit = modal.index >= 0;
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">' + (isEdit ? "编辑常用语" : "新增常用语") + '</div>' +
+        '<div class="field-label">常用语内容</div>' +
+        '<textarea id="phText" class="field" placeholder="输入要快速上屏的整段文字" oninput="dadaPhraseTextInput(this.value)">' + esc(modal.text != null ? modal.text : p.text) + '</textarea>' +
+        '<div class="field-label">快捷码 / 触发词</div>' +
+        '<input id="phKey" class="field" placeholder="如 wddh，或中文触发词" value="' + esc(modal.keyword != null ? modal.keyword : p.keyword) + '" oninput="dadaPhraseKeyInput(this.value)">' +
+        '<div class="field-label">输入快捷码前缀即可联想；留空时按内容自动生成首字母简拼。</div>' +
+        '<div class="sheet-actions">' +
+        (isEdit ? '<button class="btn btn-danger" onclick="dadaPhraseDelete(' + modal.index + ')">删除</button>' : '') +
+        '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
+        '<button class="btn btn-primary" onclick="dadaPhraseSave()">保存</button>' +
+        '</div></div></div>';
+      document.body.style.overflow = "hidden";
+    }
+  }
+  function openPhraseModal(index) {
+    var p = index >= 0 && phrases[index] ? phrases[index] : { text: "", keyword: "" };
+    modal = { type: "phrase", index: index, text: p.text, keyword: p.keyword, autoKeyword: p.keyword };
+    renderOverlay();
+    setTimeout(function () {
+      var el = document.getElementById(index >= 0 ? "phText" : "phText");
+      if (el) el.focus();
+    }, 80);
+  }
+
+  // ---------- 全局动作 ----------
+  window.dadaGo = function (path) { location.hash = "#" + path; };
+  window.dadaToggle = function (key, val) { setPref(key, val); };
+  window.dadaSelect = function (key, val) { setPref(key, val); };
+  window.dadaScheme = function (v) { setScheme(v); };
+  window.dadaDoubleScheme = function (v) { setDoubleScheme(v); };
+  window.dadaNative = function (page) { bridge.openNative(page); };
+  window.dadaSetup = function () { bridge.openSetup(); };
+  window.dadaFeedback = function () { bridge.openUrl("https://github.com/LiuFenCN/Dada-Input-Method/issues"); };
+  window.dadaSearch = function (v) { query = v; filterHome(); };
+  window.dadaSlideInput = function (key, val, max, min, unit) {
+    var v = Number(val);
+    var out = document.getElementById("v_" + key);
+    if (out) out.textContent = v + unit;
+    if (state && state.prefs) state.prefs[key] = v;
+  };
+  window.dadaSlideCommit = function (key, val) { setPref(key, Number(val)); };
+  window.dadaPhraseEdit = function (i) { openPhraseModal(i); };
+  window.dadaCloseModal = function () { modal = null; renderOverlay(); };
+  window.dadaPhraseTextInput = function (v) {
+    if (!modal) return;
+    modal.text = v;
+    var keyEl = document.getElementById("phKey");
+    if (!keyEl) return;
+    if (!keyEl.value || keyEl.value === modal.autoKeyword) {
+      var code = "";
+      try { code = bridge.pinyinHead(v) || ""; } catch (e) {}
+      if (code) {
+        modal.autoKeyword = code;
+        modal.keyword = code;
+        keyEl.value = code;
+      }
+    }
+  };
+  window.dadaPhraseKeyInput = function (v) {
+    if (modal) modal.keyword = v;
+  };
+  window.dadaPhraseSave = function () {
+    if (!modal) return;
+    var t = document.getElementById("phText").value.trim();
+    var k = document.getElementById("phKey").value.trim();
+    if (!t || !k) { toast("请填写常用语内容和快捷码"); return; }
+    if (modal.index >= 0) bridge.phraseUpdate(modal.index, t, k);
+    else bridge.phraseAdd(t, k);
+    modal = null;
+    renderOverlay();
+    loadPhrases();
+    refresh(true);
+    toast("已保存");
+  };
+  window.dadaPhraseDelete = function (i) {
+    if (!phrases[i]) return;
+    bridge.phraseRemove(i);
+    modal = null;
+    renderOverlay();
+    loadPhrases();
+    refresh(true);
+    toast("已删除");
+  };
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refresh(true);
+  });
+  setInterval(function () {
+    if (document.visibilityState === "visible" && !dragging) refresh(false);
+  }, 1200);
+
+  refresh(true);
+  onRoute();
+})();
+</script>
+</body>
+</html>

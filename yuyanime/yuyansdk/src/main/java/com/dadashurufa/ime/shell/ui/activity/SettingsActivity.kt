@@ -25,6 +25,7 @@ open class SettingsActivity : AppCompatActivity() {
 
     private val viewModel: SettingsViewModel by viewModels()
     private lateinit var navController: NavController
+    private var launchedFromWeb = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,6 +84,11 @@ open class SettingsActivity : AppCompatActivity() {
 
         binding.toolbar.setupWithNavController(navController, appBarConfiguration)
         binding.toolbar.setNavigationOnClickListener {
+            // 从 Web 设置壳跳进原生子页时，返回应直接回到 Web 设置主页，而不是落到旧的「输入法」原生首页
+            if (launchedFromWeb && navController.previousBackStackEntry == null) {
+                finish()
+                return@setNavigationOnClickListener
+            }
             // prevent navigate up when child fragment has enabled `OnBackPressedCallback`
             if (onBackPressedDispatcher.hasEnabledCallbacks()) {
                 onBackPressedDispatcher.onBackPressed()
@@ -110,6 +116,21 @@ open class SettingsActivity : AppCompatActivity() {
         if (SetupActivity.shouldShowUp()) {
             startActivity<SetupActivity>()
         }
+        val destId = intent.getIntExtra(EXTRA_DEST_ID, 0)
+        if (destId != 0 && destId != R.id.settingsFragment) {
+            launchedFromWeb = true
+            try {
+                val opts = androidx.navigation.NavOptions.Builder()
+                    .setPopUpTo(R.id.settingsFragment, true)
+                    .build()
+                navController.navigate(destId, null, opts)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_DEST_ID = "web_dest_id"
     }
 
     /**
@@ -408,4 +429,4 @@ open class SettingsActivity : AppCompatActivity() {
     }
 }
 
-class LauncherActivity : SettingsActivity()
+class LauncherActivity : WebSettingsActivity()

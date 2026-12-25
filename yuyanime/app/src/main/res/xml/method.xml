@@ -2,7 +2,7 @@
 <!--系统输入法设置定义字段-->
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
     android:label="@string/app_name"
-    android:settingsActivity="com.dadashurufa.ime.shell.ui.activity.SettingsActivity">
+    android:settingsActivity="com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity">
     <subtype
              android:icon="@mipmap/ic_launcher"
              android:imeSubtypeMode="keyboard"

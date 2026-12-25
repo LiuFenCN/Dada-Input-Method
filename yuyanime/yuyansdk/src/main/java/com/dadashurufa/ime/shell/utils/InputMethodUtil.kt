@@ -24,13 +24,17 @@ object InputMethodUtil {
     }
 
     fun isSelected(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            Launcher.instance.context.inputMethodManager.currentInputMethodInfo?.let {
-                it.packageName == Launcher.instance.context.packageName && it.serviceName == serviceName
-            } ?: false
-        } else {
-            getSecureSettings(Settings.Secure.DEFAULT_INPUT_METHOD) == componentName
+        val ctx = Launcher.instance.context
+        val pkg = ctx.packageName
+        val info = ctx.inputMethodManager.currentInputMethodInfo
+        if (info != null && info.packageName == pkg && info.serviceName.endsWith("ImeService")) {
+            return true
         }
+        val raw = getSecureSettings(Settings.Secure.DEFAULT_INPUT_METHOD) ?: return false
+        if (raw == componentName || raw == "$pkg/$serviceName") return true
+        val cn = ComponentName.unflattenFromString(raw) ?: return false
+        return cn.packageName == pkg &&
+            (cn.className == serviceName || cn.className.endsWith("ImeService"))
     }
 
     fun startSettingsActivity(context: Context) =
