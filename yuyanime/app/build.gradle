@@ -74,6 +74,11 @@ android {
             minifyEnabled false   // MVP阶段不混淆，方便调试
             shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard.cfg'
+            // 有本机签名配置时给 release 签名；干净的克隆无 keystore 时保持未签名产物
+            if (rootProject.file("keystore/keystore.properties").exists()
+                    || System.getenv("RELEASE_STORE_FILE")) {
+                signingConfig signingConfigs.release
+            }
         }
 
         debug {
