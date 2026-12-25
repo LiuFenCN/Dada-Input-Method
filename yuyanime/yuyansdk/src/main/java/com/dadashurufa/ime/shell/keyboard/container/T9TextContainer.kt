@@ -10,6 +10,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.core.view.setPadding
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.adapter.PrefixAdapter
 import com.dadashurufa.ime.shell.data.theme.ThemeManager
@@ -58,6 +59,11 @@ private sealed class T9ClickTarget {
 open class T9TextContainer(context: Context?, inputView: InputView, skbValue: Int = 0) : InputBaseContainer(context, inputView) {
     private var mSkbValue: Int = 0
     private val mSideSymbolsPinyin:List<SideSymbol>
+    // 九键左侧拼音栏：复用同一个 Adapter，避免每次按键/退格 setAdapter(null)+新建导致整栏回收重绘
+    private var mPrefixAdapter: PrefixAdapter? = null
+    private var mLastPrefixItems: Array<String>? = null
+    private var mPrefixClickTargets: Array<T9ClickTarget> = emptyArray()
+    private var mPrefixIsPinyin: Boolean = false
     // 键盘、候选词界面上符号(T9左侧、手写右侧)、候选拼音ListView
     private val mRVLeftPrefix : SwipeRecyclerView = inflate(getContext(), R.layout.sdk_view_rv_prefix, null) as SwipeRecyclerView
     private val mLlAddSymbol : LinearLayout = LinearLayout(context).apply{
@@ -183,26 +189,37 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
         }
         // 派发用【本次构建的局部快照】，不读可变字段：字段可能在下一帧才更新，
         // 而旧 ViewHolder 还显示着上一批内容，那一次点击就会把新目标配到旧文字上。
-        val targetsForThisPaint = clickTargets
-        val adapter = PrefixAdapter(context, items)
-        mRVLeftPrefix.setAdapter(null)
-        mRVLeftPrefix.setOnItemClickListener{ _: View?, position: Int ->
-            if (isPinyin) {
-                // 点击某项的派发：同长度(含当前音)锁定该段并推进；额外读音(短音/单字母)整串重切分
-                val t = targetsForThisPaint.getOrNull(position) ?: return@setOnItemClickListener
-                when (t) {
-                    is T9ClickTarget.Segment -> inputView.selectT9SyllableBySeg(t.segment, t.pinyin)
-                    is T9ClickTarget.SegOpt -> inputView.selectT9SegOption(t.segment, t.pinyin)
+        mPrefixClickTargets = clickTargets
+        mPrefixIsPinyin = isPinyin
+        val changed = mLastPrefixItems?.let { !it.contentEquals(items) } ?: true
+        mLastPrefixItems = items
+        val adapter = mPrefixAdapter ?: PrefixAdapter(context, items).also { created ->
+            mPrefixAdapter = created
+            mRVLeftPrefix.setOnItemClickListener { _: View?, position: Int ->
+                if (mPrefixIsPinyin) {
+                    // 点击某项的派发：同长度(含当前音)锁定该段并推进；额外读音(短音/单字母)整串重切分
+                    val t = mPrefixClickTargets.getOrNull(position) ?: return@setOnItemClickListener
+                    when (t) {
+                        is T9ClickTarget.Segment -> inputView.selectT9SyllableBySeg(t.segment, t.pinyin)
+                        is T9ClickTarget.SegOpt -> inputView.selectT9SegOption(t.segment, t.pinyin)
+                    }
+                } else {
+                    // 空闲/无拼音：左侧栏是侧边符号，点击插入符号
+                    val symbol = mSideSymbolsPinyin.map { it.symbolValue }.getOrNull(position) ?: return@setOnItemClickListener
+                    val softKey = SoftKey(label = symbol)
+                    DevicesUtils.tryPlayKeyDown()
+                    DevicesUtils.tryVibrate(this)
+                    inputView.responseKeyEvent(softKey)
                 }
-            } else {
-                // 空闲/无拼音：左侧栏是侧边符号，点击插入符号
-                val symbol = mSideSymbolsPinyin.map { it.symbolValue }.getOrNull(position) ?: return@setOnItemClickListener
-                val softKey = SoftKey(label = symbol)
-                DevicesUtils.tryPlayKeyDown()
-                DevicesUtils.tryVibrate(this)
-                inputView.responseKeyEvent(softKey)
             }
         }
-        mRVLeftPrefix.setAdapter(adapter)
+        if (mRVLeftPrefix.adapter !== adapter) {
+            mRVLeftPrefix.adapter = adapter
+        } else if (changed) {
+            adapter.updateItems(items)
+            if (mRVLeftPrefix.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                mRVLeftPrefix.scrollToPosition(0)
+            }
+        }
     }
 }

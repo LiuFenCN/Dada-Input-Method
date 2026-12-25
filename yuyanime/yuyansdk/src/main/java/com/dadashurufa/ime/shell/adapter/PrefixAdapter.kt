@@ -13,10 +13,15 @@ import com.dadashurufa.ime.shell.view.popup.AutoScaleTextView
 /**
  * 拼音选择
  */
-class PrefixAdapter(context: Context?, private val mDatas: Array<String>) :
+class PrefixAdapter(context: Context?, private var mDatas: Array<String>) :
     RecyclerView.Adapter<PrefixAdapter.SymbolTypeHolder>() {
     private val inflater: LayoutInflater = LayoutInflater.from(context)
     private val textColor: Int = activeTheme.keyTextColor
+
+    fun updateItems(items: Array<String>) {
+        mDatas = items
+        notifyDataSetChanged()
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SymbolTypeHolder {
         val view = inflater.inflate(R.layout.sdk_item_list_alpha_symbol_noraml, parent, false)

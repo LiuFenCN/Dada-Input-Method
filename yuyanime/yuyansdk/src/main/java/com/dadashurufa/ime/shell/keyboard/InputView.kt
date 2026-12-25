@@ -120,6 +120,13 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     var hasSelectionAll = false
     // 记录删除内容
     private val textBeforeCursors = StringQueue(50)
+    // 自己记住最近上屏的内容，代替在选区变化/数字计算时同步查询宿主 InputConnection
+    private val recentCommittedText = StringBuilder()
+    private fun rememberCommitted(text: CharSequence) {
+        if (text.isEmpty()) return
+        recentCommittedText.append(text)
+        while (recentCommittedText.length > 200) recentCommittedText.deleteCharAt(0)
+    }
 
     init {
         android.util.Log.i("IME_DEBUG", "InputView init: step1 - initNavbarBackground")
@@ -471,8 +478,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         var result = true
         when {
             keyCode == KeyEvent.KEYCODE_DEL -> {
-                service.getTextBeforeCursor(1).takeIf { it.isNotEmpty() }?.let { textBeforeCursors.push(it) }
-                sendKeyEvent(keyCode)
+                // 同步 getTextBeforeCursor 会卡 WebView 输入框，退格历史不再在热路径查询
+                if (selStart > 0 || selStart != selEnd) sendKeyEvent(keyCode)
             }
             keyCode in (KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) -> {
                 textBeforeCursors.clear()
@@ -667,8 +674,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                             // 空删除：缓冲刚从"有"删到"空"，本次不真正删除已上屏文本
                             pendingEmptyDelete = false
                         } else {
-                            service.getTextBeforeCursor(1).takeIf { it.isNotEmpty() }?.let { textBeforeCursors.push(it) }
-                            sendKeyEvent(keyCode)
+                            // 只在缓存选区确有内容时发 DEL。
+                            // 不在退格热路径同步调用 getTextBeforeCursor：WebView 的
+                            // InputConnection 查询在部分机型会阻塞约 2s，直接卡死退格。
+                            if (selStart > 0 || selStart != selEnd) sendKeyEvent(keyCode)
                         }
                     }
                 }
@@ -941,7 +950,11 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private fun commitText(text: String) {
         pendingEmptyDelete = false
         if (isAddPhrases) mAddPhrasesLayout.commitText(text)
-        else service.commitText(StringUtils.converted2FlowerTypeface(text))
+        else {
+            val out = StringUtils.converted2FlowerTypeface(text)
+            rememberCommitted(out)
+            service.commitText(out)
+        }
     }
 
     private fun commitPairSymbol(text: String) {
@@ -949,9 +962,12 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             mAddPhrasesLayout.commitText(text)
         } else {
             if (appPrefs.input.symbolPairInput.getValue()) {
-                service.commitText(text + SymbolPreset[text]!!)
+                val out = text + SymbolPreset[text]!!
+                rememberCommitted(out)
+                service.commitText(out)
                 postDelayed(300) { service.sendCombinationKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT) }
             } else {
+                rememberCommitted(text)
                 service.commitText(text)
             }
         }
@@ -969,7 +985,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         if (isAddPhrases) {
             mAddPhrasesLayout.commitText(resultText)
         } else {
-            service.commitText(StringUtils.converted2FlowerTypeface(resultText))
+            val out = StringUtils.converted2FlowerTypeface(resultText)
+            rememberCommitted(out)
+            service.commitText(out)
             if (InputModeSwitcher.isEnglish){
                 service.finishComposingText()
                 if(appPrefs.input.abcSpaceAuto.getValue()) service.commitText(" ")
@@ -1007,6 +1025,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     fun onStartInputView(editorInfo: EditorInfo, restarting: Boolean) {
+        // 先记下宿主给的初始选区，退格时无需再同步查询 WebView 的 InputConnection
+        selStart = editorInfo.initialSelStart.coerceAtLeast(0)
+        selEnd = editorInfo.initialSelEnd.coerceAtLeast(0)
+        recentCommittedText.clear()
         // 切换输入框（焦点切换）→ 取消未决的三空格翻译，避免触发时翻错输入框内容
         cancelPendingTranslate()
         InputModeSwitcher.requestInputWithSkb(editorInfo)
@@ -1066,6 +1088,11 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             updateCandidate()
             return
         }
+        // 光标后退（删除/左移）不需要查询宿主取联想；同时清掉已过期的联想候选
+        if (newSelStart < oldSelStart) {
+            resetCandidateWindow()
+            return
+        }
         // 【上屏后候选消失·真凶】`commitText()` 会把光标推前，从而回调到这里。
         // 此时引擎已完成（isFinish=true），下面 when 的中文预测分支要 `chinesePrediction`
         // 开关打开才走，否则一律 `resetCandidateWindow()` → `DecodingInfo.reset()`
@@ -1079,12 +1106,13 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
         when {
             InputModeSwitcher.isNumberSkb -> {
-                val textBeforeCursor = service.getTextBeforeCursor(500)
-                if (textBeforeCursor.isBlank()) resetCandidateWindow()
-                else CustomEngine.parseExpressionAtEnd(textBeforeCursor).let { CustomEngine.expressionCalculator(textBeforeCursor, it).let(::showSymbols) }
+                // 用本地记录的上屏文本代替同步查询宿主（WebView 同步查询会阻塞约 2s）
+                val expr = recentCommittedText.toString().takeLast(200)
+                if (expr.isBlank()) resetCandidateWindow()
+                else CustomEngine.parseExpressionAtEnd(expr).let { CustomEngine.expressionCalculator(expr, it).let(::showSymbols) }
             }
             chinesePrediction && InputModeSwitcher.isChinese-> {
-                val textBeforeCursor = service.getTextBeforeCursor(10)
+                val textBeforeCursor = recentCommittedText.toString().takeLast(10)
                 if (textBeforeCursor.isBlank()) resetCandidateWindow()
                 else {
                     DecodingInfo.getAssociateWord(textBeforeCursor)
