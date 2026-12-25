@@ -2133,8 +2133,13 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                     //
                     // 只在置顶成功（put_front && worth）后才清 —— `wozhid` 那种
                     // 纠错不置顶的场合必须原样保留，否则会把「我知道」的尾 `d` 弄丢。
+                    // 只在**存在已解析部分**时才截尾：`shne` 这种整串未解析、
+                    // 仅靠换位纠错成 `shen` 的输入，composition/remainder 都是整串
+                    // 长度相等；若照样截成 0 并把 remainder 清空，组字区拼音会
+                    // 突然消失（用户报「输入 shne 不显示拼音」）。整串未解析时保留
+                    // 原串作为组字区显示，用户仍能看到自己打的字母。
                     let rem_chars = remainder.chars().count();
-                    if rem_chars > 0 {
+                    if rem_chars > 0 && composition.chars().count() > rem_chars {
                         let keep = composition.chars().count().saturating_sub(rem_chars);
                         let cut = composition
                             .char_indices()

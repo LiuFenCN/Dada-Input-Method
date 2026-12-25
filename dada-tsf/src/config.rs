@@ -54,6 +54,20 @@ fn reg_dword(name: &str, default: u32) -> u32 {
     }
 }
 
+/// 【v400】当前双拼键位方案名称（语言栏右键菜单展示用，顺序与设置页 DP_SCHEMES 一致）
+pub fn double_pinyin_scheme_name() -> &'static str {
+    match reg_dword("DoublePinyinScheme", 0) {
+        1 => "自然码",
+        2 => "智能ABC",
+        3 => "微软双拼",
+        4 => "搜狗双拼",
+        5 => "紫光双拼",
+        6 => "星空双拼",
+        7 => "首道双拼",
+        _ => "小鹤双拼",
+    }
+}
+
 fn reg_str(name: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};

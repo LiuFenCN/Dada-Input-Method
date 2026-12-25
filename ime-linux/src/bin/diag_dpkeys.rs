@@ -13,7 +13,7 @@ use ime_core::decoder::double_pinyin_data::DoublePinyinScheme;
 use ime_core::decoder::session::DecoderSession;
 
 /// 方案名 + `from_i32` 编号（编号与安卓 JNI 的 `setDoublePinyinScheme` 一致）。
-const ALL: [(&str, i32); 7] = [
+const ALL: [(&str, i32); 8] = [
     ("flypy", 0),
     ("natural", 1),
     ("abc", 2),
@@ -21,6 +21,7 @@ const ALL: [(&str, i32); 7] = [
     ("sogou", 4),
     ("ziguang", 5),
     ("ls17", 6),
+    ("shoudao", 7),
 ];
 
 /// 默认探测的键码。

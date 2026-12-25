@@ -220,6 +220,27 @@ export default function UserDictPage({ state }: { state: AppState }) {
     }
   };
 
+  const compactUserDict = async () => {
+    if (
+      !window.confirm(
+        "将合并重复/冗余词条：\n• 连续同字归一（如「啊啊啊…」→「啊啊」），并丢弃「单音节→单字」噪声；\n• 只被唯一更长词条包含的短词（如「我们一起」只在「我们一起出去玩」里）折进长词的拆分标签，词频并入长词；\n  长词仍只有一条记录，但保留多种拆分方式，打 short 拼音（women / womenyiqi）照常命中对应片段；\n• 有多个分支的公共前缀（如「我们」接很多不同长句）和固定到首位的词保持不动。\n\n继续？",
+      )
+    ) {
+      return;
+    }
+    try {
+      const before = browse?.entries.length ?? 0;
+      await api.dictCompact();
+      const b = await api.dictBrowse("");
+      setBrowse((cur) => (cur ? { ...cur, entries: b.entries } : cur));
+      await refreshCounts();
+      const after = b.entries.length;
+      flash(before > after ? `已合并词条：${before} → ${after}` : "没有可合并的重复词条");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const doImport = async () => {
     const f = fileRef.current?.files?.[0];
     if (!f) return;
@@ -358,11 +379,24 @@ export default function UserDictPage({ state }: { state: AppState }) {
         /* 词条浏览视图 */
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle>
-              {browse.name}
-              {browse.readonly && (
-                <span className="ml-2 rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">
-                  只读
+            <CardTitle className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {browse.name}
+                {browse.readonly && (
+                  <span className="ml-2 rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                    只读
+                  </span>
+                )}
+              </span>
+              {/* 【v400】合并/清空按钮放在列表顶部工具栏：之前放在 1.6 万条列表末尾，要滚到底才能看到 */}
+              {browse.id === "" && browse.entries.length > 0 && (
+                <span className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" onClick={compactUserDict}>
+                    合并重复词条
+                  </Button>
+                  <Button size="sm" variant="destructive" onClick={clearUserDict}>
+                    清空词库
+                  </Button>
                 </span>
               )}
             </CardTitle>
@@ -400,11 +434,6 @@ export default function UserDictPage({ state }: { state: AppState }) {
               </div>
             ))}
             <div className="flex justify-end gap-2 pt-2">
-              {browse.id === "" && browse.entries.length > 0 && (
-                <Button size="sm" variant="destructive" onClick={clearUserDict}>
-                  清空词库
-                </Button>
-              )}
               <Button size="sm" variant="outline" onClick={() => setView("list")}>
                 返回
               </Button>

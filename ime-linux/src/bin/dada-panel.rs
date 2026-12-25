@@ -1394,6 +1394,7 @@ fn settings_rows(t: &ui_config::Tokens) -> Vec<Row> {
                 ("sogou", "搜狗"),
                 ("ziguang", "紫光"),
                 ("ls17", "LS17"),
+                ("shoudao", "首道"),
             ]
             .into_iter()
             .map(|(id, name)| (name.into(), Act::Scheme(id), scheme == id))

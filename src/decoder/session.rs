@@ -34,6 +34,268 @@ fn strip_tone(s: &str) -> String {
     out
 }
 
+/// 个人词库的全拼词表视图（key -> word -> count）。
+type PinyinTable = std::collections::HashMap<String, std::collections::HashMap<String, u64>>;
+
+/// 在词表里找 `word` 的唯一 (key, count)；同一个词挂在多个 key 上视为歧义返回 None。
+fn lookup_flat(table: &PinyinTable, word: &str) -> Option<(String, u64)> {
+    let mut found: Option<(String, u64)> = None;
+    for (k, m) in table.iter() {
+        if let Some(c) = m.get(word) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((k.clone(), *c));
+        }
+    }
+    found
+}
+
+/// 按「字」查找子串位置（不是按字节）。
+fn find_char_sub(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// 【v400】按词库给一个已学词穷举可切出的多种分词方案（每段要么是词典里的词，要么是单字）。
+///
+/// 结果写入该词的「拆分标签」，`user_substr` 会按这些切法建索引。偏好长词优先
+/// （先得到 `我们|一起|出去玩` 这类自然切法），最多 6 种、最多展开 600 个节点。
+fn auto_split_variants(dict: &Dict, word: &str, spaced: &str) -> Vec<String> {
+    use crate::decoder::user_dict::MAX_SPLIT_VARIANTS;
+    let chars: Vec<char> = word.chars().collect();
+    let sylls: Vec<&str> = spaced.split_whitespace().collect();
+    let n = chars.len();
+    if n < 3 || n > 16 || sylls.len() != n {
+        return Vec::new();
+    }
+    let is_word = |i: usize, j: usize| -> bool {
+        let sub: String = chars[i..j].iter().collect();
+        if dict.word_to_pinyin.contains_key(&sub) {
+            return true;
+        }
+        let key: String = sylls[i..j].concat();
+        dict.word_by_pinyin.get(&key).map_or(false, |list| {
+            list.iter().any(|(wi, wt)| dict.word_at(*wi, *wt).0 == sub)
+        })
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut nodes = 0usize;
+    let mut stack: Vec<(usize, Vec<(usize, usize)>)> = vec![(0, Vec::new())];
+    while let Some((pos, segs)) = stack.pop() {
+        nodes += 1;
+        if nodes > 600 || out.len() >= MAX_SPLIT_VARIANTS {
+            break;
+        }
+        if pos == n {
+            if segs.len() >= 2 && segs.iter().any(|&(i, j)| j - i >= 2) {
+                let s: String = segs
+                    .iter()
+                    .map(|&(i, j)| chars[i..j].iter().collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
+            }
+            continue;
+        }
+        // 先压单字（后弹出），再压多字词（从长到短压，弹出时长词优先）
+        let mut v = segs.clone();
+        v.push((pos, pos + 1));
+        stack.push((pos + 1, v));
+        let max_len = (n - pos).min(6);
+        for l in 2..=max_len {
+            if pos == 0 && l == n {
+                continue; // 整词本身不算拆分
+            }
+            if is_word(pos, pos + l) {
+                let mut v = segs.clone();
+                v.push((pos, pos + l));
+                stack.push((pos + l, v));
+            }
+        }
+    }
+    out
+}
+
+/// 【v400】记忆层 / 合并共用的「唯一包含折叠」：
+///
+/// 若一个已学短词 P 只出现在唯一一个更长已学词 L 里（其它已学词都不包含 P），
+/// 就把 P 折进 L —— P 的汉字位置成为 L 的一条拆分方案（并把 P 自己已有的切法
+/// 展开成组合方案，如 P=`我们一起`(我们|一起) → L 得到 `我们一起|出去玩`、
+/// `我们|一起|出去玩` 多种切法），词频并入 L，删除 P 这条独立记录。
+///
+/// 多分支公共前缀（如 我们 → 我们一起…/我们明天…）、被 pin 的词、纯叠字不折。
+/// 这样拆开后短拼音仍由 L 的拆分标签经 `user_substr` 命中，不再需要并存多条。
+/// 返回 (是否发生折叠, 被折掉的词 → 直接承载它的更长词)。
+fn collapse_contained_words(
+    table: &mut PinyinTable,
+    splits: &mut std::collections::HashMap<String, Vec<String>>,
+    pinned_words: &std::collections::HashSet<String>,
+    dict: &Dict,
+) -> (bool, std::collections::HashMap<String, String>) {
+    use crate::decoder::user_dict::{
+        add_split_variant, is_all_cjk, is_repeated_cjk_word,
+    };
+    let mut changed = false;
+    let mut absorbed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for _round in 0..8 {
+        // 1) 本轮快照：word -> (key, count)，多键歧义词进 amb
+        let mut flat: std::collections::HashMap<String, (String, u64)> =
+            std::collections::HashMap::new();
+        let mut amb: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (k, m) in table.iter() {
+            for (w, c) in m.iter() {
+                if amb.contains(w) {
+                    continue;
+                }
+                if flat.contains_key(w) {
+                    flat.remove(w);
+                    amb.insert(w.clone());
+                } else {
+                    flat.insert(w.clone(), (k.clone(), *c));
+                }
+            }
+        }
+        // 2) 所有「P 被哪些更长已学词包含」：只枚举每个长词的子串再查表，避免 N×N 扫描
+        let mut containers: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for lw in flat.keys() {
+            let n = lw.chars().count();
+            if n < 3 || !is_all_cjk(lw) {
+                continue;
+            }
+            let lchars: Vec<char> = lw.chars().collect();
+            for i in 0..n {
+                for j in (i + 2)..=n {
+                    if i == 0 && j == n {
+                        continue;
+                    }
+                    let sub: String = lchars[i..j].iter().collect();
+                    if flat.contains_key(&sub) {
+                        containers.entry(sub).or_default().push(lw.clone());
+                    }
+                }
+            }
+        }
+        // 3) 只折快照里唯一包含的候选；逐个实时复核（前一个折叠可能改变词表）
+        let mut cands: Vec<String> = containers
+            .iter()
+            .filter(|(_, cs)| cs.len() == 1)
+            .map(|(p, _)| p.clone())
+            .collect();
+        cands.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then(a.cmp(b)));
+        let mut did = false;
+        for p in cands {
+            let plen = p.chars().count();
+            if plen < 2
+                || !is_all_cjk(&p)
+                || is_repeated_cjk_word(&p)
+                || pinned_words.contains(&p)
+                || amb.contains(&p)
+            {
+                continue;
+            }
+            // 实时复核：P 仍在且唯一 key
+            let Some((pkey, pcount)) = lookup_flat(table, &p) else {
+                continue;
+            };
+            // 包含 P 的更长非歧义已学词必须恰好一个
+            let mut cs: Vec<String> = Vec::new();
+            'scan: for (_, m) in table.iter() {
+                for w in m.keys() {
+                    if w == &p || w.chars().count() <= plen || amb.contains(w) || !is_all_cjk(w) {
+                        continue;
+                    }
+                    if w.contains(&p) {
+                        cs.push(w.clone());
+                        if cs.len() > 1 {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if cs.len() != 1 {
+                continue;
+            }
+            let l = cs.pop().unwrap();
+            if is_repeated_cjk_word(&l) {
+                continue;
+            }
+            let Some((lk, _)) = lookup_flat(table, &l) else {
+                continue;
+            };
+            // 读音对齐：长词带空格拼音必须等长，且 P 所在位置拼出的 key == P 的 key
+            let spaced = UserDict::rebuild_spaced_pinyin(dict, &l);
+            let lchars: Vec<char> = l.chars().collect();
+            let lsylls: Vec<&str> = spaced.split_whitespace().collect();
+            if lsylls.len() != lchars.len() {
+                continue;
+            }
+            let pchars: Vec<char> = p.chars().collect();
+            let Some(pos) = find_char_sub(&lchars, &pchars) else {
+                continue;
+            };
+            let expected_key: String = lsylls[pos..pos + plen].concat();
+            if expected_key != pkey {
+                continue;
+            }
+            // 折叠：L 增加「P 作为一段」的切法，以及 P 自身各切法展开后的组合切法
+            let before: String = lchars[..pos].iter().collect();
+            let after: String = lchars[pos + plen..].iter().collect();
+            let mut seed_segs: Vec<String> = Vec::new();
+            if !before.is_empty() {
+                seed_segs.push(before.clone());
+            }
+            seed_segs.push(p.clone());
+            if !after.is_empty() {
+                seed_segs.push(after.clone());
+            }
+            let mut new_variants: Vec<String> = vec![seed_segs.join("|")];
+            if let Some(pvars) = splits.get(&p).cloned() {
+                for pv in pvars {
+                    let mut vs: Vec<String> = Vec::new();
+                    if !before.is_empty() {
+                        vs.push(before.clone());
+                    }
+                    vs.extend(pv.split('|').map(|s| s.to_string()));
+                    if !after.is_empty() {
+                        vs.push(after.clone());
+                    }
+                    new_variants.push(vs.join("|"));
+                }
+            }
+            for v in &new_variants {
+                add_split_variant(splits, &l, v);
+            }
+            splits.remove(&p);
+            // 删 P、词频并入 L
+            if let Some(m) = table.get_mut(&pkey) {
+                m.remove(&p);
+                if m.is_empty() {
+                    table.remove(&pkey);
+                }
+            }
+            if let Some(m) = table.get_mut(&lk) {
+                if let Some(c) = m.get_mut(&l) {
+                    *c = c.saturating_add(pcount);
+                }
+            }
+            absorbed.insert(p.clone(), l.clone());
+            changed = true;
+            did = true;
+        }
+        if !did {
+            break;
+        }
+    }
+    (changed, absorbed)
+}
+
 /// 解码会话：词典 + 九键数字串缓冲(自动切分) + 最近一次结果缓存。
 ///
 /// 跨调用保持存活（输入法单用户，进程内一个会话足够）；各端 FFI 用
@@ -159,6 +421,11 @@ impl DecoderSession {
             word: word.to_string(),
             count,
             spaced: pinyin_spaced.to_string(),
+            splits: if mode == 0 {
+                crate::decoder::user_dict::splits_to_column(&self.user_dict.splits, word)
+            } else {
+                String::new()
+            },
         };
         let jp = crate::decoder::user_dict::journal_path(std::path::Path::new(path));
         let _ = crate::decoder::user_dict::append_journal(&jp, &e);
@@ -168,6 +435,19 @@ impl DecoderSession {
     /// `mode`: 0=全拼/双拼, 1=九键；`key` 为对应 lookup key（全拼去空格拼音 / 九键数字串）；
     /// `pinyin_spaced` 仅全拼需要（带空格拼音，补全 word_to_pinyin）。
     pub fn record_user_choice(&mut self, mode: u8, key: &str, word: &str, pinyin_spaced: &str) {
+        self.record_user_choice_with_split(mode, key, word, pinyin_spaced, None);
+    }
+
+    /// 【v400】同 `record_user_choice`，可附带「这个词刚才是由哪几段拼成的」拆分提示
+    /// （句级学习相邻两片段组合时传 `a|b`），写入拆分标签。
+    pub fn record_user_choice_with_split(
+        &mut self,
+        mode: u8,
+        key: &str,
+        word: &str,
+        pinyin_spaced: &str,
+        split_hint: Option<&str>,
+    ) {
         // 九键字母偏好（L{数字} 特殊键，word 为单字母如 "l"）：非词条，不做词读音
         // 校验（"l" 无读音会拒），直接进 user_dict——apply_entry 识别 L 前缀写入
         // dict.t9_letter_freq，不污染词库/候选。
@@ -187,6 +467,18 @@ impl DecoderSession {
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
         }
+        // 【v399】连续同字噪声归一：中文 3 连及以上只按 2 连叠字学习（"啊啊啊…"→"啊啊"）
+        // 否则同字重复串会按长度各存一条词条（aa/aaa/aaaa… 刷屏词库页）。归一后重算
+        // 规范拼音，避免把原长串的 spaced pinyin 套到短词上。
+        let normalized_rep = if mode == 0 {
+            Some(crate::decoder::user_dict::collapse_repeated_cjk(word))
+        } else {
+            None
+        };
+        let (word, pinyin_spaced) = match normalized_rep.as_deref() {
+            Some(norm) if norm != word => (norm, ""),
+            _ => (word, pinyin_spaced),
+        };
         // 部分输入的选择落到【完整拼音】上（如 "s"→是 记成 shi、"wuh"→芜湖 记成 wuhu）：
         // 旧实现把 s→是、wuh→芜湖 记在部分键上，而前缀/整句解码只查完整音节拼出的 key，
         // 那些权重永远用不上（用户反复选"是"、"芜湖"都顶不上去）。完整键对前缀路径
@@ -202,9 +494,93 @@ impl DecoderSession {
             // 在加载时的问题，由 apply_t9 侧校验语义兜底，此处不拦用户当场主动选择。
             key.to_string()
         };
-        self.user_dict.record(mode, &canon, word, pinyin_spaced);
-        self.journal_record(mode, &canon, word, pinyin_spaced);
-        self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
+        if mode != 0 {
+            self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.journal_record(mode, &canon, word, pinyin_spaced);
+            self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
+            return;
+        }
+        // 【v400】记忆层去重①：单音节 → 单字条目与 from_file / serialize 同口径直接拒收。
+        // 旧版 record 会把它写进内存（随后 serialize 落盘成 `P a 啊`），重启加载又被丢掉，
+        // 表现为词库页里「啊」和「啊啊」并存、怎么合并都会再学回来。
+        if crate::decoder::user_dict::is_single_syllable_single_char(&canon, word) {
+            return;
+        }
+        self.user_dict.record(0, &canon, word, pinyin_spaced);
+
+        // 【v400】记忆层去重② + 拆分标签：只对 ≥2 字纯汉字词生效。
+        // 学的若是长词/长句，把只被它包含的已学短词折进它的拆分标签（不再各存一条）；
+        // 学的短词若只属于某个更长已学词，也直接折进那个更长词。词频一起并入承载词。
+        if !(crate::decoder::user_dict::is_all_cjk(word) && word.chars().count() >= 2) {
+            self.journal_record(0, &canon, word, pinyin_spaced);
+            self.user_dict.apply_entry(&mut self.dict, 0, &canon, word, pinyin_spaced);
+            return;
+        }
+        if pinyin_spaced.is_empty() {
+            let sp = UserDict::rebuild_spaced_pinyin(&self.dict, word);
+            if !sp.is_empty() {
+                self.user_dict
+                    .pinyin_spaced
+                    .entry(word.to_string())
+                    .or_insert(sp);
+            }
+        }
+        let mut table = std::mem::take(&mut self.user_dict.pinyin);
+        let mut splits = std::mem::take(&mut self.user_dict.splits);
+        if let Some(h) = split_hint {
+            crate::decoder::user_dict::add_split_variant(&mut splits, word, h);
+        }
+        let pinned_words: std::collections::HashSet<String> =
+            self.user_dict.pinned.values().flatten().cloned().collect();
+        let (absorbed_any, absorbed_map) =
+            collapse_contained_words(&mut table, &mut splits, &pinned_words, &self.dict);
+        // 本次学的词若被折进更长词，沿链找到最终承载者
+        let mut carrier = word.to_string();
+        let mut guard = 0;
+        while let Some(next) = absorbed_map.get(&carrier) {
+            carrier = next.clone();
+            guard += 1;
+            if guard > 8 {
+                break;
+            }
+        }
+        if absorbed_any {
+            let live: std::collections::HashSet<String> =
+                table.values().flat_map(|m| m.keys().cloned()).collect();
+            self.user_dict.pinyin_spaced.retain(|w, _| live.contains(w));
+            splits.retain(|w, _| live.contains(w));
+        }
+        // 给承载词补齐按词库切出的多种拆分方案
+        if let Some(sp) = self
+            .user_dict
+            .pinyin_spaced
+            .get(&carrier)
+            .cloned()
+            .or_else(|| Some(UserDict::rebuild_spaced_pinyin(&self.dict, &carrier)))
+            .filter(|s| !s.is_empty())
+        {
+            self.user_dict
+                .pinyin_spaced
+                .entry(carrier.clone())
+                .or_insert(sp.clone());
+            for v in auto_split_variants(&self.dict, &carrier, &sp) {
+                crate::decoder::user_dict::add_split_variant(&mut splits, &carrier, &v);
+            }
+        }
+        self.user_dict.pinyin = table;
+        self.user_dict.splits = splits;
+        let Some((ckey, _)) = lookup_flat(&self.user_dict.pinyin, &carrier) else {
+            return;
+        };
+        let csp = self.user_dict.pinyin_spaced.get(&carrier).cloned().unwrap_or_default();
+        self.user_dict
+            .apply_entry(&mut self.dict, 0, &ckey, &carrier, &csp);
+        self.journal_record(0, &ckey, &carrier, &csp);
+        if absorbed_any {
+            // 被折掉的短词此前可能已在 journal 里留过行；立刻全量落盘并截断日志，
+            // 避免重启回放又把短词复活成独立条目（下一轮合并才发现重复）。
+            self.save_user_dict();
+        }
     }
 
     /// 句级学习用：把片段拼音规范化为词的完整读音（与选词学习同口径）。
@@ -335,6 +711,100 @@ impl DecoderSession {
         true
     }
 
+    /// 【v400】合并自学习词库里的重复/可归并词条（内存 → 重建工作词典 → 落盘）。
+    ///
+    /// 规则：
+    /// 1) 连续同字归一：`啊啊啊…` → `啊啊`，同规范词条词频相加；
+    /// 2) 丢弃单音节 → 单字噪声条目（`P a 啊`）；
+    /// 3) 唯一包含折叠（不再限制「低频 / ≥6 字」）：已学短词 P 若只被唯一一个更长已学词 L
+    ///    包含（其它已学词都不包含它），就把 P 折进 L 的「拆分标签」（P 的位置成为 L 的
+    ///    一条切法，P 自己的切法也展开成组合切法），词频并入 L，删掉 P 这条独立记录；
+    ///    多分支公共前缀（我们 → 我们可以/我们一起…）、纯叠字、被 pin 的词保留；
+    /// 4) 为剩余 ≥3 字纯汉字词补齐按词库可切出的多种拆分方案；
+    /// 5) 重建工作词典：`user_substr` 按拆分标签生成（整段 + 连续段组合），
+    ///    所以打短拼音（women / womenyiqi / chuqu）仍能命中长词里的对应片段。
+    ///
+    /// 返回 `(合并前条数, 合并后条数)`。
+    pub fn compact_user_dict(&mut self) -> (usize, usize) {
+        use crate::decoder::user_dict::{add_split_variant, is_all_cjk, is_single_syllable_single_char};
+        use std::collections::{HashMap, HashSet};
+        let before: usize = self.user_dict.pinyin.values().map(|m| m.len()).sum();
+        let old = std::mem::take(&mut self.user_dict.pinyin);
+
+        // ── 1. 连续同字归一 + 同规范词条词频相加 ──────────────────────────
+        let mut map: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        for (key, words) in old {
+            for (word, count) in words {
+                if word.is_empty() || is_single_syllable_single_char(&key, &word) {
+                    continue;
+                }
+                let norm_word = crate::decoder::user_dict::collapse_repeated_cjk(&word);
+                let norm_key = if norm_word == word {
+                    key.clone()
+                } else {
+                    let k = self.canonical_pinyin_key(&norm_word, &key, "");
+                    if k.is_empty() {
+                        key.clone()
+                    } else {
+                        k
+                    }
+                };
+                let m = map.entry(norm_key).or_default();
+                let e = m.entry(norm_word).or_insert(0);
+                *e = e.saturating_add(count);
+            }
+        }
+
+        // ── 2. 拆分标签 + 唯一包含折叠 ────────────────────────────────────
+        let mut splits = std::mem::take(&mut self.user_dict.splits);
+        let pinned_words: HashSet<String> =
+            self.user_dict.pinned.values().flatten().cloned().collect();
+        let (folded, _) = collapse_contained_words(&mut map, &mut splits, &pinned_words, &self.dict);
+        let live: HashSet<String> = map.values().flat_map(|m| m.keys().cloned()).collect();
+        splits.retain(|w, _| live.contains(w));
+        self.user_dict.pinyin_spaced.retain(|w, _| live.contains(w));
+
+        // ── 3. 给剩余长词补自动拆分（多种切法），缺拼音缓存的补上 ──────────
+        let mut words: Vec<String> = live.into_iter().collect();
+        words.sort();
+        for w in &words {
+            // 【v400】所有保留词都补齐 pinyin_spaced（apply_to 重建 user_substr 只认它；
+            // 此前仅给 ≥3 字词补，2 字词如「我们」会没有子串索引）。
+            if !self.user_dict.pinyin_spaced.contains_key(w) {
+                let sp = UserDict::rebuild_spaced_pinyin(&self.dict, w);
+                if !sp.is_empty() {
+                    self.user_dict.pinyin_spaced.insert(w.clone(), sp);
+                }
+            }
+            if w.chars().count() < 3 || !is_all_cjk(w) {
+                continue;
+            }
+            if let Some(sp) = self.user_dict.pinyin_spaced.get(w).cloned() {
+                for v in auto_split_variants(&self.dict, w, &sp) {
+                    add_split_variant(&mut splits, w, &v);
+                }
+            }
+        }
+        self.user_dict.pinyin = map;
+        self.user_dict.splits = splits;
+        let after: usize = self.user_dict.pinyin.values().map(|m| m.len()).sum();
+        self.user_dict.dirty = true;
+        log::info!("[UserDict] 合并重复/包含词条：折叠={folded} {before} -> {after}");
+
+        // 重建工作词典，让删除的短词真正从候选索引里消失，同时按拆分标签重建 user_substr。
+        let t = std::time::Instant::now();
+        if let Some(dir) = self.dict_dir.clone() {
+            let mut fresh = Dict::from_rime_dict_dir(std::path::Path::new(&dir));
+            self.user_dict.apply_to(&mut fresh);
+            self.dict = fresh;
+        }
+        self.save_user_dict();
+        log::info!(
+            "[UserDict] 合并词条 {before} -> {after}，重建工作词典耗时 {:?}",
+            t.elapsed()
+        );
+        (before, after)
+    }
     /// 本地个人词库是否有变更（跨端同步轮询据此避免频繁全量快照）。
     pub fn user_dict_dirty(&self) -> bool {
         self.user_dict.is_dirty()
@@ -2977,5 +3447,132 @@ mod tests {
             cands.first()
         );
         std::fs::remove_file(&p).ok();
+    }
+
+    /// 【v400】词库合并：同字叠词归一、单音节单字丢弃、唯一包含折叠成拆分标签（不再限低频），
+    /// 多分支公共前缀/高频独立词保留；长词按拆分标签建索引后，短拼音仍能命中片段。
+    #[test]
+    fn test_compact_user_dict_repeats_and_unique_chain() {
+        let mut ss = DecoderSession::new(load_dict());
+        // 与生产一致：存在基础词库目录时 compact 会重建工作词典 + user_substr
+        ss.set_dict_dir("yuyanime/yuyansdk/src/main/assets/decoder");
+        for (k, w, c) in [
+            ("a", "啊", 1u64),
+            ("aa", "啊啊", 4),
+            ("aaa", "啊啊啊", 7),
+            ("aaaa", "啊啊啊啊", 2),
+            ("women", "我们", 470),
+            ("womende", "我们的", 5),
+            ("womenyiqi", "我们一起", 2),
+            ("womenyiqichuquwan", "我们一起出去玩", 1),
+            ("qidongtai", "启动台", 67),
+            ("qidongtaitoumingdu", "启动台透明度", 3),
+            ("kaixin", "开心", 3),
+            ("kaixinguo", "开心果", 2),
+        ] {
+            ss.user_dict
+                .pinyin
+                .entry(k.to_string())
+                .or_default()
+                .insert(w.to_string(), c);
+        }
+        let (before, after) = ss.compact_user_dict();
+        assert_eq!(before, 12);
+        assert_eq!(after, 6, "剩：啊啊/我们/我们的/我们一起出去玩/启动台透明度/开心果");
+
+        // 1) 单音节单字 啊 丢弃；同字叠词归一：啊啊/啊啊啊/啊啊啊啊 → 啊啊（4+7+2=13）
+        assert!(!ss.user_dict.pinyin.get("a").map_or(false, |m| m.contains_key("啊")));
+        assert_eq!(
+            ss.user_dict.pinyin.get("aa").and_then(|m| m.get("啊啊")).copied(),
+            Some(13),
+            "4+7+2 应合并进 aa/啊啊"
+        );
+        assert!(!ss.user_dict.pinyin.get("aaa").map_or(false, |m| m.contains_key("啊啊啊")));
+
+        // 2) 唯一包含折叠：我们一起（只属于 我们一起出去玩）折进长词，词频 1+2=3
+        assert_eq!(
+            ss.user_dict
+                .pinyin
+                .get("womenyiqichuquwan")
+                .and_then(|m| m.get("我们一起出去玩"))
+                .copied(),
+            Some(3),
+            "并入短词词频 1+2"
+        );
+        assert!(
+            !ss.user_dict.pinyin.get("womenyiqi").map_or(false, |m| m.contains_key("我们一起")),
+            "只被长句包含的中间前缀应折进长句"
+        );
+        // 长词携带拆分标签（既保留上下文切法，也有按词库切出的组合）
+        let w_splits = ss.user_dict.splits.get("我们一起出去玩").cloned().unwrap_or_default();
+        assert!(
+            w_splits.iter().any(|v| v == "我们一起|出去玩"),
+            "应记录上下文切法 我们一起|出去玩: {w_splits:?}"
+        );
+        assert!(
+            w_splits.iter().any(|v| v.starts_with("我们|")),
+            "应自动切出以 我们 开头的组合切法: {w_splits:?}"
+        );
+
+        // 3) 多分支公共前缀保留：我们 被 我们一起出去玩 / 我们的 同时包含 → 不被并走
+        assert_eq!(
+            ss.user_dict.pinyin.get("women").and_then(|m| m.get("我们")).copied(),
+            Some(470),
+            "多分支前缀 我们 不得被并走"
+        );
+        // 启动台透明度 / 开心果保留；启动台、开心 被唯一包含 → 折进长词
+        assert_eq!(
+            ss.user_dict.pinyin.get("qidongtaitoumingdu").and_then(|m| m.get("启动台透明度")).copied(),
+            Some(70)
+        );
+        assert!(!ss.user_dict.pinyin.contains_key("qidongtai"));
+        assert_eq!(
+            ss.user_dict.pinyin.get("kaixinguo").and_then(|m| m.get("开心果")).copied(),
+            Some(5)
+        );
+
+        // 4) 重建后 user_substr 按拆分标签生成：打 women / womenyiqi 仍能命中 我们 / 我们一起
+        assert!(
+            ss.dict.user_substr.get("women").map_or(false, |l| l.iter().any(|(w, _)| w == "我们")),
+            "women 应能由长句拆分标签索引出 我们"
+        );
+        assert!(
+            ss.dict.user_substr.get("womenyiqi").map_or(false, |l| l.iter().any(|(w, _)| w == "我们一起")),
+            "womenyiqi 应能由长句拆分标签索引出 我们一起"
+        );
+    }
+
+    /// 【v400】记忆层去重：学短词再学长句 → 短词自动折进长句拆分标签；单音节单字直接拒收。
+    #[test]
+    fn test_record_user_choice_dedupes_into_split_tags() {
+        let mut ss = DecoderSession::new(load_dict());
+        ss.user_dict.record(0, "womenyiqi", "我们一起", "wo men yi qi");
+        ss.user_dict.apply_entry(&mut ss.dict, 0, "womenyiqi", "我们一起", "wo men yi qi");
+        ss.record_user_choice_with_split(
+            0,
+            "womenyiqichuquwan",
+            "我们一起出去玩",
+            "wo men yi qi chu qu wan",
+            Some("我们一起|出去玩"),
+        );
+        // 短词 我们一起 已折进长词，不并存
+        assert!(
+            !ss.user_dict.pinyin.get("womenyiqi").map_or(false, |m| m.contains_key("我们一起")),
+            "Record 层应把只被长句包含的短词折进拆分标签，不再并存独立条目"
+        );
+        assert_eq!(
+            ss.user_dict.pinyin.get("womenyiqichuquwan").and_then(|m| m.get("我们一起出去玩")).copied(),
+            Some(2),
+            "词频应并入长词：1 + 1"
+        );
+        let vs = ss.user_dict.splits.get("我们一起出去玩").cloned().unwrap_or_default();
+        assert!(vs.iter().any(|v| v == "我们一起|出去玩"), "拆分标签应带上下文切法: {vs:?}");
+        assert!(
+            ss.dict.user_substr.get("womenyiqi").map_or(false, |l| l.iter().any(|(w, _)| w == "我们一起")),
+            "折进长句后 womenyiqi 仍由拆分标签命中 我们一起"
+        );
+        // 单音节单字（a→啊）在记忆层直接拒收
+        ss.record_user_choice(0, "a", "啊", "");
+        assert!(!ss.user_dict.pinyin.get("a").map_or(false, |m| m.contains_key("啊")));
     }
 }

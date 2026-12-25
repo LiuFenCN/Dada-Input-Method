@@ -12,7 +12,7 @@ use std::mem::ManuallyDrop;
 // 【v385】IPC 已从固定 TCP 5557 迁到按登录会话命名的命名管道
 use ime_core::pipe_io::PipeStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::os::windows::process::CommandExt;
 use windows::core::{implement, ComObject, Interface, IUnknown, IUnknownImpl, GUID, Ref, Result, BOOL};
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -25,12 +25,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
 };
 use windows::Win32::UI::TextServices::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Variant::{VT_DISPATCH, VT_UNKNOWN};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, GetCurrentThreadId, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId,
     SetWindowsHookExW, CallNextHookEx, KBDLLHOOKSTRUCT, GetMessageW, TranslateMessage,
     DispatchMessageW, WINDOWS_HOOK_ID, HHOOK, MSG, HC_ACTION, WM_KEYDOWN, WM_SYSKEYDOWN,
     UnhookWindowsHookEx, PeekMessageW, PM_NOREMOVE, PostThreadMessageW,
+    GetGUIThreadInfo, GetClassNameW, GetWindowLongW, GUITHREADINFO, GWL_STYLE,
 };
 
 // 【v385】原 `127.0.0.1:5557` 已废弃：IPC 改走按登录会话命名的命名管道
@@ -51,6 +54,108 @@ static LAST_CONNECT_TRY_MS: AtomicU64 = AtomicU64::new(0);
 /// 乱码串又被「英文直输」当成英文单词整条上屏，用户看到的就是「打一半突然乱套」。
 /// 改成进程级单连接后：同线程内的请求严格按调用顺序串行，跨线程本就是不同 sid，互不干扰。
 static CONN: std::sync::Mutex<Option<PipeStream>> = std::sync::Mutex::new(None);
+
+/// 【A2】当前上下文是否已被判定为敏感输入框（密码/私有/PIN）。
+/// 只用于日志去重；实际真假每次按键按当前 ITfContext 重新读取。
+static SENSITIVE_CTX_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 只读 InputScope 探测失败时的日志限频（避免宿主拒绝同步会话时每个键刷日志）。
+static LAST_SCOPE_FAIL_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 从一次只读编辑会话里读取当前选区的 InputScope。命中密码/私有/PIN 返回 true。
+/// 任何 API 失败都按「普通输入框」处理，避免误伤正常打字。
+unsafe fn input_scope_is_sensitive(ctx: &ITfContext, ec: u32) -> bool {
+    let Ok(prop) = ctx.GetProperty(&GUID_PROP_INPUTSCOPE) else {
+        return false;
+    };
+    let mut sel: [TF_SELECTION; 1] = [std::mem::zeroed()];
+    let mut fetched = 0u32;
+    if ctx.GetSelection(ec, 0, &mut sel, &mut fetched).is_err() || fetched == 0 {
+        return false;
+    }
+    let Some(range) = (*sel[0].range).clone() else {
+        return false;
+    };
+    let Ok(var) = prop.GetValue(ec, &range) else {
+        return false;
+    };
+    let vt = var.Anonymous.Anonymous.vt;
+    if vt != VT_UNKNOWN && vt != VT_DISPATCH {
+        return false;
+    }
+    let Some(unk) = var.Anonymous.Anonymous.Anonymous.punkVal.as_ref() else {
+        return false;
+    };
+    let Ok(scope) = unk.cast::<ITfInputScope>() else {
+        return false;
+    };
+    let mut raw: *mut InputScope = std::ptr::null_mut();
+    let mut count = 0u32;
+    if scope.GetInputScopes(&mut raw, &mut count).is_err() || raw.is_null() {
+        return false;
+    }
+    let hit = std::slice::from_raw_parts(raw, count as usize)
+        .iter()
+        .any(|s| matches!(s.0, 31 | 61 | 65 | 66)); // IS_PASSWORD/PRIVATE/ALPHANUMERIC_PIN(_SET)
+    CoTaskMemFree(Some(raw as *const core::ffi::c_void));
+    hit
+}
+
+/// 传统 Win32 密码框兜底：有些宿主/旧程序不给密码 Edit 设置 InputScope。
+/// 只认系统 Edit / RichEdit 控件且带 ES_PASSWORD(0x20) 样式，避免误伤普通控件。
+fn legacy_focus_is_password() -> bool {
+    unsafe {
+        let mut g = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(GetCurrentThreadId(), &mut g).is_err()
+            || g.hwndFocus.0.is_null()
+        {
+            return false;
+        }
+        let style = GetWindowLongW(g.hwndFocus, GWL_STYLE) as u32;
+        if style & 0x20 == 0 {
+            return false;
+        }
+        let mut buf = [0u16; 32];
+        let n = GetClassNameW(g.hwndFocus, &mut buf);
+        if n <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+        cls == "edit" || cls.starts_with("richedit")
+    }
+}
+
+/// 在当前 context 上发起一次同步只读编辑会话，探测敏感输入框。
+fn context_is_sensitive(ctx: &ITfContext) -> bool {
+    if legacy_focus_is_password() {
+        return true;
+    }
+    let hit = Arc::new(AtomicBool::new(false));
+    let hit2 = hit.clone();
+    let ctx2 = ctx.clone();
+    let edit: ComObject<EditSession> = EditSession(RefCell::new(Box::new(move |ec| {
+        if unsafe { input_scope_is_sensitive(&ctx2, ec) } {
+            hit2.store(true, Ordering::SeqCst);
+        }
+    })))
+    .into();
+    let edit: ITfEditSession = edit.to_interface();
+    let tid = current_tsf()
+        .map(|t| t.client_id.load(Ordering::SeqCst))
+        .unwrap_or(0);
+    if let Err(e) = unsafe { ctx.RequestEditSession(tid, &edit, TF_ES_READ | TF_ES_SYNC) } {
+        let now = now_ms();
+        let last = LAST_SCOPE_FAIL_LOG_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) > 5000 {
+            LAST_SCOPE_FAIL_LOG_MS.store(now, Ordering::Relaxed);
+            dlog(&format!("input scope read REJECTED hr=0x{:08X}", e.code().0 as u32));
+        }
+        return false;
+    }
+    hit.load(Ordering::SeqCst)
+}
 
 /// 【v285】超时未确认按键的本地重放 —— Marvis「首字母凭空消失 / 裸拼音上屏」根治。
 ///
@@ -2355,12 +2460,9 @@ impl DadaTsf {
             bg_style: cfg.bg_style,
             anim: (now_ms() % 10_000) as f32 / 1000.0,
             expanded: self.cand_expanded.load(Ordering::SeqCst),
-            // 双拼/五笔不是默认态，得让人看得见在打什么（全拼留空，不打扰）
-            hint: if resp.schema == "双拼" || resp.schema == "五笔" {
-                resp.schema.clone()
-            } else {
-                String::new()
-            },
+            // 【v400】候选行左侧不再画任何方案标签（全拼/双拼/五笔一律不显示）：
+            // 方案已由按键行为与设置页/语言栏菜单体现，标签只会占位并让人误以为状态不对。
+            hint: String::new(),
             row_focus: self.cand_row.load(Ordering::SeqCst) as usize,
             // 【v251】有没有拼音还在组字串里 —— 只有它才决定"要不要被无操作计时收窗"。
             // 用本次引擎响应的 preedit 判断（不用 self.composing：那个状态有异步
@@ -3440,6 +3542,41 @@ impl DadaTsf {
             st.clone()
         };
         self.sync_composition(&cur);
+    }
+
+    /// 【A2】敏感输入框守卫：密码/私有/PIN 框里完全直通系统，不组词、不弹候选、
+    /// 不送引擎（因此不统计、不学习、不进纠错采样）。
+    ///
+    /// 返回 true 时调用方必须 `return false` 把按键交给宿主；若当时还残留组词/
+    /// 候选窗（例如同一文档里从普通输入框切进密码框），先把残留清掉再放行。
+    fn guard_sensitive_context(&self, ctx: &ITfContext) -> bool {
+        // 设置总开关（注册表 SensitiveInputProtect，默认开启）
+        if !crate::config::setting_on("SensitiveInputProtect") {
+            if SENSITIVE_CTX_ACTIVE.swap(false, Ordering::SeqCst) {
+                dlog("sensitive ctx protection disabled by setting");
+            }
+            return false;
+        }
+        if !context_is_sensitive(ctx) {
+            if SENSITIVE_CTX_ACTIVE.swap(false, Ordering::SeqCst) {
+                dlog("sensitive ctx left -> normal input restored");
+            }
+            return false;
+        }
+        if !SENSITIVE_CTX_ACTIVE.swap(true, Ordering::SeqCst) {
+            dlog("sensitive input context detected -> ASCII passthrough, no candidate/learning");
+        }
+        let composing = self.composing.load(Ordering::SeqCst);
+        let cand_visible = self.cand_window_visible();
+        if composing || cand_visible {
+            self.force_hide_cand();
+            if composing {
+                self.clear_composition();
+                self.need_daemon_reset.store(true, Ordering::SeqCst);
+            }
+            let _ = self.request(TsfRequest::Reset { sid: cur_sid() });
+        }
+        true
     }
 
     fn clear_composition(&self) {
@@ -4951,7 +5088,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v397 2026-12-25 wechat-ctrl-space-focus-gate (微信父子多进程宿主中只有持有焦点的 TIP 实例可接管 Ctrl+Space，避免失焦的 WeChatAppEx 子进程钩子吞键; 含 v396 settings-exe-path-fix, v395 deferred-residual-sync, v393 disable-backspace-undo-commit, v391 first-input-fix)";
+pub const DLL_VERSION: &str = "v400 2026-12-25 no-schema-hint+scheme-sync+dict-splits (候选窗去掉全部方案标签/设置与语言栏右键方案状态同步/拆分标签与记忆层去重; 含 v399 hide-dp-hint+scheme-groups+dict-compact, v398 sensitive-input-protect+shoudao-dp+settings-search, v397 wechat-ctrl-space-focus-gate)";
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -5869,12 +6006,12 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
 
     fn OnTestKeyDown(
         &self,
-        _pic: Ref<'_, ITfContext>,
+        pic: Ref<'_, ITfContext>,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<BOOL> {
         let owner = unsafe { &*self.owner };
-        safe_bool("OnTestKeyDown", || on_test_key_down_impl(owner, wparam, lparam))
+        safe_bool("OnTestKeyDown", || on_test_key_down_impl(owner, pic, wparam, lparam))
     }
 
     fn OnTestKeyUp(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
@@ -5912,6 +6049,7 @@ where
 
 fn on_test_key_down_impl(
     owner: &DadaTsf_Impl,
+    pic: Ref<'_, ITfContext>,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Result<BOOL> {
@@ -5925,6 +6063,19 @@ fn on_test_key_down_impl(
         flip_caps_on_capskey();
         // CapsLock 本身不参与组词，交给系统（返回 false = 不认领）
         return Ok(BOOL::from(false));
+    }
+    // 【A2】敏感输入框（密码/私有/PIN）：所有可能进入组词的键一律交还宿主，
+    // 不认领、不送引擎、不弹候选。只对字母键或当前已有组词/候选时探测，
+    // 避免给方向键、功能键增加无谓的 TSF 会话开销。
+    if (0x41..=0x5A).contains(&vkey)
+        || owner.this.composing.load(Ordering::SeqCst)
+        || owner.this.cand_window_visible()
+    {
+        if let Some(ctx) = pic.cloned() {
+            if owner.this.guard_sensitive_context(&ctx) {
+                return Ok(BOOL::from(false));
+            }
+        }
     }
     // 【v187 大小写语义修正】两种情况必须区别对待，v186 一律直通是错的：
     //
@@ -6323,6 +6474,18 @@ fn on_key_down_impl(owner: &DadaTsf_Impl, pic: Ref<'_, ITfContext>, wparam: WPAR
     // 【v232】最优先：用本次按键自带的上下文刷新 focus_context。
     // 必须在任何 request()/写文本之前，否则后面的 SetText 会写到失效上下文上。
     owner.this.refresh_focus_context(&pic);
+    // 【A2】OnTestKeyDown 可能被宿主跳过；在 OnKeyDown 入口再兜一次敏感输入框守卫。
+    let vkey_guard = wparam.0 as u32;
+    if (0x41..=0x5A).contains(&vkey_guard)
+        || owner.this.composing.load(Ordering::SeqCst)
+        || owner.this.cand_window_visible()
+    {
+        if let Some(ctx) = pic.cloned() {
+            if owner.this.guard_sensitive_context(&ctx) {
+                return Ok(BOOL::from(false));
+            }
+        }
+    }
     // OnKeyDown 前：offline 时快速探测重连（msctf 可能不调 OnTestKeyDown，防 offline 粘住直通）
     if owner.this.offline.load(Ordering::SeqCst) {
         let recovered = {

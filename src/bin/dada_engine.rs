@@ -85,6 +85,38 @@ fn reg_dword(name: &str, default: u32) -> u32 {
     }
 }
 
+/// 【v400】写 HKCU\Software\Dadashurufa\DadaIME DWORD（让语言栏右键切的方案与设置页共享同一状态）
+fn reg_write_dword(name: &str, value: u32) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE,
+    };
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut key = HKEY::default();
+        let ret = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Dadashurufa\\DadaIME"),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
+        if ret.is_ok() {
+            let data = std::slice::from_raw_parts(
+                &value as *const u32 as *const u8,
+                std::mem::size_of::<u32>(),
+            );
+            let _ = RegSetValueExW(key, PCWSTR(wide_name.as_ptr()), 0, REG_DWORD, Some(data));
+            let _ = RegCloseKey(key);
+        }
+    }
+}
+
 /// 设置 FuzzyConfig bitmask → FuzzyConfig（与 DadaSettings FuzzyBitFromIndex 一致：
 /// bit0/1/2/4/5/6/7/8/9/12/14 = z/zh c/ch s/sh h/f n/l r/l an/ang en/eng in/ing ian/iang uan/uang）
 fn fuzzy_from_bits(bits: u32) -> ime_core::decoder::engine::FuzzyConfig {
@@ -164,7 +196,7 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
     // 【v387】中英之间自动补空格，默认关（用户报「中文后打英文凭空多空格」）
     let cn_en_space = reg_dword("CnEnSpace", 0) != 0;
     let lang = reg_str("TranslateTargetLang");
-    // 输入方案：Schema 0=全拼 1=双拼；DoublePinyinScheme 0-6 选哪套双拼键位
+    // 输入方案：Schema 0=全拼 1=双拼；DoublePinyinScheme 0-7 选哪套双拼键位
     let schema = reg_dword("Schema", 0);
     let dp = reg_dword("DoublePinyinScheme", 0);
     // 输入语言：zh=拼音；ja/ko/ru/ug/bo=多语言转写；其余直输
@@ -197,7 +229,7 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
         2 => 2,
         _ => 0,
     };
-    s.dp_scheme = (dp as i32).clamp(0, 6);
+    s.dp_scheme = (dp as i32).clamp(0, 7);
     s.d().set_scheme(DoublePinyinScheme::from_i32(s.dp_scheme));
     if let Some(l) = input_lang {
         // 白名单校验：非法值回落 zh（与设置程序 INPUT_LANG_CODES 一致）
@@ -719,6 +751,8 @@ impl Engine {
                         _ => 0,
                     })
                     .unwrap_or(1);
+                // 【v400】持久化到注册表，避免下一次 ReloadConfig 按旧注册表把方案改回去
+                reg_write_dword("Schema", base as u32);
                 self.broadcast(|s| {
                     s.schema = base;
                     // 解码器必须同步：set_scheme 决定键码→拼音的展开方式，
@@ -738,6 +772,8 @@ impl Engine {
                     2 => 2,
                     _ => 0,
                 };
+                // 【v400】与语言栏右键菜单 / 设置页共用注册表状态：任何入口切方案都持久化
+                reg_write_dword("Schema", target as u32);
                 self.broadcast(|s| {
                     s.schema = target;
                     // 同步解码器方案（dp_scheme 由注册表/设置页决定，不随此请求变）
@@ -834,6 +870,21 @@ impl Engine {
                 let mut r = TsfResponse::default();
                 r.handled = true;
                 r.ok = true;
+                r
+            }
+            TsfRequest::CompactUserDict {} => {
+                let mut r = TsfResponse::default();
+                r.handled = true;
+                if let Some(s) = self.sessions.get_mut(&0) {
+                    let (before, after) = s.d().compact_user_dict();
+                    s.user_dict_dirty = false;
+                    drop_composition(s);
+                    r.ok = true;
+                    dlog_engine(&format!(
+                        "CompactUserDict -> P entries {} -> {}",
+                        before, after
+                    ));
+                }
                 r
             }
             // 【v388】跨端词库同步：在引擎内存态合并并落盘（带 journal 完整性），再回传完整快照。
@@ -1525,13 +1576,25 @@ fn serve_stats_conn(
 }
 
 /// 句级学习空闲 tick（saver 线程每秒调一次）。
+///
+/// 【v398】每次最多结算 2 个会话：引擎会话池最多 32 个，多窗口长时间使用后可能
+/// 同时到期；一次全结算（每会话最多 16 片段 + 8 组合）会让引擎全局锁停顿数百
+/// 毫秒，按键请求超时。限制批量后单次锁占用控制在几十毫秒内，其余会话后续
+/// tick 逐步消化（已结算的会话不再到期，不会被反复选中）。
 fn tick_sentence_learners(engine: &Arc<Mutex<Engine>>) {
     let Ok(mut eng) = engine.lock() else {
         return;
     };
     let now = now_ms();
+    let mut processed = 0usize;
     for s in eng.sessions.values_mut() {
-        s.sentence_tick_own(now);
+        if processed >= 2 {
+            break;
+        }
+        if s.sentence_due(now) {
+            s.sentence_tick_own(now);
+            processed += 1;
+        }
     }
 }
 
@@ -2531,6 +2594,7 @@ fn req_name(req: &TsfRequest) -> &'static str {
         TsfRequest::PinCandidate { .. } => "PinCandidate",
         TsfRequest::BlockCandidate { .. } => "BlockCandidate",
         TsfRequest::MergeUserDict { .. } => "MergeUserDict",
+        TsfRequest::CompactUserDict { .. } => "CompactUserDict",
     }
 }
 fn chrono_lite() -> String {

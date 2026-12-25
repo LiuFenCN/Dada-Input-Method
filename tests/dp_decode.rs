@@ -43,3 +43,25 @@ fn flypy_nihc_decodes_to_nihao() {
 fn flypy_expand_nihc_readable() {
     assert_eq!(expand_double_pinyin("nihc", DoublePinyinScheme::Flypy), "ni'hao");
 }
+
+#[test]
+fn shoudao_decodes_nihd_to_nihao() {
+    let d = mini_dict();
+    let r = decode_double_pinyin_scheme("nihd", DoublePinyinScheme::Shoudao, &d);
+    assert!(!r.candidates.is_empty(), "nihd(首道) 应解码出候选");
+    assert_eq!(r.candidates[0].0, "你好", "nihd(首道) 顶部候选应为 你好");
+}
+
+#[test]
+fn shoudao_expand_and_numeric_scheme_id() {
+    let s = DoublePinyinScheme::from_i32(7);
+    assert_eq!(s, DoublePinyinScheme::Shoudao);
+    assert_eq!(expand_double_pinyin("nihd", s), "ni'hao");
+    assert_eq!(expand_double_pinyin("vhgo", s), "zhong'guo");
+    // 首道特殊零声母与 ü 类韵母
+    assert_eq!(expand_double_pinyin("ue", s), "e");
+    assert_eq!(expand_double_pinyin("ui", s), "ei");
+    assert_eq!(expand_double_pinyin("uf", s), "eng");
+    assert_eq!(expand_double_pinyin("lb", s), "lve");
+    assert_eq!(expand_double_pinyin("yl", s), "yue");
+}

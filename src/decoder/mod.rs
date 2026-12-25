@@ -9,6 +9,7 @@ pub mod dict;
 pub mod engine;
 pub mod double_pinyin;
 pub mod double_pinyin_data;
+pub mod shoudao_data;
 pub mod stroke;
 pub mod wubi;
 pub mod english;

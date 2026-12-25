@@ -32,6 +32,11 @@ const COMBO_MAX_CHARS: usize = 6;
 const COMBO_PER_SENTENCE: usize = 8;
 /// 新词 sightings 计数表容量上限（防内存无界；超限先丢未达标的）。
 const COMBO_CAP: usize = 4096;
+/// 【v398】单个会话当前句最多保留的片段数。此前断句符（v385 smart_punct）漏调
+/// `sentence_push`，片段链可无限累积；空闲 tick 一次结算几十个会话里的上万片段，
+/// 引擎全局锁被占用近 40 秒，所有按键请求超时（用户报「输入法卡死」）。
+/// 现在既补回断句，也在这里硬封顶，避免任何路径再次把句级学习拖成阻塞。
+const MAX_FRAGS_PER_SESSION: usize = 16;
 
 /// 一个已上屏片段。
 #[derive(Clone, Debug)]
@@ -79,6 +84,19 @@ impl SentenceLearner {
     /// 片段，非中文字符是**断句符**——先把已累积的片段链结算（学习），再开新句。
     /// `pinyin` 归该提交的第一个 CJK 段（整串输入就是这个片段的拼音）。
     /// 返回是否学到了新东西（调用方据此置 `user_dict_dirty`）。
+    fn push_frag(&mut self, frag: Fragment) {
+        // 硬封顶：超限时丢最旧的片段，保证任何一次 learn_group 的工作量有上界。
+        if self.frags.len() >= MAX_FRAGS_PER_SESSION {
+            let drop_n = self.frags.len() + 1 - MAX_FRAGS_PER_SESSION;
+            self.frags.drain(..drop_n);
+        }
+        self.frags.push(frag);
+    }
+
+    pub fn idle_due(&self, now_ms: u64) -> bool {
+        !self.frags.is_empty() && now_ms.saturating_sub(self.last_ms) >= IDLE_FLUSH_MS
+    }
+
     pub fn push_commit(
         &mut self,
         text: &str,
@@ -103,7 +121,7 @@ impl SentenceLearner {
                 // 断句符：先收下当前 CJK 段，再结算整句
                 if !run.is_empty() {
                     let py = normalize_fragment_pinyin(dec, &run, std::mem::take(&mut run_py));
-                    self.frags.push(Fragment {
+                    self.push_frag(Fragment {
                         text: std::mem::take(&mut run),
                         pinyin: py,
                         explicit,
@@ -116,7 +134,7 @@ impl SentenceLearner {
         }
         if !run.is_empty() {
             let py = normalize_fragment_pinyin(dec, &run, run_py);
-            self.frags.push(Fragment {
+            self.push_frag(Fragment {
                 text: run,
                 pinyin: py,
                 explicit,
@@ -144,9 +162,14 @@ impl SentenceLearner {
 
     /// 把当前片段链当一句学习。
     fn learn_group(&mut self, dec: &mut DecoderSession) -> bool {
-        let frags = std::mem::take(&mut self.frags);
+        let mut frags = std::mem::take(&mut self.frags);
         if frags.is_empty() {
             return false;
+        }
+        // 再兜一层：即便旧状态里残留超长片段链，也只结算最近的 MAX 个片段。
+        if frags.len() > MAX_FRAGS_PER_SESSION {
+            let skip = frags.len() - MAX_FRAGS_PER_SESSION;
+            frags.drain(..skip);
         }
         let mut learned = false;
         // ① 默认接受的片段补学分词（显式选择在 select_candidate 里已学过，
@@ -186,9 +209,12 @@ impl SentenceLearner {
                 continue;
             }
             n_combo += 1;
+            // 【v400】把「相邻两片段」作为这条组合词的拆分提示一起学进去：
+            // 之后记忆层去重把它折进更长的已学句时，切法会合并成多种（我们|一起|出去玩）
+            let hint = format!("{}|{}", a.text, b.text);
             if dict_has_word_on_key(dec, &key, &word) {
                 // 已有词：用户确实这么连打过，直接 boost
-                dec.record_user_choice(0, &key, &word, "");
+                dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
                 learned = true;
                 continue;
             }
@@ -196,7 +222,7 @@ impl SentenceLearner {
             let cnt = self.combo_counts.entry(word.clone()).or_insert(0);
             *cnt += 1;
             if *cnt >= 2 {
-                dec.record_user_choice(0, &key, &word, "");
+                dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
                 learned = true;
             }
         }

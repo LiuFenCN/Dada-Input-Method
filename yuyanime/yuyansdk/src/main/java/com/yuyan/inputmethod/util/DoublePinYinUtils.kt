@@ -13,6 +13,11 @@ object DoublePinYinUtils {
         'i' to "sh",
         ';' to "ing",
     )
+    val double_pinyin_shoudao = mapOf(
+        'v' to "zh",
+        'i' to "ch",
+        'e' to "sh",
+    )
     val double_pinyin_ls17 = mapOf(
         'z' to "zh",
         'c' to "ch",
@@ -29,6 +34,7 @@ object DoublePinYinUtils {
         "double_pinyin_ziguang" to double_pinyin_abc,
         "double_pinyin_ziguang" to double_pinyin_ziguang,
         "double_pinyin_ls17" to double_pinyin_ls17,
+        "double_pinyin_shoudao" to double_pinyin_shoudao,
     )
 
     fun getDoublePinYinComposition(rimeSchema: String, composition: String, comment: String): String {

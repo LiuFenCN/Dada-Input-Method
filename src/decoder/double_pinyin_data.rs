@@ -15,6 +15,8 @@ pub enum DoublePinyinScheme {
     Sogou,
     Ziguang,
     Ls17,
+    /// 首道双拼（键位设计：王治阳；数据见 `schemes/shuangpin/shoudao.json`）
+    Shoudao,
 }
 
 impl DoublePinyinScheme {
@@ -28,6 +30,7 @@ impl DoublePinyinScheme {
             4 => DoublePinyinScheme::Sogou,
             5 => DoublePinyinScheme::Ziguang,
             6 => DoublePinyinScheme::Ls17,
+            7 => DoublePinyinScheme::Shoudao,
             _ => DoublePinyinScheme::Flypy,
         }
     }
@@ -2883,6 +2886,7 @@ fn table_for(scheme: DoublePinyinScheme) -> &'static [(&'static str, &'static [&
         DoublePinyinScheme::Sogou => SOGOU,
         DoublePinyinScheme::Ziguang => ZIGUANG,
         DoublePinyinScheme::Ls17 => LS17,
+        DoublePinyinScheme::Shoudao => crate::decoder::shoudao_data::SHOUDAO,
     }
 }
 

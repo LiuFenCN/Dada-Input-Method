@@ -289,6 +289,7 @@ object DecoderEngine {
         CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "sogou" -> 4
         CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "ziguang" -> 5
         CustomConstant.SCHEMA_ZH_DOUBLE_LX17 -> 6
+        CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> 7
         else -> -1
     }
 

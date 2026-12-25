@@ -105,6 +105,7 @@ struct ExtraReq {
     location_lng: Option<String>,
     game_mode: Option<bool>,
     game_process_list: Option<String>,
+    sensitive_input_protect: Option<bool>,
     keyviz_position: Option<i32>,
     keyviz_duration_ms: Option<i32>,
     keyviz_opacity: Option<i32>,
@@ -458,18 +459,28 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
             let body = read_body(req, 1 << 12);
             match body.and_then(|b| serde_json::from_str::<SchemaReq>(&b).ok()) {
                 Some(x) => {
-                    // 写注册表后必须重启引擎：Schema/DoublePinyinScheme 是引擎
-                    // 启动时读入的（apply_registry_config），不重启不生效
-                    let r = if let Some(m) = x.schema {
-                        config::apply_schema_mode(m)
+                    // 【v400】写注册表后立刻通知引擎切方案（不等下一次 ReloadConfig/重启），
+                    // 语言栏右键与设置页共用同一份注册表状态。
+                    let (r, target) = if let Some(m) = x.schema {
+                        let t = match m { 1 => 1u8, 2 => 2u8, _ => 0u8 };
+                        (config::apply_schema_mode(m), t)
                     } else {
-                        config::apply_double_pinyin_scheme(x.double_pinyin_scheme.unwrap_or(0))
+                        let v = x.double_pinyin_scheme.unwrap_or(0);
+                        (config::apply_double_pinyin_scheme(v), if v < 0 { 0u8 } else { 1u8 })
                     };
+                    if r {
+                        let _ = config::engine_set_schema(target);
+                    }
                     write_and_apply(r)
                 }
                 None => fail_resp(400, "JSON 解析失败"),
             }
         }
+        // 【v400】轻量方案状态：设置页轮询它做实时同步（语言栏右键/托盘切方案后不用重开设置）
+        (Method::Get, "/api/schema_state") => ok_resp(serde_json::json!({
+            "schema": config::schema_mode(),
+            "double_pinyin_scheme": config::double_pinyin_scheme(),
+        })),
         (Method::Put, "/api/phrases") => {
             let body = read_body(req, 1 << 20);
             match body.and_then(|b| serde_json::from_str::<PhrasesReq>(&b).ok()) {
@@ -506,6 +517,8 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         x.game_process_list
                             .as_deref()
                             .unwrap_or(&st.game_process_list),
+                        x.sensitive_input_protect
+                            .unwrap_or(st.sensitive_input_protect),
                     ));
                     if let Some(cf) = x.candidate_follow {
                         config::apply_candidate_follow(cf);
@@ -677,6 +690,14 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                 None => config::write_user_dict_entries(&[]),
             };
             write_and_apply(ok)
+        }
+        (Method::Post, "/api/dict/compact") => {
+            // 【v399】合并重复词条：必须由引擎在内存态完成（要借用词典做读音对齐），
+            // 再统一落盘；连不上引擎就明确报错，避免只改文件后被内存态覆盖。
+            match config::engine_compact_user_dict() {
+                Some(ok) => write_and_apply(ok),
+                None => fail_resp(503, "引擎未运行，暂时无法合并词库"),
+            }
         }
         (Method::Post, "/api/dict/import") => {
             let body = read_body(req, 1 << 24);

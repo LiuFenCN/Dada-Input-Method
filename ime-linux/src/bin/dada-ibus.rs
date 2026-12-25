@@ -1549,6 +1549,7 @@ fn parse_scheme(name: &str) -> DoublePinyinScheme {
         "sogou" => DoublePinyinScheme::Sogou,
         "ziguang" => DoublePinyinScheme::Ziguang,
         "ls17" => DoublePinyinScheme::Ls17,
+        "shoudao" | "首道" => DoublePinyinScheme::Shoudao,
         // 数字形式 0..6（与安卓 JNI 的 `set_double_pinyin_scheme` 兼容）
         "0" => DoublePinyinScheme::Flypy,
         "1" => DoublePinyinScheme::Natural,
@@ -1557,6 +1558,7 @@ fn parse_scheme(name: &str) -> DoublePinyinScheme {
         "4" => DoublePinyinScheme::Sogou,
         "5" => DoublePinyinScheme::Ziguang,
         "6" => DoublePinyinScheme::Ls17,
+        "7" => DoublePinyinScheme::Shoudao,
         _ => {
             log::warn!("[dada-ibus] 双拼方案 {name:?} 无法识别，回退小鹤");
             DoublePinyinScheme::Flypy

@@ -1013,7 +1013,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         if (!restarting) {
             resetToIdleState()
             val clipboard = appPrefs.clipboard
-            if (clipboard.clipboardSuggestion.getValue()) {
+            // 【A2】密码/PIN 等敏感输入框：不弹剪贴板建议，避免把系统剪贴板内容暴露在密码框旁。
+            if (!InputModeSwitcher.isSensitiveInput && clipboard.clipboardSuggestion.getValue()) {
                 val internal = appPrefs.internal
                 val lastTime = internal.clipboardUpdateTime.getValue()
                 if (System.currentTimeMillis() - lastTime <= clipboardItemTimeout * 1000) {

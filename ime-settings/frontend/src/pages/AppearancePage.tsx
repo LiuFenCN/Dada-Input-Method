@@ -64,6 +64,25 @@ const INPUT_LANGS = [
   { value: "es", label: "西班牙语" },
 ];
 
+// 输入方案大类（值对应后端 Schema：0 全拼 / 1 双拼 / 2 五笔86）
+const SCHEMA_MODES: { v: number; label: string; desc: string }[] = [
+  { v: 0, label: "全拼", desc: "标准全拼输入" },
+  { v: 1, label: "双拼", desc: "两键一字，再选键位方案" },
+  { v: 2, label: "五笔86", desc: "五笔字型 86 版" },
+];
+
+// 双拼键位方案（值直接对应后端 DoublePinyinScheme）
+const DP_SCHEMES: { v: number; label: string }[] = [
+  { v: 0, label: "小鹤双拼" },
+  { v: 1, label: "自然码" },
+  { v: 2, label: "智能ABC" },
+  { v: 3, label: "微软双拼" },
+  { v: 4, label: "搜狗双拼" },
+  { v: 5, label: "紫光双拼" },
+  { v: 6, label: "星空双拼" },
+  { v: 7, label: "首道双拼" },
+];
+
 // 与 ime_core 一致的模糊拼音 bitmask
 const FUZZY_BITS: { bit: number; label: string }[] = [
   { bit: 1, label: "z/zh 混淆" },
@@ -151,6 +170,9 @@ export default function AppearancePage({
   // 游戏模式
   const [gameOn, setGameOn] = useState(state.game_mode);
   const [gameList, setGameList] = useState(state.game_process_list);
+  const [sensitiveProtect, setSensitiveProtect] = useState(
+    state.sensitive_input_protect ?? true,
+  );
   const [bgStyle, setBgStyle] = useState(state.bg_style);
   // 【v293】玻璃浓度：与候选窗共用的同一个值（注册表 GlassAlpha）
   const [glassAlpha, setGlassAlpha] = useState(state.glass_alpha ?? 210);
@@ -167,10 +189,16 @@ export default function AppearancePage({
     previewGlassAlpha(v);
     api.glassAlpha(v).then(flash).catch(() => flash());
   };
-  // 默认全拼：不预选任何双拼方案（仅用户点击后高亮）
-  const [dpScheme, setDpScheme] = useState<number | null>(null);
+  // 已选双拼键位从当前配置恢复（schema=1 时才能高亮到具体键位）；外部切换时由下面 effect 同步
+  const [dpScheme, setDpScheme] = useState<number>(state.double_pinyin_scheme ?? 0);
   // 【v382】当前方案大类：0 全拼 / 1 双拼 / 2 五笔86
   const [schemaMode, setSchemaMode] = useState<number>(state.schema ?? 0);
+
+  // 【v400】与语言栏右键 / 托盘菜单双向同步：外部切了方案，设置页立即跟着高亮，不用重开窗口
+  useEffect(() => {
+    setSchemaMode(state.schema ?? 0);
+    setDpScheme(state.double_pinyin_scheme ?? 0);
+  }, [state.schema, state.double_pinyin_scheme]);
   // 日间/夜间自动切换
   const [autoSwitch, setAutoSwitch] = useState(state.theme_auto_switch);
   const [dayScheme, setDayScheme] = useState(state.day_scheme);
@@ -369,52 +397,67 @@ export default function AppearancePage({
           )}
         </CardContent>
       </CollapsibleCard>
-      <CollapsibleCard title={'输入方案'} desc={'全拼 / 双拼 / 五笔86。小鹤双拼验证：打 nihc 出「你好」（c=ao）；五笔验证：打 khlg 出「中国」'}>
+      <CollapsibleCard
+        title={'输入方案'}
+        desc={'先选方案大类（全拼 / 双拼 / 五笔86），选双拼时在下方挑一套键位方案；切换即时生效'}
+      >
         <CardContent>
-          <div className="flex flex-wrap gap-2">
-            {[
-              { v: -1, label: "全拼" },
-              { v: 0, label: "小鹤双拼" },
-              { v: 1, label: "自然码" },
-              { v: 2, label: "智能ABC" },
-              { v: 3, label: "微软双拼" },
-              { v: 4, label: "搜狗双拼" },
-              { v: 5, label: "紫光双拼" },
-              { v: 6, label: "星空双拼" },
-              { v: 100, label: "五笔86" },
-            ].map((x) => {
-              const active =
-                x.v >= 100
-                  ? schemaMode === 2
-                  : x.v < 0
-                    ? schemaMode === 0
-                    : schemaMode === 1 && dpScheme === x.v;
-              return (
-                <button
-                  key={x.v}
-                  onClick={() => {
-                    if (x.v >= 100) {
-                      setSchemaMode(2);
-                      api.schemaMode(2).then(flash).catch(() => flash());
-                    } else if (x.v < 0) {
-                      setDpScheme(null);
-                      setSchemaMode(0);
-                      api.schemaMode(0).then(flash).catch(() => flash());
-                    } else {
-                      saveDpScheme(x.v);
-                    }
-                  }}
-                  className={cn(
-                    "rounded-full border px-3 py-1.5 text-xs font-medium",
-                    active
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : "border-input text-muted-foreground",
-                  )}
-                >
-                  {x.label}
-                </button>
-              );
-            })}
+          <div className="space-y-3">
+            {/* 大类：三张同款选项卡（全拼 / 双拼 / 五笔86），样式完全一致 */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {SCHEMA_MODES.map((m) => {
+                const active = schemaMode === m.v;
+                return (
+                  <button
+                    key={m.v}
+                    onClick={() => {
+                      if (m.v === 1) {
+                        setSchemaMode(1);
+                        api.schema(dpScheme).then(flash).catch(() => flash());
+                      } else {
+                        setSchemaMode(m.v);
+                        api.schemaMode(m.v).then(flash).catch(() => flash());
+                      }
+                    }}
+                    className={cn(
+                      "rounded-lg border px-3 py-2.5 text-left transition-colors",
+                      active
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-input text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    <div className="text-sm font-semibold">{m.label}</div>
+                    <div className="mt-0.5 text-[11px] opacity-75">{m.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 双拼键位：只有选中「双拼」才展开，按钮样式与上面的大类卡保持一致 */}
+            {schemaMode === 1 && (
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-muted-foreground">双拼键位方案</div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {DP_SCHEMES.map((x) => {
+                    const active = dpScheme === x.v;
+                    return (
+                      <button
+                        key={x.v}
+                        onClick={() => saveDpScheme(x.v)}
+                        className={cn(
+                          "rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-input text-muted-foreground hover:bg-accent hover:text-foreground",
+                        )}
+                      >
+                        {x.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </CardContent>
       </CollapsibleCard>
@@ -769,6 +812,28 @@ export default function AppearancePage({
               }
             />
           </Row>
+        </CardContent>
+      </CollapsibleCard>
+      <CollapsibleCard
+        title={'敏感输入保护'}
+        desc={'密码、支付、验证码框自动直通英文：不弹候选、不组词、不学习、不计入输入统计'}
+      >
+        <CardContent className="divide-y">
+          <Row
+            title="启用敏感输入保护"
+            desc="识别系统报告的密码/私有/PIN 输入框（浏览器登录、支付密码、系统设置等）。离开密码框后自动恢复原输入状态。"
+          >
+            <Switch
+              checked={sensitiveProtect}
+              onCheckedChange={(v) => {
+                setSensitiveProtect(v);
+                saveExtra({ sensitive_input_protect: v });
+              }}
+            />
+          </Row>
+          <div className="py-3 text-xs text-muted-foreground">
+            开启时，密码框里的按键直接交给系统输入明文，哒哒不接管、不保存、不上传；关闭后按普通输入框处理。
+          </div>
         </CardContent>
       </CollapsibleCard>
       <CollapsibleCard title={'游戏模式'} desc={'UE / Unity / Godot 等游戏不加载哒哒的 TSF 输入法时，用全局键盘钩子接管：在游戏里按 Enter 打开聊天框后直接打拼音，自带候选窗，选词后把文字送进游戏'}>

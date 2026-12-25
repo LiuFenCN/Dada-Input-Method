@@ -745,9 +745,10 @@ pub fn show_schema_menu_at_cursor() {
     show_schema_menu(x, y);
 }
 
-/// 弹出「输入方案」菜单：条目序号与 schema id 一致（0 全拼 / 1 双拼），2 = 设置
+/// 弹出「输入方案」菜单：条目序号与 schema id 一致（0 全拼 / 1 双拼 / 2 五笔86），3 = 设置
 pub fn show_schema_menu(x: i32, y: i32) {
     let cur = crate::tsf::daemon_query_schema();
+    let dp_name = crate::config::double_pinyin_scheme_name();
     crate::tsf::dlog(&format!(
         "theme menu open cur={cur} v={}",
         crate::tsf::DLL_VERSION
@@ -760,8 +761,12 @@ pub fn show_schema_menu(x: i32, y: i32) {
             checked: cur == 0,
         },
         Row::Item {
-            label: "双拼".to_string(),
+            label: format!("双拼（{dp_name}）"),
             checked: cur == 1,
+        },
+        Row::Item {
+            label: "五笔86".to_string(),
+            checked: cur == 2,
         },
         Row::Sep,
         Row::Item {
@@ -778,9 +783,13 @@ pub fn show_schema_menu(x: i32, y: i32) {
             }
             Some(1) => {
                 crate::tsf::set_schema_fire_and_forget(1);
-                show_toast(x, y, "已切换：双拼");
+                show_toast(x, y, &format!("已切换：双拼（{dp_name}）"));
             }
-            Some(2) => crate::tsf::launch_settings(),
+            Some(2) => {
+                crate::tsf::set_schema_fire_and_forget(2);
+                show_toast(x, y, "已切换：五笔86");
+            }
+            Some(3) => crate::tsf::launch_settings(),
             _ => {}
         }
     });

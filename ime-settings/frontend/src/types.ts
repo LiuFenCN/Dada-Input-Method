@@ -113,6 +113,8 @@ export interface AppState {
   // 游戏模式（游戏画面按键直通，输入框正常输入）
   game_mode: boolean;
   game_process_list: string;
+  /** 密码/支付/验证码框直通英文，不弹候选、不学习、不统计（默认开） */
+  sensitive_input_protect: boolean;
   sound_wav: string;
   keyviz_enabled: boolean;
   keyviz_position: number; // 0=底部居中 1=顶部居中 2=左下 3=右下 4=左上 5=右上

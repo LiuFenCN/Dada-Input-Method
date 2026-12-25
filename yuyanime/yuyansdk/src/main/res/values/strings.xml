@@ -330,6 +330,7 @@
     <string name="double_pinyin_mspy">微软双拼</string>
     <string name="double_pinyin_sougou">搜狗双拼</string>
     <string name="double_pinyin_ziguang">紫光双拼</string>
+    <string name="double_pinyin_shoudao">首道双拼</string>
 
     <string name="keyboard_name_pinyin_lx_17">乱序17</string>
     <string name="keyboard_iv_menu_close">关闭键盘</string>

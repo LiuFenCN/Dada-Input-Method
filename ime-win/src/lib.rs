@@ -259,7 +259,7 @@ pub extern "C" fn dada_input_pinyin_remaining(word: *const c_char) -> *mut c_cha
 
 // ---- 双拼 ----
 
-/// 设置当前双拼方案（0..6：flypy/natural/abc/mspy/sogou/ziguang/ls17）。
+/// 设置当前双拼方案（0..7：flypy/natural/abc/mspy/sogou/ziguang/ls17/shoudao）。
 #[no_mangle]
 pub extern "C" fn dada_set_double_pinyin_scheme(scheme: i32) {
     ffi_guard!((), {

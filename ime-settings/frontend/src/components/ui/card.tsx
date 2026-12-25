@@ -76,17 +76,24 @@ function CollapsibleCard({
   desc,
   defaultOpen = true,
   className,
+  id,
   children,
 }: {
   title: React.ReactNode;
   desc?: React.ReactNode;
   defaultOpen?: boolean;
   className?: string;
+  /** 可选锚点；设置搜索定位卡片时也会读取 data-card-title */
+  id?: string;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <Card className={className}>
+    <Card
+      id={id}
+      data-card-title={typeof title === "string" ? title : undefined}
+      className={className}
+    >
       <CardHeader
         className="cursor-pointer select-none pb-3"
         onClick={() => setOpen((o) => !o)}

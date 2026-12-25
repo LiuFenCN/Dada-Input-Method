@@ -204,6 +204,10 @@ object InputModeSwitcher {
 		var imeAction = 0
     }
 
+    /** 【A2】当前输入框是否为密码/PIN/禁止个性化学习等敏感输入框。 */
+    @JvmField
+    var isSensitiveInput = false
+
     // 语言键盘
     val skbImeLayout: Int
         get() = mRecentLauageInputMode and MASK_SKB_LAYOUT
@@ -216,12 +220,21 @@ object InputModeSwitcher {
      * 根据编辑框的 EditorInfo 信息获取软键盘的输入法模式。
      */
     fun requestInputWithSkb(editorInfo: EditorInfo) {
+        val inputClass = editorInfo.inputType and EditorInfo.TYPE_MASK_CLASS
+        val variation = editorInfo.inputType and EditorInfo.TYPE_MASK_VARIATION
+        isSensitiveInput = when (inputClass) {
+            EditorInfo.TYPE_CLASS_TEXT -> variation == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            EditorInfo.TYPE_CLASS_NUMBER -> variation == EditorInfo.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        } || (editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
         var newInputMode: Int
-        when (editorInfo.inputType and EditorInfo.TYPE_MASK_CLASS) {
+        when (inputClass) {
             EditorInfo.TYPE_CLASS_NUMBER, EditorInfo.TYPE_CLASS_PHONE, EditorInfo.TYPE_CLASS_DATETIME -> newInputMode = MASK_SKB_LAYOUT_NUMBER
             else -> {
-                val v = editorInfo.inputType and EditorInfo.TYPE_MASK_VARIATION
-                newInputMode = if (v == EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || v == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD
+                val v = variation
+                newInputMode = if (isSensitiveInput || v == EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || v == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD
                     || v == EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || v == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD) {
                     MODE_SKB_ENGLISH_LOWER
                 } else if(getInstance().keyboardSetting.keyboardLockEnglish.getValue()){

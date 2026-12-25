@@ -107,7 +107,7 @@ pub struct AppState {
     /// 【v293】毛玻璃浓度 120~255（与候选窗共用同一个注册表值 GlassAlpha）
     #[serde(default = "default_glass_alpha")]
     pub glass_alpha: i32,
-    /// 双拼方案 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空
+    /// 双拼方案 0 小鹤 1 自然码 2 智能ABC 3 微软 4 搜狗 5 紫光 6 星空 7 首道
     pub double_pinyin_scheme: i32,
     /// 【v382】当前输入方案：0 全拼 / 1 双拼 / 2 五笔86
     #[serde(default)]
@@ -143,6 +143,9 @@ pub struct AppState {
     // 游戏模式（游戏画面按键直通，输入框正常输入）
     pub game_mode: bool,
     pub game_process_list: String,
+    /// 【A2】敏感输入保护：密码/支付/验证码框直通英文，不弹候选、不学习、不统计（默认开）
+    #[serde(default = "default_sensitive_protect")]
+    pub sensitive_input_protect: bool,
     // 按键提示（Keyviz 风格）
     pub keyviz_enabled: bool,
     pub keyviz_position: i32,
@@ -745,6 +748,15 @@ pub fn game_mode() -> bool {
     reg_read_dword("GameMode", 0) != 0
 }
 
+/// 敏感输入保护开关：注册表 SensitiveInputProtect=1 时启用（默认开启）。
+pub fn sensitive_input_protect() -> bool {
+    reg_read_dword("SensitiveInputProtect", 1) != 0
+}
+
+fn default_sensitive_protect() -> bool {
+    true
+}
+
 /// 游戏进程列表（逗号分隔的 exe 名，如 "wegame.exe,minecraft.exe"）。
 pub fn game_process_list() -> String {
     reg_read_str("GameProcessList", "")
@@ -928,7 +940,7 @@ fn parse_color_data_map(s: &str) -> std::collections::BTreeMap<String, String> {
 
 pub fn double_pinyin_scheme() -> i32 {
     let v = reg_read_dword("DoublePinyinScheme", 0) as i32;
-    if (0..=6).contains(&v) {
+    if (0..=7).contains(&v) {
         v
     } else {
         0
@@ -960,8 +972,8 @@ pub fn apply_bg_style(v: i32) -> bool {
 }
 
 pub fn apply_double_pinyin_scheme(v: i32) -> bool {
-    // -1 = 全拼（默认），0–6 = 双拼方案
-    let x = if v < 0 { 0 } else { v.clamp(0, 6) as u32 };
+    // -1 = 全拼（默认），0–7 = 双拼方案
+    let x = if v < 0 { 0 } else { v.clamp(0, 7) as u32 };
     let ok = reg_write_dword("DoublePinyinScheme", x);
     // Schema: 0 全拼 1 双拼
     let ok2 = reg_write_dword("Schema", if v < 0 { 0 } else { 1 });
@@ -2265,6 +2277,7 @@ pub fn apply_extra(
     lng: &str,
     game_on: bool,
     game_list: &str,
+    sensitive_protect: bool,
 ) -> bool {
     let pos = if corner_pos < 0 || corner_pos > 3 { 0 } else { corner_pos };
     let ok = reg_write_dword("EnterSelectsCandidate", if enter_selects { 1 } else { 0 })
@@ -2284,7 +2297,8 @@ pub fn apply_extra(
         & reg_write_str("LocationLat", lat)
         & reg_write_str("LocationLng", lng)
         & reg_write_dword("GameMode", if game_on { 1 } else { 0 })
-        & reg_write_str("GameProcessList", game_list);
+        & reg_write_str("GameProcessList", game_list)
+        & reg_write_dword("SensitiveInputProtect", if sensitive_protect { 1 } else { 0 });
     let _ = apply_keyviz(keyviz_on);
     let _ = sync_day_night_color_data();
     ok
@@ -2670,6 +2684,18 @@ pub fn engine_clear_user_dict() -> Option<bool> {
     engine_request(&serde_json::json!({ "ClearUserDict": {} }))
 }
 
+/// 让引擎合并自学习词库里的重复/长句前缀链词条（内存 + 落盘一次完成）。
+/// `None` = 引擎没在跑（合并需要引擎里的词典做拼音/读音校验，不能只改文件）。
+pub fn engine_compact_user_dict() -> Option<bool> {
+    engine_request(&serde_json::json!({ "CompactUserDict": {} }))
+}
+
+/// 【v400】让运行中的引擎立即切到指定方案（0 全拼 / 1 双拼 / 2 五笔86）。
+/// 设置页改完注册表后调用：不必等下一次 ReloadConfig / 重启引擎就能生效。
+pub fn engine_set_schema(schema: u8) -> Option<bool> {
+    engine_request(&serde_json::json!({ "SetSchema": { "sid": 0, "schema": schema } }))
+}
+
 /// 结束并重启同目录 WeaselServer.exe（Toolhelp32 枚举，禁用外部命令）。
 /// 返回是否成功拉起。
 pub fn restart_server() -> bool {
@@ -3000,6 +3026,7 @@ pub fn state() -> AppState {
         sound_wav: sound_wav(),
         game_mode: game_mode(),
         game_process_list: game_process_list(),
+        sensitive_input_protect: sensitive_input_protect(),
         keyviz_enabled: keyviz_enabled(),
         keyviz_position: keyviz_position(),
         keyviz_duration_ms: keyviz_duration_ms(),

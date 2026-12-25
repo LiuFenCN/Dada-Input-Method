@@ -222,6 +222,7 @@ mod tests {
             ("nihk", DoublePinyinScheme::Sogou),
             ("nihq", DoublePinyinScheme::Ziguang),
             ("njhb", DoublePinyinScheme::Ls17),
+            ("nihd", DoublePinyinScheme::Shoudao),
         ];
         for (code, scheme) in cases {
             let r = decode_double_pinyin_scheme(code, *scheme, &dict);

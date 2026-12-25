@@ -36,6 +36,101 @@ fn is_cjk_char(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
 }
 
+/// 连续同字压缩：中文同一字连续出现 3 次及以上时只保留 2 个。
+///
+/// 例：「啊啊啊啊啊」→「啊啊」、「啊啊…这个」→「啊啊这个」。
+/// 自学习里连续重复的「啊」按长度各存一条（aa/aaa/aaaa…）没有检索价值，
+/// 只会在词库页刷屏；保留 2 连叠字即可满足「啊啊」「哈哈」这类真正候选。
+pub fn collapse_repeated_cjk(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut prev: Option<char> = None;
+    let mut run = 0usize;
+    for ch in word.chars() {
+        if is_cjk_char(ch) {
+            if prev == Some(ch) {
+                run += 1;
+            } else {
+                prev = Some(ch);
+                run = 1;
+            }
+            if run <= 2 {
+                out.push(ch);
+            }
+        } else {
+            prev = None;
+            run = 1;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 是否全部为汉字（用于词库合并时排除夹带拉丁/符号的偶发串）。
+pub fn is_all_cjk(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(is_cjk_char)
+}
+
+/// 是否纯叠字词（所有字相同且长度 ≥2，如「啊啊」「哈哈哈」）。
+/// 合并长句前缀时跳过它：叠字通常是独立语气词，不应被并进「啊啊这个」。
+pub fn is_repeated_cjk_word(word: &str) -> bool {
+    let mut it = word.chars();
+    let Some(first) = it.next() else {
+        return false;
+    };
+    is_cjk_char(first) && it.next().is_some() && word.chars().all(|c| c == first)
+}
+
+/// 【v400】拆分标签里一条记录最多保留几种切法（防索引膨胀）。
+pub(crate) const MAX_SPLIT_VARIANTS: usize = 6;
+
+/// 单音节 → 单字条目（旧版默认首选噪声）：加载、合并、记忆层统一丢弃/拒收。
+pub fn is_single_syllable_single_char(key: &str, word: &str) -> bool {
+    !key.contains(' ') && word.chars().count() == 1
+}
+
+/// 规范化并校验一条拆分方案：片段非空、至少两段、拼起来恰好等于词本身。
+/// 返回用 `|` 连接的标准串；不合法返回 None。
+pub(crate) fn normalize_split_variant(word: &str, variant: &str) -> Option<String> {
+    let segs: Vec<&str> = variant.split('|').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    if segs.concat() != word {
+        return None;
+    }
+    Some(segs.join("|"))
+}
+
+/// 往 splits 表里加一种切法（幂等，去重，超过上限不再加）。返回是否新增。
+pub(crate) fn add_split_variant(
+    splits: &mut HashMap<String, Vec<String>>,
+    word: &str,
+    variant: &str,
+) -> bool {
+    let Some(norm) = normalize_split_variant(word, variant) else {
+        return false;
+    };
+    let list = splits.entry(word.to_string()).or_default();
+    if list.iter().any(|v| v == &norm) {
+        return false;
+    }
+    if list.len() >= MAX_SPLIT_VARIANTS {
+        return false;
+    }
+    list.push(norm);
+    true
+}
+
+/// 解析 `A|B;C|D|E` 形式的拆分标签列。
+pub(crate) fn parse_splits_str(s: &str) -> Vec<String> {
+    s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
+/// 把某词的 splits 序列化为 TSV 第 6 列内容。
+pub fn splits_to_column(splits: &HashMap<String, Vec<String>>, word: &str) -> String {
+    splits.get(word).map(|v| v.join(";")).unwrap_or_default()
+}
+
 /// 权重落在自学习档（`USER_TIER` 之上）时反查它的选中次数；静态词返回 `None`。
 /// 静态词频上限远低于 `USER_TIER`（`core.dict` 最大 2000 万），两者不会混淆。
 pub fn user_learn_count(wt: u64) -> Option<u64> {
@@ -57,6 +152,10 @@ pub struct UserDictEntry {
     /// 带空格拼音（仅全拼行需要，可为空）
     #[serde(default)]
     pub spaced: String,
+    /// 【v400】拆分标签（仅全拼行使用）：多套切法用 `;` 分隔，每套内部片段用 `|` 连接。
+    /// 例："我们一起|出去玩;我们|一起|出去玩;我们|一起|出去|玩"
+    #[serde(default)]
+    pub splits: String,
 }
 
 #[derive(Default, Clone)]
@@ -71,6 +170,14 @@ pub struct UserDict {
     pub english: HashMap<String, HashMap<String, u64>>,
     /// word -> 带空格拼音（补全 word_to_pinyin，便于组词拼音反推/左栏分段）
     pub pinyin_spaced: HashMap<String, String>,
+    /// 【v400】拆分标签：word -> 多套切法（每套是一串片段，如 "我们|一起|出去玩"）。
+    ///
+    /// 目的：让一条长词记录同时承载多种分词方式 ——
+    ///   · `user_substr` 按这些切法的「整段 + 连续段组合」建索引，
+    ///     打 `women` / `womenyiqi` / `chuqu` 仍能命中长词里的 `我们` / `我们一起` / `出去`；
+    ///   · 不再依赖「把每个前缀/子词单独存一条」来维持短拼音候选，
+    ///     记忆层和合并时就能把只被长词包含的子词折进长词并打上拆分标签。
+    pub splits: HashMap<String, Vec<String>>,
     /// 字间关联度自学习：前字 -> 后字 -> 出现次数。
     /// 多字词/组词提交时累计相邻字对——词是字的组合，记关联比堆整词更省，
     /// 且任何新组合都能按关联度即时拼出（与 `Dict::assoc` 叠加生效）。
@@ -299,6 +406,7 @@ impl UserDict {
                     || self.english.values().any(|m| m.contains_key(word));
                 if !still_used {
                     self.pinyin_spaced.remove(word);
+                    self.splits.remove(word);
                 }
             }
             self.dirty = true;
@@ -338,6 +446,7 @@ impl UserDict {
                     word: word.clone(),
                     count: *count,
                     spaced: self.pinyin_spaced.get(word).cloned().unwrap_or_default(),
+                    splits: splits_to_column(&self.splits, word),
                 });
             }
         }
@@ -349,6 +458,7 @@ impl UserDict {
                     word: word.clone(),
                     count: *count,
                     spaced: String::new(),
+                    splits: String::new(),
                 });
             }
         }
@@ -360,6 +470,7 @@ impl UserDict {
                     word: word.clone(),
                     count: *count,
                     spaced: String::new(),
+                    splits: String::new(),
                 });
             }
         }
@@ -371,6 +482,7 @@ impl UserDict {
                     word: b.to_string(),
                     count: *cnt,
                     spaced: String::new(),
+                    splits: String::new(),
                 });
             }
         }
@@ -387,6 +499,9 @@ impl UserDict {
         for e in entries {
             match e.mode {
                 0 => {
+                    if is_single_syllable_single_char(&e.key, &e.word) {
+                        continue;
+                    }
                     let m = self.pinyin.entry(e.key.clone()).or_default();
                     let cur = m.entry(e.word.clone()).or_insert(0);
                     if e.count > *cur {
@@ -397,6 +512,11 @@ impl UserDict {
                         let entry = self.pinyin_spaced.entry(e.word.clone()).or_default();
                         if entry.is_empty() {
                             *entry = e.spaced.clone();
+                            changed += 1;
+                        }
+                    }
+                    for v in parse_splits_str(&e.splits) {
+                        if add_split_variant(&mut self.splits, &e.word, &v) {
                             changed += 1;
                         }
                     }
@@ -459,7 +579,7 @@ impl UserDict {
         let mut sorted: Vec<&UserDictEntry> = entries.iter().collect();
         sorted.sort_by(|a, b| (a.mode, &a.key, &a.word).cmp(&(b.mode, &b.key, &b.word)));
         for e in sorted {
-            for b in e.key.bytes().chain(e.word.bytes()).chain(e.spaced.bytes()) {
+            for b in e.key.bytes().chain(e.word.bytes()).chain(e.spaced.bytes()).chain(e.splits.bytes()) {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
@@ -565,7 +685,7 @@ impl UserDict {
             wk.sort_by(|a, b| a.0.cmp(b.0));
             for (word, count) in wk {
                 if let Some(spaced) = self.pinyin_spaced.get(word) {
-                    Self::add_user_substr(dict, word, spaced, *count);
+                    Self::add_user_substr(dict, word, spaced, *count, self.splits.get(word));
                 }
             }
         }
@@ -631,14 +751,14 @@ impl UserDict {
                 pinyin_spaced.to_string()
             };
             if !spaced.is_empty() {
-                Self::add_user_substr(dict, word, &spaced, count);
+                Self::add_user_substr(dict, word, &spaced, count, self.splits.get(word));
             }
         }
     }
 
     /// 从词典重建词的带空格拼音（子串学习用）：整词 `word_to_pinyin` 优先；
     /// 缺则逐字 `syllable_readings_of` 最高频读音拼接；重建失败返回空串。
-    fn rebuild_spaced_pinyin(dict: &Dict, word: &str) -> String {
+    pub(crate) fn rebuild_spaced_pinyin(dict: &Dict, word: &str) -> String {
         if let Some((sp, _)) = dict.word_to_pinyin.get(word) {
             let sylls: Vec<&str> = sp.split_whitespace().collect();
             if sylls.len() == word.chars().count() {
@@ -656,29 +776,87 @@ impl UserDict {
         out.join(" ")
     }
 
-    /// 把"词 + 带空格拼音"的连续子串（长度≥2）写入 `Dict::user_substr`：
-    /// 学「星露谷物语」(xing lu gu wu yu) → xinglu→星露、xinglugu→星露谷、
-    /// lugu→露谷、wuyu→物语 …，打短拼音也能直接命中已学长词的前/中/后段。
+    /// 【v400】按拆分标签把「整段 + 连续段组合」写入 `Dict::user_substr`。
+    ///
+    /// 例：`我们一起出去玩` 的拆分是 `我们|一起|出去玩` / `我们|一起|出去|玩` 时，
+    /// 写入 `women→我们`、`yiqi→一起`、`chuqu→出去`、`womenyiqi→我们一起`、
+    /// `chuquwan→出去玩`、`yiqichuquwan→一起出去玩` …（不再写入「们一」「起出」这类
+    /// 横跨词边界的噪声子串）；没有拆分标签的旧条目仍走全子串回退，保持兼容。
     /// 权重取 max（幂等，热重载/多次 apply 不膨胀）；音节与字数必须对齐。
-    fn add_user_substr(dict: &mut Dict, word: &str, spaced: &str, count: u64) {
+    fn add_user_substr(
+        dict: &mut Dict,
+        word: &str,
+        spaced: &str,
+        count: u64,
+        splits: Option<&Vec<String>>,
+    ) {
         let sylls: Vec<&str> = spaced.split_whitespace().collect();
         let chars: Vec<char> = word.chars().collect();
         if sylls.len() != chars.len() || chars.len() < 2 {
             return;
         }
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
-        for i in 0..chars.len() {
-            for j in (i + 1)..=chars.len() {
-                if j - i < 2 {
+        // 先收集要索引的 (key, sub)，去重后一次写入。
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut used_splits = 0usize;
+        if let Some(variants) = splits {
+            for var in variants {
+                let segs: Vec<&str> = var.split('|').filter(|s| !s.is_empty()).collect();
+                if segs.len() < 2 {
                     continue;
                 }
-                let key: String = sylls[i..j].concat();
-                let sub: String = chars[i..j].iter().collect();
-                let list = dict.user_substr.entry(key).or_default();
-                match list.iter_mut().find(|(x, _)| x == &sub) {
-                    Some((_, ww)) => *ww = (*ww).max(w),
-                    None => list.push((sub, w)),
+                // 片段 → 汉字区间 [bounds[i], bounds[i+1])
+                let mut bounds: Vec<usize> = Vec::with_capacity(segs.len() + 1);
+                bounds.push(0);
+                let mut ok = true;
+                for s in &segs {
+                    let start = *bounds.last().unwrap();
+                    let end = start + s.chars().count();
+                    if end > chars.len() {
+                        ok = false;
+                        break;
+                    }
+                    let piece: String = chars[start..end].iter().collect();
+                    if piece != *s {
+                        ok = false;
+                        break;
+                    }
+                    bounds.push(end);
                 }
+                if !ok || bounds.last() != Some(&chars.len()) {
+                    continue;
+                }
+                used_splits += 1;
+                for a in 0..segs.len() {
+                    for b in (a + 1)..=segs.len() {
+                        let ci = bounds[a];
+                        let cj = bounds[b];
+                        if cj - ci < 2 {
+                            continue;
+                        }
+                        pairs.push((sylls[ci..cj].concat(), chars[ci..cj].iter().collect()));
+                    }
+                }
+            }
+        }
+        if used_splits == 0 {
+            // 旧数据/无拆分标签：保留原全子串回退（星露谷物语 → 星露/露谷/物语…）
+            for i in 0..chars.len() {
+                for j in (i + 1)..=chars.len() {
+                    if j - i < 2 {
+                        continue;
+                    }
+                    pairs.push((sylls[i..j].concat(), chars[i..j].iter().collect()));
+                }
+            }
+        }
+        pairs.sort();
+        pairs.dedup();
+        for (key, sub) in pairs {
+            let list = dict.user_substr.entry(key).or_default();
+            match list.iter_mut().find(|(x, _)| x == &sub) {
+                Some((_, ww)) => *ww = (*ww).max(w),
+                None => list.push((sub, w)),
             }
         }
     }
@@ -1099,8 +1277,13 @@ impl UserDict {
                 let mut wk: Vec<(&String, &u64)> = words.iter().collect();
                 wk.sort_by(|a, b| b.1.cmp(a.1));
                 for (word, count) in wk {
+                    // 与 from_file 同口径：单音节单字噪声条目不落盘
+                    if is_single_syllable_single_char(k, word) {
+                        continue;
+                    }
                     let sp = self.pinyin_spaced.get(word.as_str()).map(|s| s.as_str()).unwrap_or("");
-                    let _ = write!(out, "P\t{}\t{}\t{}\t{}\n", k, word, count, sp);
+                    let splits = splits_to_column(&self.splits, word);
+                    let _ = write!(out, "P\t{}\t{}\t{}\t{}\t{}\n", k, word, count, sp, splits);
                 }
             }
         }
@@ -1487,7 +1670,13 @@ impl UserDict {
                         }
                         ud.pinyin.entry(key).or_default().insert(word.clone(), count);
                         if f.len() >= 5 && !f[4].is_empty() {
-                            ud.pinyin_spaced.insert(word, f[4].to_string());
+                            ud.pinyin_spaced.insert(word.clone(), f[4].to_string());
+                        }
+                        // 【v400】第 6 列：拆分标签（多套切法用 `;` 分隔，段内 `|`）
+                        if f.len() >= 6 && !f[5].is_empty() {
+                            for v in parse_splits_str(f[5]) {
+                                add_split_variant(&mut ud.splits, &word, &v);
+                            }
                         }
                     }
                     "T" => {
@@ -1563,7 +1752,7 @@ impl UserDict {
                     return;
                 }
                 // 与 from_file 同口径：单音节单字条目是引擎默认首选的噪声，丢弃
-                if !e.key.contains(' ') && e.word.chars().count() == 1 {
+                if is_single_syllable_single_char(&e.key, &e.word) {
                     return;
                 }
                 let m = self.pinyin.entry(e.key.clone()).or_default();
@@ -1575,6 +1764,9 @@ impl UserDict {
                     self.pinyin_spaced
                         .entry(e.word.clone())
                         .or_insert_with(|| e.spaced.clone());
+                }
+                for v in parse_splits_str(&e.splits) {
+                    add_split_variant(&mut self.splits, &e.word, &v);
                 }
             }
             1 => {
@@ -1614,7 +1806,10 @@ impl UserDict {
 
 /// 个人词库的增量日志路径：与 `user_dict.yaml` 同目录固定名。
 pub fn journal_path(user_dict_path: &Path) -> std::path::PathBuf {
-    user_dict_path.with_file_name("user_dict.journal")
+    // 按词库文件名派生（user_dict.yaml → user_dict.journal），与旧实现的生产
+    // 路径完全一致；同时避免多个不同词库文件（单元测试/隔离数据目录）共用
+    // 同一份 user_dict.journal 互相污染。
+    user_dict_path.with_extension("journal")
 }
 
 /// 追加一条学习记录到 journal（O(1)，只 create/append 一行）。
@@ -1826,6 +2021,22 @@ mod tests {
         assert!(words[2..].contains(&"另一次"));
     }
 
+    /// 【v399】连续同字压缩：中文 3 连及以上归并到 2 连，非中文原样保留。
+    #[test]
+    fn test_collapse_repeated_cjk() {
+        assert_eq!(collapse_repeated_cjk("啊啊"), "啊啊");
+        assert_eq!(collapse_repeated_cjk("啊啊啊"), "啊啊");
+        assert_eq!(collapse_repeated_cjk("啊啊啊啊啊啊这个"), "啊啊这个");
+        assert_eq!(collapse_repeated_cjk("这个啊啊啊"), "这个啊啊");
+        assert_eq!(collapse_repeated_cjk("哈哈哈"), "哈哈");
+        assert_eq!(collapse_repeated_cjk("我们"), "我们");
+        assert_eq!(collapse_repeated_cjk("a啊aaa"), "a啊aaa");
+        assert!(is_repeated_cjk_word("啊啊"));
+        assert!(is_repeated_cjk_word("哈哈哈"));
+        assert!(!is_repeated_cjk_word("我们"));
+        assert!(!is_repeated_cjk_word("啊"));
+    }
+
     /// 【v385】journal：追加 → 回放幂等（max 合并）→ 前缀截断只删已覆盖部分。
     #[test]
     fn test_journal_append_replay_trim() {
@@ -1834,8 +2045,8 @@ mod tests {
         let udp = dir.join("user_dict.yaml");
         let jp = journal_path(&udp);
         let _ = fs::remove_file(&jp);
-        let e1 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 1, spaced: "ce shi".into() };
-        let e2 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 3, spaced: "ce shi".into() };
+        let e1 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 1, spaced: "ce shi".into(), splits: String::new() };
+        let e2 = UserDictEntry { mode: 0, key: "ceshi".into(), word: "测试".into(), count: 3, spaced: "ce shi".into(), splits: String::new() };
         append_journal(&jp, &e1).unwrap();
         append_journal(&jp, &e2).unwrap();
         let mut d = UserDict::new();

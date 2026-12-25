@@ -73,6 +73,8 @@ pub enum TsfRequest {
     DeleteUserEntry { mode: u8, key: String, word: String },
     /// 清空整个自学习词库（同上，内存 + 磁盘）
     ClearUserDict,
+    /// 【v399】合并自学习词库里的重复/冗余词条（同字叠词归一 + 唯一长句前缀链合并）
+    CompactUserDict {},
     /// 切换输入方案（全拼 ⇄ 双拼；PC 端不做五笔/笔画/九键，2026-10-12 定）
     CycleSchema,
     /// 设置输入方案 id：0 全拼 1 双拼（2 五笔 / 3 笔画已退役，序号保留空档不复用）
@@ -114,7 +116,7 @@ impl TsfRequest {
         use TsfRequest::*;
         match self {
             Ping | CreateSession | ReloadConfig | ClearUserDict | CycleSchema => None,
-            DeleteUserEntry { .. } | MergeUserDict { .. } => None,
+            DeleteUserEntry { .. } | MergeUserDict { .. } | CompactUserDict { .. } => None,
             KeyDown { sid, .. }
             | KeyUp { sid, .. }
             | SelectCandidate { sid, .. }
@@ -890,6 +892,10 @@ impl DesktopSession {
             self.user_dict_dirty = true;
         }
         learned
+    }
+
+    pub fn sentence_due(&self, now_ms: u64) -> bool {
+        self.sentence_enabled && self.sentence.idle_due(now_ms)
     }
 
     /// 空闲 tick（daemon 后台线程 1s 一次）：用户打完点鼠标发送/切窗，
@@ -2469,7 +2475,9 @@ impl DesktopSession {
                 self.pending_commit = Some(trig);
             } else {
                 // 符号：触发词 + 本键映射后的标点一起上屏（与「组词中按符号」同语义）
-                self.pending_commit = Some(format!("{trig}{}", map_punct(ch, self.punct_mode)));
+                let committed = format!("{trig}{}", map_punct(ch, self.punct_mode));
+                let _ = self.sentence_push(d, &committed, "", false);
+                self.pending_commit = Some(committed);
                 self.last_handled = true;
                 return self.build_response_inner(d);
             }
@@ -2500,6 +2508,9 @@ impl DesktopSession {
                 // 标点成为最近一段文本：下一段若跨语言不该和标点补空格
                 self.last_commit_text = mapped.clone();
                 self.last_commit_ms = Self::now_ms_u64();
+                // 【v398】标点是断句符：必须走 sentence_push 结算上一句，
+                // 否则片段链无限累积，空闲 tick 一次学习上万片段会卡死引擎。
+                let _ = self.sentence_push(d, &mapped, "", false);
                 self.pending_commit = Some(mapped);
                 self.last_handled = true;
                 return self.build_response_inner(d);
@@ -2864,6 +2875,7 @@ impl DesktopSession {
                     let lit = std::mem::take(&mut self.phrase_trigger);
                     self.phrase_reset();
                     if !lit.is_empty() {
+                        let _ = self.sentence_push(d, &lit, "", false);
                         self.pending_commit = Some(lit);
                     }
                     self.last_handled = true;
@@ -2921,6 +2933,7 @@ impl DesktopSession {
                     // 凭空消失；用户实测「按和触发词第二位不同的数字打不出东西」）
                     let lit = format!("{}{}", self.phrase_trigger, digit);
                     self.phrase_reset();
+                    let _ = self.sentence_push(d, &lit, "", false);
                     self.pending_commit = Some(lit);
                     self.last_handled = true;
                     return self.build_response_inner(d);

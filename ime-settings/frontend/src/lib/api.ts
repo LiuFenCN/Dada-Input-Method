@@ -79,6 +79,9 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ schema }),
     }),
+  /// 【v400】轻量方案状态（设置页轮询用：语言栏右键切方案后实时同步，不用重开设置）
+  schemaState: () =>
+    request<{ schema: number; double_pinyin_scheme: number }>("/api/schema_state"),
   extra: (x: {
     enter_selects?: boolean;
     /** 上屏后联想（v249，默认开） */
@@ -105,6 +108,7 @@ export const api = {
     input_lang?: string;
     game_mode?: boolean;
     game_process_list?: string;
+    sensitive_input_protect?: boolean;
   }) =>
     request<void>("/api/extra", { method: "PUT", body: JSON.stringify(x) }),
   keyviz: (k: {
@@ -190,6 +194,9 @@ export const api = {
     }),
   dictClear: () =>
     request<void>("/api/dict/clear", { method: "POST", body: "{}" }),
+  /** 【v399】合并重复词条：同字叠词归一 + 唯一长句前缀链并到最长词条 */
+  dictCompact: () =>
+    request<void>("/api/dict/compact", { method: "POST", body: "{}" }),
   dictImport: (name: string, content: string) =>
     request<void>("/api/dict/import", {
       method: "POST",

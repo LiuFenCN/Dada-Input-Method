@@ -18,6 +18,7 @@ import com.yuyan.imemodule.keyboard.doubleFlyMnemonicPreset
 import com.yuyan.imemodule.keyboard.doubleMSMnemonicPreset
 import com.yuyan.imemodule.keyboard.doubleNaturalMnemonicPreset
 import com.yuyan.imemodule.keyboard.doubleSogouMnemonicPreset
+import com.yuyan.imemodule.keyboard.doubleShoudaoMnemonicPreset
 import com.yuyan.imemodule.keyboard.doubleZiguangMnemonicPreset
 import com.yuyan.imemodule.keyboard.lx17MnemonicPreset
 import com.yuyan.imemodule.prefs.behavior.SkbStyleMode
@@ -502,6 +503,7 @@ class KeyboardLoaderUtil private constructor() {
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.natural -> doubleNaturalMnemonicPreset
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.sogou -> doubleSogouMnemonicPreset
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.ziguang -> doubleZiguangMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> doubleShoudaoMnemonicPreset
             else -> emptyMap()
         }
         val softKeys = mutableListOf<SoftKey>()

@@ -213,7 +213,7 @@ pub fn set_value(key: &str, value: &str) -> std::io::Result<()> {
 pub struct EngineConf {
     /// pinyin / double / wubi（英文直通由 `ascii` 单独表达，不再混进方案）
     pub mode: String,
-    /// flypy / natural / abc / mspy / sogou / ziguang / ls17
+    /// flypy / natural / abc / mspy / sogou / ziguang / ls17 / shoudao
     pub dp_scheme: String,
     /// 逗号分隔的模糊音位：zh,ch,sh,ng,hf
     pub fuzzy: String,
