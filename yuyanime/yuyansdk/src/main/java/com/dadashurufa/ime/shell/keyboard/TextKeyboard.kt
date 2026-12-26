@@ -146,6 +146,7 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             val canvas = mCanvas
             canvas?.clipRect(mDirtyRect)
             canvas?.drawColor(0x00000000, PorterDuff.Mode.CLEAR)
+            canvas?.drawColor(DadaKeyboardSkin.canvas(mActiveTheme))
             val env = instance
             mNormalKeyTextSize = env.keyTextSize
             mNormalKeyTextSizeSmall = env.keyTextSmallSize
@@ -194,16 +195,25 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
         val selectionPressed = mService?.hasSelection == true &&
                 softKey.code == InputModeSwitcher.USER_KEYCODE_SELECT_MODE
         val pressed = softKey.pressed || selectionPressed
-        val radius = if (keyRadius > 0) keyRadius.toFloat().coerceAtMost((bottom - top) / 2f) else dp(12f)
+        // 系统键盘式圆角：把 0..60 的旧键半径设置映射到 0..16dp，默认 20 → 8dp
+        val radius = if (keyRadius > 0) {
+            dp(4f + keyRadius * 0.2f).coerceAtMost((bottom - top) / 2f)
+        } else {
+            0f
+        }
 
-        // 哒哒自有按键样式：统一圆角卡片 + 轻描边，功能键/回车键分层，不再使用上游椭圆回车
+        // 哒哒自有按键样式：白色字母键 + 可辨识功能键 + 轻投影与细描边
+        mKeyBg.setStroke(0, 0)
+        if (!pressed && !accent) {
+            val drop = dp(1.6f).toInt()
+            mKeyBg.cornerRadius = radius
+            mKeyBg.setColor(DadaKeyboardSkin.keyShadow(mActiveTheme))
+            mKeyBg.setBounds(left, top + drop, right, bottom + drop)
+            mKeyBg.draw(canvas)
+        }
         mKeyBg.cornerRadius = radius
         mKeyBg.setColor(DadaKeyboardSkin.keyFill(mActiveTheme, function, accent, pressed))
-        if (isKeyBorder && !accent) {
-            mKeyBg.setStroke(dp(1), DadaKeyboardSkin.keyStroke(mActiveTheme))
-        } else {
-            mKeyBg.setStroke(0, 0)
-        }
+        mKeyBg.setStroke(dp(1), if (accent) 0x00000000 else DadaKeyboardSkin.keyStroke(mActiveTheme))
         mKeyBg.setBounds(left, top, right, bottom)
         mKeyBg.draw(canvas)
 
@@ -220,7 +230,11 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             keyIcon = null
         }
 
-        val textColor = if (accent) mActiveTheme.accentKeyTextColor else mActiveTheme.keyTextColor
+        val textColor = when {
+            accent -> mActiveTheme.accentKeyTextColor
+            function -> DadaKeyboardSkin.withAlpha(mActiveTheme.keyTextColor, 0xDD)
+            else -> mActiveTheme.keyTextColor
+        }
         val mutedColor = if (accent) DadaKeyboardSkin.withAlpha(mActiveTheme.accentKeyTextColor, 0x99) else DadaKeyboardSkin.mutedText(mActiveTheme)
 
         // 小标签统一贴右上角（数字/双拼提示），和主标签形成稳定层级

@@ -16,7 +16,6 @@ import com.dadashurufa.ime.shell.database.entry.SkbFun
 import com.dadashurufa.ime.shell.entity.SkbFunItem
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.prefs.AppPrefs
-import com.dadashurufa.ime.shell.prefs.behavior.DoublePinyinSchemaMode
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import com.dadashurufa.ime.shell.keyboard.InputView
@@ -125,53 +124,31 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
     }
 
     /**
-     * 弹出键盘界面
+     * 弹出键盘界面。
+     * 与 Web 设置「输入设置」保持同一套方案、同一顺序、同一名称：
+     * 全拼 / 双拼 / 中文9键 / 五笔86 / 笔画键盘 / 手写输入。
      */
     fun showSkbSelelctModeView() {
         val funItems: MutableList<SkbFunItem> = LinkedList()
         funItems.add(
             SkbFunItem(
-                mContext.getString(R.string.keyboard_name_t9),
-                R.drawable.selece_input_mode_py9,
-                SkbMenuMode.PinyinT9
-            )
-        )
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_cn26),
+                mContext.getString(R.string.keyboard_name_full),
                 R.drawable.selece_input_mode_py26,
                 SkbMenuMode.Pinyin26Jian
             )
         )
         funItems.add(
             SkbFunItem(
-                mContext.getString(R.string.keyboard_name_hand),
-                R.drawable.selece_input_mode_handwriting,
-                SkbMenuMode.PinyinHandWriting
-            )
-        )
-        val doublePYSchemaMode = AppPrefs.getInstance().input.doublePYSchemaMode.getValue()
-        val doublePinyinSchemaName = when (doublePYSchemaMode) {
-            DoublePinyinSchemaMode.flypy -> R.string.double_pinyin_flypy_plus
-            DoublePinyinSchemaMode.natural -> R.string.double_pinyin_natural
-            DoublePinyinSchemaMode.abc -> R.string.double_pinyin_abc
-            DoublePinyinSchemaMode.mspy -> R.string.double_pinyin_mspy
-            DoublePinyinSchemaMode.sogou -> R.string.double_pinyin_sougou
-            DoublePinyinSchemaMode.ziguang -> R.string.double_pinyin_ziguang
-            DoublePinyinSchemaMode.shoudao -> R.string.double_pinyin_shoudao
-        }
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(doublePinyinSchemaName),
+                mContext.getString(R.string.keyboard_name_double),
                 R.drawable.selece_input_mode_dpy26,
                 SkbMenuMode.Pinyin26Double
             )
         )
         funItems.add(
             SkbFunItem(
-                mContext.getString(R.string.keyboard_name_stroke),
-                R.drawable.selece_input_mode_stroke,
-                SkbMenuMode.PinyinStroke
+                mContext.getString(R.string.keyboard_name_t9),
+                R.drawable.selece_input_mode_py9,
+                SkbMenuMode.PinyinT9
             )
         )
         // 【v382】五笔86：复用 26 键布局（QWERTY），码表随包发布
@@ -182,6 +159,20 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
                 SkbMenuMode.PinyinWubi
             )
         )
+        funItems.add(
+            SkbFunItem(
+                mContext.getString(R.string.keyboard_name_stroke),
+                R.drawable.selece_input_mode_stroke,
+                SkbMenuMode.PinyinStroke
+            )
+        )
+        funItems.add(
+            SkbFunItem(
+                mContext.getString(R.string.keyboard_name_hand),
+                R.drawable.selece_input_mode_handwriting,
+                SkbMenuMode.PinyinHandWriting
+            )
+        )
         val adapter = MenuAdapter(context, funItems)
         adapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
             onKeyboardMenuClick(funItems[position])
@@ -190,14 +181,15 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
     }
 
     private fun onKeyboardMenuClick(data: SkbFunItem) {
+        val currentDouble = AppPrefs.getInstance().input.doublePYSchemaMode.getValue()
         val value = when (data.skbMenuMode) {
             SkbMenuMode.Pinyin26Jian -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_QWERTY)
-            SkbMenuMode.PinyinHandWriting -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_HANDWRITING, CustomConstant.SCHEMA_ZH_HANDWRITING)
-            SkbMenuMode.PinyinStroke -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_STROKE, CustomConstant.SCHEMA_ZH_STROKE)
-            // 【v382】五笔复用 26 键布局；saveInputMode 里 QWERTY 分支会保留 wubi schema
+            SkbMenuMode.Pinyin26Double -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + currentDouble.name)
+            SkbMenuMode.PinyinT9 -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN, CustomConstant.SCHEMA_ZH_T9)
             SkbMenuMode.PinyinWubi -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_WUBI)
-            SkbMenuMode.Pinyin26Double -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + AppPrefs.getInstance().input.doublePYSchemaMode.getValue())
-            else -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN, CustomConstant.SCHEMA_ZH_T9)
+            SkbMenuMode.PinyinStroke -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_STROKE, CustomConstant.SCHEMA_ZH_STROKE)
+            SkbMenuMode.PinyinHandWriting -> Pair(InputModeSwitcher.MASK_SKB_LAYOUT_HANDWRITING, CustomConstant.SCHEMA_ZH_HANDWRITING)
+            else -> return
         }
         InputModeSwitcher.switchModeForSetting(value)
         inputView.resetToIdleState()

@@ -474,8 +474,8 @@ textarea.field { min-height: 88px; }
           totalDicts: 3, totalEntries: 12345,
           sources: [
             { id: "", name: "自学习词库", tag: "个人", desc: "你打字时选过的词 · 可逐条管理", count: dictEntries.length, present: true, manageable: true },
-            { id: "common", name: "常用词库", tag: "自研", desc: "只读 · 静态词库", count: 12300, present: true, manageable: false },
-            { id: "rare", name: "生僻字词库", tag: "自研", desc: "只读 · 生僻字（扩展静态词库）", count: 41, present: true, manageable: false }
+            { id: "core", name: "基础词库", tag: "自研", desc: "只读 · 单字与常用词", count: 36204, present: true, manageable: false },
+            { id: "core_rare", name: "扩展词库", tag: "自研", desc: "只读 · 中低频词组（不含单字）", count: 328771, present: true, manageable: false }
           ]
         });
       },
@@ -502,7 +502,7 @@ textarea.field { min-height: 88px; }
       exportUserData: function () { toast("预览模式：导出用户数据"); return true; },
       importUserData: function () { toast("预览模式：导入用户数据"); return true; },
       aboutInfo: function () {
-        return JSON.stringify({ version: s.version, commit: "abcdef12345-dirty", buildTime: "2026-12-26T01:34:00+08:00", repo: "https://github.com/LiuFenCN/Dada-Input-Method", upstreamRepo: "https://github.com/gurecn/YuyanIme", licenseName: "GNU Affero General Public License v3.0", upstreamLicenseName: "语燕输入法 YuyanIME · BSD-3-Clause", feedbackRepo: "https://github.com/LiuFenCN/Dada-Input-Method/issues" });
+        return JSON.stringify({ version: s.version, commit: "abcdef12345-dirty", buildTime: "2026-12-26T01:34:00+08:00", repo: "https://github.com/LiuFenCN/Dada-Input-Method", licenseName: "GNU Affero General Public License v3.0", feedbackRepo: "https://github.com/LiuFenCN/Dada-Input-Method/issues" });
       },
       licenseText: function (kind) { return "（预览模式）" + kind + " 许可全文"; },
       privacyPolicy: function () { return "欢迎使用哒哒输入法。\n\n哒哒输入法不搜集、上传、分析用户任何信息。"; },
@@ -1648,7 +1648,7 @@ textarea.field { min-height: 88px; }
     if (route === "/about") rerenderKeepScroll();
   }
   function renderAbout() {
-    var a = about || { version: "", commit: "", buildTime: "", licenseName: "", upstreamLicenseName: "" };
+    var a = about || { version: "", commit: "", buildTime: "", licenseName: "" };
     var html = topbar("关于", true) + '<div class="page">';
     html += '<div class="hero" style="flex-direction:column;text-align:center;justify-content:center;gap:6px;padding-bottom:6px">' +
       '<div class="hero-logo" style="width:64px;height:64px;font-size:32px">哒</div>' +
@@ -1657,7 +1657,6 @@ textarea.field { min-height: 88px; }
       rowNav({ title: "隐私政策", sub: "权限说明与隐私承诺", action: "dadaAboutPrivacy()" }) +
       rowNav({ title: "源代码", sub: "LiuFenCN/Dada-Input-Method", action: "dadaAboutOpen('repo')" }) +
       rowNav({ title: "许可", value: esc(a.licenseName || ""), action: "dadaAboutLicense('dada','许可')" }) +
-      rowNav({ title: "上游项目", value: esc(a.upstreamLicenseName || ""), action: "dadaAboutLicense('upstream','上游项目')" }) +
       rowNav({ title: "第三方组件与数据源", sub: "词库数据来源与开源许可声明", action: "dadaAboutLicense('thirdparty','第三方组件与数据源')" })
     );
     html += group("应用版本",
@@ -1686,7 +1685,6 @@ textarea.field { min-height: 88px; }
     var repo = "";
     if (!about) { try { about = JSON.parse(bridge.aboutInfo()); } catch (e) {} }
     if (kind === "dada" && about) repo = about.repo || "";
-    if (kind === "upstream") repo = (about && about.upstreamRepo) || "https://github.com/gurecn/YuyanIme";
     modal = { type: "text", title: title, text: text, repoUrl: repo };
     renderOverlay();
   };

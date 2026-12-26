@@ -68,13 +68,13 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
 
     private fun barBg(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadii = floatArrayOf(dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), 0f, 0f, 0f, 0f)
+        cornerRadii = floatArrayOf(dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), 0f, 0f, 0f, 0f)
         setColor(DadaKeyboardSkin.barSurface(ThemeManager.activeTheme))
     }
 
     private fun softCircleBg(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        setColor(DadaKeyboardSkin.softSurface(ThemeManager.activeTheme))
+        setColor(DadaKeyboardSkin.iconButtonBg(ThemeManager.activeTheme))
     }
 
     fun initialize(cvListener: CandidateViewListener) {
@@ -142,8 +142,8 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         var candidatesHeight = instance.heightForCandidates
         mComposingView.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, instance.heightForcomposing)
         mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams((candidatesHeight * 0.76f).toInt(), (candidatesHeight * 0.76f).toInt(), 0f).apply { marginEnd = dp(8) }
-        mRightArrowBtn.setPadding(dp(9), dp(9), dp(9), dp(9))
+        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams((candidatesHeight * 0.66f).toInt(), (candidatesHeight * 0.66f).toInt(), 0f).apply { marginEnd = dp(8) }
+        mRightArrowBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
         mRightArrowBtn.background = softCircleBg()
         candidatesData.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, candidatesHeight)
         mRightArrowBtn.setOnClickListener { view: View ->
@@ -248,14 +248,18 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
         var menuHeight = (instance.heightForCandidatesArea * 0.8).toInt()
         mFlowerType.textSize = instance.candidateTextSize
-        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.9f).toInt(), (menuHeight * 0.9f).toInt(), 0f).apply { marginStart = dp(8) }
-        mIvMenuSetting.setPadding(dp(7), dp(7), dp(7), dp(7))
+        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.72f).toInt(), (menuHeight * 0.72f).toInt(), 0f).apply { marginStart = dp(8) }
+        mIvMenuSetting.setPadding(dp(8), dp(8), dp(8), dp(8))
         mIvMenuSetting.background = softCircleBg()
-        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.76f).toInt(), (menuHeight * 0.76f).toInt(), 0f).apply { marginEnd = dp(8) }
-        mMenuRightArrowBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
+        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.64f).toInt(), (menuHeight * 0.64f).toInt(), 0f).apply { marginEnd = dp(8) }
+        mMenuRightArrowBtn.setPadding(dp(11), dp(11), dp(11), dp(11))
         mMenuRightArrowBtn.background = softCircleBg()
         mLlContainer.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight,0f)
         mRVContainerMenu.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight, 1f)
+        mIvMenuSetting.drawable?.setTint(ThemeManager.activeTheme.accentKeyBackgroundColor)
+        val mutedIcon = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
+        mMenuRightArrowBtn.drawable?.setTint(mutedIcon)
+        mRightArrowBtn.drawable?.setTint(mutedIcon)
         mCandidatesMenuAdapter.notifyChanged()  // 点击下拉菜单后，需要刷新菜单栏
     }
 
@@ -432,7 +436,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         val muted = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
         mRightArrowBtn.drawable.setTint(muted)
         mMenuRightArrowBtn.drawable.setTint(muted)
-        mIvMenuSetting.drawable.setTint(textColor)
+        mIvMenuSetting.drawable.setTint(ThemeManager.activeTheme.accentKeyBackgroundColor)
         mCandidatesAdapter.notifyChanged()
         mCandidatesMenuAdapter.notifyChanged()
         mFlowerType.setTextColor(textColor)

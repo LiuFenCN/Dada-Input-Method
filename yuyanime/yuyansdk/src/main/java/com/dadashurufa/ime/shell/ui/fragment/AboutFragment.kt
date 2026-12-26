@@ -121,14 +121,7 @@ class AboutFragment : PreferenceFragmentCompat() {
             addPreference(R.string.license, CustomConstant.LICENSE_NAME) {
                 showLicenseDialog(R.string.license, R.raw.dada_license)
             }
-            // 上游署名：语燕输入法为 BSD-3-Clause，须保留版权与许可声明。
-            addPreference(R.string.upstream_project, CustomConstant.UPSTREAM_LICENSE_NAME) {
-                showLicenseDialog(
-                    R.string.upstream_project,
-                    R.raw.upstream_license,
-                    CustomConstant.UPSTREAM_REPO
-                )
-            }
+            // 框架遗产代码的 BSD-3-Clause 署名与全文已并入「第三方组件与数据源」，不再单列上游项目。
             addPreference(
                 R.string.third_party_notice,
                 getString(R.string.third_party_notice_summary)

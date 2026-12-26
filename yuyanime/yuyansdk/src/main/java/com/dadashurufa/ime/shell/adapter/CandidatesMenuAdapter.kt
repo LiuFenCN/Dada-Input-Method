@@ -79,13 +79,12 @@ class CandidatesMenuAdapter(context: Context?) : RecyclerView.Adapter<Candidates
             holder.entranceIconImageView?.layoutParams = lp
         }
         holder.entranceIconImageView?.padding = mMenuPadding.coerceAtLeast((size * 0.22f).toInt())
-        holder.bg.cornerRadius = size * 0.34f
+        holder.bg.cornerRadius = size * 0.42f
         holder.bg.setColor(
-            if (selected) DadaKeyboardSkin.candidateActiveBg(activeTheme)
-            else DadaKeyboardSkin.softSurface(activeTheme)
+            if (selected) DadaKeyboardSkin.candidateActiveBg(activeTheme) else 0x00000000
         )
         holder.entranceIconImageView?.setImageResource(item.funImgResource)
-        val color = if (selected) activeTheme.accentKeyBackgroundColor else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xE0)
+        val color = if (selected) activeTheme.accentKeyBackgroundColor else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xC8)
         holder.entranceIconImageView?.getDrawable()?.setTint(color)
         if (mOnItemClickListener != null) {
             holder.itemView.setOnClickListener { v: View? ->

@@ -78,8 +78,9 @@ class EnvironmentSingleton private constructor() {
         skbHeight = (screenHeightVertical * keyboardHeightRatio).toInt()
         heightForcomposing = (screenHeightVertical * candidatesHeightRatio *
                 AppPrefs.getInstance().keyboardSetting.candidateTextSize.getValue() / 100f).toInt()
-        heightForCandidates = (heightForcomposing * 1.9).toInt()
-        heightForCandidatesArea = (heightForcomposing * 2.9).toInt()
+        // 哒哒自有节奏：候选区收紧，候选字约 21-22sp，避免候选行吃掉半个键盘
+        heightForCandidates = (heightForcomposing * 1.55).toInt()
+        heightForCandidatesArea = (heightForcomposing * 2.55).toInt()
         composingTextSize = DevicesUtils.px2sp (heightForcomposing)
         candidateTextSize = DevicesUtils.px2sp (heightForCandidates)
         heightForFullDisplayBar = (heightForCandidatesArea * 0.7f).toInt()

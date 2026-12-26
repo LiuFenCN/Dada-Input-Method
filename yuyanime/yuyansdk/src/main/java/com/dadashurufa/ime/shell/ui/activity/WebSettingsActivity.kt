@@ -3,6 +3,7 @@ package com.dadashurufa.ime.shell.ui.activity
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -68,6 +69,19 @@ import java.util.zip.ZipOutputStream
  */
 @SuppressLint("SetJavaScriptEnabled")
 open class WebSettingsActivity : AppCompatActivity() {
+
+    companion object {
+        private const val EXTRA_ROUTE = "dada_settings_route"
+
+        /** 键盘工具栏 / 外部入口统一走 Web 设置壳，可带二级页路由，例如 "/feedback"。 */
+        fun start(context: Context, route: String? = null) {
+            val intent = Intent(context, WebSettingsActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!route.isNullOrBlank()) putExtra(EXTRA_ROUTE, route)
+            }
+            context.startActivity(intent)
+        }
+    }
 
     private lateinit var webView: WebView
     private lateinit var root: FrameLayout
@@ -289,7 +303,9 @@ open class WebSettingsActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl("file:///android_asset/settings/index.html")
+        val route = intent?.getStringExtra(EXTRA_ROUTE)
+        val suffix = if (!route.isNullOrBlank()) "#$route" else ""
+        webView.loadUrl("file:///android_asset/settings/index.html$suffix")
     }
 
     override fun onResume() {
@@ -968,17 +984,25 @@ open class WebSettingsActivity : AppCompatActivity() {
                 val arr = JSONArray(countsJson)
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id")
                     val present = o.optBoolean("present", true)
                     val rare = o.optBoolean("rare", false)
                     val count = o.optInt("count", 0)
+                    val name = when (id) {
+                        "core" -> "基础词库"
+                        "core_rare" -> "扩展词库"
+                        else -> o.optString("name")
+                    }
                     val desc = when {
                         !present -> "未随包提供"
-                        rare -> "只读 · 生僻字（扩展静态词库）"
+                        id == "core" -> "只读 · 单字与常用词"
+                        id == "core_rare" -> "只读 · 中低频词组（不含单字）"
+                        rare -> "只读 · 静态词库"
                         else -> "只读 · 静态词库"
                     }
                     val item = JSONObject()
-                    item.put("id", o.optString("id"))
-                    item.put("name", o.optString("name"))
+                    item.put("id", id)
+                    item.put("name", name)
                     item.put("tag", "自研")
                     item.put("desc", desc)
                     item.put("count", count)
@@ -1144,9 +1168,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             o.put("commit", BuildConfig.AppCommitHead)
             o.put("buildTime", BuildConfig.AppBuildTime)
             o.put("repo", CustomConstant.YUYAN_IME_REPO)
-            o.put("upstreamRepo", CustomConstant.UPSTREAM_REPO)
             o.put("licenseName", CustomConstant.LICENSE_NAME)
-            o.put("upstreamLicenseName", CustomConstant.UPSTREAM_LICENSE_NAME)
             o.put("feedbackRepo", CustomConstant.FEEDBACK_TXC_REPO)
             return o.toString()
         }

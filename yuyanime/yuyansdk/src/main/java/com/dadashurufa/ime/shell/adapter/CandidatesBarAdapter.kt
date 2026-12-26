@@ -52,16 +52,12 @@ class CandidatesBarAdapter(context: Context?) :
             Typeface.DEFAULT,
             if (active || position == 0) Typeface.BOLD else Typeface.NORMAL
         )
-        // 候选词做成轻胶囊：当前高亮项带强调底色，首候选加粗，其余保持留白
+        // 候选词直接排在画布上，仅当前激活项带强调底色；首候选靠加粗突出
         holder.bg.setColor(
-            when {
-                active -> DadaKeyboardSkin.candidateActiveBg(activeTheme)
-                position == 0 -> DadaKeyboardSkin.softSurface(activeTheme)
-                else -> 0x00000000
-            }
+            if (active) DadaKeyboardSkin.candidateActiveBg(activeTheme) else 0x00000000
         )
         holder.textView.setPadding(
-            (12 * density).toInt(), 0, (12 * density).toInt(), 0
+            (11 * density).toInt(), 0, (11 * density).toInt(), 0
         )
         if (mOnItemClickListener != null) {
             holder.textView.setOnClickListener { view: View? ->

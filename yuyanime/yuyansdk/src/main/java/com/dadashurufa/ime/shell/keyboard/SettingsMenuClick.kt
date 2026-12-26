@@ -9,8 +9,8 @@ import com.dadashurufa.ime.shell.prefs.AppPrefs
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.prefs.behavior.SymbolMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
-import com.dadashurufa.ime.shell.utils.AppUtil
 import com.dadashurufa.ime.shell.utils.KeyboardLoaderUtil
+import com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity
 import com.dadashurufa.ime.shell.keyboard.container.CandidatesContainer
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
 import com.dadashurufa.ime.shell.keyboard.container.SettingsContainer
@@ -43,9 +43,7 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             KeyboardManager.instance.clearKeyboard()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Feedback -> {
-            AppUtil.launchSettingsToKeyboard(Launcher.instance.context)
-        }
+        SkbMenuMode.Feedback -> WebSettingsActivity.start(Launcher.instance.context, "/feedback")
         SkbMenuMode.NumberRow -> {
             val abcNumberLine = AppPrefs.getInstance().keyboardSetting.abcNumberLine.getValue()
             AppPrefs.getInstance().keyboardSetting.abcNumberLine.setValue(!abcNumberLine)
@@ -84,8 +82,8 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             Kernel.nativeUpdateImeOption()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Handwriting -> AppUtil.launchSettingsToHandwriting(Launcher.instance.context)
-        SkbMenuMode.Settings -> AppUtil.launchSettings(Launcher.instance.context)
+        SkbMenuMode.Handwriting -> WebSettingsActivity.start(Launcher.instance.context, "/handwriting")
+        SkbMenuMode.Settings -> WebSettingsActivity.start(Launcher.instance.context)
         SkbMenuMode.OneHanded -> {
             AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.setValue(!AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.getValue())
             EnvironmentSingleton.instance.initData()

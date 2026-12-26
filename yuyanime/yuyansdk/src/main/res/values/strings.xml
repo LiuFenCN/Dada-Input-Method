@@ -195,8 +195,7 @@
     <string name="privacy_policy_cancel">拒绝</string>
     <string name="license">开放许可</string>
     <string name="github_repo">GitHub 仓库</string>
-    <string name="upstream_project">上游项目</string>
-    <!-- 【许可合规】随包分发的许可全文（res/raw），离线可读。
+        <!-- 【许可合规】随包分发的许可全文（res/raw），离线可读。
          BSD-3 第 2 条要求二进制分发"reproduce"版权声明与免责声明，
          仅给网址不算，故在应用内直接展示全文。 -->
     <string name="third_party_notice">第三方组件与数据源</string>
@@ -334,6 +333,8 @@
 
     <string name="keyboard_name_t9">中文9键</string>
     <string name="keyboard_name_cn26">拼音全键</string>
+    <string name="keyboard_name_full">全拼</string>
+    <string name="keyboard_name_double">双拼</string>
     <string name="keyboard_name_hand">手写输入</string>
     <string name="keyboard_name_stroke">笔画键盘</string>
     <string name="keyboard_name_wubi">五笔86</string>

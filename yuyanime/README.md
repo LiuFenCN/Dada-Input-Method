@@ -72,4 +72,3 @@ keyPassword=testPassword
 - [小企鹅输入法](https://github.com/fcitx5-android/fcitx5-android)
 - [雾凇拼音](https://github.com/iDvel/rime-ice)
 - [白霜拼音](https://github.com/gaboolic/rime-frost)
-- [YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause License）
