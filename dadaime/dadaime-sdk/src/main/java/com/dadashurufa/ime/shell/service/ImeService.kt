@@ -63,6 +63,11 @@ class ImeService : InputMethodService() {
         @Volatile var instance: ImeService? = null
             private set
     }
+
+    /** 键盘窗口是否真实显示（不能依赖 isInputViewShown：键盘收起后它可能仍为 true）。 */
+    var isKeyboardWindowVisible = false
+        private set
+    private var consumeBackKeyUp = false
     /** 语音识别器（长按空格直呼，无弹窗；SpeechRecognizer 本身不显示任何 UI） */
     private var voiceRecognizer: SpeechRecognizer? = null
     private var isHardwareKeyboard = false
@@ -367,6 +372,17 @@ class ImeService : InputMethodService() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // 返回键：只有键盘窗口真实显示时才由输入法消费（收起键盘并同时吃掉 up）。
+        // 键盘收起后必须放行给系统/当前应用；否则系统手势注入的返回键会被输入法吞掉，
+        // 表现为安装输入法后左右滑动返回在全局都失效。
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (!isKeyboardWindowVisible) return false
+            if (event.repeatCount == 0) {
+                consumeBackKeyUp = true
+                requestHideSelf(0)
+            }
+            return true
+        }
         // 0 != event.getRepeatCount()  长按物理按键或 Shift/Meta/Ctrl的组合按键时，交由系统处理;有个特殊组合键：Ctrl+SPACE切换语言
         return if (0 != event.repeatCount || event.isShiftPressed || event.isMetaPressed) super.onKeyDown(keyCode, event)
         else if(event.isCtrlPressed && keyCode != KeyEvent.KEYCODE_SPACE)super.onKeyDown(keyCode, event)
@@ -376,6 +392,13 @@ class ImeService : InputMethodService() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (consumeBackKeyUp) {
+                consumeBackKeyUp = false
+                return true
+            }
+            return false
+        }
         return if (0 != event.repeatCount || event.isShiftPressed || event.isMetaPressed) super.onKeyDown(keyCode, event)
         else if(event.isCtrlPressed && keyCode != KeyEvent.KEYCODE_SPACE)super.onKeyDown(keyCode, event)
         else if (isSoftKeyboard) (mInputView?.processKeyUp(event) ?: false) || super.onKeyUp(keyCode, event)
@@ -471,6 +494,8 @@ class ImeService : InputMethodService() {
 
     override fun onWindowShown() {
         android.util.Log.i("IME_DEBUG", "onWindowShown() isSoftKeyboard=$isSoftKeyboard")
+        isKeyboardWindowVisible = true
+        consumeBackKeyUp = false
         if (isSoftKeyboard) mInputView?.onWindowShown()
         // 【v290】模糊范围修正必须在这里再打一次：InputMethodService 每次展示输入
         // 窗口都会按系统策略重设一次 Window 的 layout（MATCH_PARENT），onCreate 里
@@ -481,6 +506,7 @@ class ImeService : InputMethodService() {
 
     override fun onWindowHidden() {
         android.util.Log.i("IME_DEBUG", "onWindowHidden()")
+        isKeyboardWindowVisible = false
         if(isSoftKeyboard) mInputView?.onWindowHidden()
         super.onWindowHidden()
     }

@@ -11,8 +11,6 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
-import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -427,7 +425,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_APOSTROPHE, KeyEvent.KEYCODE_SPACE,
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_BACK -> return true
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DEL -> return true
         }
         return false
     }
@@ -497,7 +495,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     // 系统按键只处理返回键，当点击返回键且软键盘显示时，隐藏键盘并消费事件
     private fun processSystemKeys(event: KeyEvent): Boolean {
         return when (event.keyCode) {
-            KeyEvent.KEYCODE_BACK -> if (service.isInputViewShown) { requestHideSelf(); true } else false
+            KeyEvent.KEYCODE_BACK -> if (service.isKeyboardWindowVisible) { requestHideSelf(); true } else false
             else -> false
         }
     }
@@ -1068,15 +1066,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private fun initNavbarBackground(service: ImeService) {
         service.window.window?.also { win ->
             WindowCompat.setDecorFitsSystemWindows(win, false)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                @Suppress("DEPRECATION")
-                win.navigationBarColor = Color.TRANSPARENT
-            } else {
-                win.insetsController?.apply {
-                    hide(WindowInsets.Type.navigationBars())
-                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                }
-            }
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = Color.TRANSPARENT
+            // 只把窗口内容延伸到导航栏区域并透明绘制，保持系统导航栏可见；
+            // 输入法窗口不主动隐藏系统导航栏，避免影响全面屏手势和导航栏状态。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) win.isNavigationBarContrastEnforced = false
         }
 
