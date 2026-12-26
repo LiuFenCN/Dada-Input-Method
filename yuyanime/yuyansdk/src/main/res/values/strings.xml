@@ -405,6 +405,7 @@
     <string name="restart_notify_msg">应用已被重启，点击此处打开</string>
 
     <string name="keyboard_style_mod">键盘风格</string>
+    <string name="keyboard_style_mod_dada">哒哒默认</string>
     <string name="keyboard_style_mod_yuyan">默认</string>
     <string name="keyboard_style_mod_google">谷歌</string>
     <string name="keyboard_style_mod_samsung">三星</string>

@@ -61,7 +61,9 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
     private val mSideSymbolsPinyin:List<SideSymbol>
     // 九键左侧拼音栏：复用同一个 Adapter，避免每次按键/退格 setAdapter(null)+新建导致整栏回收重绘
     private var mPrefixAdapter: PrefixAdapter? = null
+    private var mPrefixAttached: Boolean = false
     private var mLastPrefixItems: Array<String>? = null
+    private var mLastPrefixPinyin: Boolean? = null
     private var mPrefixClickTargets: Array<T9ClickTarget> = emptyArray()
     private var mPrefixIsPinyin: Boolean = false
     // 键盘、候选词界面上符号(T9左侧、手写右侧)、候选拼音ListView
@@ -191,9 +193,11 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
         // 而旧 ViewHolder 还显示着上一批内容，那一次点击就会把新目标配到旧文字上。
         mPrefixClickTargets = clickTargets
         mPrefixIsPinyin = isPinyin
-        val changed = mLastPrefixItems?.let { !it.contentEquals(items) } ?: true
+        val changed = (mLastPrefixItems?.let { !it.contentEquals(items) } ?: true) ||
+            mLastPrefixPinyin != isPinyin
         mLastPrefixItems = items
-        val adapter = mPrefixAdapter ?: PrefixAdapter(context, items).also { created ->
+        mLastPrefixPinyin = isPinyin
+        val adapter = mPrefixAdapter ?: PrefixAdapter(context, items, hasSyll).also { created ->
             mPrefixAdapter = created
             mRVLeftPrefix.setOnItemClickListener { _: View?, position: Int ->
                 if (mPrefixIsPinyin) {
@@ -213,10 +217,13 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
                 }
             }
         }
-        if (mRVLeftPrefix.adapter !== adapter) {
+        // 注意：SwipeRecyclerView.setAdapter 后 getAdapter() 返回的是内部 AdapterWrapper，
+        // 不是 PrefixAdapter 本身，不能用 `adapter !== adapter` 判断是否已挂载。
+        if (!mPrefixAttached) {
             mRVLeftPrefix.adapter = adapter
+            mPrefixAttached = true
         } else if (changed) {
-            adapter.updateItems(items)
+            adapter.updateItems(items, hasSyll)
             if (mRVLeftPrefix.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
                 mRVLeftPrefix.scrollToPosition(0)
             }

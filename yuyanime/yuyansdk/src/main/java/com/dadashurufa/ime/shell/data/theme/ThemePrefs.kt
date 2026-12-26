@@ -39,21 +39,15 @@ class ThemePrefs(sharedPreferences: SharedPreferences) :
         it.register()
     }
 
+    // 键盘外观只保留哒哒自有设计；不再提供语燕 / 谷歌 / 三星风格切换。
+    // 旧配置值由 SkbStyleMode.decode 统一迁移到 Dada。
     val skbStyleMode = list(
         R.string.keyboard_style_mod,
         "keyboard_style_mod",
-        SkbStyleMode.Yuyan,
+        SkbStyleMode.Dada,
         SkbStyleMode,
-        listOf(
-            SkbStyleMode.Yuyan,
-            SkbStyleMode.Google,
-            SkbStyleMode.Samsung
-        ),
-        listOf(
-            R.string.keyboard_style_mod_yuyan,
-            R.string.keyboard_style_mod_google,
-            R.string.keyboard_style_mod_samsung,
-        )
+        listOf(SkbStyleMode.Dada),
+        listOf(R.string.keyboard_style_mod_dada)
     )
 
     val followSystemDayNightTheme = switch(

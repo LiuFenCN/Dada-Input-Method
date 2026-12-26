@@ -415,7 +415,7 @@ textarea.field { min-height: 88px; }
         show_virtual_keyboard_with_external: false,
         keyboard_font_bold_enable: true, keyboard_font_size: 100, keyboard_symbol_show_enable: true,
         keyboard_symbol_slide_up_mod: "MEDIUM", key_border: true, keyboard_key_margin_x: 10,
-        keyboard_key_margin_y: 20, key_radius: 20, keyboard_style_mod: "Yuyan",
+        keyboard_key_margin_y: 20, key_radius: 20, keyboard_style_mod: "Dada",
         follow_system_dark_mode: true, full_display_keyboard_enable: true,
         full_display_key_mode_left: "SwitchIme", full_display_key_mode_right: "Clipboard",
         full_display_center_mode: "MoveCursor", clipboard_enable: true, clipboard_suggestion: true,
@@ -959,8 +959,7 @@ textarea.field { min-height: 88px; }
     html += group("主题设置",
       rowSwitch({ title: "跟随系统深浅色", sub: "开启后按系统深色模式自动切换亮色 / 暗色主题", key: "follow_system_dark_mode", def: true }) +
       themeSelectRow("light", "亮色模式主题", state.lightTheme || "", !follow) +
-      themeSelectRow("dark", "暗色模式主题", state.darkTheme || "", !follow) +
-      rowSelect({ title: "键盘风格", sub: "键盘候选栏与功能键布局风格", key: "keyboard_style_mod", def: "Yuyan", options: [["Yuyan", "语燕风格"], ["Google", "谷歌风格"], ["Samsung", "三星风格"]] })
+      themeSelectRow("dark", "暗色模式主题", state.darkTheme || "", !follow)
     );
     html += group("键盘外观",
       rowSwitch({ title: "键盘字体加粗", sub: "按键字母与候选文字使用粗体", key: "keyboard_font_bold_enable", def: true }) +

@@ -1,6 +1,8 @@
 package com.dadashurufa.ime.shell.view
 
 import android.content.Context
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
@@ -31,6 +33,7 @@ import com.dadashurufa.ime.shell.prefs.behavior.KeyboardOneHandedMod
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.service.DecodingInfo
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton.Companion.instance
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.keyboard.container.CandidatesContainer
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
@@ -63,6 +66,17 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private lateinit var candidatesData: LinearLayout //候选词视图
     private var activeCandNo:Int = 0
 
+    private fun barBg(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadii = floatArrayOf(dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), 0f, 0f, 0f, 0f)
+        setColor(DadaKeyboardSkin.barSurface(ThemeManager.activeTheme))
+    }
+
+    private fun softCircleBg(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(DadaKeyboardSkin.softSurface(ThemeManager.activeTheme))
+    }
+
     fun initialize(cvListener: CandidateViewListener) {
         mCvListener = cvListener
         initMenuView()
@@ -78,7 +92,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             }
             mComposingView = TextView(context).apply {
                 includeFontPadding = false
-                setPadding(dp(10), 0, dp(10), 0)
+                setPadding(dp(16), 0, dp(16), 0)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                setTextColor(DadaKeyboardSkin.mutedText(ThemeManager.activeTheme))
+                maxLines = 1
             }
             candidatesData = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -93,6 +110,8 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                 layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
                 layoutManager =
                     CustomLinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
+                setPadding(dp(8), 0, dp(4), 0)
+                clipToPadding = false
             }
             mCandidatesAdapter = CandidatesBarAdapter(context)
             mCandidatesAdapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
@@ -114,6 +133,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             })
             mCandidatesDataContainer.addView(mComposingView)
             mCandidatesDataContainer.addView(candidatesData)
+            mCandidatesDataContainer.background = barBg()
             this.addView(mCandidatesDataContainer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         } else {
             (mRightArrowBtn.parent as ViewGroup).removeView(mRightArrowBtn)
@@ -121,7 +141,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
         var candidatesHeight = instance.heightForCandidates
         mComposingView.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, instance.heightForcomposing)
-        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams(candidatesHeight, candidatesHeight, 0f).apply { marginEnd = dp(10) }
+        mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams((candidatesHeight * 0.76f).toInt(), (candidatesHeight * 0.76f).toInt(), 0f).apply { marginEnd = dp(8) }
+        mRightArrowBtn.setPadding(dp(9), dp(9), dp(9), dp(9))
+        mRightArrowBtn.background = softCircleBg()
         candidatesData.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, candidatesHeight)
         mRightArrowBtn.setOnClickListener { view: View ->
             when (val level = (view as ImageView).drawable.level) {
@@ -141,7 +164,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             candidatesData.addView(mRVCandidates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, candidatesHeight, 1f))
             candidatesData.addView(mRightArrowBtn)
         }
-        mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, instance.composingTextSize)
+        mComposingView.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
         mCandidatesAdapter.notifyChanged()
     }
 
@@ -217,6 +240,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             mCandidatesMenuContainer.addView(mLlContainer)
             mCandidatesMenuContainer.addView(mRVContainerMenu)
             mCandidatesMenuContainer.addView(mMenuRightArrowBtn)
+            mCandidatesMenuContainer.background = barBg()
             this.addView(
                 mCandidatesMenuContainer,
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -224,8 +248,12 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
         var menuHeight = (instance.heightForCandidatesArea * 0.8).toInt()
         mFlowerType.textSize = instance.candidateTextSize
-        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams(menuHeight, menuHeight, 0f).apply { marginStart = dp(10) }
-        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams(menuHeight, menuHeight, 0f).apply { marginEnd = dp(10) }
+        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.9f).toInt(), (menuHeight * 0.9f).toInt(), 0f).apply { marginStart = dp(8) }
+        mIvMenuSetting.setPadding(dp(7), dp(7), dp(7), dp(7))
+        mIvMenuSetting.background = softCircleBg()
+        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.76f).toInt(), (menuHeight * 0.76f).toInt(), 0f).apply { marginEnd = dp(8) }
+        mMenuRightArrowBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
+        mMenuRightArrowBtn.background = softCircleBg()
         mLlContainer.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight,0f)
         mRVContainerMenu.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight, 1f)
         mCandidatesMenuAdapter.notifyChanged()  // 点击下拉菜单后，需要刷新菜单栏
@@ -394,10 +422,16 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     fun updateTheme(textColor: Int) {
         initMenuView()
         initCandidateView()
+        mCandidatesDataContainer.background = barBg()
+        mCandidatesMenuContainer.background = barBg()
+        mIvMenuSetting.background = softCircleBg()
+        mRightArrowBtn.background = softCircleBg()
+        mMenuRightArrowBtn.background = softCircleBg()
         mIvMenuSetting.setImageResource(R.drawable.sdk_level_candidates_menu_left)
-        mComposingView.setTextColor(textColor)
-        mRightArrowBtn.drawable.setTint(textColor)
-        mMenuRightArrowBtn.drawable.setTint(textColor)
+        mComposingView.setTextColor(DadaKeyboardSkin.mutedText(ThemeManager.activeTheme))
+        val muted = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
+        mRightArrowBtn.drawable.setTint(muted)
+        mMenuRightArrowBtn.drawable.setTint(muted)
         mIvMenuSetting.drawable.setTint(textColor)
         mCandidatesAdapter.notifyChanged()
         mCandidatesMenuAdapter.notifyChanged()

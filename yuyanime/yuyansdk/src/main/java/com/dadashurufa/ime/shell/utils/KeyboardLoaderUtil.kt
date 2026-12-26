@@ -37,7 +37,11 @@ class KeyboardLoaderUtil private constructor() {
     }
 
     private fun loadBaseSkb(skbValue: Int): SoftKeyboard {
-        skbStyleMode = ThemeManager.prefs.skbStyleMode.getValue()
+        // 哒哒自有设计沿用同一套按键坐标/功能键数据，具体外观由 TextKeyboard + DadaKeyboardSkin 绘制。
+        skbStyleMode = when (ThemeManager.prefs.skbStyleMode.getValue()) {
+            SkbStyleMode.Dada -> SkbStyleMode.Yuyan
+            else -> ThemeManager.prefs.skbStyleMode.getValue()
+        }
         mSkbValue = skbValue
         // shift键状态
         // 直输状态
@@ -275,6 +279,7 @@ class KeyboardLoaderUtil private constructor() {
             }
         }
         val numberLineSkb = when(skbStyleMode){
+            SkbStyleMode.Dada -> numberLine
             SkbStyleMode.Yuyan -> numberLine
             SkbStyleMode.Samsung -> numberLine
             SkbStyleMode.Google -> numberLine
