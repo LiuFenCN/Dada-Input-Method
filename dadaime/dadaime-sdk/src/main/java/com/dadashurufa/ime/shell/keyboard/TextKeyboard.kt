@@ -248,6 +248,11 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             canvas.drawText(keyLabelSmall, x, y, mPaint)
         }
 
+        // Cache mnemonic lines before drawing (9-key double pinyin hints may be multi-line)
+        val mnemonicLines = if (keyboardMnemonic && !TextUtils.isEmpty(keyMnemonic)) {
+            keyMnemonic.split('\n').filter { it.isNotEmpty() }
+        } else emptyList()
+
         if (keyIcon != null) {
             val iconMax = min((right - left) * 0.42f, (bottom - top) * 0.44f).coerceAtLeast(dp(18f))
             val iw = keyIcon.intrinsicWidth.coerceAtLeast(1)
@@ -273,20 +278,35 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             val hasSmallTop = keyboardSymbol && !TextUtils.isEmpty(keyLabelSmall)
             val cx = (left + right) / 2f
             val cy = (top + bottom) / 2f + if (hasSmallTop) mNormalKeyTextSize * 0.06f else 0f
+            // 多行双拼提示时把主标签略上移，避免与底部两行韵母提示重叠
+            val labelShift = if (mnemonicLines.size > 1) mNormalKeyTextSizeSmall * 0.42f else 0f
             val x = cx - mPaint.measureText(keyLabel) / 2f
-            val y = cy - (fm.ascent + fm.descent) / 2f
+            val y = cy - labelShift - (fm.ascent + fm.descent) / 2f
             canvas.drawText(keyLabel, x, y, mPaint)
         }
 
-        if (keyboardMnemonic && !TextUtils.isEmpty(keyMnemonic)) {
+        if (mnemonicLines.isNotEmpty()) {
             mPaint.color = mutedColor
             mPaint.typeface = Typeface.DEFAULT
-            mPaint.textSize = mNormalKeyTextSizeSmall.toFloat() * 0.70f
-            val fm = mPaint.fontMetrics
+            val baseSize = mNormalKeyTextSizeSmall.toFloat() * if (mnemonicLines.size > 1) 0.66f else 0.70f
+            val lineStep = baseSize * 1.10f
             val cx = (left + right) / 2f
-            val x = cx - mPaint.measureText(keyMnemonic) / 2f
-            val y = bottom - dp(5f) - fm.descent
-            canvas.drawText(keyMnemonic, x, y, mPaint)
+            val maxWidth = (right - left) - dp(8f)
+            var baseline = bottom - dp(5f)
+            for (i in mnemonicLines.indices.reversed()) {
+                val line = mnemonicLines[i]
+                mPaint.textSize = baseSize
+                val lineWidth = mPaint.measureText(line)
+                if (lineWidth > maxWidth && lineWidth > 0f) {
+                    mPaint.textSize = (baseSize * maxWidth / lineWidth)
+                        .coerceAtLeast(mNormalKeyTextSizeSmall * 0.34f)
+                }
+                val fm = mPaint.fontMetrics
+                val x = cx - mPaint.measureText(line) / 2f
+                val y = baseline - fm.descent
+                canvas.drawText(line, x, y, mPaint)
+                baseline -= lineStep
+            }
         }
     }
 

@@ -209,6 +209,45 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         wrapper.addView(mSwitchTabs)
+        if (mSwitchCategory == 1) {
+            // 全键双拼 / 九键双拼是双拼页内的二级布局分类，用分段控件与下方 7 套方案按钮区分层级。
+            val isT9Layout = CustomConstant.isT9DoubleSchema(rimeValue)
+            val seg = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)).apply {
+                    setMargins(dp(10), dp(0), dp(10), dp(2))
+                }
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(DadaKeyboardSkin.tileFill(activeTheme, false))
+                }
+            }
+            listOf("全键双拼" to false, "九键双拼" to true).forEach { (title, t9) ->
+                val selected = isT9Layout == t9
+                val tv = TextView(context).apply {
+                    text = title
+                    gravity = Gravity.CENTER
+                    textSize = 12f
+                    setTypeface(typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                    background = if (selected) GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(activeTheme.accentKeyBackgroundColor)
+                    } else null
+                    setTextColor(
+                        if (selected) activeTheme.accentKeyTextColor
+                        else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xB0)
+                    )
+                    setOnClickListener {
+                        if (isT9Layout != t9) onDoubleLayoutClick(t9)
+                    }
+                }
+                seg.addView(tv)
+            }
+            wrapper.addView(seg)
+        }
         wrapper.addView(mSwitchGrid)
         addView(wrapper)
 
@@ -249,23 +288,11 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
                 selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
             }
             1 -> {
-                // 双拼先选键盘布局（全键 / 九键），再选方案；双拼九键复用九宫格布局 + 折叠码。
-                items.add(SkbFunItem("全键双拼", R.drawable.selece_input_mode_dpy26, SkbMenuMode.Pinyin26Double))
-                items.add(SkbFunItem("九键双拼", R.drawable.selece_input_mode_py9, SkbMenuMode.Pinyin26Double))
+                // 布局（全键/九键）已在上方分段控件选择；这里只展示 7 套双拼方案。
                 doubleModes.forEachIndexed { index, _ ->
                     items.add(SkbFunItem(doubleNames[index], R.drawable.selece_input_mode_dpy26, SkbMenuMode.Pinyin26Double))
                 }
-                selectProvider = { index, _ ->
-                    when (index) {
-                        0 -> rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)
-                        1 -> CustomConstant.isT9DoubleSchema(rimeValue)
-                        else -> {
-                            val m = doubleModes[index - 2]
-                            rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) && m == currentDouble ||
-                                (CustomConstant.isT9DoubleSchema(rimeValue) && m == currentDouble)
-                        }
-                    }
-                }
+                selectProvider = { index, _ -> doubleModes[index] == currentDouble }
             }
             2 -> {
                 items.add(SkbFunItem(mContext.getString(R.string.keyboard_name_wubi), R.drawable.selece_input_mode_py26, SkbMenuMode.PinyinWubi))
@@ -283,14 +310,10 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         val gridAdapter = MenuAdapter(context, items, selectProvider)
         gridAdapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
             if (mSwitchCategory == 1) {
-                when (position) {
-                    0 -> onDoubleLayoutClick(false)
-                    1 -> onDoubleLayoutClick(true)
-                    else -> onDoubleSchemaClick(
-                        doubleModes[position - 2],
-                        CustomConstant.isT9DoubleSchema(rimeValue)
-                    )
-                }
+                onDoubleSchemaClick(
+                    doubleModes[position],
+                    CustomConstant.isT9DoubleSchema(rimeValue)
+                )
             } else {
                 onKeyboardMenuClick(items[position])
             }
@@ -320,6 +343,16 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
             )
         )
         inputView.resetToIdleState()
+        // 布局是双拼页内二级分类：切换后保持切换面板打开，方便继续选择/确认 7 套双拼方案。
+        KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SETTINGS)
+        (KeyboardManager.instance.currentContainer as? SettingsContainer)?.showDoubleLayoutPanel()
+        inputView.updateCandidateBar()
+    }
+
+    /** 重新构建面板后仍回到「双拼」分类（切换布局会清空容器缓存，新实例默认在全拼页）。 */
+    private fun showDoubleLayoutPanel() {
+        mSwitchCategory = 1
+        showSkbSelelctModeView(keepCategory = true)
     }
 
     private fun onDoubleSchemaClick(mode: DoublePinyinSchemaMode, t9: Boolean = false) {

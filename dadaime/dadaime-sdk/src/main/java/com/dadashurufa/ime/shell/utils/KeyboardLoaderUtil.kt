@@ -106,6 +106,7 @@ class KeyboardLoaderUtil private constructor() {
                 rows.add(keyBeans)
             }
             InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN -> {  // 2000  T9键键
+                rimeValue = AppPrefs.getInstance().internal.pinyinModeRime.getValue()
                 var keyBeans: MutableList<SoftKey> = LinkedList()
                 val keys = KeyboardData.layoutT9Cn[skbStyleMode]!!
                 var t9Key = createT9Keys(keys[0])
@@ -512,12 +513,74 @@ class KeyboardLoaderUtil private constructor() {
             stateId = src.stateId
         }
 
+    private val t9LetterGroups: Map<Int, IntArray> = mapOf(
+        KeyEvent.KEYCODE_A to intArrayOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_B, KeyEvent.KEYCODE_C),
+        KeyEvent.KEYCODE_D to intArrayOf(KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_F),
+        KeyEvent.KEYCODE_G to intArrayOf(KeyEvent.KEYCODE_G, KeyEvent.KEYCODE_H, KeyEvent.KEYCODE_I),
+        KeyEvent.KEYCODE_J to intArrayOf(KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_K, KeyEvent.KEYCODE_L),
+        KeyEvent.KEYCODE_M to intArrayOf(KeyEvent.KEYCODE_M, KeyEvent.KEYCODE_N, KeyEvent.KEYCODE_O),
+        KeyEvent.KEYCODE_P to intArrayOf(KeyEvent.KEYCODE_P, KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_S),
+        KeyEvent.KEYCODE_T to intArrayOf(KeyEvent.KEYCODE_T, KeyEvent.KEYCODE_U, KeyEvent.KEYCODE_V),
+        KeyEvent.KEYCODE_W to intArrayOf(KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_Y, KeyEvent.KEYCODE_Z),
+    )
+
+    private fun doubleMnemonicPresetFor(rimeValue: String?): Map<Int, String> {
+        // 九键双拼 schema 是 t9_double_pinyin_<方案>，键位提示与全键双拼共用同一套方案表。
+        val normalized = if (rimeValue != null && CustomConstant.isT9DoubleSchema(rimeValue)) {
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + rimeValue.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
+        } else rimeValue
+        return when (normalized) {
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.flypy -> doubleFlyMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.abc -> doubleAbcMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.mspy -> doubleMSMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.natural -> doubleNaturalMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.sogou -> doubleSogouMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.ziguang -> doubleZiguangMnemonicPreset
+            CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> doubleShoudaoMnemonicPreset
+            else -> emptyMap()
+        }
+    }
+
+    /** 九键键帽提示：把同一数字键上每个字母对应的双拼韵母/声母映射写成「字母:提示」，每行两项。 */
+    private fun t9MnemonicFor(code: Int, preset: Map<Int, String>): String {
+        val letters = t9LetterGroups[code] ?: return ""
+        val entries = ArrayList<String>()
+        for (letterCode in letters) {
+            val hint = preset[letterCode]
+            if (!hint.isNullOrEmpty()) {
+                val idx = letterCode - KeyEvent.KEYCODE_A
+                if (idx in 0..25) {
+                    val letter = 'a' + idx
+                    entries.add("$letter:${hint.trim().replace(' ', '/')}")
+                }
+            }
+        }
+        if (entries.isEmpty()) return ""
+        val lines = ArrayList<String>()
+        var i = 0
+        while (i < entries.size) {
+            lines.add(if (i + 1 < entries.size) entries[i] + "  " + entries[i + 1] else entries[i])
+            i += 2
+        }
+        return lines.joinToString("\n")
+    }
+
     private fun createT9Keys(codes: Array<Int>): Array<SoftKey> {
         val softKeys = mutableListOf<SoftKey>()
         val keyPreset =  if(mSkbValue == 0x7000) KeyPreset.strokeKeyPreset else KeyPreset.t9PYKeyPreset
+        val isT9Double = mSkbValue == InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN &&
+            CustomConstant.isT9DoubleSchema(rimeValue ?: "")
+        val mnemonicPreset = if (isT9Double) doubleMnemonicPresetFor(rimeValue) else emptyMap()
+        val semicolonIsIng = mnemonicPreset.isNotEmpty() &&
+            mnemonicPreset.values.none { it.split(" ").contains("ing") }
         for(code in codes){
             val labels = keyPreset[code]
-            softKeys.add(SoftKey(code = code, label = labels?.getOrNull(0) ?: "", labelSmall = labels?.getOrNull(1)?: "").apply {
+            val mnemonic = when {
+                mnemonicPreset.isEmpty() -> ""
+                code == KeyEvent.KEYCODE_APOSTROPHE && semicolonIsIng -> "ing"
+                else -> t9MnemonicFor(code, mnemonicPreset)
+            }
+            softKeys.add(SoftKey(code = code, label = labels?.getOrNull(0) ?: "", labelSmall = labels?.getOrNull(1)?: "", keyMnemonic = mnemonic).apply {
                 widthF = 0.21f
             })
         }
@@ -537,16 +600,7 @@ class KeyboardLoaderUtil private constructor() {
     }
 
     private fun createQwertyPYKeys(codes: Array<Int>): Array<SoftKey> {
-        val keyMnemonicPreset = when (rimeValue) {
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.flypy -> doubleFlyMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.abc -> doubleAbcMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.mspy -> doubleMSMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.natural -> doubleNaturalMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.sogou -> doubleSogouMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.ziguang -> doubleZiguangMnemonicPreset
-            CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> doubleShoudaoMnemonicPreset
-            else -> emptyMap()
-        }
+        val keyMnemonicPreset = doubleMnemonicPresetFor(rimeValue)
         val softKeys = mutableListOf<SoftKey>()
         val keyPreset = if(numberLine)KeyPreset.qwertyPYKeyPreset else KeyPreset.qwertyPYKeyNumberPreset
         for(code in codes){
