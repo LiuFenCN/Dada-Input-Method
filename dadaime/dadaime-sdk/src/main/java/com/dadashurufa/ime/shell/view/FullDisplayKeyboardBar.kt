@@ -17,6 +17,7 @@ import com.dadashurufa.ime.shell.prefs.behavior.FullDisplayKeyMode
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.utils.InputMethodUtil
 import com.dadashurufa.ime.shell.keyboard.InputView
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
 import splitties.dimensions.dp
@@ -38,14 +39,16 @@ class FullDisplayKeyboardBar(context: Context?, inputView: InputView) : LinearLa
     private val mCenterModeMove: Boolean
     init {
         mInputView = inputView
-        setPadding(dp(20), dp(10), dp(20), dp(20))
+        setPadding(dp(16), dp(0), dp(16), dp(2))
+        gravity = Gravity.CENTER_VERTICAL
         val fullDisplayKeyLeft = AppPrefs.getInstance().internal.fullDisplayKeyModeLeft.getValue()
         val fullDisplayKeyRight = AppPrefs.getInstance().internal.fullDisplayKeyModeRight.getValue()
         val centerMode = FullDisplayCenterMode.decode(AppPrefs.getInstance().internal.fullDisplayCenterMode.getValue())
         mCenterModeMove = FullDisplayCenterMode.MoveCursor == centerMode
-        gravity = Gravity.CENTER
         mIVKeyLeft = ImageView(context).apply {
             setImageResource(getIcon(FullDisplayKeyMode.decode(fullDisplayKeyLeft)))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(11), dp(11), dp(11), dp(11))
             isClickable = true
             isEnabled = true
             setOnClickListener { _: View? ->
@@ -56,15 +59,17 @@ class FullDisplayKeyboardBar(context: Context?, inputView: InputView) : LinearLa
         mIVKeyRight = ImageView(context).apply {
             val iconId = getIcon(FullDisplayKeyMode.decode(fullDisplayKeyRight))
             if(iconId != 0)setImageResource(iconId)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(11), dp(11), dp(11), dp(11))
             isClickable = true
             isEnabled = true
             setOnClickListener { _: View? ->
                 onClick(FullDisplayKeyMode.decode(AppPrefs.getInstance().internal.fullDisplayKeyModeRight.getValue()))
             }
         }
-        add(mIVKeyLeft, lParams(width = wrapContent,height = wrapContent, weight = 0f))
-        add(mLLCenter, lParams(width = 0,height = wrapContent, weight = 1f))
-        add(mIVKeyRight, lParams(width = wrapContent,height = wrapContent, weight = 0f))
+        add(mIVKeyLeft, lParams(width = dp(44), height = dp(44), weight = 0f))
+        add(mLLCenter, lParams(width = 0, height = dp(44), weight = 1f))
+        add(mIVKeyRight, lParams(width = dp(44), height = dp(44), weight = 0f))
         isClickable = true
         isEnabled = true
     }
@@ -122,7 +127,8 @@ class FullDisplayKeyboardBar(context: Context?, inputView: InputView) : LinearLa
 
     // 刷新主题
     fun updateTheme(textColor: Int) {
-        mIVKeyLeft.drawable?.setTint(textColor)
-        mIVKeyRight.drawable?.setTint(textColor)
+        val muted = DadaKeyboardSkin.withAlpha(textColor, 0xCC)
+        mIVKeyLeft.drawable?.setTint(muted)
+        mIVKeyRight.drawable?.setTint(muted)
     }
 }

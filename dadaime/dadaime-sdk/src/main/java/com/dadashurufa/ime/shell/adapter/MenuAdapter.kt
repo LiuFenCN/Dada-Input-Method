@@ -23,7 +23,11 @@ import com.dadashurufa.ime.shell.prefs.AppPrefs
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 
-class MenuAdapter (context: Context?, val data: MutableList<SkbFunItem>) : RecyclerView.Adapter<MenuAdapter.SymbolHolder>() {
+class MenuAdapter (
+    context: Context?,
+    val data: MutableList<SkbFunItem>,
+    private val selectProvider: ((Int, SkbFunItem) -> Boolean)? = null
+) : RecyclerView.Adapter<MenuAdapter.SymbolHolder>() {
     private val inflater: LayoutInflater
     private var mOnItemClickListener: OnRecyclerItemClickListener? = null
     private val textColor: Int
@@ -49,7 +53,12 @@ class MenuAdapter (context: Context?, val data: MutableList<SkbFunItem>) : Recyc
         var entranceNameTextView: TextView? = null
         var entranceIconImageView: ImageView? = null
         var entranceOption: ImageView? = null
+        val tileBg: GradientDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 14f * view.resources.displayMetrics.density
+        }
         init {
+            itemView.background = tileBg
             entranceIconImageView = itemView.findViewById(R.id.entrance_image)
             entranceNameTextView = itemView.findViewById(R.id.entrance_name)
             entranceOption = itemView.findViewById(R.id.entrance_option)
@@ -69,11 +78,19 @@ class MenuAdapter (context: Context?, val data: MutableList<SkbFunItem>) : Recyc
     @SuppressLint("ClickableViewAccessibility")
     override fun onBindViewHolder(holder: SymbolHolder, position: Int) {
         val item = data[position]
-        holder.entranceNameTextView?.text = item.funName
+        val selected = selectProvider?.invoke(position, item) ?: isSettingsMenuSelect(item)
+        val toggle = isToggleMode(item.skbMenuMode)
+        holder.entranceNameTextView?.text = when {
+            item.skbMenuMode == SkbMenuMode.Emojicon -> item.funName
+            toggle && dragOverListener == null -> item.funName + if (selected) " · 开" else " · 关"
+            else -> item.funName
+        }
         holder.entranceIconImageView?.setImageResource(item.funImgResource)
-        val color = if (isSettingsMenuSelect(item)) mTheme.accentKeyBackgroundColor else mTheme.keyTextColor
+        // 选中/开启态：整体填充强调色 + 白色图标文字，明确区分开与关
+        val color = if (selected) mTheme.accentKeyTextColor else mTheme.keyTextColor
         holder.entranceNameTextView?.setTextColor(color)
         holder.entranceIconImageView?.getDrawable()?.setTint(color)
+        holder.tileBg.setColor(if (selected) mTheme.accentKeyBackgroundColor else com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin.tileFill(mTheme, false))
         if (dragOverListener != null) {
             holder.entranceOption?.visibility = View.VISIBLE
             if(DataBaseKT.instance.skbFunDao().getBarMenu(item.skbMenuMode.name) != null){
@@ -103,6 +120,14 @@ class MenuAdapter (context: Context?, val data: MutableList<SkbFunItem>) : Recyc
                 }
             }
         }
+    }
+
+    private fun isToggleMode(mode: SkbMenuMode): Boolean = when (mode) {
+        SkbMenuMode.DarkTheme, SkbMenuMode.NumberRow, SkbMenuMode.JianFan,
+        SkbMenuMode.LockEnglish, SkbMenuMode.SymbolShow, SkbMenuMode.Mnemonic,
+        SkbMenuMode.EmojiInput, SkbMenuMode.OneHanded, SkbMenuMode.FlowerTypeface,
+        SkbMenuMode.FloatKeyboard -> true
+        else -> false
     }
 
     private fun isSettingsMenuSelect(data: SkbFunItem): Boolean {

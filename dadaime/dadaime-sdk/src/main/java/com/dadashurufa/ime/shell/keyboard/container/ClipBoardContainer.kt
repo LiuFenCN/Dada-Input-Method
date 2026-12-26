@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Paint
 import android.text.TextUtils
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.recyclerview.widget.GridLayoutManager
@@ -26,6 +28,7 @@ import com.dadashurufa.ime.shell.prefs.behavior.ClipboardLayoutMode
 import com.dadashurufa.ime.shell.prefs.behavior.PopupMenuMode
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.service.ClipboardHelper
+import com.dadashurufa.ime.shell.utils.ClipboardTextSplitter
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import com.dadashurufa.ime.shell.keyboard.InputView
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
@@ -69,7 +72,6 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
      * 显示候选词界面 , 点击候选词时执行
      */
     fun showClipBoardView(item: SkbMenuMode) {
-        CustomConstant.lockClipBoardEnable = false
         itemMode = item
         mRVSymbolsView.setHasFixedSize(true)
         val copyContents : MutableList<Clipboard> =
@@ -100,6 +102,24 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
         }
         val adapter = ClipBoardAdapter(context, copyContents)
         mRVSymbolsView.setAdapter(null)
+        mRVSymbolsView.setOnItemLongClickListener{ view: View?, position: Int ->
+            val item = copyContents.getOrNull(position) ?: return@setOnItemLongClickListener
+            if (itemMode != SkbMenuMode.ClipBoard || item.type != ClipboardHelper.TYPE_TEXT) {
+                return@setOnItemLongClickListener
+            }
+            val wrapper = ContextThemeWrapper(context, R.style.Theme_AppTheme)
+            PopupMenu(wrapper, view).apply {
+                menu.add(0, 1, 0, "编辑")
+                menu.add(0, 2, 1, "智能拆分并固定")
+                setOnMenuItemClickListener { menuItem ->
+                    when (menuItem.itemId) {
+                        1 -> startEditClipboardItem(item)
+                        2 -> splitAndPinClipboardItem(item)
+                    }
+                    true
+                }
+            }.show()
+        }
         mRVSymbolsView.setOnItemClickListener{ _: View?, position: Int ->
             val item = copyContents[position]
             if (item.type == ClipboardHelper.TYPE_IMAGE || item.type == ClipboardHelper.TYPE_FILE) {
@@ -156,6 +176,53 @@ class ClipBoardContainer(context: Context, inputView: InputView) : BaseContainer
             }
         }
         mRVSymbolsView.setAdapter(adapter)
+    }
+
+    private fun startEditClipboardItem(item: Clipboard) {
+        inputView.openClipboardEditor(item.content) { newContent ->
+            val text = newContent.trim()
+            if (text.isEmpty()) {
+                Toast.makeText(context, "内容不能为空", Toast.LENGTH_SHORT).show()
+            } else if (text != item.content) {
+                DataBaseKT.instance.clipboardDao().deleteByContent(item.content)
+                DataBaseKT.instance.clipboardDao().insert(
+                    Clipboard(content = text, type = ClipboardHelper.TYPE_TEXT, isKeep = item.isKeep, time = item.time)
+                )
+            }
+            KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.ClipBoard)
+            (KeyboardManager.instance.currentContainer as? ClipBoardContainer)?.showClipBoardView(SkbMenuMode.ClipBoard)
+            inputView.updateCandidateBar()
+        }
+    }
+
+    /** 自动拆分姓名/电话/地址等片段，写成置顶条目并锁定剪贴板面板，方便逐项点选填充。 */
+    private fun splitAndPinClipboardItem(item: Clipboard) {
+        val parts = ClipboardTextSplitter.split(item.content)
+        if (parts.size < 2) {
+            Toast.makeText(context, "没识别到可拆分的多个片段", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dao = DataBaseKT.instance.clipboardDao()
+        dao.deleteByContent(item.content)
+        val baseTime = System.currentTimeMillis()
+        parts.forEachIndexed { index, part ->
+            dao.insert(Clipboard(
+                content = part,
+                type = ClipboardHelper.TYPE_TEXT,
+                isKeep = 1,
+                time = baseTime - index * 10L
+            ))
+        }
+        // 拆分出的条目通常是一小段字段值；若当前是单列列表布局，自动切成紧凑多列，
+        // 避免一条占一整行。
+        val layoutPref = AppPrefs.getInstance().clipboard.clipboardLayoutCompact
+        if (layoutPref.getValue() == ClipboardLayoutMode.ListView) {
+            layoutPref.setValue(ClipboardLayoutMode.FlexboxView)
+        }
+        CustomConstant.lockClipBoardEnable = true
+        showClipBoardView(SkbMenuMode.ClipBoard)
+        inputView.updateCandidateBar()
+        Toast.makeText(context, "已拆分为 ${parts.size} 项并固定键盘", Toast.LENGTH_SHORT).show()
     }
 
     private val mHashMapSymbols = HashMap<Int, Int>() //候选词索引列数对应表

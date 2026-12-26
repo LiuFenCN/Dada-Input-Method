@@ -1352,6 +1352,27 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_pinyinToned(
 }
 
 
+/// Java: DecoderNative.translateLocal(text: String, lang: String): String?
+///
+/// 本地快捷翻译词典（中文词 → 目标语言）。没有本地译词时返回 null/空串。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_translateLocal(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    lang: JString,
+) -> jstring {
+    ffi_guard!(std::ptr::null_mut(), {
+        let s = jstr(&mut env, &text);
+        let l = jstr(&mut env, &lang);
+        let out = ime_core::decoder::translate::translate_local(&s, &l).unwrap_or_default();
+        env.new_string(&out)
+            .map(|x| x.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+
 // ============ 【许可替换】自研手写识别（替代搜狗手写 SDK） ============
 //
 // 见 `ime-core/src/decoder/handwriting.rs` 顶部说明。这里只做编组：

@@ -42,7 +42,10 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
     private var mAbortKey = false
     private var mHandler: Handler? = null
     protected var mDrawPending = false
+    protected var mFullRedraw = true
+    protected val mDirtyRect: Rect = Rect()
     protected var mService: InputView? = null
+    private val mDensity: Float = mContext?.resources?.displayMetrics?.density ?: 1f
     fun setResponseKeyEvent(service: InputView) {
         mService = service
     }
@@ -100,7 +103,24 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
 
     fun invalidateKey() {
         mDrawPending = true
+        mFullRedraw = true
+        mDirtyRect.setEmpty()
         invalidate()
+    }
+
+    /** 只重绘单个按键所在的小区域，避免每次按下/抬起重画整块键盘。 */
+    protected fun invalidateKeyRegion(key: SoftKey?) {
+        if (key == null) return
+        mDrawPending = true
+        if (mFullRedraw) { invalidate(); return }
+        val pad = (6f * mDensity).toInt()
+        val l = (key.mLeft - pad).coerceAtLeast(0)
+        val t = (key.mTop - pad).coerceAtLeast(0)
+        val r = (key.mRight + pad).coerceAtMost(width)
+        val b = (key.mBottom + pad).coerceAtMost(height)
+        if (r <= l || b <= t) return
+        mDirtyRect.union(l, t, r, b)
+        invalidate(l, t, r, b)
     }
 
     open fun onBufferDraw() {}
@@ -122,6 +142,9 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                 softKey.code == KeyEvent.KEYCODE_DEL || softKey.code == KeyEvent.KEYCODE_ENTER){
                 val bounds = Rect(softKey.mLeft, softKey.mTop, softKey.mRight, softKey.mBottom)
                 popupComponent.showKeyboardMenu(softKey, bounds, currentDistanceY)
+                // 非删除键的菜单弹出后停止连发；删除键保持 50ms 连删（长按连续退格），
+                // 一旦上滑进入“上滑清空”区会在 dispatchGestureEvent 里 removeMessages 停掉连删，避免滑动卡顿。
+                if (softKey.code != KeyEvent.KEYCODE_DEL) removeMessages()
                 mLongPressKey = true
             } else {
                 mLongPressKey = true
@@ -181,15 +204,21 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                 mLongPressKey = false
                 if(mCurrentKey != null){
                     if (mCurrentKey!!.repeatable()) {
+                        // 删除键等长按菜单弹出后再启动连删，避免“长按还没上滑”就先吞掉若干字符
+                        val repeatDelay = if (mCurrentKey!!.code == KeyEvent.KEYCODE_DEL) {
+                            AppPrefs.getInstance().keyboardSetting.longPressTimeout.getValue().toLong() + 450L
+                        } else REPEAT_START_DELAY
                         val msg = mHandler!!.obtainMessage(MSG_REPEAT)
-                        mHandler!!.sendMessageDelayed(msg, REPEAT_START_DELAY)
+                        mHandler!!.sendMessageDelayed(msg, repeatDelay)
                     }
                     val msg = mHandler!!.obtainMessage(MSG_LONGPRESS)
                     mHandler!!.sendMessageDelayed(msg, AppPrefs.getInstance().keyboardSetting.longPressTimeout.getValue().toLong())
                 }
             }
             MotionEvent.ACTION_UP -> {
-                mCurrentKey?.onReleased()
+                val releasedKey = mCurrentKey
+                releasedKey?.onReleased()
+                invalidateKeyRegion(releasedKey)
                 mCurrentKey = getKeyIndices(me.x.toInt(), me.y.toInt())
                 removeMessages()
                 if (!mAbortKey && !mLongPressKey && mCurrentKey != null) {
@@ -199,6 +228,10 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                 currentDistanceY = 0F
             }
             MotionEvent.ACTION_CANCEL -> {
+                val releasedKey = mCurrentKey
+                releasedKey?.onReleased()
+                invalidateKeyRegion(releasedKey)
+                mCurrentKey = null
                 removeMessages()
                 currentDistanceX = 0F
                 currentDistanceY = 0F
@@ -264,6 +297,7 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                 lastEventY = currentY
                 lastEventActionIndex = currentEvent.actionIndex
                 mLongPressKey = true
+                removeMessages()
                 popupComponent.onGestureEvent(distanceY)
             } else {
                 if(downEvent != null) popupComponent.changeFocus(currentEvent.x - downEvent.x, currentEvent.y - downEvent.y)
@@ -322,14 +356,16 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
      * 显示短按气泡
      */
     private fun showPreview(key: SoftKey?) {
-        mCurrentKey?.onReleased()
+        val oldKey = mCurrentKey
+        oldKey?.onReleased()
+        if (oldKey != null && oldKey !== key) invalidateKeyRegion(oldKey)
         if (key != null) {
             key.onPressed()
+            invalidateKeyRegion(key)
             showBalloonText(key)
         } else {
             popupComponent.dismissPopup()
         }
-        invalidateKey()
     }
 
     /**
@@ -341,9 +377,10 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
             mLongPressKey = false
         }
         if (mCurrentKey != null) {
-            mCurrentKey!!.onReleased()
+            val releasedKey = mCurrentKey
+            releasedKey!!.onReleased()
             if(mService == null) return
-            invalidateKey()
+            invalidateKeyRegion(releasedKey)
         }
         popupComponent.dismissPopup()
         lastEventX = -1f

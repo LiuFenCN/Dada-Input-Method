@@ -79,6 +79,17 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.chinese_association_date, "chinese_association_date_enable", true
         )
 
+        // 快捷翻译：候选第 2 位直翻，同时允许连续三次空格翻译整段文本。
+        val quickTranslate = switch(
+            R.string.quick_translate, "quick_translate_enable", true
+        )
+
+        // 拼音组字串显示位置：默认在候选栏（Android 习惯）；开启后改为直接写入应用输入框。
+        // 英文输入始终直接写入输入框，不受此开关影响。
+        val pinyinInInput = switch(
+            R.string.pinyin_in_input, "pinyin_in_input_enable", false
+        )
+
         // E6 翻页键自定义（实体键盘）：逗号/句号 或 方括号 翻页候选。
         // 【v287 设置归类】它管的是"候选翻页"，跟符号输入没关系 —— 原先挂在
         // 「符号」分类下面，用户要在符号页里找一个候选相关的开关，找不到。

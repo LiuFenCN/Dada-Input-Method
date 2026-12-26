@@ -19,6 +19,9 @@ import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton.Companion.instan
 /**
  * 候选词界面适配器（哒哒自有候选胶囊样式）
  */
+private val MEDIUM_TYPEFACE: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+private val REGULAR_TYPEFACE: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+
 class CandidatesBarAdapter(context: Context?) :
     RecyclerView.Adapter<CandidatesBarAdapter.SymbolHolder>() {
     private val inflater: LayoutInflater
@@ -48,16 +51,11 @@ class CandidatesBarAdapter(context: Context?) :
         holder.textView.setTextColor(
             if (active) activeTheme.accentKeyBackgroundColor else activeTheme.keyTextColor
         )
-        holder.textView.setTypeface(
-            Typeface.DEFAULT,
-            if (active || position == 0) Typeface.BOLD else Typeface.NORMAL
-        )
-        // 候选词直接排在画布上，仅当前激活项带强调底色；首候选靠加粗突出
-        holder.bg.setColor(
-            if (active) DadaKeyboardSkin.candidateActiveBg(activeTheme) else 0x00000000
-        )
+        holder.textView.typeface = if (active || position == 0) MEDIUM_TYPEFACE else REGULAR_TYPEFACE
+        // iOS 候选栏：纯文字、无胶囊底，首候选/激活项用强调色和中等字重区分
+        holder.bg.setColor(0x00000000)
         holder.textView.setPadding(
-            (11 * density).toInt(), 0, (11 * density).toInt(), 0
+            (14 * density).toInt(), 0, (14 * density).toInt(), 0
         )
         if (mOnItemClickListener != null) {
             holder.textView.setOnClickListener { view: View? ->

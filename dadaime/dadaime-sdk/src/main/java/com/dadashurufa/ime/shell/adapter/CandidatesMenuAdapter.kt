@@ -34,8 +34,8 @@ class CandidatesMenuAdapter(context: Context?) : RecyclerView.Adapter<Candidates
     private val inflater: LayoutInflater = LayoutInflater.from(context)
     private val density: Float = context?.resources?.displayMetrics?.density ?: 1f
     private var mOnItemClickListener: OnRecyclerItemClickListener? = null
-    private var itemHeight: Int = (instance.heightForCandidatesArea * 0.70f).toInt()
-    private var mMenuPadding: Int = (instance.heightForCandidatesArea * 0.16f).toInt()
+    private var itemHeight: Int = (40 * density).toInt()
+    private var mMenuPadding: Int = (10 * density).toInt()
     var items: List<SkbFunItem> = emptyList()
         set(value) {
             val diffResult = DiffUtil.calculateDiff(MyDiffCallback(field, value))
@@ -66,25 +66,27 @@ class CandidatesMenuAdapter(context: Context?) : RecyclerView.Adapter<Candidates
     override fun onBindViewHolder(holder: SymbolHolder, position: Int) {
         val item = items[position]
         val selected = isSettingsMenuSelect(item)
-        val size = itemHeight.coerceAtLeast((28 * density).toInt())
+        val size = itemHeight.coerceAtLeast((40 * density).toInt())
         val lp = holder.entranceIconImageView?.layoutParams
         lp?.width = size
         lp?.height = size
         if (lp != null) {
-            val gap = (4 * density).toInt()
+            val gap = (2 * density).toInt()
             if (lp is ViewGroup.MarginLayoutParams) {
                 lp.marginStart = gap
                 lp.marginEnd = gap
             }
             holder.entranceIconImageView?.layoutParams = lp
         }
-        holder.entranceIconImageView?.padding = mMenuPadding.coerceAtLeast((size * 0.22f).toInt())
-        holder.bg.cornerRadius = size * 0.42f
+        // 40dp 触控区域里放 22dp 线性图标（iOS 工具栏图标视觉重量）
+        holder.entranceIconImageView?.padding = ((size - 22 * density) / 2f).toInt().coerceAtLeast(mMenuPadding)
+        holder.bg.cornerRadius = 10 * density
         holder.bg.setColor(
             if (selected) DadaKeyboardSkin.candidateActiveBg(activeTheme) else 0x00000000
         )
+        holder.entranceIconImageView?.scaleType = ImageView.ScaleType.FIT_CENTER
         holder.entranceIconImageView?.setImageResource(item.funImgResource)
-        val color = if (selected) activeTheme.accentKeyBackgroundColor else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xC8)
+        val color = if (selected) activeTheme.accentKeyBackgroundColor else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xE0)
         holder.entranceIconImageView?.getDrawable()?.setTint(color)
         if (mOnItemClickListener != null) {
             holder.itemView.setOnClickListener { v: View? ->
@@ -137,8 +139,9 @@ class CandidatesMenuAdapter(context: Context?) : RecyclerView.Adapter<Candidates
     }
 
     fun notifyChanged() {
-        itemHeight = (instance.heightForCandidatesArea * 0.70f).toInt()
-        mMenuPadding = (instance.heightForCandidatesArea * 0.16f).toInt()
+        val area = instance.heightForCandidatesArea
+        itemHeight = minOf((40 * density).toInt(), (area - (4 * density).toInt()).coerceAtLeast((32 * density).toInt()))
+        mMenuPadding = (8 * density).toInt()
         notifyDataSetChanged()
     }
 }

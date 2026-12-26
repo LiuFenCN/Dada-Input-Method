@@ -649,11 +649,98 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_pairWith(
     let addr_c = addr.clone();
     state.runtime.spawn(async move {
         let out = sync.pair_to(&addr_c, port as u16, &code).await;
-        let label = match out {
+        let mut label = match out {
             ime_core::sync::PairOutcome::Pending => "pending",
             ime_core::sync::PairOutcome::Paired => "paired",
             ime_core::sync::PairOutcome::Rejected => "rejected",
         };
+        // 单向网络兜底：对方接受配对后回传的 /sync/pair_response 可能因对方连不回本机
+        // 而失败（如手机与电脑跨网段只允许手机访问电脑）。此时主动轮询对方 /sync/status，
+        // 发现对方的 paired 列表已包含本机 device_id 时，本地补记配对记录并进入词库同步。
+        if label == "pending" {
+            let started = std::time::Instant::now();
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .ok();
+            let status_url = format!("http://{}:{}/sync/status", addr_c, port);
+            while started.elapsed() < std::time::Duration::from_secs(120) {
+                // 若对方已成功回传，本地已在 paired 里，直接收工
+                if sync.get_paired().iter().any(|p| p.device_id == sync.device_id()) {
+                    label = "paired";
+                    break;
+                }
+                if let Some(c) = client.as_ref() {
+                    if let Ok(resp) = c.get(&status_url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                if let Some(arr) = json.get("paired").and_then(|v| v.as_array()) {
+                                    if let Some(p) = arr.iter().find(|p| {
+                                        p.get("device_id").and_then(|v| v.as_str())
+                                            == Some(sync.device_id())
+                                    }) {
+                                        let pc_id = json
+                                            .get("device_id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if pc_id.is_empty() || pc_id == sync.device_id() {
+                                            break;
+                                        }
+                                        let pc_name = json
+                                            .get("device_name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("Unknown");
+                                        let dev_type = match json
+                                            .get("device_type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                        {
+                                            "Windows" => DeviceType::Windows,
+                                            "Android" => DeviceType::Android,
+                                            _ if pc_id.contains("windows") => DeviceType::Windows,
+                                            _ if pc_id.contains("android") => DeviceType::Android,
+                                            _ => DeviceType::Other,
+                                        };
+                                        let peer = ime_core::sync::PairedDevice {
+                                            device_id: pc_id.to_string(),
+                                            device_name: pc_name.to_string(),
+                                            device_type: dev_type,
+                                            addr: addr_c.clone(),
+                                            port: json
+                                                .get("http_port")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(port as u64)
+                                                as u16,
+                                            is_master: json
+                                                .get("is_master")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false),
+                                            paired_at: std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_secs())
+                                                .unwrap_or(0),
+                                            pairing_code: code.clone(),
+                                        };
+                                        sync.add_paired(peer);
+                                        if sync.in_pairing_mode() {
+                                            sync.set_pairing_code("");
+                                        }
+                                        log::info!("[JNI] 轮询确认对方已接受配对: {}:{}", addr_c, port);
+                                        label = "paired";
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if label == "paired" { break; }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if label == "pending" {
+                label = "rejected";
+            }
+        }
         if let Ok(mut slot) = outcome_slot.lock() {
             *slot = Some(label.to_string());
         }

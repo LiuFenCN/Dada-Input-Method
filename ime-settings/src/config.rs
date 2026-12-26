@@ -126,6 +126,12 @@ pub struct AppState {
     pub location_lng: String,
     pub trad_mode: bool,
     pub quick_translate: bool,
+    /// 英文补全候选（默认开）
+    #[serde(default)]
+    pub english_candidate: bool,
+    /// 中文拼音显示在候选窗（默认关＝显示在输入框）
+    #[serde(default)]
+    pub pinyin_in_candidate: bool,
     /// 【v387】中英之间自动补空格（默认关）
     #[serde(default)]
     pub cn_en_space: bool,
@@ -670,6 +676,14 @@ pub fn trad_mode() -> bool {
 
 pub fn quick_translate() -> bool {
     reg_read_dword("QuickTranslate", 1) != 0
+}
+
+pub fn english_candidate() -> bool {
+    reg_read_dword("EnglishCandidate", 1) != 0
+}
+
+pub fn pinyin_in_candidate() -> bool {
+    reg_read_dword("PinyinInCandidate", 0) != 0
 }
 
 /// 【v387】中英之间自动补空格，**默认关**（用户报「中文后打英文凭空多空格」）
@@ -2263,6 +2277,8 @@ pub fn apply_extra(
     fuzzy_bits: u32,
     trad_mode: bool,
     quick_translate: bool,
+    english_candidate: bool,
+    pinyin_in_candidate: bool,
     cn_en_space: bool,
     bg: &str,
     corner: &str,
@@ -2285,6 +2301,8 @@ pub fn apply_extra(
         & reg_write_dword("FuzzyConfig", fuzzy_bits)
         & reg_write_dword("TradMode", if trad_mode { 1 } else { 0 })
         & reg_write_dword("QuickTranslate", if quick_translate { 1 } else { 0 })
+        & reg_write_dword("EnglishCandidate", if english_candidate { 1 } else { 0 })
+        & reg_write_dword("PinyinInCandidate", if pinyin_in_candidate { 1 } else { 0 })
         & reg_write_dword("CnEnSpace", if cn_en_space { 1 } else { 0 })
         & reg_write_str("CustomBackground", bg)
         & reg_write_str("CornerImage", corner)
@@ -3015,6 +3033,8 @@ pub fn state() -> AppState {
         location_lng: location_lng(),
         trad_mode: trad_mode(),
         quick_translate: quick_translate(),
+        english_candidate: english_candidate(),
+        pinyin_in_candidate: pinyin_in_candidate(),
         cn_en_space: cn_en_space(),
         translate_src_lang: translate_src_lang(),
         translate_tgt_lang: translate_tgt_lang(),

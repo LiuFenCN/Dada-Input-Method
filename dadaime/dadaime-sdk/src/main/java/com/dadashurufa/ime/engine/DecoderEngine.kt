@@ -170,13 +170,40 @@ object DecoderEngine {
             if (mode == Mode.T9) {
                 // T9 无输入（数字串清空/重置后 raw 已置空）时返回空，防 stale raw 泄漏旧候选
                 if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyList()
-                return candidatePage(0, CANDIDATE_PAGE_SIZE)
+                val page = candidatePage(0, CANDIDATE_PAGE_SIZE)
+                return injectQuickTranslate(page)
             }
             // 组词过程中**不掺常用语**（用户明确要求）：候选栏留给真正的解码结果，
             // 常用语改在上屏后以"联想"形式出现（见 `refreshAssociation`）。
             val front = showCandidates.take(EMOJI_INSERT_POS)
-            return front + emojiCandidates + showCandidates.drop(front.size)
+            val merged = front + emojiCandidates + showCandidates.drop(front.size)
+            return injectQuickTranslate(merged)
         }
+
+    /** 快捷翻译候选（固定第 2 位，与 Windows 端一致）。未开启/非中文/无本地译词则不插入。 */
+    private fun quickTranslateItem(): CandidateListItem? {
+        if (!AppPrefs.getInstance().input.quickTranslate.getValue()) return null
+        if (mode != Mode.QUANPIN && mode != Mode.DOUBLE_PINYIN && mode != Mode.T9) return null
+        if (association.isNotEmpty() || isVaultActive()) return null
+        val first = if (mode == Mode.T9) allRawCandidates().firstOrNull()
+                    else showCandidates.firstOrNull()?.text
+        if (first.isNullOrBlank()) return null
+        val tr = try {
+            DecoderNative.translateLocal(first, "en")?.trim().orEmpty()
+        } catch (_: Throwable) {
+            // 旧版/未打包 JNI 符号缺失时不能让输入法进程闪退，静默不显示翻译候选
+            ""
+        }
+        if (tr.isEmpty() || tr == first) return null
+        return CandidateListItem("译", tr, "")
+    }
+
+    private fun injectQuickTranslate(list: List<CandidateListItem>): List<CandidateListItem> {
+        if (list.isEmpty()) return list
+        val tr = quickTranslateItem() ?: return list
+        if (list.getOrNull(1)?.comment == "译") return list
+        return listOf(list[0], tr) + list.drop(1)
+    }
 
     /** emoji 插入位置（第 5 个候选之前）：参考 Windows 端"整词在前单字在后"的思路。 */
     private const val EMOJI_INSERT_POS = 4
@@ -642,9 +669,8 @@ object DecoderEngine {
      *  - 未锁定：整词优先（原行为）。 */
     private fun allRawCandidates(): List<String> =
         if (t9RawAll.isNotEmpty()) t9RawAll
-        else if (t9RawWords.isNotEmpty() && t9FreeSegCount() >= 2) t9RawWords + t9RawChars
-        else if (t9Forced.any { it.isNotEmpty() }) t9RawChars + t9RawWords
-        else t9RawWords + t9RawChars
+        else if (t9RawWords.isNotEmpty()) t9RawWords + t9RawChars
+        else t9RawChars
 
     /** 剩余（未锁定）音节段数：段数 - 已选读音段数，至少 0。 */
     private fun t9FreeSegCount(): Int {
@@ -889,12 +915,30 @@ object DecoderEngine {
 
     fun selectCandidate(index: Int): String? {
         // T9：惰性取（显示列表分页累积，滚动加载后 index 可超过首屏 PAGE_SIZE）；
-        // vault/非 T9：从显示列表取。
+        // 快捷翻译插在第 2 位（index=1），选择时需把显示下标换算回 raw 下标。
+        val tr = if (mode == Mode.T9 && !isVaultActive()) quickTranslateItem() else null
         val item = if (mode == Mode.T9 && !isVaultActive()) {
-            candidateAt(index)
+            when {
+                tr != null && index == 1 -> tr
+                tr != null && index > 1 -> candidateAt(index - 1)
+                else -> candidateAt(index)
+            }
         } else {
             displayCandidates.getOrNull(index)
         } ?: return null
+        // 快捷翻译候选：直接上屏译文并结束本次组词，不进入自学习词库。
+        if (item.comment == "译") {
+            preCommitText = item.text
+            DecoderNative.resetSafe()
+            pendingDigits = ""
+            t9SyllableAlts = emptyList(); t9Forced = emptyArray(); showSyllables = emptyArray()
+            prefixsArr = emptyArray(); showCandidates = emptyList(); showComposition = ""
+            pinyinBuffer.clear(); dpBuffer.clear(); strokeBuffer.clear(); enBuffer.clear(); wubiBuffer.clear()
+            t9WordSessionText.clear(); t9WordSessionDigits = ""
+            t9RawWords = emptyList(); t9RawChars = emptyList(); t9RawAll = emptyList(); cachedEmoji = emptyList()
+            clearAssociation()
+            return item.text
+        }
         // 密码保险箱：vault 条目直接填充（空格/点选与数字键一致）；vault_hint 进入保险箱
         if (item.comment == "vault") return commitVaultEntry(index)
         if (item.comment == "vault_hint") {
@@ -1313,7 +1357,9 @@ object DecoderEngine {
         val shown = com.dadashurufa.ime.shell.service.DecodingInfo.candidates.size
         if (mode == Mode.T9 && !isVaultActive()) {
             if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyArray()
-            return candidatePage(shown, CANDIDATE_PAGE_SIZE).toTypedArray()
+            val tr = quickTranslateItem()
+            val rawOffset = if (tr != null && shown > 1) shown - 1 else shown
+            return candidatePage(rawOffset, CANDIDATE_PAGE_SIZE).toTypedArray()
         }
         val all = displayCandidates
         return if (shown < all.size) all.drop(shown).toTypedArray() else emptyArray()

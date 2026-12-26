@@ -98,6 +98,10 @@ export interface AppState {
   location_lng: string;
   trad_mode: boolean;
   quick_translate: boolean;
+  /** 英文补全候选（默认开）：空格提交原样字母，数字选候选 */
+  english_candidate: boolean;
+  /** 中文拼音显示在候选窗（默认关＝输入框） */
+  pinyin_in_candidate: boolean;
   /** 中英之间自动补空格（默认关） */
   cn_en_space: boolean;
   // 翻译多语言（源自动检测 + 目标语言）

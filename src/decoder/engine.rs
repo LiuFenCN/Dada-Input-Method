@@ -4225,7 +4225,9 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
     // 同数字串但读音无关的词（时间图）。
     // 仅锁定单段触发：锁定多段（如 shi|ji）属逐段组词场景，剩余段独立
     // 组词（凹凸）应保持优先，不受此补充影响。
-    let words = if locked_n == 1 && free.len() >= 2 {
+    let need_whole_from_locked =
+        locked_n > 0 && !free.is_empty() && (locked_n == 1 || free.len() == 1);
+    let words = if need_whole_from_locked {
         let joined_all = sylls.concat();
         let mut sup: Vec<(String, u64)> = Vec::new();
         let mut sup_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4267,7 +4269,7 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                         f.is_empty()
                             || sylls_p
                                 .get(i)
-                                .map_or(false, |s| syll_equiv(dict, &active[i], s))
+                                .map_or(false, |s| syll_equiv(dict, f.as_str(), s))
                     })
                 }
                 // 无拼音记录（用户词库 T 词等）：按字序近似判断——第 i 个字必须

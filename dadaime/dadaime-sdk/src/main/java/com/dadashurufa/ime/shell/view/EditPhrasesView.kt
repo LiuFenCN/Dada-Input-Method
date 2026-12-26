@@ -31,8 +31,19 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
     private var mEtPhrases: ImeEditText
     private var mEtPhrasesQuickCode:ImeEditText
     private var mEtPhrasesTips:TextView
+    private var mTvClipboardTips:TextView
+    private var llTipContainer: LinearLayout
+    private var watcherReady = false
+    private var isClipboardEdit = false
+    var onClipboardSave: ((String) -> Unit)? = null
     init {
         orientation = VERTICAL
+        mTvClipboardTips = TextView(context).apply {
+            text = "编辑剪贴板内容，回车保存"
+            setPadding(dp(10), dp(4), dp(10), dp(2))
+            textSize = 12f
+            visibility = GONE
+        }
         mEtPhrasesTips = TextView(context).apply {
             setText(R.string.add_phrases_input_tips)
             setPadding(dp(5))
@@ -51,7 +62,7 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             inputType
             textSize = 12f
         }
-       val llTipContainer = LinearLayout(context)
+       llTipContainer = LinearLayout(context)
         llTipContainer.add(mEtPhrasesTips, lParams(weight = 0f))
         llTipContainer.add(mEtPhrasesQuickCode, lParams(weight = 1f))
         mEtPhrases = ImeEditText(context).apply {
@@ -65,16 +76,21 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             setPadding(dp(10))
             setHint(R.string.add_phrases_input_hint)
         }
+        add(mTvClipboardTips, lParams(width = matchParent, height = wrapContent))
         add(llTipContainer, lParams(width = matchParent,height = wrapContent, weight = 0f))
         add(mEtPhrases, lParams(width = matchParent,height = wrapContent, weight = 1f))
     }
 
     fun handleAddPhrasesView() {
         mEtPhrases.requestFocus()
+        if (watcherReady) return
+        watcherReady = true
         mEtPhrases.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(editable: Editable) {
+                // 剪贴板编辑模式不需要快捷码，也别改隐藏的快捷码框（会触发无谓重绘/焦点异常）
+                if (isClipboardEdit) return
                 // 【许可替换】原 `PinyinHelper.getPinYinHeadChar`（pinyin4j，GPL-2.0）
                 // 已由自研 Rust 核 `DecoderNative.pinyinHead` 等效替代（行为对齐：
                 // 汉字取读音首字母、字母原样保留、标点数字丢弃、截断 4 个）。
@@ -91,11 +107,39 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
     }
 
     fun clearPhrasesContent() {
+        isClipboardEdit = false
+        llTipContainer.visibility = VISIBLE
+        mTvClipboardTips.visibility = GONE
+        mEtPhrasesQuickCode.visibility = VISIBLE
+        mEtPhrasesTips.visibility = VISIBLE
+        mEtPhrases.setHint(R.string.add_phrases_input_hint)
         mEtPhrases.setText("")
         mEtPhrasesQuickCode.setText("")
     }
 
+    /** 切换到「编辑剪贴板条目」模式：只显示正文输入框，回车保存。 */
+    fun startClipboardEdit(initial: String) {
+        isClipboardEdit = true
+        // 编辑剪贴板条目只保留正文输入框：快捷码提示条整块隐藏，且隐藏快捷码输入框本身，
+        // 避免复用的常用语布局里残留「快捷输入框」看起来莫名其妙。
+        llTipContainer.visibility = GONE
+        mEtPhrasesTips.visibility = GONE
+        mEtPhrasesQuickCode.visibility = GONE
+        mEtPhrasesQuickCode.setText("")
+        mTvClipboardTips.visibility = VISIBLE
+        mTvClipboardTips.setTextColor(ThemeManager.activeTheme.keyTextColor)
+        mEtPhrases.setHint("编辑剪贴板内容，回车保存")
+        mEtPhrases.setText(initial)
+        mEtPhrases.setSelection(initial.length)
+        mEtPhrases.requestFocus()
+    }
+
     fun addPhrasesHandle() {
+        if (isClipboardEdit) {
+            val content = mEtPhrases.text.toString().trim()
+            onClipboardSave?.invoke(content)
+            return
+        }
         val content = mEtPhrases.text.toString()
         if(content.isNotBlank()) {
             val pinYinHeadChar  = mEtPhrasesQuickCode.text.toString()

@@ -97,6 +97,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
     private var chinesePrediction = true
     var isAddPhrases = false
+    private var isClipboardEditing = false
+    private var clipboardEditSave: ((String) -> Unit)? = null
     private val mChoiceNotifier = ChoiceNotifier()
     var mSkbRoot: RelativeLayout
     var mSkbCandidatesBarView: CandidatesBar
@@ -298,7 +300,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                 colorFilter = background.colorFilter
             }
         } else {
-            mSkbRoot.background = background
+            // 纯色/可换肤主题的根背景与自绘键盘画布使用同一底色，避免工具栏和键盘分层
+            mSkbRoot.background = android.graphics.drawable.ColorDrawable(DadaKeyboardSkin.canvas(activeTheme))
         }
         updateCornerImage(activeTheme)
         mSkbCandidatesBarView.updateTheme(keyTextColor)
@@ -379,9 +382,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             }
             PopupMenuMode.Clear -> {
                 if (isAddPhrases) mAddPhrasesLayout.clearPhrasesContent()
-                else service.getTextBeforeCursor(1000).takeIf { it.isNotEmpty() }?.let {
+                else service.clearTextBeforeCursor(1000).takeIf { it.isNotEmpty() }?.let {
                     textBeforeCursors.push(it)
-                    service.deleteSurroundingText(1000)
                 }
             }
             PopupMenuMode.Revertl -> textBeforeCursors.popInReverseOrder()?.takeIf { it.isNotEmpty() }?.let { commitText(it) }
@@ -521,6 +523,11 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                     sendKeyEvent(keyCode)
                     resetToIdleState()
                 }
+                else if (keyCode == KeyEvent.KEYCODE_SPACE && InputModeSwitcher.isEnglish) {
+                    // 英文补全：空格只提交用户敲的原样字母并追加空格，不选候选；
+                    // 要英文补全词时点候选或按数字键。
+                    commitEnglishLiteralWithSpace()
+                }
                 else chooseAndUpdate()
             }
             KeyEvent.KEYCODE_CLEAR -> resetToIdleState()
@@ -541,6 +548,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     // ---- 三空格翻译：未组词时 300ms 内连按三次空格触发翻译当前输入框全文 ----
     private fun maybeTriggerTripleSpaceTranslate(): Boolean {
+        if (!appPrefs.input.quickTranslate.getValue()) return false
         val now = System.currentTimeMillis()
         spacePressCount = if (now - lastSpacePressTime <= 300) spacePressCount + 1 else 1
         lastSpacePressTime = now
@@ -641,8 +649,20 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         android.util.Log.d("DecoderVal", "processInput keyCode=$keyCode keyChar='$keyChar' isChinese=${InputModeSwitcher.isChinese} isEnglish=${InputModeSwitcher.isEnglish}")
 
         val result = when {
+            keyCode in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 &&
+                    InputModeSwitcher.isEnglish && !DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate -> {
+                // 英文补全候选：数字键选词（空格键不选词，只提交原样字母+空格）
+                chooseAndUpdate(keyCode - KeyEvent.KEYCODE_1)
+                true
+            }
             keyCode == KeyEvent.KEYCODE_DEL -> {
                 checkMainThreadBlocked()
+                if (isAddPhrases) {
+                    // 常用语/剪贴板编辑态：输入框在输入法自己的布局里，退格必须直达 EditPhrasesView，
+                    // 不能依赖宿主输入框的 selStart（宿主常为空，会吞掉删除）。
+                    mAddPhrasesLayout.sendKeyEvent(keyCode)
+                    return true
+                }
                 if (Kernel.isInSyllableEdit) {
                     // 编辑态按删除：先把已编辑的整段上屏，再正常删除（下一轮输入从干净状态开始）
                     Kernel.commitEditPhrase()?.let { if (it.isNotEmpty()) commitDecInfoText(it) }
@@ -764,7 +784,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             } else {
                 if (!DecodingInfo.isCandidatesEmpty) {
                     (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
-                    if (InputModeSwitcher.isEnglish) setComposingText(DecodingInfo.composingStrForCommit)
+                    syncComposingTextToInput()
                 } else {
                     resetToIdleState()
                 }
@@ -772,8 +792,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
     }
 
-    private fun updateCandidate() {
+    fun updateCandidate() {
         DecodingInfo.updateDecodingCandidate()
+        syncComposingTextToInput()
         // 左栏显示的是【分词拼音】，与"本键有没有候选"无关。原先只在候选非空时刷新，
         // 空候选那一键就会把旧快照留在屏上：下一次点击按旧序列打到新状态（点 A 选 B），
         // 而且刚选定的读音要等再按一键才显示出来。
@@ -883,6 +904,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     fun onSettingsMenuClick(skbMenuMode: SkbMenuMode, extra: Phrase? = null) {
         if (skbMenuMode == SkbMenuMode.AddPhrases) {
+            isClipboardEditing = false
+            clipboardEditSave = null
             isAddPhrases = true
             KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
             initView(context)
@@ -920,10 +943,36 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     fun requestHideSelf() = service.requestHideSelf(0)
 
+    /** 编辑剪贴板文本条目：复用常用语输入布局和当前输入法键盘，回车保存。 */
+    fun openClipboardEditor(initial: String, onSave: (String) -> Unit) {
+        isAddPhrases = true
+        isClipboardEditing = true
+        clipboardEditSave = onSave
+        KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
+        initView(context)
+        mAddPhrasesLayout.onClipboardSave = { text ->
+            if (isClipboardEditing) {
+                isClipboardEditing = false
+                isAddPhrases = false
+                clipboardEditSave = null
+                initView(context)
+                onSave(text)
+            }
+        }
+        mAddPhrasesLayout.startClipboardEdit(initial)
+    }
+
+    /** 从输入法服务上下文启动 Web 设置页（用服务上下文避免后台启动 Activity 被系统拦截）。 */
+    fun openWebSettings(route: String? = null) {
+        com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity.start(service, route)
+    }
+
     private fun sendKeyEvent(keyCode: Int) {
         if (isAddPhrases) {
+            val wasClipboardEditing = isClipboardEditing
             mAddPhrasesLayout.sendKeyEvent(keyCode)
-            if (keyCode == KeyEvent.KEYCODE_ENTER) {
+            // 剪贴板编辑的回调里已经自行切回剪贴板面板，这里不能再按常用语回车流程覆盖成常用语面板
+            if (keyCode == KeyEvent.KEYCODE_ENTER && !wasClipboardEditing) {
                 isAddPhrases = false
                 initView(context)
                 onSettingsMenuClick(SkbMenuMode.Phrases)
@@ -979,6 +1028,27 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     fun performEditorAction(editorAction: Int) = service.performEditorAction(editorAction)
 
+    private fun commitEnglishLiteralWithSpace() {
+        val raw = DecodingInfo.composingStrForCommit
+        DecodingInfo.reset()
+        val out = StringUtils.converted2FlowerTypeface(raw + " ")
+        rememberCommitted(out)
+        service.commitText(out)
+        service.finishComposingText()
+        resetToIdleState()
+        updateCandidateBar()
+    }
+
+    /** 把组字串同步到输入框（英文始终；中文仅在「拼音显示在输入框」开启时）。 */
+    private fun syncComposingTextToInput() {
+        if (isAddPhrases) return
+        val comp = DecodingInfo.composingStrForDisplay
+        val showInInput = InputModeSwitcher.isEnglish ||
+                (InputModeSwitcher.isChinese && appPrefs.input.pinyinInInput.getValue())
+        if (!showInInput) return
+        if (comp.isNotEmpty()) setComposingText(comp) else service.finishComposingText()
+    }
+
     private fun commitDecInfoText(resultText: String?) {
         resultText ?: return
         pendingEmptyDelete = false
@@ -990,7 +1060,6 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             service.commitText(out)
             if (InputModeSwitcher.isEnglish){
                 service.finishComposingText()
-                if(appPrefs.input.abcSpaceAuto.getValue()) service.commitText(" ")
                 resetToIdleState()
             }
         }
@@ -1057,7 +1126,12 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     fun onWindowHidden() {
         // 键盘隐藏 → 取消未决的三空格翻译
         cancelPendingTranslate()
-        if (isAddPhrases) {
+        if (isClipboardEditing) {
+            isClipboardEditing = false
+            isAddPhrases = false
+            clipboardEditSave = null
+            initView(context)
+        } else if (isAddPhrases) {
             isAddPhrases = false
             mAddPhrasesLayout.addPhrasesHandle()
             initView(context)

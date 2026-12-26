@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.flexbox.FlexDirection
 import com.google.android.flexbox.FlexWrap
@@ -38,18 +39,31 @@ class SymbolPagerAdapter(context: Context, private val mDatas: Map<Int, List<Str
     }
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        val item = when (val key = mDatas.keys.toList()[position]) {
+        val keys = mDatas.keys.toList()
+        val item = when (val key = keys[position]) {
             R.drawable.icon_emojibar_recents -> {
-                if (viewType != SymbolMode.Symbol) DataBaseKT.instance.usedSymbolDao().getAllSymbolEmoji().map { it.symbol }.takeIf { it.isNotEmpty() } ?: mDatas[mDatas.keys.toList()[if(DadaEmojiCompat.isWeChatInput) 2 else 1]]
-                else DataBaseKT.instance.usedSymbolDao().getAllUsedSymbol().map { it.symbol }.takeIf { it.isNotEmpty() } ?: mDatas[mDatas.keys.toList()[1]]
+                if (viewType != SymbolMode.Symbol) {
+                    DataBaseKT.instance.usedSymbolDao().getAllSymbolEmoji().map { it.symbol }.takeIf { it.isNotEmpty() }
+                        ?: mDatas[keys.getOrElse(if (DadaEmojiCompat.isWeChatInput) 2 else 1) { key }] ?: emptyList()
+                } else {
+                    DataBaseKT.instance.usedSymbolDao().getAllUsedSymbol().map { it.symbol }.takeIf { it.isNotEmpty() }
+                        ?: mDatas[keys.getOrElse(1) { key }] ?: emptyList()
+                }
             }
-            else -> mDatas[key]
+            else -> mDatas[key] ?: emptyList()
         }
-        val manager = CustomFlexboxLayoutManager(mContext)
-        manager.flexDirection = FlexDirection.ROW
-        manager.flexWrap = FlexWrap.WRAP
-        manager.justifyContent = JustifyContent.SPACE_AROUND
-        holder.emojiGroupRv.layoutManager = manager
+        if (viewType == SymbolMode.Emojicon) {
+            // 标准 emoji：固定 8 列整齐网格，字号与间距统一
+            holder.emojiGroupRv.layoutManager = GridLayoutManager(mContext, 8)
+        } else {
+            val manager = CustomFlexboxLayoutManager(mContext)
+            manager.flexDirection = FlexDirection.ROW
+            manager.flexWrap = FlexWrap.WRAP
+            manager.justifyContent = JustifyContent.SPACE_AROUND
+            holder.emojiGroupRv.layoutManager = manager
+        }
+        holder.emojiGroupRv.setPadding(0, 0, 0, 0)
+        holder.emojiGroupRv.clipToPadding = false
         val mSymbolAdapter = SymbolAdapter(mContext, viewType, position, onClickSymbol)
         mSymbolAdapter.mDatas = item
         holder.emojiGroupRv.adapter = mSymbolAdapter

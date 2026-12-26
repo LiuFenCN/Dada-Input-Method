@@ -2078,6 +2078,16 @@ impl DadaTsf {
     }
 
     fn sync_composition(&self, resp: &TsfResponse) {
+        // 【v405】拼音显示位置 = 候选栏：不向应用输入框写组字串，也不建 TSF composition，
+        // 只把拼音放到候选窗左侧 hint 并保持候选窗可见；上屏走 commit_text 直接插入文本。
+        if resp.preedit_in_candidate && resp.composing {
+            *self.last_resp.lock().unwrap_or_else(|e| e.into_inner()) = Some(resp.clone());
+            *self.last_preedit.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+            self.composing.store(true, Ordering::SeqCst);
+            ANY_COMPOSING.store(true, Ordering::SeqCst);
+            self.update_candidate_window(resp);
+            return;
+        }
         // 【v333】存一份最近的响应：焦点被抢走再回来时，靠它把拼音/候选原样重建
         // （重建不需要再问引擎，引擎缓冲本来就没被清）。
         *self.last_resp.lock().unwrap_or_else(|e| e.into_inner()) = Some(resp.clone());
@@ -2408,6 +2418,15 @@ impl DadaTsf {
                 {
                     continue;
                 }
+                // 英文状态只允许英文候选：引擎若残留任何中文/纠错尾部候选，这里兜底滤掉
+                if resp.ascii_mode
+                    && (!w.chars().any(|c| c.is_ascii_alphabetic())
+                        || !w
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\''))
+                {
+                    continue;
+                }
                 out.push(w.clone());
                 src.push(resp.page_start + i);
             }
@@ -2468,9 +2487,13 @@ impl DadaTsf {
             bg_style: cfg.bg_style,
             anim: (now_ms() % 10_000) as f32 / 1000.0,
             expanded: self.cand_expanded.load(Ordering::SeqCst),
-            // 【v400】候选行左侧不再画任何方案标签（全拼/双拼/五笔一律不显示）：
-            // 方案已由按键行为与设置页/语言栏菜单体现，标签只会占位并让人误以为状态不对。
-            hint: String::new(),
+            // 【v400】候选行左侧不再画任何方案标签；开启「拼音显示在候选栏」时，
+// 用 hint 位置显示当前组字拼音（不写进应用输入框）。
+            hint: if resp.preedit_in_candidate {
+                resp.preedit.clone()
+            } else {
+                String::new()
+            },
             row_focus: self.cand_row.load(Ordering::SeqCst) as usize,
             // 【v251】有没有拼音还在组字串里 —— 只有它才决定"要不要被无操作计时收窗"。
             // 用本次引擎响应的 preedit 判断（不用 self.composing：那个状态有异步
@@ -4204,8 +4227,11 @@ impl DadaTsf {
             self.show_mode_toast(&r.schema);
             return true;
         }
-        // 英文模式：其余键全部放行（以 SHARED_ASCII 为真源）
-        if crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst) {
+        // 英文模式：未开启英文补全时其余键全部放行（以 SHARED_ASCII 为真源）；
+        // 开启英文补全时交给引擎载入字母缓冲并显示候选窗（空格仍提交原样字母）。
+        if crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst)
+            && !crate::config::setting_on("EnglishCandidate")
+        {
             self.ascii_mode.store(true, Ordering::SeqCst);
             return false;
         }
@@ -4482,8 +4508,13 @@ impl DadaTsf {
             self.update_candidate_window(&r);
             return true;
         }
-        // space: use window highlight only
-        if vkey == 0x20 && !ctrl && !alt && !shift {
+        // space: use window highlight only（英文补全模式例外：空格提交原样字母，不选候选）
+        if vkey == 0x20
+            && !ctrl
+            && !alt
+            && !shift
+            && !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst)
+        {
             if self.func_keys_active() {
                 let mut disp = 0usize;
                 let mut n = 0usize;
@@ -4641,7 +4672,14 @@ impl DadaTsf {
             // 打不出来 —— 用户报「Shift 加数字键出现的符号不对」的另一半。
             && !shift
             && !self.phrase.load(Ordering::SeqCst)
-            && self.func_keys_active()
+            && (self.func_keys_active()
+                || (crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst)
+                    && crate::config::setting_on("EnglishCandidate")
+                    && !self
+                        .last_preedit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()))
         {
             let n = (vkey - 0x30) as usize;
             let avail = self
@@ -6238,7 +6276,9 @@ fn on_test_key_down_impl(
     // 【v210】英文态一律以 SHARED_ASCII 为真源（toggle_ascii_via_openclose 只翻
     // SHARED_ASCII，不碰各实例的 ascii_mode 镜像——镜像只有 handle_key 会写，
     // 读它会把英文态误判成中文态）。
-    if crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst) {
+    if crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst)
+        && !crate::config::setting_on("EnglishCandidate")
+    {
         dlog("OnTestKeyDown ascii=true pass");
         return Ok(BOOL::from(false));
     }
@@ -6425,12 +6465,27 @@ fn on_test_key_down_impl(
         // 【v351】整串拼音全部上屏时，`after_select` 会把 `last_preedit` 清空，
         // 所以这里的判断正好等于「还有拼音没上屏」：有 → 认领（回到候选），
         // 没有 → 不认领，退格交给宿主直接删正文（用户明确要求的行为）。
-        !owner
-            .this
-            .last_preedit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        {
+            let live = !owner
+                .this
+                .last_preedit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            // 「拼音显示在候选栏」时应用输入框里没有 preedit，改看候选窗 hint 是否有拼音。
+            let hint_live = owner
+                .this
+                .cand
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|w| {
+                    let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.visible && !st.hint.is_empty()
+                })
+                .unwrap_or(false);
+            live || hint_live
+        }
     } else if is_nav
         || matches!(vkey, 0x20 | 0x0D | 0x1B | 0xBD | 0xBB)
         // 【v378】Shift+数字 是打符号（!@#…），不是选词键，不能在此认领：
@@ -6439,6 +6494,14 @@ fn on_test_key_down_impl(
         || ((0x31..=0x39).contains(&vkey) && !shift_held())
     {
         owner.this.func_keys_active()
+            || (crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst)
+                && crate::config::setting_on("EnglishCandidate")
+                && !owner
+                    .this
+                    .last_preedit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty())
     } else if !owner.this.ascii_mode.load(Ordering::SeqCst)
         && PUNCT_MODE.load(Ordering::SeqCst)
         && {

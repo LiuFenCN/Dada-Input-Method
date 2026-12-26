@@ -157,6 +157,8 @@ export default function AppearancePage({
   const [fuzzy, setFuzzy] = useState(state.fuzzy_bits);
   const [tradMode, setTradMode] = useState(state.trad_mode);
   const [quickTranslate, setQuickTranslate] = useState(state.quick_translate);
+  const [englishCandidate, setEnglishCandidate] = useState(state.english_candidate ?? true);
+  const [pinyinInCandidate, setPinyinInCandidate] = useState(state.pinyin_in_candidate ?? false);
   const [cnEnSpace, setCnEnSpace] = useState(state.cn_en_space ?? false);
   const [translateSrcLang, setTranslateSrcLang] = useState(state.translate_src_lang || "auto");
   const [translateTgtLang, setTranslateTgtLang] = useState(state.translate_tgt_lang || "en");
@@ -696,12 +698,30 @@ export default function AppearancePage({
               }}
             />
           </Row>
-          <Row title="快捷翻译" desc="候选内直翻中英（连续三次空格触发）">
+          <Row title="快捷翻译" desc="候选第 2 位直翻中英（连续三次空格触发）">
             <Switch
               checked={quickTranslate}
               onCheckedChange={(v) => {
                 setQuickTranslate(v);
                 saveExtra({ quick_translate: v });
+              }}
+            />
+          </Row>
+          <Row title="英文补全" desc="英文输入时显示补全候选；空格提交原样字母，数字选候选">
+            <Switch
+              checked={englishCandidate}
+              onCheckedChange={(v) => {
+                setEnglishCandidate(v);
+                saveExtra({ english_candidate: v });
+              }}
+            />
+          </Row>
+          <Row title="拼音显示在候选栏" desc="关闭时拼音直接显示在输入框（英文始终显示在输入框）">
+            <Switch
+              checked={pinyinInCandidate}
+              onCheckedChange={(v) => {
+                setPinyinInCandidate(v);
+                saveExtra({ pinyin_in_candidate: v });
               }}
             />
           </Row>

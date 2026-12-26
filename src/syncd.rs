@@ -849,7 +849,7 @@ async fn monitor_user_dict(sync_service: Arc<SyncService>) {
     let mut last_broadcast_hash: Option<String> = None;
     let mut last_stamp = dict_stamp(&path, &jpath);
     let mut last_paired_count = 0usize;
-    // 打字期间 journal 指纹变化很频繁：本地变更广播至少间隔 5 秒，
+    // 打字期间 journal 指纹变化很频繁：本地变更广播至少间隔 20 秒，
     // 避免每 2 秒向引擎要一次全量快照（数 MB JSON）并与解码锁争用。
     let mut last_broadcast_at: Option<std::time::Instant> = None;
 
@@ -893,7 +893,7 @@ async fn monitor_user_dict(sync_service: Arc<SyncService>) {
         if !newly_paired && last_broadcast_hash.is_some() && stamp == last_stamp {
             continue;
         }
-        if !newly_paired && last_broadcast_at.map_or(false, |t| t.elapsed() < Duration::from_secs(5)) {
+        if !newly_paired && last_broadcast_at.map_or(false, |t| t.elapsed() < Duration::from_secs(20)) {
             continue;
         }
         last_stamp = stamp;

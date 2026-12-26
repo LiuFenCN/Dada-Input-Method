@@ -192,6 +192,8 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
     let enter = reg_dword("EnterSelectsCandidate", 0) != 0;
     let trad = reg_dword("TradMode", 0) != 0;
     let quick = reg_dword("QuickTranslate", 1) != 0;
+    let en_completion = reg_dword("EnglishCandidate", 1) != 0;
+    let preedit_in_candidate = reg_dword("PinyinInCandidate", 0) != 0;
     let sent = reg_dword("SentenceLearn", 1) != 0;
     // 【v387】中英之间自动补空格，默认关（用户报「中文后打英文凭空多空格」）
     let cn_en_space = reg_dword("CnEnSpace", 0) != 0;
@@ -217,6 +219,8 @@ fn apply_registry_config(s: &mut DesktopSession, last_bits: Option<u32>) -> u32 
     s.enter_selects = enter;
     s.trad_mode = trad;
     s.quick_translate = quick;
+    s.en_completion = en_completion;
+    s.preedit_in_candidate = preedit_in_candidate;
     s.sentence_enabled = sent;
     s.cn_en_space = cn_en_space;
     if let Some(l) = lang {
@@ -679,6 +683,7 @@ impl Engine {
                         // （学到了会置脏，下面紧接着落盘，不丢）
                         s.sentence_flush_own();
                         s.pinyin.clear();
+                        s.en_input.clear();
                         s.d().reset();
                         s.candidates.clear();
                         s.page_offset = 0;
@@ -716,6 +721,10 @@ impl Engine {
             }
             TsfRequest::SetAsciiMode { ascii, .. } => self.broadcast(|s| {
                 s.ascii_mode = ascii;
+                s.en_input.clear();
+                s.candidates.clear();
+                s.page_offset = 0;
+                s.highlight = 0;
                 s.last_handled = true;
             }),
             TsfRequest::ToggleFullShape { sid } => {
@@ -1301,7 +1310,7 @@ const USER_DICT_SAVE_MERGE_MS: u64 = 60_000;
 /// 距最后一次按键/请求不足这个时长就**不落盘**：序列化大词库会占用引擎锁，
 /// 绝不能发生在用户正在打字的时候。用户停手 1.5s 后才会真正写盘，
 /// 而失焦/换文档/退出走的仍是 `flush_user_dict()` 的立即落盘路径，不会丢词。
-const USER_DICT_SAVE_IDLE_MS: u64 = 1_500;
+const USER_DICT_SAVE_IDLE_MS: u64 = 5_000;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1341,25 +1350,23 @@ fn take_pending_user_dict(engine: &Arc<Mutex<Engine>>) -> Option<(u64, String, S
         }
         first?
     };
-    // ② 【v384】锁内只克隆快照（1~2ms），序列化 900KB 的 TSV 放到完全不持锁。
-    //    原来这里持 dec 锁跑 serialize，实测 100~300ms，按键线程排队等锁 ⇒
-    //    日志里的 `[SLOW] req=KeyDown 100~500ms` 就出在这。
-    //    【v385】返回值多带一个 journal 字节长度：全量落盘成功后只截掉这段前缀。
-    let (path, snap, jlen) = {
-        let t_c = std::time::Instant::now();
+    // ② 【v404】锁内不再 clone 整份 UserDict（26k 词条 clone 在内存紧张时实测
+    //    11.6 秒，期间按键全部超时）；改为只顺读序列化出 ~1.5MB 文本，写盘仍在
+    //    锁外。返回值多带一个 journal 字节长度：全量落盘成功后只截掉这段前缀。
+    let t_c = std::time::Instant::now();
+    let (path, out, jlen) = {
         let mut d = dec.lock().unwrap_or_else(|e| e.into_inner());
         let waited = t_c.elapsed().as_millis();
         if waited >= 20 {
             log::info!("[SLOW-SNAP] dec lock wait={}ms", waited);
         }
-        let r = d.snapshot_user_dict_for_save()?;
-        let clone_ms = t_c.elapsed().as_millis() - waited;
-        if clone_ms >= 20 {
-            log::info!("[SLOW-SNAP] snapshot clone={}ms", clone_ms);
+        let r = d.serialize_user_dict_for_save()?;
+        let ser_ms = t_c.elapsed().as_millis().saturating_sub(waited);
+        if ser_ms >= 20 {
+            log::info!("[SLOW-SNAP] snapshot serialize={}ms", ser_ms);
         }
         r
     };
-    let out = snap.serialize();
     // ③ 【v277】内容与上次落盘完全一致 ⇒ 不写。
     //    实测 69% 的写入都属于这一类（用户没打字，只是脏标记被反复置起）。
     let stamp = (out.len(), fast_hash(&out));
@@ -1586,9 +1593,15 @@ fn tick_sentence_learners(engine: &Arc<Mutex<Engine>>) {
         return;
     };
     let now = now_ms();
+    // 【v404】用户正在打字时绝不插入句级学习：哪怕一条新组合词的记忆层折叠
+    // 只要几十到几百毫秒，撞上按键就会表现为卡顿/吞字母。停手 2 秒后再在
+    // 空闲 tick 里逐条消化（见 SentenceLearner::maybe_flush 的增量结算）。
+    if now.saturating_sub(eng.last_req_ms) < 2_000 {
+        return;
+    }
     let mut processed = 0usize;
     for s in eng.sessions.values_mut() {
-        if processed >= 2 {
+        if processed >= 1 {
             break;
         }
         if s.sentence_due(now) {

@@ -449,8 +449,68 @@ class KeyboardLoaderUtil private constructor() {
                 lastKeyBottom = keyYPos + keyHeight
             }
         }
-        return SoftKeyboard(rows)
+        val rowsToUse = if (EnvironmentSingleton.instance.isSplitKeyboardActive) buildSplitRows(rows) else rows
+        return SoftKeyboard(rowsToUse)
     }
+
+    /**
+     * 平板横屏左右分区键盘（参考 iPadOS / Gboard 分体布局）：
+     * 每一行以中线为界，左半键盘贴左边缘、右半键盘贴右边缘，中间留出握持拇指区；
+     * 跨中线的空格键左右各保留半段空格，两侧拇指都能按到；其余跨线键按中心归边并收敛到本侧。
+     * 不改动原始 mLeftF/widthF，仅在像素坐标层重算，旋转回竖屏时重新加载即恢复。
+     */
+    private fun buildSplitRows(rows: List<List<SoftKey>>): List<List<SoftKey>> {
+        val env = EnvironmentSingleton.instance
+        val total = env.inputAreaWidth.toFloat()
+        val half = total * 0.38f
+        val gap = total - half * 2f
+        return rows.map { row ->
+            val out = ArrayList<SoftKey>(row.size + 1)
+            for (key in row) {
+                val l = key.mLeftF
+                val r = l + key.widthF
+                if (key.code == KeyEvent.KEYCODE_SPACE && l < 0.5f && r > 0.5f) {
+                    val left = cloneSplitKey(key, l * 2f * half / total, (0.5f - l) * 2f * half / total)
+                    val right = cloneSplitKey(key, (gap + half) / total, (r - 0.5f) * 2f * half / total)
+                    left.setSkbCoreSize(total.toInt(), env.skbHeight)
+                    right.setSkbCoreSize(total.toInt(), env.skbHeight)
+                    out.add(left); out.add(right)
+                    continue
+                }
+                val center = (l + r) / 2f
+                val newL: Float
+                val newR: Float
+                if (center < 0.5f) {
+                    newL = (l * 2f * half).coerceIn(0f, half)
+                    newR = (r * 2f * half).coerceIn(0f, half)
+                } else {
+                    newL = (gap + half + (l - 0.5f) * 2f * half).coerceIn(gap + half, total)
+                    newR = (gap + half + (r - 0.5f) * 2f * half).coerceIn(gap + half, total)
+                }
+                key.mLeft = newL.toInt()
+                key.mRight = maxOf(newR.toInt(), key.mLeft + 1)
+                key.mTop = (key.mTopF * env.skbHeight).toInt()
+                key.mBottom = ((key.mTopF + key.heightF) * env.skbHeight).toInt()
+                out.add(key)
+            }
+            out
+        }
+    }
+
+    private fun cloneSplitKey(src: SoftKey, leftF: Float, wF: Float): SoftKey =
+        SoftKey(
+            code = src.code,
+            label = src.label,
+            labelSmall = src.labelSmall,
+            keyMnemonic = src.keyMnemonic
+        ).apply {
+            mLeftF = leftF
+            this.widthF = wF
+            mTopF = src.mTopF
+            heightF = src.heightF
+            keyType = src.keyType
+            stateId = src.stateId
+        }
 
     private fun createT9Keys(codes: Array<Int>): Array<SoftKey> {
         val softKeys = mutableListOf<SoftKey>()

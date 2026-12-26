@@ -76,7 +76,7 @@ open class WebSettingsActivity : AppCompatActivity() {
         /** 键盘工具栏 / 外部入口统一走 Web 设置壳，可带二级页路由，例如 "/feedback"。 */
         fun start(context: Context, route: String? = null) {
             val intent = Intent(context, WebSettingsActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 if (!route.isNullOrBlank()) putExtra(EXTRA_ROUTE, route)
             }
             context.startActivity(intent)
@@ -491,6 +491,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             "chinese_jian_fan_enable" to false,
             "chinese_association_enable" to true,
             "chinese_association_date_enable" to true,
+            "quick_translate_enable" to true,
+            "pinyin_in_input_enable" to false,
             "search_english_cell_enable" to true,
             "abc_auto_capitalize_enable" to false,
             "abc_space_auto_enable" to false,

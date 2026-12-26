@@ -1959,6 +1959,7 @@ dependencies = [
  "ime-core",
  "jni",
  "log",
+ "reqwest",
  "serde_json",
  "tokio",
 ]

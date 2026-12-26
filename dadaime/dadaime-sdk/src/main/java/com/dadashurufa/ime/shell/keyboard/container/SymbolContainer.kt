@@ -8,10 +8,12 @@ import android.os.Looper
 import android.os.Message
 import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.view.setPadding
 import androidx.viewpager2.widget.ViewPager2
@@ -233,27 +235,68 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
         val mSymbolsEmoji = when (mShowType) {
             SymbolMode.Emoticon -> EmojiconData.emoticonData
             else -> {
-                if (!DadaEmojiCompat.isWeChatInput) {
-                    val data = LinkedHashMap<Int, List<String>>()
-                    data.putAll(EmojiconData.emojiconData)
-                    data.remove(R.drawable.icon_emojibar_wechat)
-                    data
-                } else EmojiconData.emojiconData
+                // 表情面板只保留标准 Unicode emoji 分类：去掉「常用」里的超长组合表情、
+                // 微信热词/土味情话等非单字 emoji，避免格子被整串文字撑爆、排版难看。
+                val data = LinkedHashMap<Int, List<String>>()
+                for ((k, v) in EmojiconData.emojiconData) {
+                    if (k == R.drawable.icon_emojibar_recents ||
+                        k == R.drawable.icon_emojibar_wechat ||
+                        k == R.drawable.icon_emojibar_hot) continue
+                    data[k] = v
+                }
+                data
             }
         }
         mVPSymbolsView.adapter = SymbolPagerAdapter(context, mSymbolsEmoji, mShowType){ symbol, _ ->
             onItemClickOperate(symbol)
         }
-        val data = mSymbolsEmoji.keys.toList()
-        TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
-            tab.view.background = null
-            tab.setCustomView(ImageView(context).apply {
-                setImageDrawable(ContextCompat.getDrawable(context,data[position]).apply {
-                    this?.setTint(activeTheme.keyTextColor)
-                })
+        if (mShowType == SymbolMode.Emojicon) {
+            val tabLabels = mapOf(
+                R.drawable.icon_emojibar_smileys to "😀",
+                R.drawable.icon_emojibar_people to "👋",
+                R.drawable.icon_emojibar_nature to "🐻",
+                R.drawable.icon_emojibar_food to "🍔",
+                R.drawable.icon_emojibar_car to "🧭",
+                R.drawable.icon_emojibar_activity to "🎮",
+                R.drawable.icon_emojibar_objects to "💡",
+                R.drawable.icon_emojibar_symbols to "🔣",
+                R.drawable.icon_emojibar_flags to "🏁"
+            )
+            val data = mSymbolsEmoji.keys.toList()
+            tabLayout.removeAllTabs()
+            TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
+                tab.view.background = null
+                val tv = TextView(context).apply {
+                    text = tabLabels[data[position]] ?: "🙂"
+                    textSize = 19f
+                    gravity = Gravity.CENTER
+                    setTextColor(activeTheme.keyTextColor)
+                    setPadding(dp(6), 0, dp(6), 0)
+                    alpha = 0.45f
+                }
+                tab.setCustomView(tv)
+                tab.view.setPadding(dp(2), 0, dp(2), 0)
+            }.attach()
+            tabLayout.clearOnTabSelectedListeners()
+            tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                override fun onTabSelected(tab: TabLayout.Tab?) { tab?.customView?.alpha = 1f }
+                override fun onTabUnselected(tab: TabLayout.Tab?) { tab?.customView?.alpha = 0.45f }
+                override fun onTabReselected(tab: TabLayout.Tab?) {}
             })
-            tab.view.setPadding(dp(5))
-        }.attach()
+            tabLayout.getTabAt(0)?.select()
+            tabLayout.getTabAt(0)?.customView?.alpha = 1f
+        } else {
+            val data = mSymbolsEmoji.keys.toList()
+            TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
+                tab.view.background = null
+                tab.setCustomView(ImageView(context).apply {
+                    setImageDrawable(ContextCompat.getDrawable(context,data[position]).apply {
+                        this?.setTint(activeTheme.keyTextColor)
+                    })
+                })
+                tab.view.setPadding(dp(5))
+            }.attach()
+        }
     }
 
     fun getMenuMode(): SymbolMode {

@@ -12,8 +12,16 @@
 
 use crate::decoder::dict::Dict;
 
+/// 英文候选只允许纯英文词形（字母、空格、连字符、撇号）；中文/非 ASCII 一律不进入英文候选。
+fn is_plain_english(w: &str) -> bool {
+    !w.is_empty()
+        && w.chars().any(|c| c.is_ascii_alphabetic())
+        && w.chars()
+            .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\'')
+}
+
 /// 英文解码：返回候选词列表（首项为用户输入本身的直通项）。
-/// 优先级：直通 > 自学习精确词 > 静态完整词 > 自学习前缀词 > 静态前缀词（按词频）。
+/// 优先级：直通 > 自学习精确词 > 静态完整词 > 自学习前缀词 > 静态前缀词（按词频）> 错字纠正（少打/多打一个字母）。
 pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
     let w = input.to_lowercase();
     if w.is_empty() {
@@ -24,7 +32,7 @@ pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
     push_learned(&mut out, &w, dict, true, input);
     // 静态完整词置顶（输入 == 词的小写形式）。
     for (low, orig, _) in &dict.english_words {
-        if low == &w && orig != input {
+        if low == &w && is_plain_english(orig) && orig != input {
             let disp = display_case(orig, input);
             if !out.contains(&disp) {
                 out.push(disp);
@@ -38,7 +46,12 @@ pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
     let mut rest: Vec<(&String, u64)> = dict
         .english_words
         .iter()
-        .filter(|(low, orig, _)| low.starts_with(&w) && low != &w && *orig != input)
+        .filter(|(low, orig, _)| {
+            is_plain_english(orig)
+                && low.starts_with(&w)
+                && low != &w
+                && *orig != input
+        })
         .map(|(_, orig, wt)| (orig, *wt))
         .collect();
     rest.sort_by(|a, b| b.1.cmp(&a.1));
@@ -51,6 +64,56 @@ pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
             break;
         }
     }
+    // 错字纠正：`happly` 多打了一个 l → `happy`。只在英文前缀命中很少时补，
+    // 放在前缀词后面，不抢正常补全的位置。
+    if out.len() <= 4 && w.len() >= 3 && w.chars().all(|c| c.is_ascii_alphabetic()) {
+        let mut variants: Vec<String> = Vec::new();
+        for i in 0..w.len() {
+            let mut v = w.clone();
+            v.remove(i);
+            if v.len() >= 2 && !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+        // 相邻字母颠倒（常见手误）：hppay → happy
+        for i in 0..w.len().saturating_sub(1) {
+            let b = w.as_bytes();
+            if b[i] != b[i + 1] {
+                let mut v = w.clone();
+                let (a, c) = (b[i] as char, b[i + 1] as char);
+                let mut t = v.chars().collect::<Vec<_>>();
+                t.swap(i, i + 1);
+                v = t.into_iter().collect();
+                let _ = (a, c);
+                if !variants.contains(&v) {
+                    variants.push(v);
+                }
+            }
+        }
+        let mut corr: Vec<(&String, &String, u64)> = Vec::new();
+        for (low, orig, wt) in &dict.english_words {
+            if is_plain_english(orig) && variants.iter().any(|v| v == low) {
+                corr.push((low, orig, *wt));
+            }
+        }
+        // 自学习精确词也参与纠正
+        for (low, orig, cnt) in &dict.english_extra {
+            if is_plain_english(orig) && variants.iter().any(|v| v == low) {
+                corr.push((low, orig, cnt.saturating_add(1000)));
+            }
+        }
+        corr.sort_by(|a, b| b.2.cmp(&a.2));
+        for (_, orig, _) in corr {
+            let disp = display_case(orig, input);
+            if is_plain_english(&disp) && !out.contains(&disp) {
+                out.push(disp);
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+    out.retain(|w| is_plain_english(w));
     out
 }
 
@@ -145,6 +208,17 @@ mod tests {
         let r2 = decode_english("hi", &d);
         assert_eq!(r2[0], "hi", "直通: {:?}", r2);
         assert!(r2.iter().position(|s| s == "hippo").is_some(), "hippo 应在: {:?}", r2);
+    }
+
+    #[test]
+    fn test_decode_english_typo_and_no_cjk() {
+        let mut d = Dict::default();
+        d.english_words.push(("happy".to_string(), "happy".to_string(), 100));
+        d.english_words.push(("happen".to_string(), "happen".to_string(), 90));
+        d.english_words.push(("中文".to_string(), "中文".to_string(), 999));
+        let r = decode_english("happly", &d);
+        assert!(r.iter().any(|w| w == "happy"), "happly 应纠正出 happy: {:?}", r);
+        assert!(r.iter().all(|w| w.is_ascii()), "英文候选不应出现非 ASCII: {:?}", r);
     }
 
     #[test]

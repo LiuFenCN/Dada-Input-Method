@@ -500,8 +500,22 @@ impl UserDict {
     /// - `pinyin_spaced`：本地缺失时补全。
     /// 返回发生变更的条目数（0 表示无变化，调用方可不落盘）。
     pub fn merge_entries(&mut self, entries: &[UserDictEntry]) -> usize {
+        self.merge_entries_tracked(entries).0
+    }
+
+    /// 同 `merge_entries`，同时返回本次真正发生变化的条目 (mode, key, word)。
+    /// 引擎合并对端快照后只对这几条做增量 apply_entry，避免整份用户词库
+    /// `apply_to` 全量重放（数万条时持锁数秒，直接卡住所有按键）。
+    pub fn merge_entries_tracked(
+        &mut self,
+        entries: &[UserDictEntry],
+    ) -> (usize, Vec<(u8, String, String)>) {
         let mut changed = 0usize;
+        let mut touched: Vec<(u8, String, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<(u8, String, String)> =
+            std::collections::HashSet::new();
         for e in entries {
+            let mut did = false;
             match e.mode {
                 0 => {
                     if is_single_syllable_single_char(&e.key, &e.word) {
@@ -511,18 +525,18 @@ impl UserDict {
                     let cur = m.entry(e.word.clone()).or_insert(0);
                     if e.count > *cur {
                         *cur = e.count;
-                        changed += 1;
+                        did = true;
                     }
                     if !e.spaced.is_empty() {
                         let entry = self.pinyin_spaced.entry(e.word.clone()).or_default();
                         if entry.is_empty() {
                             *entry = e.spaced.clone();
-                            changed += 1;
+                            did = true;
                         }
                     }
                     for v in parse_splits_str(&e.splits) {
                         if add_split_variant(&mut self.splits, &e.word, &v) {
-                            changed += 1;
+                            did = true;
                         }
                     }
                 }
@@ -531,7 +545,7 @@ impl UserDict {
                     let cur = m.entry(e.word.clone()).or_insert(0);
                     if e.count > *cur {
                         *cur = e.count;
-                        changed += 1;
+                        did = true;
                     }
                 }
                 2 => {
@@ -547,7 +561,7 @@ impl UserDict {
                     let cur = m.entry(b).or_insert(0);
                     if e.count > *cur {
                         *cur = e.count;
-                        changed += 1;
+                        did = true;
                     }
                 }
                 3 => {
@@ -555,16 +569,23 @@ impl UserDict {
                     let cur = m.entry(e.word.clone()).or_insert(0);
                     if e.count > *cur {
                         *cur = e.count;
-                        changed += 1;
+                        did = true;
                     }
                 }
                 _ => {}
+            }
+            if did {
+                changed += 1;
+                let k = (e.mode, e.key.clone(), e.word.clone());
+                if seen.insert(k.clone()) {
+                    touched.push(k);
+                }
             }
         }
         if changed > 0 {
             self.dirty = true;
         }
-        changed
+        (changed, touched)
     }
 
     /// 本地词库是否有变更（跨端同步轮询据此决定是否需要全量快照）。
@@ -891,12 +912,16 @@ impl UserDict {
         UNIT.saturating_mul(c.saturating_mul(c)).min(CAP)
     }
 
+    pub(crate) fn apply_assoc_entry(dict: &mut Dict, a: char, b: char, count: u64) {
+        let w = Self::assoc_weight(count);
+        let e = dict.assoc.entry(a).or_default().entry(b).or_insert(0);
+        *e = (*e).max(w);
+    }
+
     fn apply_assoc_to(dict: &mut Dict, assoc: &HashMap<char, HashMap<char, u64>>) {
         for (a, m) in assoc {
             for (b, cnt) in m {
-                let w = Self::assoc_weight(*cnt);
-                let e = dict.assoc.entry(*a).or_default().entry(*b).or_insert(0);
-                *e = (*e).max(w);
+                Self::apply_assoc_entry(dict, *a, *b, *cnt);
             }
         }
     }
@@ -952,11 +977,33 @@ impl UserDict {
             }
         }
         let w = USER_TIER.saturating_add(count.saturating_mul(USER_BUMP)).min(USER_CAP);
-        // 【启动性能修复】有反查表时走 O(1)，否则退回线性（运行时单条场景）
+        // 【启动性能修复】有反查表时走 O(1)；运行时单条也先查当前 key 的候选表，
+        // 避免 pool_word 线性扫 50 万词池（内存紧张时扫 13MB 指针表会硬缺页卡顿）。
+        // 静态库里已有但挂在别的读音键上的词才回退线性查重。
         let pool_len_before = dict.word_pool.len() as u32;
         let wi = match idx {
             Some(ix) => crate::decoder::dict::pool_word_fast(&mut dict.word_pool, ix, word),
-            None => crate::decoder::dict::pool_word(&mut dict.word_pool, word),
+            None => {
+                let found = eff_keys.iter().find_map(|ek| {
+                    dict.word_by_pinyin.get(ek).and_then(|list| {
+                        list.iter().find_map(|(wi, _)| {
+                            dict.word_pool
+                                .get(*wi as usize)
+                                .filter(|s| s.as_str() == word)
+                                .map(|_| *wi)
+                        })
+                    })
+                });
+                if let Some(wi) = found {
+                    wi
+                } else if !dict.word_to_pinyin.contains_key(word) {
+                    let wi = dict.word_pool.len() as u32;
+                    dict.word_pool.push(word.to_string());
+                    wi
+                } else {
+                    crate::decoder::dict::pool_word(&mut dict.word_pool, word)
+                }
+            }
         };
         // 词池只追加：入池前没有、现在拿到尾部序号的，就是静态词库里查无此词的
         // 自学习串（叶凯士）。记下来给 `engine::thin_learned_junk` 用——低频真词
@@ -1819,16 +1866,27 @@ pub fn journal_path(user_dict_path: &Path) -> std::path::PathBuf {
 
 /// 追加一条学习记录到 journal（O(1)，只 create/append 一行）。
 pub fn append_journal(journal: &Path, e: &UserDictEntry) -> std::io::Result<()> {
+    append_journal_batch(journal, std::slice::from_ref(e))
+}
+
+/// 批量追加 journal 行（一次 open + 一次 write_all），供跨端合并一次写入多条变更。
+pub fn append_journal_batch(journal: &Path, entries: &[UserDictEntry]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let line = serde_json::to_string(e)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut buf = String::new();
+    for e in entries {
+        let line = serde_json::to_string(e)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        buf.push_str(&line);
+        buf.push('\n');
+    }
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(journal)?;
-    f.write_all(line.as_bytes())?;
-    f.write_all(b"\n")?;
-    Ok(())
+    f.write_all(buf.as_bytes())
 }
 
 /// 启动时把 journal 回放进内存词库。返回成功回放的条数。

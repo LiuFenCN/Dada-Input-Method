@@ -38,6 +38,7 @@ import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.keyboard.container.CandidatesContainer
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
 import com.dadashurufa.ime.shell.keyboard.container.InputBaseContainer
+import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.manager.layout.CustomLinearLayoutManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -58,6 +59,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private lateinit var mComposingView: TextView // 组成字符串的View，用于显示输入的拼音。
     private lateinit var mRVCandidates: RecyclerView    //候选词列表
     private lateinit var mIvMenuSetting: ImageView
+    private lateinit var mCloseDataBtn: ImageView
     private lateinit var mLlContainer: LinearLayout
     private lateinit var mFlowerType: TextView
     private lateinit var mCandidatesAdapter: CandidatesBarAdapter
@@ -66,15 +68,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private lateinit var candidatesData: LinearLayout //候选词视图
     private var activeCandNo:Int = 0
 
+    /** iOS 键盘顶栏与键盘画布连成一体，不再做单独的圆角卡片。 */
     private fun barBg(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadii = floatArrayOf(dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), 0f, 0f, 0f, 0f)
         setColor(DadaKeyboardSkin.barSurface(ThemeManager.activeTheme))
-    }
-
-    private fun softCircleBg(): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(DadaKeyboardSkin.iconButtonBg(ThemeManager.activeTheme))
     }
 
     fun initialize(cvListener: CandidateViewListener) {
@@ -103,7 +100,15 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             mRightArrowBtn = ImageView(context).apply {
                 isClickable = true
                 isEnabled = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageResource(R.drawable.sdk_level_list_candidates_display)
+            }
+            mCloseDataBtn = ImageView(context).apply {
+                isClickable = true
+                isEnabled = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageResource(R.drawable.ic_menu_arrow_down)
+                setOnClickListener { mCvListener.onClickMenu(SkbMenuMode.CloseSKB) }
             }
             mRVCandidates = RecyclerView(context).apply {
                 setItemAnimator(null)
@@ -137,14 +142,20 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             this.addView(mCandidatesDataContainer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         } else {
             (mRightArrowBtn.parent as ViewGroup).removeView(mRightArrowBtn)
+            (mCloseDataBtn.parent as ViewGroup)?.removeView(mCloseDataBtn)
             (mRVCandidates.parent as ViewGroup).removeView(mRVCandidates)
         }
         var candidatesHeight = instance.heightForCandidates
         mComposingView.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, instance.heightForcomposing)
-        mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams((candidatesHeight * 0.66f).toInt(), (candidatesHeight * 0.66f).toInt(), 0f).apply { marginEnd = dp(8) }
+        mComposingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+        // Apple 触控目标：40dp 按钮 + 22dp 图标，取消灰色圆底
+        val iconBtnSize = dp(40)
+        mRightArrowBtn.layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize, 0f)
         mRightArrowBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
-        mRightArrowBtn.background = softCircleBg()
+        mRightArrowBtn.background = null
+        mCloseDataBtn.layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize, 0f).apply { marginEnd = dp(4) }
+        mCloseDataBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
+        mCloseDataBtn.background = null
         candidatesData.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, candidatesHeight)
         mRightArrowBtn.setOnClickListener { view: View ->
             when (val level = (view as ImageView).drawable.level) {
@@ -157,13 +168,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
         val oneHandedModSwitch = AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.getValue()
         val oneHandedMod = AppPrefs.getInstance().keyboardSetting.oneHandedMod.getValue()
-        if (oneHandedModSwitch && oneHandedMod == KeyboardOneHandedMod.LEFT) {
-            candidatesData.addView(mRightArrowBtn)
-            candidatesData.addView(mRVCandidates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, candidatesHeight, 1f))
-        } else {
-            candidatesData.addView(mRVCandidates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, candidatesHeight, 1f))
-            candidatesData.addView(mRightArrowBtn)
-        }
+        candidatesData.removeAllViews()
+        candidatesData.addView(mRVCandidates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, candidatesHeight, 1f))
+        candidatesData.addView(mRightArrowBtn)
+        candidatesData.addView(mCloseDataBtn)
         mComposingView.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
         mCandidatesAdapter.notifyChanged()
     }
@@ -176,7 +184,9 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                 gravity = Gravity.CENTER_VERTICAL
             }
             mIvMenuSetting = ImageView(context).apply {
-                setImageResource(R.drawable.sdk_level_candidates_menu_left)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageResource(R.drawable.ic_menu_dada_logo)
+                drawable?.setTint(ThemeManager.activeTheme.keyTextColor)
                 isClickable = true
                 isEnabled = true
                 setOnClickListener { mCvListener.onClickMenu(SkbMenuMode.SettingsMenu) }
@@ -231,6 +241,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             mMenuRightArrowBtn = ImageView(context).apply {
                 isClickable = true
                 isEnabled = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageResource(R.drawable.ic_menu_arrow_down)
             }
             mMenuRightArrowBtn.setOnClickListener { _: View ->
@@ -246,20 +257,23 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             )
         }
-        var menuHeight = (instance.heightForCandidatesArea * 0.8).toInt()
+        val menuHeight = instance.heightForCandidatesArea
+        val iconBtnSize = dp(40)
+        val toolbarPad = ((menuHeight - iconBtnSize) / 2).coerceAtLeast(0)
         mFlowerType.textSize = instance.candidateTextSize
-        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.72f).toInt(), (menuHeight * 0.72f).toInt(), 0f).apply { marginStart = dp(8) }
-        mIvMenuSetting.setPadding(dp(8), dp(8), dp(8), dp(8))
-        mIvMenuSetting.background = softCircleBg()
-        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams((menuHeight * 0.64f).toInt(), (menuHeight * 0.64f).toInt(), 0f).apply { marginEnd = dp(8) }
-        mMenuRightArrowBtn.setPadding(dp(11), dp(11), dp(11), dp(11))
-        mMenuRightArrowBtn.background = softCircleBg()
+        mIvMenuSetting.layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize, 0f).apply { marginStart = dp(4) }
+        mIvMenuSetting.setPadding(dp(4), dp(4), dp(4), dp(4))
+        mIvMenuSetting.background = null
+        mMenuRightArrowBtn.layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize, 0f).apply { marginEnd = dp(4) }
+        mMenuRightArrowBtn.setPadding(dp(10), dp(10), dp(10), dp(10))
+        mMenuRightArrowBtn.background = null
         mLlContainer.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight,0f)
         mRVContainerMenu.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, menuHeight, 1f)
-        mIvMenuSetting.drawable?.setTint(ThemeManager.activeTheme.accentKeyBackgroundColor)
-        val mutedIcon = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
+        mRVContainerMenu.setPadding(0, toolbarPad, 0, toolbarPad)
+        val mutedIcon = DadaKeyboardSkin.withAlpha(ThemeManager.activeTheme.keyTextColor, 0xCC)
         mMenuRightArrowBtn.drawable?.setTint(mutedIcon)
-        mCandidatesMenuAdapter.notifyChanged()  // 点击下拉菜单后，需要刷新菜单栏
+        // 每次点击工具栏后重算选中态（文本编辑/表情/剪贴板等开关按钮需要立即高亮或取消高亮）
+        mCandidatesMenuAdapter.notifyChanged()
     }
 
     private fun onClickMenu(skbMenuMode: SkbMenuMode, view: View?) {
@@ -286,7 +300,6 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private var pendingMenuJob: Job? = null
     private val serviceScope = MainScope()
     fun scheduleShowCandidates() {
-        android.util.Log.d("CandBar", "scheduleShowCandidates isEmpty=${DecodingInfo.isCandidatesEmpty} comp='${DecodingInfo.composingStrForDisplay}' size=${DecodingInfo.candidateSize}")
         if (!DecodingInfo.isCandidatesEmpty) {
             pendingMenuJob?.cancel()
             pendingMenuJob = null
@@ -294,6 +307,12 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             return
         }
         if (pendingMenuJob?.isActive == true) return
+        // 工具栏菜单正在显示时（点击表情/剪贴板/文本编辑等按钮）立即刷新，不走 100ms 防抖，
+        // 避免按钮点了不切换、高亮慢半拍。
+        if (mCandidatesMenuContainer.visibility == View.VISIBLE) {
+            showCandidates()
+            return
+        }
         pendingMenuJob = serviceScope.launch {
             delay(100)
             showCandidates()
@@ -305,26 +324,33 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
      * 显示候选词
      */
     fun showCandidates() {
-        mComposingView.text = DecodingInfo.composingStrForDisplay
-        android.util.Log.d("CandBar", "showCandidates comp='${mComposingView.text}' dataVis=${mCandidatesDataContainer.visibility} size=${DecodingInfo.candidateSize}")
+        // 拼音显示位置：中文开启「显示在输入框」时，候选栏不再重复显示组字串；
+        // 英文始终显示在输入框，这里同样不显示，避免重复。
+        val hideComposing = InputModeSwitcher.isEnglish ||
+                (InputModeSwitcher.isChinese && AppPrefs.getInstance().input.pinyinInInput.getValue())
+        mComposingView.visibility = if (hideComposing) View.GONE else View.VISIBLE
+        mComposingView.text = if (hideComposing) "" else DecodingInfo.composingStrForDisplay
         val container = KeyboardManager.instance.currentContainer
-        mIvMenuSetting.drawable.setLevel( if(container is InputBaseContainer) 0 else 1)
         if (container is ClipBoardContainer) {
             showViewVisibility(mCandidatesMenuContainer)
             mCandidatesMenuAdapter.items = if(container.getMenuMode() == SkbMenuMode.ClipBoard) {
-                listOf(menuSkbFunsPreset[SkbMenuMode.ClearClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.ClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.Phrases]!!, menuSkbFunsPreset[SkbMenuMode.LockClipBoard]!!)
+                // 剪贴板图标固定在最右位（与默认工具栏位置一致），避免选中高亮时按钮向左位移
+                listOf(menuSkbFunsPreset[SkbMenuMode.ClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.ClearClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.Phrases]!!, menuSkbFunsPreset[SkbMenuMode.LockClipBoard]!!)
             } else {
-                listOf(menuSkbFunsPreset[SkbMenuMode.AddPhrases]!!, menuSkbFunsPreset[SkbMenuMode.ClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.Phrases]!!, menuSkbFunsPreset[SkbMenuMode.LockClipBoard]!!)
+                listOf(menuSkbFunsPreset[SkbMenuMode.Phrases]!!, menuSkbFunsPreset[SkbMenuMode.AddPhrases]!!, menuSkbFunsPreset[SkbMenuMode.ClipBoard]!!, menuSkbFunsPreset[SkbMenuMode.LockClipBoard]!!)
             }
+            mCandidatesMenuAdapter.notifyChanged()
         } else if (DecodingInfo.isCandidatesEmpty && DecodingInfo.composingStrForDisplay.isNotEmpty()) {
             // 【修复】无候选但仍有未完成输入（双拼半截音节、笔画/英文前缀）时，
             // 必须继续显示拼音串。原来这里直接切到功能菜单，data 容器被置为 GONE，
             // 残留缓冲在屏幕上完全"隐形"——用户以为已经删干净，再按一个键就凭空
             // 多出一个字符（"按 n 出 nn"、"34 选完再打 34 变 3434"的直接原因）。
             mRightArrowBtn.drawable.setLevel(0)
+            mRightArrowBtn.visibility = View.GONE
             showViewVisibility(mCandidatesDataContainer)
         } else if (DecodingInfo.isCandidatesEmpty) {
             mRightArrowBtn.drawable.setLevel(0)
+            mRightArrowBtn.visibility = View.GONE
             showViewVisibility(mCandidatesMenuContainer)
             val mFunItems: MutableList<SkbFunItem> = mutableListOf()
             val barMenus = DataBaseKT.instance.skbFunDao().getALlBarMenu()
@@ -336,15 +362,22 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                 }
             }
             mCandidatesMenuAdapter.items = mFunItems
+            mCandidatesMenuAdapter.notifyChanged()
         } else {
-            if (DecodingInfo.candidateSize > DecodingInfo.activeCandidateBar) mRVCandidates.layoutManager?.scrollToPosition(DecodingInfo.activeCandidateBar)
+            val target = DecodingInfo.activeCandidateBar
+            val lm = mRVCandidates.layoutManager as? LinearLayoutManager
+            if (target > 0 && DecodingInfo.candidateSize > target && lm?.findFirstVisibleItemPosition() != target) {
+                lm?.scrollToPosition(target)
+            }
             showViewVisibility(mCandidatesDataContainer)
-            mRightArrowBtn.drawable.setLevel(if (DecodingInfo.isAssociate) 2 else if (KeyboardManager.instance.currentContainer is CandidatesContainer) 1 else 0)
+            // 右上角固定保留「收起输入法」的向下箭头；仅在可展开/清空候选时才显示第二个按钮
+            val level = if (DecodingInfo.isAssociate) 2 else if (KeyboardManager.instance.currentContainer is CandidatesContainer) 1 else 0
+            mRightArrowBtn.drawable?.setLevel(level)
+            mRightArrowBtn.visibility = if (level == 0) View.GONE else View.VISIBLE
         }
         activeCandNo = 0
         mCandidatesAdapter.activeCandidates(activeCandNo)
         mCandidatesAdapter.notifyChanged()
-        mCandidatesMenuAdapter.notifyChanged()
     }
 
     /**
@@ -353,10 +386,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     fun showEmoji() {
         showViewVisibility(mCandidatesMenuContainer)
         mCandidatesMenuAdapter.items = listOf(menuSkbFunsPreset[SkbMenuMode.Emoticon]!!,menuSkbFunsPreset[SkbMenuMode.Emojicon]!!)
+        mCandidatesMenuAdapter.notifyChanged()
         activeCandNo = 0
         mCandidatesAdapter.activeCandidates(activeCandNo)
         mCandidatesAdapter.notifyChanged()
-        mCandidatesMenuAdapter.notifyChanged()
     }
 
     /**
@@ -427,15 +460,17 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         initCandidateView()
         mCandidatesDataContainer.background = barBg()
         mCandidatesMenuContainer.background = barBg()
-        mIvMenuSetting.background = softCircleBg()
-        mRightArrowBtn.background = softCircleBg()
-        mMenuRightArrowBtn.background = softCircleBg()
-        mIvMenuSetting.setImageResource(R.drawable.sdk_level_candidates_menu_left)
+        mIvMenuSetting.background = null
+        mRightArrowBtn.background = null
+        mCloseDataBtn.background = null
+        mMenuRightArrowBtn.background = null
+        mIvMenuSetting.setImageResource(R.drawable.ic_menu_dada_logo)
+        mIvMenuSetting.drawable?.setTint(ThemeManager.activeTheme.keyTextColor)
         mComposingView.setTextColor(DadaKeyboardSkin.mutedText(ThemeManager.activeTheme))
-        val muted = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
-        mRightArrowBtn.drawable.setTint(muted)
-        mMenuRightArrowBtn.drawable.setTint(muted)
-        mIvMenuSetting.drawable.setTint(ThemeManager.activeTheme.accentKeyBackgroundColor)
+        val muted = DadaKeyboardSkin.withAlpha(ThemeManager.activeTheme.keyTextColor, 0xCC)
+        mRightArrowBtn.drawable?.setTint(muted)
+        mCloseDataBtn.drawable?.setTint(muted)
+        mMenuRightArrowBtn.drawable?.setTint(muted)
         mCandidatesAdapter.notifyChanged()
         mCandidatesMenuAdapter.notifyChanged()
         mFlowerType.setTextColor(textColor)

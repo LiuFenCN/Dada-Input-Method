@@ -202,6 +202,9 @@ pub struct TsfResponse {
     /// 【v388】MergeUserDict 响应：合并后的个人词库完整快照（空时不序列化，保持按键响应体体积不变）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_dict_snapshot: Vec<crate::decoder::user_dict::UserDictEntry>,
+    /// 中文拼音是否改为只在候选窗显示（true 时 preedit 仍原样下发，由 DLL 决定是否写入应用）。
+    #[serde(default)]
+    pub preedit_in_candidate: bool,
 }
 
 impl Default for TsfResponse {
@@ -229,6 +232,7 @@ impl Default for TsfResponse {
             cand_gen: 0,
             stale: false,
             user_dict_snapshot: Vec::new(),
+            preedit_in_candidate: false,
         }
     }
 }
@@ -519,6 +523,10 @@ pub struct UiSnapshot {
     /// 【v387】中英之间自动补空格（默认关，注册表 `CnEnSpace`）
     pub cn_en_space: bool,
     pub ascii_mode: bool,
+    /// 英文补全候选（注册表 EnglishCandidate，默认开）
+    pub en_completion: bool,
+    /// 中文拼音显示在候选窗而不是应用输入框（注册表 PinyinInCandidate，默认关）
+    pub preedit_in_candidate: bool,
 }
 
 pub struct DesktopSession {
@@ -666,7 +674,7 @@ pub struct DesktopSession {
     phrase_accum: String,
     phrase_key: String,
     /// 候选高亮下标（方向键/Tab 移动；空格/数字选中）
-    highlight: usize,
+    pub highlight: usize,
     /// 【联想态】整词上屏后进入：候选窗显示"接下来可能要打的内容"，直到用户打字清空。
     /// 仅作状态标记，防止联想候选被当成普通拼音候选处理（如回车/空格语义）。
     pub association_active: bool,
@@ -678,6 +686,12 @@ pub struct DesktopSession {
     /// 注册表 SentenceLearn=0 可整体关掉（见 dada_engine 的 apply_registry_config）。
     pub sentence: crate::decoder::sentence::SentenceLearner,
     pub sentence_enabled: bool,
+    /// 英文补全是否开启（默认开）
+    pub en_completion: bool,
+    /// 英文模式当前输入的字母（组字 + 候选前缀）
+    pub en_input: String,
+    /// 中文拼音是否显示在候选窗（默认关＝显示在应用输入框）
+    pub preedit_in_candidate: bool,
 }
 
 /// 【联想】上屏后候选窗最多展示的联想条数（与安卓 `ASSOCIATION_MAX` 对齐）。
@@ -741,6 +755,8 @@ impl DesktopSession {
             punct_mode: self.punct_mode,
             cn_en_space: self.cn_en_space,
             ascii_mode: self.ascii_mode,
+            en_completion: self.en_completion,
+            preedit_in_candidate: self.preedit_in_candidate,
         }
     }
 
@@ -764,6 +780,11 @@ impl DesktopSession {
         self.punct_mode = u.punct_mode;
         self.cn_en_space = u.cn_en_space;
         self.ascii_mode = u.ascii_mode;
+        self.en_completion = u.en_completion;
+        self.preedit_in_candidate = u.preedit_in_candidate;
+        if !self.ascii_mode {
+            self.en_input.clear();
+        }
     }
 
     /// 取解码器锁（引擎侧便捷入口）。锁只保护共享词库/自学习，
@@ -860,6 +881,9 @@ impl DesktopSession {
             association_enabled: false,
             sentence: crate::decoder::sentence::SentenceLearner::new(),
             sentence_enabled: true,
+            en_completion: true,
+            en_input: String::new(),
+            preedit_in_candidate: false,
         }
     }
 
@@ -904,7 +928,7 @@ impl DesktopSession {
         if !self.sentence_enabled {
             return;
         }
-        if self.sentence.maybe_flush(now_ms, d) {
+        if self.sentence.maybe_flush_step(now_ms, d) {
             self.user_dict_dirty = true;
         }
     }
@@ -2049,10 +2073,46 @@ impl DesktopSession {
     /// 内部实现：解码器已由调用方加锁。
     /// 【为什么不用内部再 lock】`std::sync::Mutex` 不可重入 —— handle_key
     /// 持锁后调 build_response 会**死锁**（实测整条输入链路卡死无响应）。
+    /// 英文补全重算：`input_english` 首项是用户原串，候选只保留补全词（去重、去掉原串本身）。
+    fn en_redecode(&mut self, d: &mut crate::decoder::session::DecoderSession) {
+        let raw = self.en_input.clone();
+        if raw.is_empty() {
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            return;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for w in d.input_english(&lower) {
+            if w.is_empty() || w.eq_ignore_ascii_case(&raw) {
+                continue;
+            }
+            // 英文候选绝不混入中文或其它非 ASCII 字符（之前纠错/模糊尾部残留把中文带进来了）。
+            if !w.chars().any(|c| c.is_ascii_alphabetic())
+                || !w
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\'')
+            {
+                continue;
+            }
+            if !seen.insert(w.clone()) {
+                continue;
+            }
+            out.push((w, String::new()));
+        }
+        self.candidates = out;
+        self.page_offset = 0;
+        self.highlight = 0;
+    }
+
     fn build_response_inner(&mut self, d: &mut crate::decoder::session::DecoderSession) -> TsfResponse {
         // 【v285】组词中把联想词并进主候选尾部（旧的"上屏后常驻联想窗"已取消）。
         // 放在最前面：后续的 preedit/候选分页都基于 `self.candidates`，先并进去就不漏。
-        self.append_inline_association(d);
+        if !self.ascii_mode {
+            self.append_inline_association(d);
+        }
         // 【v320 候选去重】真机曾出现同一条候选出现两次（`1 我们 … 5 我们`）：
         // 主候选层（词库/自学习/残键预测）与联想层各自插入，任何一层漏判就会重复。
         // 必须放在联想合并**之后**做：只在前面对主候选去重的话，联想层再插一条同名
@@ -2183,7 +2243,10 @@ impl DesktopSession {
 
         // preedit：双拼显示展开后的音节（ni'hao），多语言显示原始字母缓冲，
         // 全拼显示音节串
-        let preedit = if self.phrase_active {
+        let preedit = if self.ascii_mode {
+            // 英文输入始终直接显示在应用输入框；有补全候选时同时列候选。
+            self.en_input.clone()
+        } else if self.phrase_active {
             // 常用语触发中：组字区显示触发词本身（如 `@`），用户能看到自己在触发什么
             self.phrase_trigger.clone()
         } else if self.pinyin.is_empty() {
@@ -2267,7 +2330,9 @@ impl DesktopSession {
         let mut resp = TsfResponse {
             handled: self.last_handled,
             preedit: preedit.clone(),
-            caret: if self.phrase_active {
+            caret: if self.ascii_mode {
+                self.en_input.chars().count()
+            } else if self.phrase_active {
                 preedit.chars().count()
             } else if self.schema == 1 && !self.pinyin.is_empty() {
                 // 双拼 preedit 是展开后的音节串，光标按显示长度算
@@ -2276,7 +2341,10 @@ impl DesktopSession {
                 self.pinyin.len()
             },
             ascii_mode: self.ascii_mode,
-            composing: !self.pinyin.is_empty() || self.phrase_active,
+            composing: !self.pinyin.is_empty()
+                || self.phrase_active
+                || (self.ascii_mode && !self.en_input.is_empty()),
+            preedit_in_candidate: self.preedit_in_candidate && !self.ascii_mode && !preedit.is_empty(),
             phrase: self.phrase_active,
             full_shape: self.full_shape,
             punct_mode: self.punct_mode,
@@ -2318,7 +2386,7 @@ impl DesktopSession {
             // 【v222】常用语候选页不塞：correct_tail/fuzzy_tail 是上一段拼音留下的
             // 残值（会话级字段，Reset 不清），混进手机号候选后面就是「打 152 出
             // 手机号 + 主 + 着」这种莫名条目。
-            if self.page_offset == 0 && !self.phrase_active {
+            if self.page_offset == 0 && !self.phrase_active && !self.ascii_mode {
                 // 【v374 改】纠错只补在「候选稀少」的时候，而且放末尾。
                 //
                 // 第一版把它插到第 2 位，用户 2026-12-06 立刻反问「候选第 2 位
@@ -2443,10 +2511,73 @@ impl DesktopSession {
                     _ => None,
                 };
                 if let Some(w) = wide {
+                    self.en_input.clear();
+                    self.candidates.clear();
                     self.pending_commit = Some(w.to_string());
                     self.last_handled = true;
                     // 【句级学习】全角英文也是上屏内容：非中文 → 断句符
                     let _ = self.sentence_push(d, &w.to_string(), "", false);
+                }
+            } else if !ctrl && !alt && self.en_completion {
+                // 英文补全：字母先进入本会话缓冲（组字显示在应用输入框，候选窗列补全词），
+                // 空格提交原样字母 + 空格，不把候选词顶上去；数字/点击才选候选。
+                if ch.is_ascii_alphabetic() {
+                    self.en_input.push(ch);
+                    self.en_redecode(d);
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
+                // 数字 1-9：选中当前英文候选（按 2 选第 2 个）；超出候选数或 0 按原样字母数字继续输入。
+                if !self.en_input.is_empty() && vkey >= 0x31 && vkey <= 0x39 && !self.candidates.is_empty() {
+                    let idx = (vkey - 0x31) as usize;
+                    if idx < self.candidates.len() {
+                        self.select_candidate_inner(d, idx, true);
+                        return self.build_response_inner(d);
+                    }
+                }
+                if vkey >= 0x30 && vkey <= 0x39 {
+                    self.en_input.push(ch);
+                    self.en_redecode(d);
+                    self.last_handled = true;
+                    return self.build_response_inner(d);
+                }
+                if vkey == 0x08 {
+                    if !self.en_input.is_empty() {
+                        self.en_input.pop();
+                        self.en_redecode(d);
+                        self.last_handled = true;
+                        return self.build_response_inner(d);
+                    }
+                } else if vkey == 0x1B {
+                    if !self.en_input.is_empty() {
+                        self.en_input.clear();
+                        self.candidates.clear();
+                        self.page_offset = 0;
+                        self.highlight = 0;
+                        self.last_handled = true;
+                        return self.build_response_inner(d);
+                    }
+                } else if vkey == 0x20 {
+                    if !self.en_input.is_empty() {
+                        let raw = std::mem::take(&mut self.en_input);
+                        self.candidates.clear();
+                        self.page_offset = 0;
+                        self.highlight = 0;
+                        self.last_commit_text = raw.clone();
+                        self.last_commit_ms = Self::now_ms_u64();
+                        self.pending_commit = Some(format!("{raw} "));
+                        self.last_handled = true;
+                        return self.build_response_inner(d);
+                    }
+                } else if !self.en_input.is_empty() && !ch.is_ascii_alphanumeric() {
+                    // 标点/回车：先把已敲的字母原样提交，本键继续交给应用处理。
+                    let raw = std::mem::take(&mut self.en_input);
+                    self.candidates.clear();
+                    self.page_offset = 0;
+                    self.highlight = 0;
+                    self.pending_commit = Some(raw);
+                    self.last_handled = false;
+                    return self.build_response_inner(d);
                 }
             }
             return self.build_response_inner(d);
@@ -3116,6 +3247,23 @@ impl DesktopSession {
         // （"zhenbucuo"）。放在所有分支之前，常用语/英文/联想这些分支也会带上，
         // 它们本来就没有残余拼音，多带一份不会误伤。
         self.last_full_pinyin = self.pinyin.clone();
+        // 英文补全候选：选中后只提交单词（不追加空格），清空英文缓冲；空格键不会走这里。
+        if self.ascii_mode && self.en_completion && !self.en_input.is_empty() {
+            let chosen = self
+                .candidates
+                .get(index)
+                .map(|(w, _)| w.clone())
+                .unwrap_or_else(|| self.en_input.clone());
+            self.en_input.clear();
+            self.candidates.clear();
+            self.page_offset = 0;
+            self.highlight = 0;
+            self.last_commit_text = chosen.clone();
+            self.last_commit_ms = Self::now_ms_u64();
+            self.pending_commit = Some(chosen);
+            self.last_handled = true;
+            return;
+        }
         // 【v238】下标越界必须回落到首选，不能静默 return。
         // 旧实现 `let Some(..) = self.candidates.get(index) else { return }`：一旦
         // `page_offset + highlight` 越界（翻页后候选变少、或者状态被别的分支改过），

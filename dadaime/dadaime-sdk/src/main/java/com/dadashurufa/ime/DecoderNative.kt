@@ -106,6 +106,9 @@ object DecoderNative {
     /** 汉字→带声调拼音，`'` 分隔（替代 pinyin4j `toHanYuPinyin(..., "'")`）。无法注音返回空串。 */
     external fun pinyinToned(text: String): String?
 
+    /** 本地快捷翻译：中文词 → 目标语言（无本地译词时返回 null）。 */
+    external fun translateLocal(text: String, lang: String): String?
+
     // ---- 【自研手写识别】替代搜狗手写 SDK（4 个闭源 .so + assets/hw ≈19.8MB） ----
     //
     // 思路：**字形模板匹配**。模板不走网络、不带字体文件 —— 由 Kotlin 侧用系统字体把常用字

@@ -2,8 +2,14 @@ package com.dadashurufa.ime.shell.keyboard.container
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.adapter.MenuAdapter
@@ -14,11 +20,14 @@ import com.dadashurufa.ime.shell.data.theme.ThemeManager.activeTheme
 import com.dadashurufa.ime.shell.database.DataBaseKT
 import com.dadashurufa.ime.shell.database.entry.SkbFun
 import com.dadashurufa.ime.shell.entity.SkbFunItem
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.prefs.AppPrefs
+import com.dadashurufa.ime.shell.prefs.behavior.DoublePinyinSchemaMode
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import com.dadashurufa.ime.shell.keyboard.InputView
+import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.manager.layout.CustomGridLayoutManager
 import splitties.dimensions.dp
 import java.util.Collections
@@ -34,6 +43,9 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
     private var mRVMenuLayout: RecyclerView? = null
     private var mTheme: Theme? = null
     private var adapter:MenuAdapter? = null
+    private var mSwitchTabs: LinearLayout? = null
+    private var mSwitchGrid: RecyclerView? = null
+    private var mSwitchCategoryAdapter: MenuAdapter? = null
     val funItems: MutableList<SkbFunItem> = LinkedList()   //键盘菜单对象
     init {
         initView(context)
@@ -44,9 +56,9 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         mRVMenuLayout = RecyclerView(context)
         mRVMenuLayout!!.setHasFixedSize(true)
         mRVMenuLayout!!.setItemAnimator(null)
-        val count = EnvironmentSingleton.instance.skbWidth/dp(100)
-        val layoutManager = CustomGridLayoutManager(context, count)
-        mRVMenuLayout!!.setLayoutManager(layoutManager)
+        mRVMenuLayout!!.setPadding(dp(4), dp(4), dp(4), dp(4))
+        mRVMenuLayout!!.clipToPadding = false
+        mRVMenuLayout!!.setLayoutManager(GridLayoutManager(context, MENU_COLUMNS))
         val layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         mRVMenuLayout!!.layoutParams = layoutParams
         this.addView(mRVMenuLayout)
@@ -61,11 +73,36 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
             val skbMenuMode = menuSkbFunsPreset[SkbMenuMode.decode(item.name)]
             if(skbMenuMode != null)funItems.add(skbMenuMode)
         }
+        if (mRVMenuLayout?.parent == null) {
+            removeAllViews()
+            addView(mRVMenuLayout)
+        }
+        mRVMenuLayout!!.layoutManager = GridLayoutManager(context, MENU_COLUMNS)
         adapter = MenuAdapter(context, funItems)
         adapter?.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
-            inputView.onSettingsMenuClick(funItems[position].skbMenuMode)
+            val mode = funItems[position].skbMenuMode
+            inputView.onSettingsMenuClick(mode)
+            // 开/关型按钮：切换后保持菜单打开并刷新开/关状态，用户可再次点击关闭
+            if (isToggleMode(mode)) {
+                KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SETTINGS)
+                (KeyboardManager.instance.currentContainer as? SettingsContainer)?.showSettingsView()
+                inputView.updateCandidateBar()
+            }
         }
         mRVMenuLayout!!.setAdapter(adapter)
+        requestLayout()
+    }
+
+    private fun isToggleMode(mode: SkbMenuMode): Boolean = when (mode) {
+        SkbMenuMode.DarkTheme, SkbMenuMode.NumberRow, SkbMenuMode.JianFan,
+        SkbMenuMode.LockEnglish, SkbMenuMode.SymbolShow, SkbMenuMode.Mnemonic,
+        SkbMenuMode.EmojiInput, SkbMenuMode.OneHanded, SkbMenuMode.FlowerTypeface,
+        SkbMenuMode.FloatKeyboard -> true
+        else -> false
+    }
+
+    private companion object {
+        const val MENU_COLUMNS = 4
     }
 
     fun enableDragItem(enable: Boolean) {
@@ -123,61 +160,147 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         adapter?.notifyDataSetChanged()
     }
 
+    private val doubleModes = listOf(
+        DoublePinyinSchemaMode.flypy,
+        DoublePinyinSchemaMode.natural,
+        DoublePinyinSchemaMode.abc,
+        DoublePinyinSchemaMode.mspy,
+        DoublePinyinSchemaMode.sogou,
+        DoublePinyinSchemaMode.ziguang,
+        DoublePinyinSchemaMode.shoudao
+    )
+    private val doubleNames = listOf("小鹤双拼", "自然码", "智能ABC", "微软双拼", "搜狗双拼", "紫光双拼", "首道双拼")
+    private var mSwitchCategory = 0
+
     /**
-     * 弹出键盘界面。
-     * 与 Web 设置「输入设置」保持同一套方案、同一顺序、同一名称：
-     * 全拼 / 双拼 / 中文9键 / 五笔86 / 笔画键盘 / 手写输入。
+     * 切换键盘：顶部按「全拼 / 双拼 / 五笔 / 笔画 / 手写」分类，下方只展示当前分类的方案，
+     * 避免平铺 13 项导致分类混乱、按钮被压缩。
      */
-    fun showSkbSelelctModeView() {
-        val funItems: MutableList<SkbFunItem> = LinkedList()
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_full),
-                R.drawable.selece_input_mode_py26,
-                SkbMenuMode.Pinyin26Jian
-            )
-        )
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_double),
-                R.drawable.selece_input_mode_dpy26,
-                SkbMenuMode.Pinyin26Double
-            )
-        )
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_t9),
-                R.drawable.selece_input_mode_py9,
-                SkbMenuMode.PinyinT9
-            )
-        )
-        // 【v382】五笔86：复用 26 键布局（QWERTY），码表随包发布
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_wubi),
-                R.drawable.selece_input_mode_py26,
-                SkbMenuMode.PinyinWubi
-            )
-        )
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_stroke),
-                R.drawable.selece_input_mode_stroke,
-                SkbMenuMode.PinyinStroke
-            )
-        )
-        funItems.add(
-            SkbFunItem(
-                mContext.getString(R.string.keyboard_name_hand),
-                R.drawable.selece_input_mode_handwriting,
-                SkbMenuMode.PinyinHandWriting
-            )
-        )
-        val adapter = MenuAdapter(context, funItems)
-        adapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
-            onKeyboardMenuClick(funItems[position])
+    fun showSkbSelelctModeView(keepCategory: Boolean = false) {
+        val rimeValue = AppPrefs.getInstance().internal.pinyinModeRime.getValue()
+        val currentDouble = AppPrefs.getInstance().input.doublePYSchemaMode.getValue()
+        if (!keepCategory) {
+            mSwitchCategory = when {
+                rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) -> 1
+                rimeValue == CustomConstant.SCHEMA_ZH_WUBI -> 2
+                rimeValue == CustomConstant.SCHEMA_ZH_STROKE -> 3
+                rimeValue == CustomConstant.SCHEMA_ZH_HANDWRITING -> 4
+                else -> 0
+            }
         }
-        mRVMenuLayout!!.setAdapter(adapter)
+        removeAllViews()
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        }
+        mSwitchTabs = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        mSwitchGrid = RecyclerView(context).apply {
+            setHasFixedSize(true)
+            setItemAnimator(null)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            clipToPadding = false
+            layoutManager = GridLayoutManager(context, 3)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        wrapper.addView(mSwitchTabs)
+        wrapper.addView(mSwitchGrid)
+        addView(wrapper)
+
+        val titles = listOf("全拼", "双拼", "五笔", "笔画", "手写")
+        mSwitchTabs!!.removeAllViews()
+        titles.forEachIndexed { index, title ->
+            val tv = TextView(context).apply {
+                text = title
+                gravity = Gravity.CENTER
+                textSize = 12f
+                setTypeface(typeface, if (index == mSwitchCategory) Typeface.BOLD else Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(dp(3), dp(1), dp(3), dp(1))
+                }
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(9).toFloat()
+                    setColor(if (index == mSwitchCategory) DadaKeyboardSkin.candidateActiveBg(activeTheme) else 0x00000000)
+                }
+                setTextColor(if (index == mSwitchCategory) activeTheme.accentKeyBackgroundColor else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0xB0))
+                setOnClickListener {
+                    mSwitchCategory = index
+                    showSkbSelelctModeView(keepCategory = true)
+                }
+            }
+            mSwitchTabs!!.addView(tv)
+        }
+        refreshSwitchGrid(rimeValue, currentDouble)
+        requestLayout()
+    }
+
+    private fun refreshSwitchGrid(rimeValue: String, currentDouble: DoublePinyinSchemaMode) {
+        val items: MutableList<SkbFunItem> = mutableListOf()
+        val selectProvider: (Int, SkbFunItem) -> Boolean
+        when (mSwitchCategory) {
+            0 -> {
+                items.add(SkbFunItem("中文全键", R.drawable.selece_input_mode_py26, SkbMenuMode.Pinyin26Jian))
+                items.add(SkbFunItem("中文九键", R.drawable.selece_input_mode_py9, SkbMenuMode.PinyinT9))
+                selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
+            }
+            1 -> {
+                doubleModes.forEachIndexed { index, _ ->
+                    items.add(SkbFunItem(doubleNames[index], R.drawable.selece_input_mode_dpy26, SkbMenuMode.Pinyin26Double))
+                }
+                selectProvider = { index, _ ->
+                    rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) && doubleModes[index] == currentDouble
+                }
+            }
+            2 -> {
+                items.add(SkbFunItem(mContext.getString(R.string.keyboard_name_wubi), R.drawable.selece_input_mode_py26, SkbMenuMode.PinyinWubi))
+                selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
+            }
+            3 -> {
+                items.add(SkbFunItem(mContext.getString(R.string.keyboard_name_stroke), R.drawable.selece_input_mode_stroke, SkbMenuMode.PinyinStroke))
+                selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
+            }
+            else -> {
+                items.add(SkbFunItem(mContext.getString(R.string.keyboard_name_hand), R.drawable.selece_input_mode_handwriting, SkbMenuMode.PinyinHandWriting))
+                selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
+            }
+        }
+        val gridAdapter = MenuAdapter(context, items, selectProvider)
+        gridAdapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
+            if (mSwitchCategory == 1) {
+                onDoubleSchemaClick(doubleModes[position])
+            } else {
+                onKeyboardMenuClick(items[position])
+            }
+        }
+        mSwitchGrid!!.adapter = gridAdapter
+        mSwitchCategoryAdapter = gridAdapter
+    }
+
+    private fun isMainModeSelected(rimeValue: String, mode: SkbMenuMode): Boolean = when (mode) {
+        SkbMenuMode.Pinyin26Jian -> rimeValue == CustomConstant.SCHEMA_ZH_QWERTY
+        SkbMenuMode.Pinyin26Double -> rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)
+        SkbMenuMode.PinyinT9 -> rimeValue == CustomConstant.SCHEMA_ZH_T9
+        SkbMenuMode.PinyinWubi -> rimeValue == CustomConstant.SCHEMA_ZH_WUBI
+        SkbMenuMode.PinyinStroke -> rimeValue == CustomConstant.SCHEMA_ZH_STROKE
+        SkbMenuMode.PinyinHandWriting -> rimeValue == CustomConstant.SCHEMA_ZH_HANDWRITING
+        else -> false
+    }
+
+    private fun onDoubleSchemaClick(mode: DoublePinyinSchemaMode) {
+        val prefs = AppPrefs.getInstance()
+        prefs.input.doublePYSchemaMode.setValue(mode)
+        prefs.input.doublePYSchemaMode.fireChange()
+        InputModeSwitcher.switchModeForSetting(
+            Pair(
+                InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+            )
+        )
+        inputView.resetToIdleState()
     }
 
     private fun onKeyboardMenuClick(data: SkbFunItem) {

@@ -405,6 +405,7 @@ textarea.field { min-height: 88px; }
       themeColors: themeDefs[0],
       prefs: {
         chinese_jian_fan_enable: false, chinese_association_enable: true, chinese_association_date_enable: true,
+        quick_translate_enable: true, pinyin_in_input_enable: false,
         page_key_mode: "NONE", search_english_cell_enable: true, abc_auto_capitalize_enable: false,
         abc_space_auto_enable: false, emoji_input_enable: true, symbol_pair_input_enable: true,
         candidate_size: 55, keyboard_balloon_show_enable: false, long_press_timeout: 400,
@@ -836,12 +837,13 @@ textarea.field { min-height: 88px; }
       rowSwitch({ title: "简繁切换", sub: "候选与上屏转为繁体", key: "chinese_jian_fan_enable", def: false }) +
       rowSwitch({ title: "上屏后联想", sub: "上屏后继续推荐相关候选词", key: "chinese_association_enable", def: true }) +
       rowSwitch({ title: "联想日期", sub: "输入日期相关词时联想日期", key: "chinese_association_date_enable", def: true }) +
+      rowSwitch({ title: "快捷翻译", sub: "候选第 2 位直翻；连续三次空格翻译整段", key: "quick_translate_enable", def: true }) +
+      rowSwitch({ title: "拼音显示在输入框", sub: "关闭时拼音显示在候选栏；英文输入始终显示在输入框", key: "pinyin_in_input_enable", def: false }) +
       rowSelect({ title: "实体键盘翻页键", sub: "外接键盘时候选翻页方式", key: "page_key_mode", def: "NONE", options: [["NONE", "不拦截"], ["COMMA_PERIOD", "逗号 / 句号"], ["BRACKET", "方括号"]] })
     );
     html += group("英文输入",
-      rowSwitch({ title: "英文补全", sub: "输出英文单词候选", key: "search_english_cell_enable", def: true }) +
-      rowSwitch({ title: "首字母自动大写", sub: "英文候选首字母自动大写", key: "abc_auto_capitalize_enable", def: false }) +
-      rowSwitch({ title: "空格自动补全", sub: "英文输入时空格确认候选（需开启英文补全）", key: "abc_space_auto_enable", def: false, disabled: !pref("search_english_cell_enable", true) })
+      rowSwitch({ title: "英文补全", sub: "显示英文单词候选；空格提交原样字母，数字或点选候选", key: "search_english_cell_enable", def: true }) +
+      rowSwitch({ title: "首字母自动大写", sub: "英文候选首字母自动大写", key: "abc_auto_capitalize_enable", def: false })
     );
     html += group("表情与符号",
       rowSwitch({ title: "表情输入", sub: "输入表情关键词时显示 emoji 候选", key: "emoji_input_enable", def: true }) +
@@ -1173,7 +1175,10 @@ textarea.field { min-height: 88px; }
       '</div>';
     html += '<div class="card" style="margin-top:12px"><button id="pairToggle" class="add-btn" style="margin:0;border-radius:0;min-height:50px" onclick="dadaPairToggle()">开始配对</button></div>';
     html += '<div id="pairPending"></div>';
-    html += '<div class="group-label">已发现设备</div><div class="card"><div id="pairDevices"><div class="empty">正在扫描…</div></div></div>';
+    html += '<div class="group-label">已发现设备</div><div class="card"><div id="pairDevices"><div class="empty">正在扫描…</div></div>' +
+      '<button class="row" onclick="dadaPairManual()"><span class="row-main"><span class="row-title">手动输入设备地址</span>' +
+      '<span class="row-sub">未发现设备时，直接填写对方 IP、端口与配对码</span></span>' +
+      icon("chev", "chev") + '</button></div>';
     html += '<div class="group-label">已配对设备</div><div class="card"><div id="pairPaired"><div class="empty">正在读取…</div></div></div>';
     html += '<div class="group-label" id="pairStatus" style="display:none"></div>';
     html += '<div class="group-label" id="pairInfo">本机ID: -</div>';
@@ -1353,6 +1358,37 @@ textarea.field { min-height: 88px; }
       var el = document.getElementById("pairCodeInput");
       if (el) el.focus();
     }, 80);
+  };
+  window.dadaPairManual = function () {
+    modal = { type: "pairManual" };
+    renderOverlay();
+    setTimeout(function () {
+      var el = document.getElementById("pairManualAddrInput");
+      if (el) el.focus();
+    }, 80);
+  };
+  window.dadaPairSubmitManual = function () {
+    var addrEl = document.getElementById("pairManualAddrInput");
+    var portEl = document.getElementById("pairManualPortInput");
+    var codeEl = document.getElementById("pairManualCodeInput");
+    var addr = addrEl ? addrEl.value.trim() : "";
+    addr = addr.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/\.{2,}/g, ".").replace(/\.+$/, "");
+    var port = portEl ? parseInt(portEl.value.trim(), 10) : 15987;
+    if (!port || port < 1 || port > 65535) port = 15987;
+    var code = codeEl ? codeEl.value.trim() : "";
+    if (!addr) { toast("请输入对方设备的 IP 地址"); return; }
+    if (code.length < 4) { toast("配对码至少 4 位"); return; }
+    var ok = bridge.pairWith(addr, port, code);
+    modal = null;
+    renderOverlay();
+    if (ok) {
+      toast("配对请求已发送，等待对方确认…");
+      setPairStatus("配对请求已发送，等待对方确认");
+    } else {
+      toast("配对失败：口令不符或无法连接");
+      setPairStatus("配对失败：口令不符或无法连接");
+    }
+    refreshPair();
   };
   window.dadaPairSubmitCode = function () {
     if (!modal) return;
@@ -1762,6 +1798,21 @@ textarea.field { min-height: 88px; }
         '<div class="sheet-actions">' +
         (modal.repoUrl ? '<button class="btn btn-secondary" onclick="dadaModalOpenRepo()">打开仓库</button>' : '') +
         '<button class="btn btn-primary" onclick="dadaCloseModal()">关闭</button>' +
+        '</div></div></div>';
+    } else if (modal.type === "pairManual") {
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">手动连接设备</div>' +
+        '<div class="field-label">对方设备的 IP 地址</div>' +
+        '<input id="pairManualAddrInput" class="field" inputmode="decimal" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="例如 192.168.1.4">' +
+        '<div class="field-label">同步端口</div>' +
+        '<input id="pairManualPortInput" class="field" inputmode="numeric" autocomplete="off" value="15987" placeholder="15987">' +
+        '<div class="field-label">对方设备「设备配对」页显示的配对码</div>' +
+        '<input id="pairManualCodeInput" class="field" inputmode="numeric" autocomplete="off" placeholder="请输入 4 位以上配对码">' +
+        '<div class="sheet-actions">' +
+        '<button class="btn btn-secondary" onclick="dadaCloseModal()">取消</button>' +
+        '<button class="btn btn-primary" onclick="dadaPairSubmitManual()">发起配对</button>' +
         '</div></div></div>';
     } else if (modal.type === "pairCode") {
       overlay.innerHTML =

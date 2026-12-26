@@ -39,6 +39,7 @@ class EnvironmentSingleton private constructor() {
     var candidateTextSize = 0f // 候选词字体大小
     var composingTextSize = 0f // 候选词字体大小
     var isLandscape = false //键盘是否横屏
+    var isTablet = false // 大屏设备（最小宽 >= 600dp，含平板/折叠屏内屏）
     var keyXMargin = 0 //键盘按键水平间距
     var keyYMargin = 0 //键盘按键垂直间距
     // 按键 + 候选词+拼音总高度，值是相对于竖屏宽度，横屏高度。
@@ -54,6 +55,7 @@ class EnvironmentSingleton private constructor() {
         mScreenWidth = dm.widthPixels
         mScreenHeight = dm.heightPixels
         isLandscape = mScreenHeight <= mScreenWidth
+        isTablet = resources.configuration.smallestScreenWidthDp >= 600
         var screenWidthVertical = mScreenWidth
         var screenHeightVertical = mScreenHeight
         if(keyboardModeFloat){
@@ -83,12 +85,13 @@ class EnvironmentSingleton private constructor() {
         heightForCandidatesArea = (heightForcomposing * 2.55).toInt()
         composingTextSize = DevicesUtils.px2sp (heightForcomposing)
         candidateTextSize = DevicesUtils.px2sp (heightForCandidates)
-        heightForFullDisplayBar = (heightForCandidatesArea * 0.7f).toInt()
+        // Apple 键盘底部工具条：44dp 触控高度，图标 22dp 居中，不再随候选区比例飘忽
+        heightForFullDisplayBar = (44f * resources.displayMetrics.density).toInt()
         heightForKeyboardMove = (heightForCandidatesArea * 0.2f).toInt()
 
         val keyboardFontSizeRatio = prefs.keyboardFontSize.getValue()/100f
-        keyTextSize = (skbHeight * 0.06f * keyboardFontSizeRatio).toInt()
-        keyTextSmallSize = (skbHeight * 0.04f * keyboardFontSizeRatio).toInt()
+        keyTextSize = (skbHeight * 0.064f * keyboardFontSizeRatio).toInt()
+        keyTextSmallSize = (skbHeight * 0.042f * keyboardFontSizeRatio).toInt()
         keyXMargin = (prefs.keyXMargin.getValue() / 1000f * skbWidth).toInt()
         keyYMargin = (prefs.keyYMargin.getValue() / 1000f * skbHeight).toInt()
         inputAreaHeight = skbHeight + heightForCandidatesArea
@@ -122,7 +125,12 @@ class EnvironmentSingleton private constructor() {
         } else instance.heightForKeyboardMove
 
     val leftMarginWidth:Int
-        get() = if(!instance.keyboardModeFloat) (instance.inputAreaWidth - instance.skbWidth)/2 else 0
+        get() = if(!instance.keyboardModeFloat && !instance.isSplitKeyboardActive) (instance.inputAreaWidth - instance.skbWidth)/2 else 0
+
+    /** 平板横屏左右分区键盘：仅在平板/折叠屏内屏横屏、非悬浮、非单手时启用。 */
+    val isSplitKeyboardActive: Boolean
+        get() = instance.isTablet && instance.isLandscape && !instance.keyboardModeFloat &&
+                !AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.getValue()
 
     companion object {
         private var mInstance: EnvironmentSingleton? = null

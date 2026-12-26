@@ -464,27 +464,17 @@ async fn register_item(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
 /// SNI 的 `a(iiay)`：一组 (宽, 高, ARGB32 像素)。
 type Pixmap = Vec<(i32, i32, Vec<u8>)>;
 
-/// 画一枚 `size` 方的徽标：圆角底 + 居中的字，返回**网络字节序** ARGB32
-/// （每像素 a,r,g,b —— 不是 X11 那套 BGRA/小端）。
-fn badge_pixels(font: Option<&ab_glyph::FontVec>, glyph: &str, size: i32, bg: u32, fg: u32) -> Vec<u8> {
+/// 画一枚透明底纯字形托盘图标（与 Windows 托盘一致：只有「中」/「英」白字或深色字，
+/// 不加彩色圆角底胶囊），返回**网络字节序** ARGB32（每像素 a,r,g,b）。
+fn plain_glyph_pixels(font: Option<&ab_glyph::FontVec>, glyph: &str, size: i32, fg: u32) -> Vec<u8> {
     let mut buf = vec![0u32; (size * size) as usize];
-    let r = (size / 3).max(2);
-    for py in 0..size {
-        for px in 0..size {
-            let dx = if px < r { r - px } else if px >= size - r { px - (size - r - 1) } else { 0 };
-            let dy = if py < r { r - py } else if py >= size - r { py - (size - r - 1) } else { 0 };
-            if dx * dx + dy * dy <= r * r {
-                buf[(py * size + px) as usize] = rgb_px(bg);
-            }
-        }
-    }
 
     if let Some(f) = font {
-        let scale = ab_glyph::PxScale::from(size as f32 * 0.76);
+        // Windows 托盘字形占满 16px 图标的大部分；这里用 0.86 让「中/英」在小尺寸也清楚。
+        let scale = ab_glyph::PxScale::from(size as f32 * 0.86);
         let scaled = f.as_scaled(scale);
-        // 先按基线 y=0 量出每个字的**墨迹框**，再把整块墨平移到徽标正中。
-        // 🔴 不能拿 ascent/descent 推基线：CJK 字体的 ascent 常常超过 1em，
-        // 那样算出的基线落到徽标底边之外，「中」被切掉半截（2026-10-14 实机截图所见）。
+        // 先按基线 y=0 量出每个字的**墨迹框**，再把整块墨平移到图标正中。
+        // CJK 字体 ascent 常超过 1em，不能按 ascent 推基线，否则字会被裁切。
         let mut ink: Vec<ab_glyph::OutlinedGlyph> = Vec::new();
         let mut pen_x = 0f32;
         for ch in glyph.chars() {
@@ -527,7 +517,6 @@ fn badge_pixels(font: Option<&ab_glyph::FontVec>, glyph: &str, size: i32, bg: u3
                     let dst = buf[i];
                     let da = ((dst >> 24) & 0xFF) as i32;
                     if da == 0 {
-                        // 徽标外的透明角：只留字形自己的 alpha
                         buf[i] = ((a as u32) << 24) | (fg & 0xFFFFFF);
                         return;
                     }
@@ -555,11 +544,16 @@ fn badge_pixels(font: Option<&ab_glyph::FontVec>, glyph: &str, size: i32, bg: u3
 }
 
 /// 按当前运行态 + 主题出图标。给两个尺寸，KDE 按面板 DPI 自己挑，避免放大发虚。
+/// 与 Windows 托盘对齐：中文态统一「中」、英文态统一「英」，透明底，无彩色胶囊。
 fn build_icon(font: Option<&ab_glyph::FontVec>, st: &ui_config::State, t: &ui_config::Tokens) -> Pixmap {
-    let glyph = st.glyph();
+    let glyph = if st.mode == "英文" { "英" } else { "中" };
+    // 深色任务栏用白字、浅色任务栏用深色字；用当前候选主题背景亮度做判断。
+    let back = t.pal.back;
+    let lum = (((back >> 16) & 0xFF) * 299 + ((back >> 8) & 0xFF) * 587 + (back & 0xFF) * 114) / 1000;
+    let fg = if lum < 128 { 0xFFFFFFFF } else { 0xFF1F2937 };
     vec![
-        (22, 22, badge_pixels(font, glyph, 22, t.pal.hilited_back, t.pal.hilited_text)),
-        (32, 32, badge_pixels(font, glyph, 32, t.pal.hilited_back, t.pal.hilited_text)),
+        (22, 22, plain_glyph_pixels(font, glyph, 22, fg)),
+        (32, 32, plain_glyph_pixels(font, glyph, 32, fg)),
     ]
 }
 

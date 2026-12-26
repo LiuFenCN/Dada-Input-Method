@@ -19,7 +19,9 @@ import com.dadashurufa.ime.shell.callback.CandidateViewListener
 import com.dadashurufa.ime.shell.data.theme.ThemeManager
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.keyboard.container.CandidatesContainer
+import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.manager.layout.CustomLinearLayoutManager
+import com.dadashurufa.ime.shell.prefs.AppPrefs
 import com.dadashurufa.ime.shell.service.DecodingInfo
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton.Companion.instance
 import splitties.dimensions.dp
@@ -99,7 +101,10 @@ class FloatCandidateBar(context: Context?, attrs: AttributeSet?) : RelativeLayou
      * 显示候选词
      */
     fun showCandidates() {
-        mComposingView.text = DecodingInfo.composingStrForDisplay
+        val hideComposing = InputModeSwitcher.isEnglish ||
+                (InputModeSwitcher.isChinese && AppPrefs.getInstance().input.pinyinInInput.getValue())
+        mComposingView.visibility = if (hideComposing) GONE else VISIBLE
+        mComposingView.text = if (hideComposing) "" else DecodingInfo.composingStrForDisplay
         if (DecodingInfo.isCandidatesEmpty) {
             this.visibility = GONE
         } else {

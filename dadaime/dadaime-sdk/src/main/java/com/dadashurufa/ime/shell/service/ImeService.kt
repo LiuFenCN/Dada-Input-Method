@@ -699,7 +699,23 @@ class ImeService : InputMethodService() {
     }
 
     fun deleteSurroundingText(length:Int) {
-        currentInputConnection.deleteSurroundingText(length, 0)
+        currentInputConnection?.deleteSurroundingText(length, 0)
+    }
+
+    /**
+     * 一次性清空光标前文本：直接批量 deleteSurroundingText，绝不先同步 getTextBeforeCursor
+     * （WebView/Chromium 的 InputConnection 同步回查会阻塞主线程约 2 秒，正是“上滑清空卡顿”的根因）。
+     */
+    fun clearTextBeforeCursor(maxLength: Int = 1000): String {
+        val ic = currentInputConnection ?: return ""
+        try {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(maxLength, 0)
+        } catch (_: Throwable) {
+        } finally {
+            try { ic.endBatchEdit() } catch (_: Throwable) {}
+        }
+        return ""
     }
 
     fun setSelection(start: Int, end: Int) {

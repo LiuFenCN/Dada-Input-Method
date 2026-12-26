@@ -89,6 +89,8 @@ export const api = {
     fuzzy_bits?: number;
     trad_mode?: boolean;
     quick_translate?: boolean;
+    english_candidate?: boolean;
+    pinyin_in_candidate?: boolean;
     /** 中英之间自动补空格（默认关） */
     cn_en_space?: boolean;
     custom_background?: string;

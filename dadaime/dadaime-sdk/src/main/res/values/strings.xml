@@ -55,6 +55,8 @@
     <string name="changeKeyboard">切换键盘</string>
     <string name="chinese_input_setting">中文输入</string>
     <string name="search_english_cell">英文单词补全</string>
+    <string name="quick_translate">快捷翻译</string>
+    <string name="pinyin_in_input">拼音显示在输入框</string>
     <string name="abc_auto_capitalize">英文首字母自动大写</string>
     <string name="keyboard_appearance_setting">键盘外观</string>
     <string name="keyboard_behavior_setting">按键行为</string>

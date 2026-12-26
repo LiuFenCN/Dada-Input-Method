@@ -35,7 +35,12 @@ class SymbolAdapter(context: Context?, val viewType: SymbolMode, private val pag
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SymbolHolder {
-        return SymbolHolder(inflater.inflate(R.layout.sdk_item_recyclerview_symbols_emoji, parent, false))
+        val v = inflater.inflate(R.layout.sdk_item_recyclerview_symbols_emoji, parent, false)
+        if (this.viewType == SymbolMode.Emojicon) {
+            val cellHeight = (40 * parent.resources.displayMetrics.density).toInt()
+            v.layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, cellHeight)
+        }
+        return SymbolHolder(v)
     }
 
     override fun onBindViewHolder(holder: SymbolHolder, position: Int) {
@@ -62,19 +67,14 @@ class SymbolAdapter(context: Context?, val viewType: SymbolMode, private val pag
         var tVSdb: TextView
         init {
             textView.setTextColor(activeTheme.keyTextColor)
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, instance.candidateTextSize * if(viewType != SymbolMode.Emojicon)1f else 0.9f)
+            if (viewType == SymbolMode.Emojicon) {
+                textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+                textView.setPadding(0, 0, 0, 0)
+            } else {
+                textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, instance.candidateTextSize)
+            }
             tVSdb = view.findViewById(R.id.tv_sdb_symbols_item)
             tVSdb.setTextColor(activeTheme.keyTextColor)
-            if(viewType == SymbolMode.Emojicon && pagerIndex == 1 && DadaEmojiCompat.isWeChatInput){
-                (view.layoutParams as FlexboxLayoutManager.LayoutParams) .apply {
-                    width = (EnvironmentSingleton.instance.skbWidth - view.dp(18)) / 3
-                   setMargins(view.dp(3))
-                }
-               val paddingStart =  view.dp(5)
-               val paddingTop =  view.dp(10)
-                textView.setPadding(paddingStart, paddingTop, paddingStart, paddingTop)
-                view.setBackgroundResource(R.drawable.shape_emojicon_background)
-            }
 
         }
     }

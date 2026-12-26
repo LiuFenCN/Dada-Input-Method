@@ -25,8 +25,9 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
                 KeyboardManager.instance.switchKeyboard()
             } else {
                 KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SYMBOL)
-                inputView.mSkbCandidatesBarView.showEmoji()
                 (KeyboardManager.instance.currentContainer as? SymbolContainer)?.setEmojisView(symbolType)
+                // 先更新当前表情/颜文字模式，再刷新工具栏选中态，否则高亮仍按旧模式计算
+                inputView.mSkbCandidatesBarView.showEmoji()
             }
         }
         SkbMenuMode.SwitchKeyboard -> {
@@ -43,7 +44,7 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             KeyboardManager.instance.clearKeyboard()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Feedback -> WebSettingsActivity.start(Launcher.instance.context, "/feedback")
+        SkbMenuMode.Feedback -> inputView.openWebSettings("/feedback")
         SkbMenuMode.NumberRow -> {
             val abcNumberLine = AppPrefs.getInstance().keyboardSetting.abcNumberLine.getValue()
             AppPrefs.getInstance().keyboardSetting.abcNumberLine.setValue(!abcNumberLine)
@@ -82,8 +83,8 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             Kernel.nativeUpdateImeOption()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Handwriting -> WebSettingsActivity.start(Launcher.instance.context, "/handwriting")
-        SkbMenuMode.Settings -> WebSettingsActivity.start(Launcher.instance.context)
+        SkbMenuMode.Handwriting -> inputView.openWebSettings("/handwriting")
+        SkbMenuMode.Settings -> inputView.openWebSettings()
         SkbMenuMode.OneHanded -> {
             AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.setValue(!AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.getValue())
             EnvironmentSingleton.instance.initData()
@@ -110,6 +111,8 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
                 if(currentContainer.getMenuMode() == skbMenuMode) KeyboardManager.instance.switchKeyboard()
                 else currentContainer.showClipBoardView(skbMenuMode)
             } else {
+                // 从主键盘进入剪贴板时复位“固定面板”开关；在剪贴板内部刷新/拆词时不复位
+                CustomConstant.lockClipBoardEnable = false
                 KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.ClipBoard)
                 (KeyboardManager.instance.currentContainer as? ClipBoardContainer)?.showClipBoardView(skbMenuMode)
             }
@@ -130,6 +133,8 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             } else {
                 KeyboardManager.instance.switchKeyboard()
             }
+            // 无论从主键盘进入还是关闭菜单，立刻刷新工具栏图标/选中态
+            inputView.updateCandidateBar()
         }
         SkbMenuMode.CandidatesMore -> {
             KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.CANDIDATES)
@@ -137,6 +142,9 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
         }
         SkbMenuMode.LockClipBoard -> {
             CustomConstant.lockClipBoardEnable = !CustomConstant.lockClipBoardEnable
+            // 锁定开关在工具栏里有高亮态，切换后立即重绘
+            inputView.mSkbCandidatesBarView.initMenuView()
+            inputView.updateCandidateBar()
         }
         SkbMenuMode.TextEdit -> {
             InputModeSwitcher.switchModeForUserKey(

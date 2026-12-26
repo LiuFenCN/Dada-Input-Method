@@ -295,14 +295,16 @@ fn fold_word_into_container(
     true
 }
 
-/// 在 `flat`（非歧义词表）里找包含 P 的更长纯汉字已学词；调用方只关心 0/1/>1。
-fn containers_of(flat: &std::collections::HashMap<String, (String, u64)>, p: &str) -> Vec<String> {
-    use crate::decoder::user_dict::is_all_cjk;
+/// flat 值：(词频, 词字长, 是否纯汉字)；字长/纯汉字在构建时算一次，
+/// 避免每个候选短词都对 2.6 万词重算 `chars().count()` + `is_all_cjk`。
+/// 不在这里克隆所属 pinyin key：只有真正发生折叠时才在 table 里找一次 key。
+type FlatWord = (u64, usize, bool);
+
+fn containers_of(flat: &std::collections::HashMap<String, FlatWord>, p: &str) -> Vec<String> {
     let plen = p.chars().count();
     let mut out = Vec::new();
-    for w in flat.keys() {
-        let wlen = w.chars().count();
-        if wlen <= plen || wlen < 3 || !is_all_cjk(w) {
+    for (w, (_, wlen, is_cjk)) in flat.iter() {
+        if *wlen <= plen || *wlen < 3 || !*is_cjk {
             continue;
         }
         if w.contains(p) {
@@ -339,7 +341,7 @@ fn collapse_for_new_word(
     use std::collections::{HashMap, HashSet};
 
     // 一次 O(N) 建 flat（word -> (key,count)）与歧义集合（一个词挂多个 key 视为歧义）。
-    let mut flat: HashMap<String, (String, u64)> = HashMap::new();
+    let mut flat: HashMap<String, FlatWord> = HashMap::new();
     let mut amb: HashSet<String> = HashSet::new();
     for (k, m) in table.iter() {
         for (w, c) in m.iter() {
@@ -350,7 +352,9 @@ fn collapse_for_new_word(
                 flat.remove(w);
                 amb.insert(w.clone());
             } else {
-                flat.insert(w.clone(), (k.clone(), *c));
+                let wlen = w.chars().count();
+                let is_cjk = is_all_cjk(w);
+                flat.insert(w.clone(), (*c, wlen, is_cjk));
             }
         }
     }
@@ -368,7 +372,7 @@ fn collapse_for_new_word(
         if pinned_words.contains(&carrier) || !is_all_cjk(&carrier) || is_repeated_cjk_word(&carrier) {
             break;
         }
-        let Some((_, pcount)) = flat.get(&carrier).cloned() else { break };
+        let Some((pcount, _, _)) = flat.get(&carrier).copied() else { break };
         let mut containers = containers_of(&flat, &carrier);
         if containers.len() != 1 {
             break;
@@ -377,7 +381,12 @@ fn collapse_for_new_word(
         if is_repeated_cjk_word(&l) {
             break;
         }
-        let Some((lkey, _)) = flat.get(&l).cloned() else { break };
+        let Some(lkey) = table
+            .iter()
+            .find_map(|(k, m)| m.contains_key(&l).then(|| k.clone()))
+        else {
+            break;
+        };
         if !fold_word_into_container(table, splits, dict, &carrier, &carrier_key, pcount, &l, &lkey) {
             break;
         }
@@ -385,7 +394,7 @@ fn collapse_for_new_word(
         splits.remove(&carrier);
         pinyin_spaced.remove(&carrier);
         if let Some(e) = flat.get_mut(&l) {
-            e.1 = e.1.saturating_add(pcount);
+            e.0 = e.0.saturating_add(pcount);
         }
         absorbed_map.insert(carrier.clone(), l.clone());
         absorbed_any = true;
@@ -427,7 +436,7 @@ fn collapse_for_new_word(
             if pinned_words.contains(&p) || is_repeated_cjk_word(&p) {
                 continue;
             }
-            let Some((pkey, pcount)) = flat.get(&p).cloned() else { continue };
+            let Some((pcount, _, _)) = flat.get(&p).copied() else { continue };
             let mut containers = containers_of(&flat, &p);
             if containers.len() != 1 {
                 continue;
@@ -436,7 +445,18 @@ fn collapse_for_new_word(
             if is_repeated_cjk_word(&l) {
                 continue;
             }
-            let Some((lkey, _)) = flat.get(&l).cloned() else { continue };
+            let Some(pkey) = table
+                .iter()
+                .find_map(|(k, m)| m.contains_key(&p).then(|| k.clone()))
+            else {
+                continue;
+            };
+            let Some(lkey) = table
+                .iter()
+                .find_map(|(k, m)| m.contains_key(&l).then(|| k.clone()))
+            else {
+                continue;
+            };
             if !fold_word_into_container(table, splits, dict, &p, &pkey, pcount, &l, &lkey) {
                 continue;
             }
@@ -444,7 +464,7 @@ fn collapse_for_new_word(
             splits.remove(&p);
             pinyin_spaced.remove(&p);
             if let Some(e) = flat.get_mut(&l) {
-                e.1 = e.1.saturating_add(pcount);
+                e.0 = e.0.saturating_add(pcount);
             }
             absorbed_map.insert(p.clone(), l.clone());
             absorbed_any = true;
@@ -543,6 +563,22 @@ impl DecoderSession {
         let path = self.user_dict_path.clone()?;
         let out = self.user_dict.serialize();
         Some((path, out))
+    }
+
+    /// 锁内直接把当前词库序列化成文本（不再整份 clone UserDict）。
+    ///
+    /// clone UserDict 要复制 pinyin/t9/splits/assoc/pinyin_spaced 所有 String，
+    /// 26k 词条真实内存 ~几十 MB；系统内存紧张时整份 clone 会被换页拖到数秒
+    /// （实测 `[SLOW-SNAP] snapshot clone=11620ms`，期间按键全部超时）。
+    /// 序列化只顺读现有数据并生成约 1.5MB 文本，耗时稳定在几十毫秒；
+    /// 写盘仍由调用方在锁外完成。
+    pub fn serialize_user_dict_for_save(&self) -> Option<(String, String, u64)> {
+        let path = self.user_dict_path.clone()?;
+        let jlen = crate::decoder::user_dict::journal_len(&crate::decoder::user_dict::journal_path(
+            std::path::Path::new(&path),
+        ));
+        let out = self.user_dict.serialize();
+        Some((path, out, jlen))
     }
 
     /// 【v384 卡顿修复】锁内只**克隆**个人词库（1~2ms），序列化交给调用方在锁外做。
@@ -750,6 +786,29 @@ impl DecoderSession {
             // journal 已追加最新的承载词条目，后台 saver 会在空闲时全量落盘并截断
             // journal；被折短词的 journal 旧行最迟在下次后台落盘后消失。
         }
+    }
+
+    /// 句级空闲 tick 用：该片段是否已是词库/已学词（已有词只抬词频，不触发新词折叠）。
+    pub fn word_exists_for_fragment(&self, text: &str, key: &str) -> bool {
+        if text.is_empty() || key.is_empty() {
+            return false;
+        }
+        let canon = self.canonical_pinyin_key(text, key, "");
+        if self
+            .user_dict
+            .pinyin
+            .get(&canon)
+            .map_or(false, |m| m.contains_key(text))
+        {
+            return true;
+        }
+        self.dict
+            .word_by_pinyin
+            .get(&canon)
+            .map_or(false, |list| {
+                list.iter()
+                    .any(|(wi, wt)| self.dict.word_at(*wi, *wt).0 == text)
+            })
     }
 
     /// 句级学习用：把片段拼音规范化为词的完整读音（与选词学习同口径）。
@@ -986,14 +1045,115 @@ impl DecoderSession {
 
     /// 双向对等合并对端词库快照（幂等：可反复接收同一快照，权重取最大值、不膨胀），
     /// 并把新权重叠加进工作词典。返回发生变更的条目数（0 = 无变化）。
+    ///
+    /// 【v404 性能修复】旧实现对端只要有 1 条变更就在引擎全局锁内 `apply_to`
+    /// 全量重放 2.6 万条（内存紧张时 2.5s）+ `save_user_dict` 整份写盘，
+    /// 期间所有按键请求排队超时（日志：`MergeUserDict 2853ms` → `KeyDown` 丢键）。
+    /// 现在只对 `merge_entries_tracked` 返回的变更条目做增量 `apply_entry`，
+    /// 变更写进 append-only journal（一次打开批量写），不再持锁全量重放/写盘。
     pub fn merge_user_dict_entries(&mut self, entries: &[UserDictEntry]) -> usize {
-        let changed = self.user_dict.merge_entries(entries);
+        let (changed, touched) = self.user_dict.merge_entries_tracked(entries);
         if changed > 0 {
-            // apply_to 全量重放（内部 max 幂等），把合并进来的更高权重/新词叠加进工作词典
-            self.user_dict.apply_to(&mut self.dict);
-            self.save_user_dict();
+            for (mode, key, word) in &touched {
+                match *mode {
+                    0 => {
+                        let sp = self
+                            .user_dict
+                            .pinyin_spaced
+                            .get(word)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.user_dict
+                            .apply_entry(&mut self.dict, 0, key, word, &sp);
+                    }
+                    1 | 3 => {
+                        self.user_dict
+                            .apply_entry(&mut self.dict, *mode, key, word, "");
+                    }
+                    2 => {
+                        if let (Some(a), Some(b)) = (key.chars().next(), word.chars().next()) {
+                            let cnt = self
+                                .user_dict
+                                .assoc
+                                .get(&a)
+                                .and_then(|m| m.get(&b))
+                                .copied()
+                                .unwrap_or(1);
+                            UserDict::apply_assoc_entry(&mut self.dict, a, b, cnt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.journal_touched_entries(&touched);
         }
         changed
+    }
+
+    /// 把合并进来的变更条目追加到 journal（持久化，重启回放；不触发全量写盘）。
+    fn journal_touched_entries(&self, touched: &[(u8, String, String)]) {
+        let Some(path) = &self.user_dict_path else { return };
+        let jp = crate::decoder::user_dict::journal_path(std::path::Path::new(path));
+        let mut out: Vec<UserDictEntry> = Vec::with_capacity(touched.len());
+        for (mode, key, word) in touched {
+            let (count, spaced, splits) = match *mode {
+                0 => (
+                    self.user_dict
+                        .pinyin
+                        .get(key)
+                        .and_then(|m| m.get(word))
+                        .copied(),
+                    self.user_dict
+                        .pinyin_spaced
+                        .get(word)
+                        .cloned()
+                        .unwrap_or_default(),
+                    crate::decoder::user_dict::splits_to_column(&self.user_dict.splits, word),
+                ),
+                1 => (
+                    self.user_dict
+                        .t9
+                        .get(key)
+                        .and_then(|m| m.get(word))
+                        .copied(),
+                    String::new(),
+                    String::new(),
+                ),
+                2 => {
+                    let c = key
+                        .chars()
+                        .next()
+                        .and_then(|a| {
+                            word.chars()
+                                .next()
+                                .and_then(|b| self.user_dict.assoc.get(&a).and_then(|m| m.get(&b)))
+                        })
+                        .copied();
+                    (c, String::new(), String::new())
+                }
+                3 => (
+                    self.user_dict
+                        .english
+                        .get(key)
+                        .and_then(|m| m.get(word))
+                        .copied(),
+                    String::new(),
+                    String::new(),
+                ),
+                _ => continue,
+            };
+            if let Some(count) = count {
+                out.push(UserDictEntry {
+                    mode: *mode,
+                    key: key.clone(),
+                    word: word.clone(),
+                    count,
+                    spaced,
+                    splits,
+                });
+            }
+        }
+        let _ = crate::decoder::user_dict::append_journal_batch(&jp, &out);
     }
 
     /// 从磁盘重新加载个人词库并叠加进工作词典（跨端合并落盘后热重载用）。
@@ -1703,15 +1863,10 @@ impl DecoderSession {
             })
             .count();
         let free_segs = syll_count.saturating_sub(locked_n);
-        let words_first = free_segs >= 2
-            || locked_n == 0
-            || self
-                .t9_word_matches_locked(&words[0]);
-        if words_first {
-            words.into_iter().chain(chars).collect()
-        } else {
-            chars.into_iter().chain(words).collect()
-        }
+        // 用户已选读音（如 zhuyi 左侧选 zhu）后，整串词库能组出的词组必须排在单字前，
+        // 否则只剩 1 段时会把单字铺满第一页，词组完全看不到。
+        let _ = (syll_count, locked_n, free_segs);
+        words.into_iter().chain(chars).collect()
     }
 
     /// 【哒哒输入法-九键修复】判断整词候选是否匹配已锁定拼音（forced 前缀）：
@@ -2529,7 +2684,7 @@ mod tests {
         );
         assert!(!ss.get_t9_words().is_empty(), "剩余 2 段应有整词候选");
 
-        // 单字优先的历史契约：锁定段后只剩 1 段时，单字在前（挑一个汉字）
+        // 锁定读音后只剩 1 段时，整串词组也必须在前（如 zhuyi 选 zhu 后出 主意/注意）。
         let mut ss2 = DecoderSession::new(load_dict());
         for c in "64426".chars() {
             ss2.append_t9_digit(c);
@@ -2537,13 +2692,30 @@ mod tests {
         ss2.set_t9_forced(&["ni".to_string(), String::new()]);
         let cands2 = ss2.t9_display_candidates();
         if !ss2.get_t9_words().is_empty() {
-            assert_eq!(
-                cands2.first().map(|s| s.chars().count()),
-                Some(1),
-                "锁定读音后剩余 1 段应单字在前: {:?}",
+            assert!(
+                cands2.first().map(|s| s.chars().count()).unwrap_or(0) >= 2,
+                "锁定读音后剩余 1 段应词组在前: {:?}",
                 &cands2[..cands2.len().min(9)]
             );
         }
+        // 用户实测场景：九键 zhuyi（94894）左栏选 zhu 后，候选必须有 主意/注意 等词组
+        let mut ss3 = DecoderSession::new(load_dict());
+        for c in "94894".chars() {
+            ss3.append_t9_digit(c);
+        }
+        ss3.set_t9_forced(&["zhu".to_string(), String::new()]);
+        let cands3 = ss3.t9_display_candidates();
+        let first3 = cands3.first().cloned().unwrap_or_default();
+        assert!(
+            first3.chars().count() >= 2,
+            "zhuyi 选 zhu 后首位应是词组，实际 {:?}",
+            &cands3[..cands3.len().min(12)]
+        );
+        assert!(
+            cands3.iter().take(8).any(|w| w == "主意" || w == "注意" || w == "主席"),
+            "zhuyi 选 zhu 后候选应包含 主意/注意/主席，实际 {:?}",
+            &cands3[..cands3.len().min(12)]
+        );
     }
 
     #[test]

@@ -155,6 +155,39 @@ impl SentenceLearner {
         false
     }
 
+    /// 【v404】空闲 tick 的增量结算：每次只消费最早一个片段 + 它与下一个片段的
+    /// 组合（1s 一个 tick）。旧实现一个 tick 里最多学 16 片段 + 8 个新组合，
+    /// 每个新词都要在引擎全局锁内做一次全词库折叠，积少成多会卡住随后到来的按键。
+    /// 返回本次是否做出了新学习（驱动 user_dict_dirty）。
+    pub fn maybe_flush_step(&mut self, now_ms: u64, dec: &mut DecoderSession) -> bool {
+        if self.frags.is_empty() || now_ms.saturating_sub(self.last_ms) < IDLE_FLUSH_MS {
+            return false;
+        }
+        // 【v404 安全门】空闲 tick 只结算「已有词」的词频提升（毫秒级），
+        // 新词/新组合需要全词库折叠（数十到数百毫秒），一律留给显式 flush。
+        // 否则后台 tick 持引擎锁跑折叠时，用户刚好重新敲下的第一个键就得排队。
+        let a = self.frags[0].clone();
+        if !a.explicit && !a.pinyin.is_empty() && !a.text.is_empty() {
+            if !dec.word_exists_for_fragment(&a.text, &a.pinyin) {
+                return false;
+            }
+        }
+        self.frags.remove(0);
+        let mut learned = false;
+        if !a.explicit && !a.pinyin.is_empty() && !a.text.is_empty() {
+            dec.record_user_choice(0, &a.pinyin, &a.text, "");
+            learned = true;
+        }
+        if let Some(b) = self.frags.first().cloned() {
+            let mut n_combo = 0usize;
+            if self.learn_combo_pair(dec, &a, &b, &mut n_combo, true) {
+                learned = true;
+            }
+        }
+        self.trim_combo_counts();
+        learned
+    }
+
     /// 立即结算（回车 / Esc / Reset / 退出前）。
     pub fn flush(&mut self, dec: &mut DecoderSession) -> bool {
         self.learn_group(dec)
@@ -187,45 +220,65 @@ impl SentenceLearner {
             if n_combo >= COMBO_PER_SENTENCE {
                 break;
             }
-            let (a, b) = (&pair[0], &pair[1]);
-            if a.pinyin.is_empty() || b.pinyin.is_empty() {
-                continue;
-            }
-            if b.ms.saturating_sub(a.ms) > COMBO_WINDOW_MS {
-                continue;
-            }
-            let word: String = format!("{}{}", a.text, b.text);
-            let n = word.chars().count();
-            if n < 2 || n > COMBO_MAX_CHARS {
-                continue;
-            }
-            let key: String = format!("{}{}", a.pinyin, b.pinyin);
-            // 拼音逐字对齐：每个字都要能用掉自己片段拼音的一个真读音（多音字按
-            // 本次输入选读音，不用词频最高读音——否则 行(xing)+书 会被 hang 否掉）。
-            if !fragment_pinyin_aligns(&dec.dict, &a.text, &a.pinyin) {
-                continue;
-            }
-            if !fragment_pinyin_aligns(&dec.dict, &b.text, &b.pinyin) {
-                continue;
-            }
-            n_combo += 1;
-            // 【v400】把「相邻两片段」作为这条组合词的拆分提示一起学进去：
-            // 之后记忆层去重把它折进更长的已学句时，切法会合并成多种（我们|一起|出去玩）
-            let hint = format!("{}|{}", a.text, b.text);
-            if dict_has_word_on_key(dec, &key, &word) {
-                // 已有词：用户确实这么连打过，直接 boost
-                dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
-                learned = true;
-                continue;
-            }
-            // 新词：两次 sighting 才学（防一次手滑）
-            let cnt = self.combo_counts.entry(word.clone()).or_insert(0);
-            *cnt += 1;
-            if *cnt >= 2 {
-                dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
+            if self.learn_combo_pair(dec, &pair[0], &pair[1], &mut n_combo, false) {
                 learned = true;
             }
         }
+        self.trim_combo_counts();
+        learned
+    }
+
+    fn learn_combo_pair(
+        &mut self,
+        dec: &mut DecoderSession,
+        a: &Fragment,
+        b: &Fragment,
+        n_combo: &mut usize,
+        only_existing: bool,
+    ) -> bool {
+        if a.pinyin.is_empty() || b.pinyin.is_empty() {
+            return false;
+        }
+        if b.ms.saturating_sub(a.ms) > COMBO_WINDOW_MS {
+            return false;
+        }
+        let word: String = format!("{}{}", a.text, b.text);
+        let n = word.chars().count();
+        if n < 2 || n > COMBO_MAX_CHARS {
+            return false;
+        }
+        let key: String = format!("{}{}", a.pinyin, b.pinyin);
+        // 拼音逐字对齐：每个字都要能用掉自己片段拼音的一个真读音（多音字按
+        // 本次输入选读音，不用词频最高读音——否则 行(xing)+书 会被 hang 否掉）。
+        if !fragment_pinyin_aligns(&dec.dict, &a.text, &a.pinyin) {
+            return false;
+        }
+        if !fragment_pinyin_aligns(&dec.dict, &b.text, &b.pinyin) {
+            return false;
+        }
+        *n_combo += 1;
+        // 【v400】把「相邻两片段」作为这条组合词的拆分提示一起学进去：
+        // 之后记忆层去重把它折进更长的已学句时，切法会合并成多种（我们|一起|出去玩）
+        let hint = format!("{}|{}", a.text, b.text);
+        if dict_has_word_on_key(dec, &key, &word) {
+            // 已有词：用户确实这么连打过，直接 boost
+            dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
+            return true;
+        }
+        if only_existing {
+            return false;
+        }
+        // 新词：两次 sighting 才学（防一次手滑）
+        let cnt = self.combo_counts.entry(word.clone()).or_insert(0);
+        *cnt += 1;
+        if *cnt >= 2 {
+            dec.record_user_choice_with_split(0, &key, &word, "", Some(&hint));
+            return true;
+        }
+        false
+    }
+
+    fn trim_combo_counts(&mut self) {
         // 计数表容量控制：先丢没达标的，仍超限才整体清空
         if self.combo_counts.len() > COMBO_CAP {
             self.combo_counts.retain(|_, c| *c >= 2);
@@ -233,7 +286,6 @@ impl SentenceLearner {
                 self.combo_counts.clear();
             }
         }
-        learned
     }
 }
 

@@ -90,6 +90,8 @@ struct ExtraReq {
     fuzzy_bits: Option<u32>,
     trad_mode: Option<bool>,
     quick_translate: Option<bool>,
+    english_candidate: Option<bool>,
+    pinyin_in_candidate: Option<bool>,
     /// 【v387】中英之间自动补空格（默认关）
     cn_en_space: Option<bool>,
     custom_background: Option<String>,
@@ -499,6 +501,8 @@ fn handle_api(req: &mut Request) -> Response<Cursor<Vec<u8>>> {
                         x.fuzzy_bits.unwrap_or(st.fuzzy_bits),
                         x.trad_mode.unwrap_or(st.trad_mode),
                         x.quick_translate.unwrap_or(st.quick_translate),
+                        x.english_candidate.unwrap_or(st.english_candidate),
+                        x.pinyin_in_candidate.unwrap_or(st.pinyin_in_candidate),
                         x.cn_en_space.unwrap_or(st.cn_en_space),
                         x.custom_background
                             .as_deref()

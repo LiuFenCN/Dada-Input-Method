@@ -35,12 +35,15 @@ open class BaseContainer(@JvmField var mContext: Context, @JvmField protected va
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val measuredWidth = EnvironmentSingleton.instance.skbWidth
-        val measuredHeight = EnvironmentSingleton.instance.skbHeight
+        val measuredWidth = if (EnvironmentSingleton.instance.isSplitKeyboardActive && (this is QwertyContainer || this is T9TextContainer)) EnvironmentSingleton.instance.inputAreaWidth else EnvironmentSingleton.instance.skbWidth
+        val measuredHeight = containerHeight()
         val widthMeasure = MeasureSpec.makeMeasureSpec(measuredWidth, MeasureSpec.EXACTLY)
         val heightMeasure = MeasureSpec.makeMeasureSpec(measuredHeight, MeasureSpec.EXACTLY)
         super.onMeasure(widthMeasure, heightMeasure)
     }
+
+    /** 容器默认占满整块键盘按键区；菜单等浮层容器可覆写为按内容自适应高度。 */
+    protected open fun containerHeight(): Int = EnvironmentSingleton.instance.skbHeight
 
     /**
      * 设置键盘高度
