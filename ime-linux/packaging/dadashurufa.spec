@@ -103,8 +103,8 @@ chmod 755 %{buildroot}%{_bindir}/dada-ibus-launch.sh
 # wubi86 例外（v382 三端五笔：现用极点五笔 86 表，授权 Freely redistributable）。
 # 判据与 verify.py 的 SC 组、install_dev.sh、Windows 安装器一致。
 # 源码树里词库在安卓资产目录下（三端共用的唯一词库源）。
-for f in yuyanime/yuyansdk/src/main/assets/decoder/*.dict \
-         yuyanime/yuyansdk/src/main/assets/decoder/*.dict.yaml; do
+for f in dadaime/dadaime-sdk/src/main/assets/decoder/*.dict \
+         dadaime/dadaime-sdk/src/main/assets/decoder/*.dict.yaml; do
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in

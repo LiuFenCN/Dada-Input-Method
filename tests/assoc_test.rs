@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// 测试用词库目录（与 engine.rs 内部测试同一路径）
 fn load_dict() -> Dict {
-    let dir = Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     Dict::from_rime_dict_dir(dir)
 }
 

@@ -41,7 +41,7 @@ function Build-Android {
         return
     }
     Write-Host "=== 安卓 APK ==="
-    $props = "$repo\yuyanime\gradle.properties"
+    $props = "$repo\dadaime\gradle.properties"
     $bak = "$env:TEMP\gradle.properties.bak"
     Copy-Item $props $bak -Force
     try {
@@ -50,7 +50,7 @@ function Build-Android {
         $c = $c.TrimEnd() + "`norg.gradle.workers.max=1`nkotlin.compiler.execution.strategy=in-process`n"
         [IO.File]::WriteAllText($props, $c, (New-Object Text.UTF8Encoding $false))
 
-        Push-Location "$repo\yuyanime"
+        Push-Location "$repo\dadaime"
         $env:GRADLE_USER_HOME = "$repo\gradle_home"
         & ".\gradlew.bat" assembleRelease --offline --no-daemon
         Pop-Location
@@ -58,7 +58,7 @@ function Build-Android {
         Copy-Item $bak $props -Force
         Write-Host "gradle.properties 已还原"
     }
-    Get-ChildItem "$repo\yuyanime\app\build\outputs\apk\release" -Filter *.apk |
+    Get-ChildItem "$repo\dadaime\app\build\outputs\apk\release" -Filter *.apk |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1 Name, Length, LastWriteTime
 }
 

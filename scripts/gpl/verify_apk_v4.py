@@ -4,9 +4,9 @@
 APK 许可与部署断言（v4，2026-10-07）。
 
 断言项（任一不满足即「违规」，退出码 1）：
-  A. `lib/**/libyuyanime.so`（librime 死代码）**不得存在**
+  A. `lib/**/libdadaime.so`（librime 死代码）**不得存在**
   B. `assets/pinyindb/*`（pinyin4j GPL-2 数据）**不得存在**
-  C. dex 内**不得**出现 `com/yuyan/imemodule/libs/pinyin4j`（GPL-2 类）
+  C. dex 内**不得**出现 `com/dadashurufa/ime/shell/libs/pinyin4j`（GPL-2 类）
   D. `lib/arm64-v8a/libime_android.so` 必须含当前 `CORE_VERSION` 串（证明跑的是新版）
   E. GPL 词库（rime-ice / 8105 / base / en / en_ext）不得存在
   H. 五笔码表 `assets/decoder/wubi86.dict.yaml` **必须存在**（v382 起三端支持五笔；
@@ -46,7 +46,7 @@ SOGOU_SO = ("libhandwriting.so", "libSogouShell.so",
 
 
 def latest_apk() -> str:
-    fs = glob.glob(r"F:\work\vswin\dadashurufa\yuyanime\app\build\outputs\apk\**\*.apk",
+    fs = glob.glob(r"F:\work\vswin\dadashurufa\dadaime\app\build\outputs\apk\**\*.apk",
                    recursive=True)
     if not fs:
         raise SystemExit("找不到任何 APK")
@@ -68,8 +68,8 @@ def main() -> int:
     fails = []
 
     # A
-    bad = [n for n in names if "libyuyanime" in n]
-    print(f"[A] librime 死代码 (libyuyanime.so): {'❌ 仍在包内 ' + str(bad) if bad else '✅ 已移除'}")
+    bad = [n for n in names if "libdadaime" in n]
+    print(f"[A] librime 死代码 (libdadaime.so): {'❌ 仍在包内 ' + str(bad) if bad else '✅ 已移除'}")
     if bad:
         fails.append("A")
 
@@ -84,7 +84,7 @@ def main() -> int:
     for n in names:
         if n.endswith(".dex"):
             d = z.read(n)
-            if b"com/yuyan/imemodule/libs/pinyin4j" in d:
+            if b"com/dadashurufa/ime/shell/libs/pinyin4j" in d:
                 p4j.append(n)
     print(f"[C] pinyin4j 类: {'❌ 命中 ' + str(p4j) if p4j else '✅ 无'}")
     if p4j:

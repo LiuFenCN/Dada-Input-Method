@@ -20,7 +20,7 @@ BIN_SRC="$SRC/target/release/dada-ibus"
 PANEL_SRC="$SRC/target/release/dada-panel"
 KEYVIZ_SRC="$SRC/target-linux/release/dada-keyviz"
 [ -x "$KEYVIZ_SRC" ] || KEYVIZ_SRC="$SRC/target/release/dada-keyviz"
-DICT_SRC="$SRC/yuyanime/yuyansdk/src/main/assets/decoder"
+DICT_SRC="$SRC/dadaime/dadaime-sdk/src/main/assets/decoder"
 
 if [ ! -x "$BIN_SRC" ]; then
   echo "错误：找不到 $BIN_SRC" >&2

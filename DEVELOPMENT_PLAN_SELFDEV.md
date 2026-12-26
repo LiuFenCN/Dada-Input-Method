@@ -14,7 +14,7 @@
 | 解码引擎 | ime-core（Rust 自研） | 自有 ✅ | 保留 |
 | 词库/方案配置 | rime-ice | GPL-3.0 ❌ | 替换为 clean-room 生成词库 |
 | 设置程序 | ime_settings.exe（WTL） | WTL=Public Domain ✅ | 重写为 Tauri+React |
-| Android 前端 | 语燕输入法 fork | BSD-3 ✅ | 保留 |
+| Android 前端 | 自研 dadaime-sdk 前端 | AGPL-3.0 ✅ | 保留 |
 | Rust crates | tokio/reqwest/serde 等 | MIT/Apache ✅ | 保留 |
 
 ## Phase 0 · 基线备份（立即）
@@ -90,7 +90,7 @@ commit 后清理移入编辑会话内（TF_ES_ASYNC 闭包异步执行语义）�
 - LICENSES 目录：列明全部第三方组件及许可证原文（MIT/Apache/BSD 要求保留声明）。
 - 自研代码加版权头：Copyright (c) 2026 LiuFenCN，闭源专有。
 - 安装包扫描：确认无 GPL 文件残留（脚本校验文件名+哈希）。
-- Android 端不变（语燕 BSD-3 已合规）。
+- Android 端采用自研 dadaime-sdk 前端。
 
 ## 风险与对策
 

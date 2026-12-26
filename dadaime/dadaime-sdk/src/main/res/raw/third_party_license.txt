@@ -1,0 +1,79 @@
+哒哒输入法 · 第三方组件与数据源声明
+Dada Input Method - Third-Party Notices
+=====================================================================
+
+本应用及其词库数据使用了以下第三方开源组件与数据源。以下为各自
+许可归属；完整文本见各上游仓库。
+
+---------------------------------------------------------------------
+一、词库数据来源（tools/dictgen 的输入）
+---------------------------------------------------------------------
+
+1) THUOCL（清华开放中文词库）
+   上游：https://github.com/thunlp/THUOCL
+   许可：MIT License（Copyright (c) 2018 THUNLP），全文见文末
+   用途：成语 / 地名 / 人名 / IT / 医学 / 财经 / 法律 / 诗词等分类词
+
+2) jieba 词频数据
+   上游：https://github.com/fxsjy/jieba
+   许可：MIT License
+   用途：常用词与词频
+
+3) pinyin-data / phrase-pinyin-data
+   上游：https://github.com/mozillazg/python-pinyin
+   许可：MIT License
+   用途：单字 / 词组拼音
+
+上述数据经 tools/dictgen 处理后生成 core.dict、core_rare.dict、
+idiom.dict、place.dict、name.dict、poem.dict、tech.dict 等词库文件。
+
+4) CNS11643 全字库笔画码表（用于笔画输入）
+   主码表来源：台湾行政院国家发展委员会「CNS11643 中文标准交换码全字库」，
+              依「政府资料开放授权条款第 1 版」释出（http://www.cns11643.gov.tw）。
+   方案整理：四季的風、雪齋、Kunki Chou（Rime stroke 输入方案）
+   附码表整理：孙海峰、徐孟罗、唐捺之、谢振斌（北大中文论坛）
+   扩充数据：宋天（超集至 Ext J）
+   用途：笔画输入（h/s/p/n/z 对应横/竖/撇/捺/折）
+   文件：assets/decoder/stroke.dict.yaml
+
+---------------------------------------------------------------------
+二、Android 平台组件
+---------------------------------------------------------------------
+
+1) AndroidX、Kotlin、Material Components 等
+   均为 Apache License 2.0 或 MIT。
+
+---------------------------------------------------------------------
+三、未随本发行版分发的组件（仅开发对照）
+---------------------------------------------------------------------
+
+weasel / WeaselTSF、rime-ice 词库、librime 等为 GPL-3.0 或存在许可
+冲突，**不随本产品分发**。详见仓库 docs/COMPLIANCE.md。
+
+=====================================================================
+MIT License 全文（适用于上述词库数据源）
+=====================================================================
+（以下为 THUNLP / THUOCL 的 MIT 许可原文）
+
+MIT License
+
+Copyright (c) 2018 THUNLP
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+

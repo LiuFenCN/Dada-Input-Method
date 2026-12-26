@@ -1880,7 +1880,7 @@ mod tests {
     use std::path::Path;
 
     fn load_dict() -> Dict {
-        Dict::from_rime_dict_dir(Path::new("yuyanime/yuyansdk/src/main/assets/decoder"))
+        Dict::from_rime_dict_dir(Path::new("dadaime/dadaime-sdk/src/main/assets/decoder"))
     }
 
     /// 回归测试：运行期重复选择同一词，权重必须随累计次数逐级抬高

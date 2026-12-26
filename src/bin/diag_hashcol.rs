@@ -10,7 +10,7 @@ use std::collections::HashMap;
 fn main() {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "yuyanime/yuyansdk/src/main/assets/decoder/core.dict".to_string());
+        .unwrap_or_else(|| "dadaime/dadaime-sdk/src/main/assets/decoder/core.dict".to_string());
     let txt = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {

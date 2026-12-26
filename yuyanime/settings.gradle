@@ -1,2 +1,0 @@
-rootProject.name = "dadashurufa-android"
-include ':yuyansdk', ':app'

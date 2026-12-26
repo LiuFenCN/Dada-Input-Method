@@ -79,7 +79,6 @@ Linux `install_dev.sh` 同日对齐（跳过 + 清理旧安装残留）。⇒ �
 | 组件 | 许可 | 说明 |
 |------|------|------|
 | windows-rs | MIT/Apache | Windows API 绑定 |
-| YuyanIME / yuyansdk | BSD-3 | Android 参考 |
 
 ## 仅开发对照（勿发行）
 

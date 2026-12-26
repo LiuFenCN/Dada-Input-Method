@@ -35,7 +35,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args
         .next()
-        .unwrap_or_else(|| "yuyanime/yuyansdk/src/main/assets/decoder".to_string());
+        .unwrap_or_else(|| "dadaime/dadaime-sdk/src/main/assets/decoder".to_string());
     let codes: Vec<String> = args.collect();
     let codes: Vec<String> = if codes.is_empty() {
         DEFAULT_CODES.iter().map(|s| s.to_string()).collect()

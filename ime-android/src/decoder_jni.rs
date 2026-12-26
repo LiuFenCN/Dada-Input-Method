@@ -1296,7 +1296,7 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setFuzzyConfig(
 
 // ============ 【许可替换】pinyin4j（GPL-2.0）的自研等效替代 ============
 //
-// 原实现 `yuyansdk/.../libs/pinyin4j/` 是 **GPL-2.0**（`ResourceHelper.java` 带
+// 原实现 `dadaime-sdk/.../libs/pinyin4j/` 是 **GPL-2.0**（`ResourceHelper.java` 带
 // GNU GPL v2 头），却随 APK 分发且被 `EditPhrasesView`（常用语简拼）与
 // `HWEngine`（手写候选注音）实际调用 —— GPL-2 要求整体开源，与"闭源商用"直接冲突。
 //

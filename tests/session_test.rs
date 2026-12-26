@@ -41,7 +41,7 @@ fn mini_dict() -> Dict {
 
 #[test]
 fn tmp_t9_meihao_diag() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     let dict = Dict::from_rime_dict_dir(dir);
     let mut s = DecoderSession::new(dict);
     // 美好 -> 634426
@@ -110,7 +110,7 @@ fn t9_input_yields_segments() {
 /// 而不是按自动切分首段 su(78) 消费导致剩余 64264(niang) 且无候选。
 #[test]
 fn t9_consume_char_aligns_digits() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     let dict = Dict::from_rime_dict_dir(dir);
     let mut s = DecoderSession::new(dict);
     // 缩钢 -> s(7)u(8)o(6) g(4)a(2)n(6)g(4) = 7864264
@@ -174,7 +174,7 @@ fn input_pinyin_delegates() {
 /// 未被消费的尾缀 "l" 必须保留（可继续打 了/拉/来…），不能凭空消失。
 #[test]
 fn pinyin_remaining_keeps_remainder() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     let dict = Dict::from_rime_dict_dir(dir);
     let mut s = DecoderSession::new(dict);
     s.input_pinyin("zhidaol");
@@ -200,7 +200,7 @@ fn pinyin_remaining_keeps_remainder() {
 
 #[test]
 fn diag_t9_multisyll_select() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     // 场景1: zhi deng = 944 3364 -> "9443364"
     {
         let dict = Dict::from_rime_dict_dir(dir);

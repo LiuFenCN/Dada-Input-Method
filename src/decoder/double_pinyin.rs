@@ -153,7 +153,7 @@ mod tests {
     }
 
     fn load_dict() -> Dict {
-        let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         Dict::from_rime_dict_dir(dir)
     }
 
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_decode_device_dict_all_schemes() {
-        let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         let dict = Dict::from_rime_dict_dir(dir);
         eprintln!(
             "[device-dict] char_by_syll={} syll_set={}",

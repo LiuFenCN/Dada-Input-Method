@@ -4723,7 +4723,7 @@ mod tests {
     use std::path::Path;
 
     fn load_dict() -> Dict {
-        let dir = Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let dir = Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         Dict::from_rime_dict_dir(dir)
     }
 
@@ -4810,7 +4810,7 @@ mod tests {
     /// 输入 hz 时速记码置顶；合法拼音编码（nihao）同时进入整词层与九键整词索引。
     #[test]
     fn test_custom_phrases_surface() {
-        let src = Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let src = Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         let tmp = std::env::temp_dir().join("dada_custom_phrase_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();

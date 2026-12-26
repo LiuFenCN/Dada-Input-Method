@@ -9,7 +9,7 @@ use ime_core::decoder::dict::Dict;
 use ime_core::decoder::engine::{decode_t9, split_t9};
 
 fn main() {
-    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder");
+    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder");
     let dict = Dict::from_rime_dict_dir(dir);
 
     let cases = [

@@ -17,9 +17,9 @@ import re
 import os
 
 ROOT = r"F:\work\vswin\dadashurufa"
-DECODER_DIR = os.path.join(ROOT, "yuyanime", "yuyansdk", "src", "main", "assets", "decoder")
-CN_DICTS = os.path.join(ROOT, "yuyanime", "yuyansdk", "src", "main", "assets", "rime", "cn_dicts")
-ASSETS_RIME = os.path.join(ROOT, "yuyanime", "yuyansdk", "src", "main", "assets", "rime")
+DECODER_DIR = os.path.join(ROOT, "dadaime", "dadaime-sdk", "src", "main", "assets", "decoder")
+CN_DICTS = os.path.join(ROOT, "dadaime", "dadaime-sdk", "src", "main", "assets", "rime", "cn_dicts")
+ASSETS_RIME = os.path.join(ROOT, "dadaime", "dadaime-sdk", "src", "main", "assets", "rime")
 RIME_ICE = os.path.join(ROOT, "rime-ice")
 
 SCHEMES = {
@@ -180,8 +180,8 @@ def load_ls17(syll_w):
     We reverse it directly. The decoder receives lowercase input (DecoderEngine.onDoublePinyin
     lowercases), so we store codes lowercased. Only 2-letter codes are real syllable codes
     (1-letter entries are auxiliary prefix fragments); keep only dict-known syllables."""
-    path = os.path.join(ROOT, "yuyanime", "yuyansdk", "src", "main", "java",
-                        "com", "yuyan", "inputmethod", "util", "LX17PinYinUtils.kt")
+    path = os.path.join(ROOT, "dadaime", "dadaime-sdk", "src", "main", "java",
+                        "com", "dadashurufa", "ime", "engine", "util", "LX17PinYinUtils.kt")
     code_to_syll = {}
     with open(path, encoding="utf-8") as f:
         for line in f:

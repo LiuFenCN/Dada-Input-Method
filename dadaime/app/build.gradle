@@ -1,0 +1,113 @@
+plugins {
+    id 'com.android.application'
+    id 'kotlin-android'
+}
+
+android {
+    compileSdk 36
+    namespace 'com.dadashurufa.ime'
+    defaultConfig {
+        applicationId "com.dadashurufa.ime"
+        minSdk 23
+        targetSdk 36
+        versionCode Integer.valueOf(versionCodeDate())
+        versionName versionNameDate()
+
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments = [AROUTER_MODULE_NAME: project.getName()]
+            }
+        }
+
+        lintOptions {
+            abortOnError false
+        }
+
+        // 统一 JVM target = 17 （KSP/Kotlin/Java 一致，避免 JDK 21 默认 21 导致 mismatch）
+        kotlinOptions {
+            jvmTarget = "17"
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            // 【Android 15+ 16KB page size】必须 false：.so 不压缩、页对齐存放。
+            // legacy(true) 会把 .so 压进 zip 再运行时解压，既无法保证 16KB 对齐，
+            // 也是系统弹「库未 16KB 对齐」兼容性警告的来源之一。
+            useLegacyPackaging false
+        }
+    }
+
+    signingConfigs {
+        release {
+            def keystorePropertiesFile = rootProject.file("keystore/keystore.properties")
+            def keystoreProperties = new Properties()
+            if (keystorePropertiesFile.exists()) {
+                keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+            }
+            def keystoreFilePath = System.getenv("RELEASE_STORE_FILE") ?: keystoreProperties.getProperty('storeFile')
+            def keystorePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: keystoreProperties.getProperty('storePassword')
+            def keyAliasName = System.getenv("RELEASE_KEY_ALIAS") ?: keystoreProperties.getProperty('keyAlias')
+            def keyPasswordValue = System.getenv("RELEASE_KEY_PASSWORD") ?: keystoreProperties.getProperty('keyPassword')
+            if (keystoreFilePath != null && !keystoreFilePath.isEmpty()) {
+                def keystoreFile = rootProject.file(keystoreFilePath)
+                if (keystoreFile.exists() && keystorePassword && keyAliasName && keyPasswordValue) {
+                    storeFile keystoreFile
+                    storePassword keystorePassword
+                    keyAlias keyAliasName
+                    keyPassword keyPasswordValue
+                    v1SigningEnabled true
+                    v2SigningEnabled true
+                }
+            }
+        }
+    }
+
+    // 简化：不使用多渠道flavor，仅debug和release两种buildType
+    buildTypes {
+        release {
+            minifyEnabled false   // MVP阶段不混淆，方便调试
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard.cfg'
+            // 有本机签名配置时给 release 签名；干净的克隆无 keystore 时保持未签名产物
+            if (rootProject.file("keystore/keystore.properties").exists()
+                    || System.getenv("RELEASE_STORE_FILE")) {
+                signingConfig signingConfigs.release
+            }
+        }
+
+        debug {
+            // 使用Android默认debug签名，无需keystore文件
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility 17
+        targetCompatibility 17
+    }
+
+    applicationVariants.configureEach { variant ->
+        variant.outputs.configureEach {
+            outputFileName = "dadashurufa-ime_${versionCodeDate()}_${variant.name}.apk"
+        }
+    }
+}
+
+static def versionCodeDate() {
+    // MMddHHmm = 月日时分，确保在 int 范围内（最大值 ~12312359）
+    return new Date().format("MMddHHmm", TimeZone.getTimeZone("GMT+8"))
+}
+
+static def versionNameDate() {
+    return new Date().format("yyyyMMdd.HHmm", TimeZone.getTimeZone("GMT+8"))
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation project(':dadaime-sdk')
+}

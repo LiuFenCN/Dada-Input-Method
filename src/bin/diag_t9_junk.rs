@@ -60,7 +60,7 @@ fn report_space(g: &DecoderSession, seq: &str) -> bool {
 }
 
 fn main() {
-    let dir = Path::new(r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder");
+    let dir = Path::new(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder");
     // 手机 user_dict.txt（run-as 拉下来的原件）：#23 的复现关键就在这份自学习数据里
     let ud = std::env::args()
         .nth(1)

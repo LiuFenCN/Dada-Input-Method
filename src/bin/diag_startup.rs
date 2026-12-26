@@ -18,7 +18,7 @@ fn main() {
     let dir = args
         .get(1)
         .cloned()
-        .unwrap_or_else(|| "yuyanime/yuyansdk/src/main/assets/decoder".to_string());
+        .unwrap_or_else(|| "dadaime/dadaime-sdk/src/main/assets/decoder".to_string());
     let ud = args
         .get(2)
         .cloned()

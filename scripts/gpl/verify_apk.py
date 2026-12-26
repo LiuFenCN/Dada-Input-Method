@@ -9,7 +9,7 @@ import zipfile, hashlib, os
 
 APK = None
 import glob
-_cands = glob.glob(r'F:\work\vswin\dadashurufa\yuyanime\app\build\outputs\apk\debug\*.apk')
+_cands = glob.glob(r'F:\work\vswin\dadashurufa\dadaime\app\build\outputs\apk\debug\*.apk')
 if _cands:
     APK = max(_cands, key=os.path.getmtime)
 SO_SRC = r'F:\work\vswin\dadashurufa\target\aarch64-linux-android\release\libime_android.so'

@@ -24,13 +24,13 @@ $so = Join-Path $repo "target\aarch64-linux-android\release\libime_android.so"
 if (($exitCode -eq 0) -and (Test-Path $so)) {
     Write-Host "=== .so built: $((Get-Item $so).Length) bytes ==="
     # 【踩过】工程里有**两份** jniLibs，打包合并时以 app 模块那份为准：
-    #   yuyanime\yuyansdk\src\main\jniLibs\arm64-v8a\   （库模块）
-    #   yuyanime\app\src\main\jniLibs\arm64-v8a\        （app 模块，优先级更高）
+    #   dadaime\dadaime-sdk\src\main\jniLibs\arm64-v8a\   （库模块）
+    #   dadaime\app\src\main\jniLibs\arm64-v8a\        （app 模块，优先级更高）
     # 只更新第一份时，APK 里装的仍是 app 目录里那份旧库 —— 表现是「版本号新、行为旧」，
     # 和 Windows 那次"只换 DLL 不换 engine"是同一类坑。两份必须一起写。
     $targets = @(
-        (Join-Path $repo "yuyanime\yuyansdk\src\main\jniLibs\arm64-v8a\libime_android.so"),
-        (Join-Path $repo "yuyanime\app\src\main\jniLibs\arm64-v8a\libime_android.so")
+        (Join-Path $repo "dadaime\dadaime-sdk\src\main\jniLibs\arm64-v8a\libime_android.so"),
+        (Join-Path $repo "dadaime\app\src\main\jniLibs\arm64-v8a\libime_android.so")
     )
     foreach ($dst in $targets) {
         $dir = Split-Path -Parent $dst

@@ -5,7 +5,7 @@ use ime_core::decoder::engine::split_t9;
 
 #[test]
 fn diag_t9_readings() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     let dict = Dict::from_rime_dict_dir(dir);
     let mut s = DecoderSession::new(dict);
     for digits in ["32426", "7864264", "32", "324"] {

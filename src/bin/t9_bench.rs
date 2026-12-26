@@ -1,7 +1,7 @@
 // 临时诊断：验证超长串 998766988555 的 T9 解码行为（为何 cand=0 / 按键失灵现场）
 use std::time::Instant;
 fn main() {
-    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder");
+    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder");
     let dict = ime_core::decoder::dict::Dict::from_rime_dict_dir(dir);
     let dict2 = ime_core::decoder::dict::Dict::from_rime_dict_dir(dir);
     // 998 切分内部状态

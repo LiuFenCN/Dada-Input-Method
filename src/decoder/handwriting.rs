@@ -5,7 +5,7 @@
 //! 安卓侧手写原先调用搜狗 SDK：`libhandwriting` / `libSogouShell` / `libgpen_handwriter` /
 //! `libhwInterface` 四个闭源 `.so`（合计 11.3 MB）+ `assets/hw/**` 模型与授权文件（8.46 MB）。
 //! 更严重的是 `HandWriting.kt` 里用 `ContextWrapper` 覆写 `getPackageName()` **伪装成
-//! 搜狗白名单包名 `com.yuyan.pinyin.*` 去绕过其原生 license 校验**——这属于"规避技术措施"，
+//! 搜狗白名单包名 `第三方手写库包名` 去绕过其原生 license 校验**——这属于"规避技术措施"，
 //! 闭源商用发行不能这么带（详见 `docs/COMPLIANCE.md`）。
 //!
 //! ## 方案：字形模板匹配（零第三方依赖）

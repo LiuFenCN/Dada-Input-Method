@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 $excludeDirs = @(
     "weasel", "rime-ice", "rime_assets_backup",
-    "_keyviz_ref", "_keyviz_ref2", "_ref", "yuyanime"
+    "_keyviz_ref", "_keyviz_ref2", "_ref", "dadaime"
 )
 $excludeNames = @("*.old", "*.bak", "*_gpl_removed*")
 

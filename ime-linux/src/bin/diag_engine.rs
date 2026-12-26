@@ -153,7 +153,7 @@ fn type_str(s: &mut DecoderSession, st: &mut St, text: &str) {
 fn main() {
     let dir = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "yuyanime/yuyansdk/src/main/assets/decoder".to_string());
+        .unwrap_or_else(|| "dadaime/dadaime-sdk/src/main/assets/decoder".to_string());
     let mut s = DecoderSession::new(ime_core::decoder::dict::Dict::from_rime_dict_dir(
         Path::new(&dir),
     ));

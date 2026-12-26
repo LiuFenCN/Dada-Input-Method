@@ -9,7 +9,7 @@ if not os.path.exists(SRC):
 
 WEASEL_RES = r"F:\work\vswin\dadashurufa\weasel\resource"
 TAURI_ICONS = r"F:\work\vswin\dadashurufa\ime-settings\src-tauri\icons"
-ANDROID_RES = r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\res"
+ANDROID_RES = r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\res"
 
 img = Image.open(SRC).convert("RGBA")
 print(f"Load OK: {img.size}, mode={img.mode}")

@@ -8,7 +8,7 @@ use ime_core::decoder::user_dict::UserDict;
 
 fn main() {
     let dir_owned = std::env::var("DADA_T9_DIR")
-        .unwrap_or_else(|_| r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder".to_string());
+        .unwrap_or_else(|_| r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder".to_string());
     let dir = std::path::Path::new(&dir_owned);
     let mut dict = Dict::from_rime_dict_dir(dir);
     // 可选：叠加一份用户词库，用来复现「真机（有自学习词）和 PC（无）结果不同」。

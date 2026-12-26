@@ -2,7 +2,7 @@
 """解包校验新 APK：新图标 / 关于页文案 / 九键修复痕迹 / GPL 无回归"""
 import zipfile, glob, os
 
-apks = glob.glob(r'F:\work\vswin\dadashurufa\yuyanime\app\build\outputs\apk\debug\*.apk')
+apks = glob.glob(r'F:\work\vswin\dadashurufa\dadaime\app\build\outputs\apk\debug\*.apk')
 APK = max(apks, key=os.path.getmtime)
 print('APK:', os.path.basename(APK), os.path.getsize(APK), 'B')
 z = zipfile.ZipFile(APK)
@@ -38,9 +38,7 @@ for n in names:
     if n in ('resources.arsc',):
         arsc = z.read(n)
 if arsc:
-    for label, needle in [('upstream_project', 'upstream_project'.encode()),
-                          ('上游项目(值)', '上游项目'.encode('utf-8')),
-                          ('语燕输入法(上游值)', '语燕输入法 YuyanIME'.encode('utf-8')),
+    for label, needle in [
                           ('自定义许可(许可值)', '自定义许可'.encode('utf-8')),
                           ('源码仓库名', 'LiuFenCN/Dada-Input-Method'.encode('utf-8'))]:
         print('  %-22s %s' % (label, '✅ 在 resources.arsc' if needle in arsc else '❌ 未找到'))

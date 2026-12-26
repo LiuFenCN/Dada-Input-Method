@@ -40,7 +40,7 @@ if not defined DLL (
 )
 
 REM --- 部署到 x64 (output) 与 Win32 (output\Win32) 两个输出目录 ---
-set "SRC=yuyanime\yuyansdk\src\main\assets\decoder"
+set "SRC=dadaime\dadaime-sdk\src\main\assets\decoder"
 for %%D in (weasel\output weasel\output\Win32) do (
   if not exist "%%D" mkdir "%%D"
   copy /Y "%DLL%" "%%D\ime_core.dll"

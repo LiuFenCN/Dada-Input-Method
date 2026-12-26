@@ -1,7 +1,7 @@
 # 开发计划 ROADMAP：自研解码核心替换 Rime（多端顺序交付）
 
 > 最后更新：2026-08-23
-> 回退基线：`stable-20260805`（Rime 版本，随时可回：`cd yuyanime && git checkout stable-20260805`）
+> 回退基线：`stable-20260805`（Rime 版本，随时可回：`cd dadaime && git checkout stable-20260805`）
 
 ## 决策与一个事实
 
@@ -33,7 +33,7 @@
 |------|------|------|------|
 | 解码核心 | `src/decoder/`…`{keypad,dict,engine,double_pinyin,double_pinyin_data,stroke,wubi,english,user_dict,session}.rs` + `mod.rs` | ✅ 完整 | 全拼/T9/双拼/笔画/**五笔**/英文 + 逐字组词 + 歧义修正 + 双拼展开 + **个人词库自学习（`user_dict.rs`，A9）** + **模糊拼音（`FuzzyConfig`/`Dict::apply_fuzzy`，A10）**；**共享会话层 `session.rs`（M0）**、**五笔 `wubi.rs`（D1）**；平台无关纯 Rust |
 | 词典加载器 | `Dict::from_rime_dict_dir(Path)` | ✅ 完整 | 读目录内 `*.dict.yaml`，跨端通用；词典源三端共享 |
-| 词库资源 | `yuyanime/yuyansdk/src/main/assets/decoder/` | ✅ 完整 | `8105`/`base`（拼音）、`stroke`（笔画）、`en`/`en_ext`（英文）、`wubi86`（五笔 86，2.3 MB / 13.7 万行）。**桌面端直接指向同一目录布局**；安卓侧新增文件必须同步加进 `Launcher.kt` 的 sentinel 列表，否则旧设备升级后不重拷 |
+| 词库资源 | `dadaime/dadaime-sdk/src/main/assets/decoder/` | ✅ 完整 | `8105`/`base`（拼音）、`stroke`（笔画）、`en`/`en_ext`（英文）、`wubi86`（五笔 86，2.3 MB / 13.7 万行）。**桌面端直接指向同一目录布局**；安卓侧新增文件必须同步加进 `Launcher.kt` 的 sentinel 列表，否则旧设备升级后不重拷 |
 | 安卓绑定 | `ime-android/src/decoder_jni.rs` → `libime_android.so` | ✅ 完整（委托共享会话） | JNI 桥只做 `JString`↔`String` 编组，全部逻辑委托 `ime_core::decoder::session::DecoderSession`（M0）；A1–A6 已落地、真机验证通过 |
 | Windows 绑定 | `ime-win/src/lib.rs` → `ime_core.dll`（cdylib，`dada_*` C-ABI） | ✅ FFI 已存在（委托共享会话） | 与安卓 JNI 一一对应，`dada_*` 只做 `*const c_char`↔`String` 编组，逻辑全部委托 `DecoderSession`（M0）；缺 Weasel C++ 桥与部署器 |
 | Linux 绑定 | （待建 `ime-linux`） | ⚪ 未开始 | 复制 `ime-win` 的 C-ABI 模式即可 |
@@ -64,7 +64,7 @@
 - 复用同一 `Dict` 索引接入双拼 / 笔画 / 英文；移除 `librime.so` 与 Rime 调用。
 
 ### A6 — 手写库 license 白名单绕过 ✅（追加）
-- `libhandwriting.so` 硬编码包名白名单（`com.yuyan.pinyin.*`），本应用 `applicationId=com.dadashurufa.ime` 不在内。
+- `libhandwriting.so` 硬编码包名白名单（`第三方手写库包名`），本应用 `applicationId=com.dadashurufa.ime` 不在内。
 - 修复：`HandWriting.kt` 用 `ContextWrapper` 覆写 `getPackageName()` 伪装白名单包名遍历 init；`HWEngine.kt` 改惰性 `ensureInit` 重试。
 
 ### A7 — 剥离安卓五笔死代码 ✅（2026-08-09 完成）
@@ -133,7 +133,7 @@
 ### B4 — 去 Rime（移除 weasel 对 librime 依赖）✅（Weasel 侧已完成）
 - **`WeaselServerApp.{h,cpp}` + `WeaselServer.cpp`**：`RimeWithWeaselHandler` → `DadaWithWeaselHandler`（include + 成员类型 + `make_unique` 三处已改）。
 - **`WeaselServer.vcxproj`**：8 个配置全部移除 `librime\include`、`rime.lib`、`librime\build\lib\*` 库目录，工程引用改指 `DadaWithWeasel`（GUID 已换）。
-- **`build_ime_win.bat`**：一键 `cargo build ime-win` → 拷 `ime_core.dll` 到 `weasel/output` + 拷 `data/decoder/*.dict.yaml`（源 `yuyanime/.../assets/decoder`）到 `weasel/output/data/decoder`，`dada_init` 传该路径（与安卓 assets→data 逻辑一致）。
+- **`build_ime_win.bat`**：一键 `cargo build ime-win` → 拷 `ime_core.dll` 到 `weasel/output` + 拷 `data/decoder/*.dict.yaml`（源 `dadaime/.../assets/decoder`）到 `weasel/output/data/decoder`，`dada_init` 传该路径（与安卓 assets→data 逻辑一致）。
 - **未闭环项（明确标注）**：`RimeEngine` **保留**在 `ime-core` lib 内（见上文资产盘点，非死代码，删除会破坏 `ime-win`）；`weasel/RimeWithWeasel/` 旧源码与 `build_librime_x64.bat` 仍留盘未删（不影响构建，可后续手动清理）。去 Rime 的"Weasel 链接层"目标已达成。
 
 ### B5 — Windows 端质量与体验迭代 ✅（2026-08-19 ~ 2026-08-23，均已构建部署验证）
@@ -248,7 +248,7 @@
 ### E1 — 常用语快捷匹配 ✅（2026-08-10 已完成，已装真机 1516499）
 - **需求**：设置常用语（账号/邮箱等），常用语输入缩写即在候选中快捷选择。
 - **实现**：
-  - `com.yuyan.inputmethod.PhraseStore`（新增）：`filesDir/phrases.json` 持久化（`[{"text","keyword"}]`）；前缀匹配 `match(query)`（输入缓冲是 keyword 前缀时命中，如打 "em" 触发 "email"）；`add/update/removeAt/exportTo/importFrom`（导入去重）。
+  - `com.dadashurufa.ime.engine.PhraseStore`（新增）：`filesDir/phrases.json` 持久化（`[{"text","keyword"}]`）；前缀匹配 `match(query)`（输入缓冲是 keyword 前缀时命中，如打 "em" 触发 "email"）；`add/update/removeAt/exportTo/importFrom`（导入去重）。
   - 候选注入：`DecoderEngine.displayCandidates = phraseCandidates(前置) + showCandidates`；`inputQuery` 按模式取 `pinyinBuffer/dpBuffer/enBuffer/showComposition(T9)/strokeBuffer`；`Kernel.candidates` 改读 `displayCandidates`。
   - 提交：`selectCandidate` 命中 `comment=="phrase"` 项时直接提交整条文本并清空（不记入个人词库）；`getNextPageCandidates` 同步返回 `displayCandidates`。
   - 设置 UI：新增 `PhraseSettingsFragment`（RecyclerView 列表 + 添加/编辑/删除对话框 + SAF 导出/导入），在 `settings_nav.xml` 注册并在 `ImeSettingsFragment` 的「高级/键盘」分类加「常用语」入口（图标复用 `ic_menu_edit`）；`Launcher.onInitDataChildThread` 调 `PhraseStore.init(context)`。
@@ -274,7 +274,7 @@
 
 ### E4 — Emoji / 颜文字推荐 ✅（2026-08-10 已完成，已出 APK 待真机手动安装）
 - **需求**：按拼音关键字匹配 emoji/颜文字插入候选。
-- **实现**：新增 `com.yuyan.inputmethod.EmojiStore`（拼音/英文关键字→emoji/颜文字映射表，约 70 条含颜文字）；`DecoderEngine.emojiCandidates` 按 `inputQuery` 精确匹配注入 `displayCandidates` 尾部（不打断中文解码候选）；`selectCandidate` 对 `comment=="emoji"` 项同常用语直接提交整条、不污染个人词库。
+- **实现**：新增 `com.dadashurufa.ime.engine.EmojiStore`（拼音/英文关键字→emoji/颜文字映射表，约 70 条含颜文字）；`DecoderEngine.emojiCandidates` 按 `inputQuery` 精确匹配注入 `displayCandidates` 尾部（不打断中文解码候选）；`selectCandidate` 对 `comment=="emoji"` 项同常用语直接提交整条、不污染个人词库。
 - **验证**：gradle `BUILD SUCCESSFUL`（54s，零 error）；APK `dadashurufa-ime_08100240_debug.apk`。
 - **用法**：打 "xiao"→候选出现 😊；打 "xin"→❤️；英文 "smile"/"love" 等同效。
 
@@ -292,7 +292,7 @@
   - `FloatCandidateBar` 加 `pageNext()` / `pagePrev()`（`DecodingInfo.nextPageCandidates` 加载 + `activeCandidateBar` 滚动）。
   - `CandidateView.processFunctionKeys` 按模式拦截 `,`/`.`（COMMA_PERIOD）或 `[`/`]`（BRACKET）翻页候选；无候选或非该模式时回落原提交行为，不影响软键盘。
 - **V 模式快捷栏**：未做（PC 向、工作量高，非安卓优先项），留待后续。
-- **验证**：gradle `BUILD SUCCESSFUL`（2m 全量重编，因 `desugar_graph` ACL 失效按惯例 rename `app/build`+`yuyansdk/build` 重置后通过）；APK `dadashurufa-ime_08100312_debug.apk`。
+- **验证**：gradle `BUILD SUCCESSFUL`（2m 全量重编，因 `desugar_graph` ACL 失效按惯例 rename `app/build`+`dadaime-sdk/build` 重置后通过）；APK `dadashurufa-ime_08100312_debug.apk`。
 - **用法**：设置→中文输入→翻页键（实体键盘）→选「逗号/句号」或「方括号」；接实体键盘打字时逗号/句号（或方括号）即翻候选上一页/下一页。
 
 ### E7 — 跨设备复制粘贴 / 传送 ✅ 局域网文本传送已完成（2026-08-10，已出 APK 待双机验证）
@@ -315,7 +315,7 @@
 ### D1 — 五笔解码模块（`src/decoder/wubi.rs`）✅（2026-08-09 已完成）
 - **背景**：解码核心此前只有**笔画（stroke）**，没有**五笔（wubi）**——桌面端最大的能力缺口，现已补齐。
 - **码表资源**：`wubi86.dict.yaml`（取自开源 [rime/rime-wubi](https://github.com/rime/rime-wubi)，13.7 万行、2.3 MB），与既有词库同放
-  `yuyanime/yuyansdk/src/main/assets/decoder/`，三端共用同一目录布局。
+  `dadaime/dadaime-sdk/src/main/assets/decoder/`，三端共用同一目录布局。
   Rime 表格式为 `词 \t 编码 \t 词频 \t 全码(stem)`：`#` 开头是被注释的重码条目（跳过）；
   全码本身已有独立条目（如「工 a」外另有「工 aaa」「工 aaaa」），故 **不索引 stem 列**；单字与词组（如 `khlg`→中国）同表。
 - **已完成实现**：

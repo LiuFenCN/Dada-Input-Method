@@ -2,7 +2,7 @@
 use ime_core::decoder::session::DecoderSession;
 
 fn main() {
-    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder");
+    let dir = std::path::Path::new(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder");
     let ud = r"F:\work\vswin\dadashurufa\target\_dev_user_dict_live.txt";
 
     for (tag, with_ud) in [("无 user_dict", false), ("有 user_dict", true)] {

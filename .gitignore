@@ -30,14 +30,14 @@ ime-linux/tools/linux-verify/*.png
 # ===== 🔴 GPL / 闭源隔离区：绝不入库 =====
 # 这些是"已移出 APK"的第三方数据，只留本机做许可溯源对照。
 # 一旦进 HEAD，"发行包不含 GPL" 的说法就自相矛盾了（git clone 即分发）。
-/yuyanime/reference-dicts-NOT-SHIPPED/
-/yuyanime/third-party-removed/
-/yuyanime/yuyansdk/libs-removed/
-/yuyanime/_stale_drawables_backup/
+/dadaime/reference-dicts-NOT-SHIPPED/
+/dadaime/third-party-removed/
+/dadaime/dadaime-sdk/libs-removed/
+/dadaime/_stale_drawables_backup/
 
 # ===== 手写训练产物：唯一副本在本机，不入库（*.bin 已被上面规则挡掉） =====
 # 要长期保留请开 git-lfs 或另设备份；APK 实际用的部署副本在
-# yuyanime/yuyansdk/src/main/assets/decoder/hw/（那个是要入库的）。
+# dadaime/dadaime-sdk/src/main/assets/decoder/hw/（那个是要入库的）。
 /models/*
 
 # ===== 一次性截图 / 临时产物 =====
@@ -74,14 +74,14 @@ _tools/*/obj/
 # 🔴 例外：这条是**产品资源**，不是编译产物。`*.bin` 通配会把它一起挡掉，
 # 于是从干净克隆构建出来的 APK **没有手写模型**（自研手写直接失效），
 # 而且 git 不会有任何提示。以后往 assets/ 里放二进制都要照此显式放行。
-!yuyanime/yuyansdk/src/main/assets/decoder/hw/model.bin
+!dadaime/dadaime-sdk/src/main/assets/decoder/hw/model.bin
 
 # ===== 日志 =====
 *.log
 
 # ===== 诊断输出（文本） =====
 /*.txt
-/yuyanime/*.txt
+/dadaime/*.txt
 /weasel/_*.txt
 /weasel/_*.err
 /*.json

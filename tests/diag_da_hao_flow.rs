@@ -3,7 +3,7 @@ use ime_core::decoder::{DecoderSession, Dict};
 
 #[test]
 fn diag_da_hao_flow() {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     let dict = Dict::from_rime_dict_dir(dir);
     let mut s = DecoderSession::new(dict);
     for c in "32426".chars() {

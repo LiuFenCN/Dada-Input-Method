@@ -1,0 +1,2 @@
+rootProject.name = "dadashurufa-android"
+include ':dadaime-sdk', ':app'

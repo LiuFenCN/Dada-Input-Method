@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCHEME_PATH = os.path.join(ROOT, "schemes", "shuangpin", "shoudao.json")
 OUT_PATH = os.path.join(ROOT, "src", "decoder", "shoudao_data.rs")
 DICT_DIR = os.path.join(
-    ROOT, "yuyanime", "yuyansdk", "src", "main", "assets", "decoder"
+    ROOT, "dadaime", "dadaime-sdk", "src", "main", "assets", "decoder"
 )
 
 

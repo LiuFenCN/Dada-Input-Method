@@ -35,7 +35,7 @@ cp /cygdrive/c/Windows/System32/vcruntime140.dll \
 
 # 五笔 / 英文自建 / 网络流行语 / 扩展自定义（真源在安卓 assets decoder 目录；
 # stroke.dict.yaml 笔画仅安卓键盘，PC 不随包）。
-DECODER_SRC="yuyanime/yuyansdk/src/main/assets/decoder"
+DECODER_SRC="dadaime/dadaime-sdk/src/main/assets/decoder"
 cp "$DECODER_SRC/wubi86.dict.yaml" "$DECODER_SRC/en_builtin.dict.yaml" \
    "$DECODER_SRC/net.dict.yaml" "$DECODER_SRC/custom_core_extra.dict.yaml" \
    "$STAGING/data/decoder/"

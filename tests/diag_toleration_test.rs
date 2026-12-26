@@ -2,7 +2,7 @@
 use ime_core::decoder::{Dict, decode_pinyin};
 
 fn load_dict() -> Dict {
-    let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+    let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
     Dict::from_rime_dict_dir(dir)
 }
 

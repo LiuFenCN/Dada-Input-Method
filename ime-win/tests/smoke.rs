@@ -18,7 +18,7 @@ fn dll_path() -> std::path::PathBuf {
 
 fn dict_dir() -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../yuyanime/yuyansdk/src/main/assets/decoder")
+        .join("../dadaime/dadaime-sdk/src/main/assets/decoder")
         .canonicalize()
         .expect("dict dir exists");
     p.to_string_lossy().into_owned()

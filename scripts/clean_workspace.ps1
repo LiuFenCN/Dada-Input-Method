@@ -54,7 +54,7 @@ $FilePatterns = @('*.log', '*.out', '*.err')
 $Protected = @(
     '.git', 'src', 'docs', 'scripts', 'tools', 'data', 'models', 'publish',
     '_dict_backup', 'dada-tsf', 'ime-settings', 'ime-win', 'ime-android',
-    'ime-linux', 'yuyanime', 'keyviz-rust', 'packaging-win', 'target', 'licenses'
+    'ime-linux', 'dadaime', 'keyviz-rust', 'packaging-win', 'target', 'licenses'
 )
 
 function Get-TreeSizeMB {

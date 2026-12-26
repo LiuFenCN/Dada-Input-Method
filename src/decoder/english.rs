@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn test_decode_english_from_dict() {
-        let dir = std::path::Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let dir = std::path::Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         let mut d = Dict::from_rime_dict_dir(dir);
         let r = decode_english("hel", &d);
         assert!(

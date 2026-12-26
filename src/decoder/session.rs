@@ -2741,7 +2741,7 @@ mod tests {
 
 
     fn load_dict() -> Dict {
-        let dir = Path::new("yuyanime/yuyansdk/src/main/assets/decoder");
+        let dir = Path::new("dadaime/dadaime-sdk/src/main/assets/decoder");
         Dict::from_rime_dict_dir(dir)
     }
 
@@ -2752,7 +2752,7 @@ mod tests {
     /// 剩余必须为 aotu（可续打 凹凸），而不是空串（整句上屏）。
     #[test]
     fn test_pinyin_remaining_cross_split() {
-        let dict = Dict::from_rime_dict_dir(Path::new("yuyanime/yuyansdk/src/main/assets/decoder"));
+        let dict = Dict::from_rime_dict_dir(Path::new("dadaime/dadaime-sdk/src/main/assets/decoder"));
         let mut s = DecoderSession::new(dict);
         s.input_pinyin("shijiaotu");
         let rem = s.pinyin_input_remaining("实际");
@@ -3168,7 +3168,7 @@ mod tests {
     #[test]
     fn test_t9_device_user_dict_wuren_full_android() {
         let dev = r"F:\work\vswin\dadashurufa\_device_user_dict_utf8.txt";
-        let dir = r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder";
+        let dir = r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder";
         if !std::path::Path::new(dev).exists() || !std::path::Path::new(dir).exists() {
             eprintln!("skip: 设备 user_dict/完整词库未准备");
             return;
@@ -3202,7 +3202,7 @@ mod tests {
     #[test]
     fn test_t9_device_wuren_shen_long_repro() {
         let dev = r"F:\work\vswin\dadashurufa\_device_user_dict_utf8.txt";
-        let dir = r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder";
+        let dir = r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder";
         if !std::path::Path::new(dev).exists() || !std::path::Path::new(dir).exists() {
             eprintln!("skip");
             return;
@@ -3227,7 +3227,7 @@ mod tests {
     #[test]
     fn test_t9_append_path_wuren_device_dict() {
         let dev = r"F:\work\vswin\dadashurufa\_device_user_dict_utf8.txt";
-        let dir = r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder";
+        let dir = r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder";
         if !std::path::Path::new(dev).exists() || !std::path::Path::new(dir).exists() {
             eprintln!("skip");
             return;
@@ -3266,7 +3266,7 @@ mod tests {
         // 模拟 from_rime_dict_dir 只读 8105+base：设备目录没有本地 8105，用 assets 8105
         let mut d = crate::decoder::dict::Dict::default();
         let mut pool_idx = std::collections::HashMap::new();
-        let _ = std::fs::read_to_string(r"F:\work\vswin\dadashurufa\yuyanime\yuyansdk\src\main\assets\decoder\8105.dict.yaml")
+        let _ = std::fs::read_to_string(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder\8105.dict.yaml")
             .map(|c| crate::decoder::dict::parse_dict_lines(&mut d, &mut pool_idx, &c));
         let _ = std::fs::read_to_string(dev_base)
             .map(|c| crate::decoder::dict::parse_dict_lines(&mut d, &mut pool_idx, &c));
@@ -3661,7 +3661,7 @@ mod tests {
     fn test_compact_user_dict_repeats_and_unique_chain() {
         let mut ss = DecoderSession::new(load_dict());
         // 与生产一致：存在基础词库目录时 compact 会重建工作词典 + user_substr
-        ss.set_dict_dir("yuyanime/yuyansdk/src/main/assets/decoder");
+        ss.set_dict_dir("dadaime/dadaime-sdk/src/main/assets/decoder");
         for (k, w, c) in [
             ("a", "啊", 1u64),
             ("aa", "啊啊", 4),

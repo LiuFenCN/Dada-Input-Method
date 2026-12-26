@@ -137,7 +137,7 @@ pub extern "C" fn dada_input_pinyin(s: *const c_char) -> *mut c_char {
 
 ### P1-B `cargo test -p ime-core --lib`：134 通过 / **17 失败**
 
-- 证据：`test_decode_english_from_dict` 等用例固定写死 `yuyanime/yuyansdk/src/main/assets/decoder`，而该目录里是 `.dict` 二进制产物（`core.dict`、`tech.dict`…），`Dict::from_rime_dict_dir` 读的是 `*.dict.yaml` 源词库 → 词库近乎空，`decode_english("hel")` 只出 `["hel"]`，断言失败。
+- 证据：`test_decode_english_from_dict` 等用例固定写死 `dadaime/dadaime-sdk/src/main/assets/decoder`，而该目录里是 `.dict` 二进制产物（`core.dict`、`tech.dict`…），`Dict::from_rime_dict_dir` 读的是 `*.dict.yaml` 源词库 → 词库近乎空，`decode_english("hel")` 只出 `["hel"]`，断言失败。
 - 判断：**不是本次改动引入**（我没碰这些模块的逻辑，只改了 `SQRT_2` 等价常量与一条 `allow`）。属"测试夹具漂移"。
 - 建议：把夹具路径统一到一个 helper（优先 `tools/dictgen/out`，缺失则 `eprintln!("skip")` 并返回），或改用内联小词库。**注意**：改完后这些用例的排序断言仍需按真实词库重新校准，不适合盲改。
 
@@ -320,7 +320,7 @@ pwsh scripts\clean_workspace.ps1 -Apply
 
 ### 8.2 安卓：英文首字母自动大写 → 功能开关（默认关）
 
-- `yuyansdk/src/main/res/values/strings.xml`：新增 `abc_auto_capitalize`「英文首字母自动大写」。
+- `dadaime-sdk/src/main/res/values/strings.xml`：新增 `abc_auto_capitalize`「英文首字母自动大写」。
 - `prefs/AppPrefs.kt`：新增 `abcAutoCapitalize = switch(R.string.abc_auto_capitalize, "abc_auto_capitalize_enable", false)`（**默认 false**），落在「英文输入」分类下，设置页由 AppPrefs 自动生成，无需手写布局。
 - `DecoderEngine.applyCase()`：先算 `autoCap`（英文模式 + 有 enBuffer + 开关为真），开关关闭时 `charCase==0` 保持原样输出（全小写）；开启时复用 titlecase 分支。`isAutoCapEnabled()` 用 `runCatching{...}.getOrDefault(false)`，读不到一律按关闭。
 - 编译验证：`:app:assembleDebug` BUILD SUCCESSFUL（Kotlin 全量编译通过）。
@@ -343,12 +343,12 @@ Android（原生库是**预编译提交在仓库里**的，Gradle 不会自动�
 ```
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = <NDK28>\...\aarch64-linux-android23-clang.cmd
 cargo build --release -p ime-android --target aarch64-linux-android     EXIT 0
-→ 覆盖 yuyanime\app\src\main\jniLibs\arm64-v8a\libime_android.so（9.60 MB）
+→ 覆盖 dadaime\app\src\main\jniLibs\arm64-v8a\libime_android.so（9.60 MB）
 ```
 
 - 只打包 `arm64-v8a`（`abiFilters 'arm64-v8a'`，minSdk 23），`.cargo/config.toml` 已有 16KB page 对齐的 rustflags。
-- Gradle 构建踩坑：`yuyansdk` 的 build 脚本会调用 `git` 取版本号，`git` 不在 PATH 时报 `Cannot run program "git": CreateProcess error=2`，整包构建直接失败。把 `D:\Program Files\Git\mingw64\share\git\bin` 加进 PATH 即可。
-- 产物：`yuyanime\app\build\outputs\apk\debug\dadashurufa-ime_11160801_debug.apk`（26.88 MB），`BUILD SUCCESSFUL in 1m 45s`。
+- Gradle 构建踩坑：`dadaime-sdk` 的 build 脚本会调用 `git` 取版本号，`git` 不在 PATH 时报 `Cannot run program "git": CreateProcess error=2`，整包构建直接失败。把 `D:\Program Files\Git\mingw64\share\git\bin` 加进 PATH 即可。
+- 产物：`dadaime\app\build\outputs\apk\debug\dadashurufa-ime_11160801_debug.apk`（26.88 MB），`BUILD SUCCESSFUL in 1m 45s`。
 - 已 `adb install -r` 到设备 `21828095`（Xiaomi 2106118C）：`Success`。
 
 ### 8.4 本轮未做 / 边界
@@ -410,7 +410,7 @@ AFTER_TYPING_X cand=45
 - 默认 `BgStyle` 由 0（纯色）改为 1；同时把用户注册表 `HKCU\...\DadaIME\BgStyle` 置 1，装完即生效。
 - 设置程序本来就是同一套液态玻璃令牌（`frontend/src/index.css` 的 `--glass-*`），无需重做。
 
-**安卓**（`yuyansdk`）：
+**安卓**（`dadaime-sdk`）：
 
 - 新增 `ThemePreset.LiquidGlassDark`（浅色玻璃的深色版，同一套令牌只换透黑），并注册进 `ThemeManager.BuiltinThemes`。
 - `DefaultTheme` 改为 `LiquidGlass`；`ThemePrefs` 的日夜默认主题改为 `LiquidGlass` / `LiquidGlassDark`（只改默认值，用户已选过的主题不受影响）。

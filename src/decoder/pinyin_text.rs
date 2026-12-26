@@ -1,6 +1,6 @@
 //! 【许可替换】汉字 → 拼音文本工具（**替代 pinyin4j / GPL-2.0**）
 //!
-//! 背景：安卓侧 `yuyansdk/.../libs/pinyin4j/`（含 `ResourceHelper.java` 的 GNU GPL v2 头）
+//! 背景：安卓侧 `dadaime-sdk/.../libs/pinyin4j/`（含 `ResourceHelper.java` 的 GNU GPL v2 头）
 //! 是 GPL-2.0 组件，却随 APK 分发且被实际调用（`EditPhrasesView` 常用语简拼、
 //! `HWEngine` 手写候选注音）。GPL-2 要求整体开源 ⇒ 与"闭源商用"直接冲突。
 //!

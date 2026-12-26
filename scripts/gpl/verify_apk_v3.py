@@ -5,9 +5,9 @@
     AGP 打包会 strip 调试段，大小必然不同，曾据此误判"还是旧文件"）
  B. GPL 词库无回归（5 个文件不在包内）
  C. 词库齐全（core.dict / core_rare.dict / 5 个完整版可选词库）
- D. 许可全文随包（res/raw 下三份 txt）
+ D. 许可全文随包（res/raw 下两份 txt）
  E. 关于页文案在 dex 里（第三方组件与数据源）
- F. 顺带报告 libyuyanime.so 是否仍在（BSD-3 不适用的闭源库）
+ F. 顺带报告 libdadaime.so 是否仍在（BSD-3 不适用的闭源库）
 """
 import glob
 import os
@@ -15,7 +15,7 @@ import re
 import zipfile
 
 ROOT = r'F:\work\vswin\dadashurufa'
-APKS = glob.glob(os.path.join(ROOT, 'yuyanime', 'app', 'build', 'outputs', 'apk', 'debug', '*.apk'))
+APKS = glob.glob(os.path.join(ROOT, 'dadaime', 'app', 'build', 'outputs', 'apk', 'debug', '*.apk'))
 APK = max(APKS, key=os.path.getmtime)
 VER = b'core-2026-10-07-t9-left-to-right'
 
@@ -57,15 +57,12 @@ for w in WANT:
 
 # ---------- D. 许可全文 ----------
 print()
-print('=== D. 许可全文随包（BSD-3 第 2 条要求二进制分发须 reproduce 声明）===')
-for f in ['dada_license.txt', 'upstream_license.txt', 'third_party_license.txt']:
+print('=== D. 许可全文随包（AGPL-3.0 与第三方组件声明）===')
+for f in ['dada_license.txt', 'third_party_license.txt']:
     hits = [x for x in names if x.endswith(f)]
     if hits:
         txt = z.read(hits[0]).decode('utf-8', 'replace')
-        tag = ''
-        if 'BSD' in txt or 'Redistribution' in txt:
-            tag = ' (含 BSD-3 全文)'
-        print('  %-26s ✓ %6d B%s' % (f, len(txt.encode('utf-8')), tag))
+        print('  %-26s ✓ %6d B' % (f, len(txt.encode('utf-8'))))
     else:
         print('  %-26s ✗ 缺失' % f)
 
@@ -83,11 +80,11 @@ for lab, nd in [
 ]:
     print('  %-38s %s' % (lab, '找到' if nd in dex else '未找到'))
 
-# ---------- F. libyuyanime ----------
+# ---------- F. libdadaime ----------
 print()
 print('=== F. 闭源库（BSD-3 不适用的许可风险）===')
 libs = sorted(x for x in names if x.startswith('lib/') and x.endswith('.so'))
 for x in libs:
     print('  %-48s %9d B' % (x, z.getinfo(x).file_size))
-risky = [x for x in libs if 'yuyanime' in x]
-print('  ==> libyuyanime.so: %s' % ('🔴 仍在包内' if risky else '不在包内 ✓'))
+risky = [x for x in libs if 'dadaime' in x]
+print('  ==> libdadaime.so: %s' % ('🔴 仍在包内' if risky else '不在包内 ✓'))

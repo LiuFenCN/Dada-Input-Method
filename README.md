@@ -4,7 +4,7 @@
 
 一款**自研解码核**的跨平台中文输入法，覆盖 **Windows**、**Android** 与 **Linux** 三端。
 
-哒哒输入法由**自研 Rust 解码核**（`ime-core`）驱动：Windows 走自研 TSF 壳（`dada_tsf` / `dada_engine`），Android 走 JNI + YuyanIME 框架，Linux 走 IBus（`ime-linux/`：`dada-ibus` / `dada-panel` / `dada-keyviz`）。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
+哒哒输入法由**自研 Rust 解码核**（`ime-core`）驱动：Windows 走自研 TSF 壳（`dada_tsf` / `dada_engine`），Android 走 JNI + dadaime-sdk 框架，Linux 走 IBus（`ime-linux/`：`dada-ibus` / `dada-panel` / `dada-keyviz`）。词库由宽松许可数据（MIT 的 THUOCL / jieba 词频 / pinyin-data 等）经 `tools/dictgen` 自建生成。功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
 
 ## 📦 下载
 
@@ -139,7 +139,7 @@ Linux 安装：`sudo dnf install ./dadashurufa-0.1.4-1.fc45.x86_64.rpm`（或 `s
 
 ## 📱 Android 端
 
-- **架构**：自研 Rust 解码核（JNI）+ YuyanIME 框架
+- **架构**：自研 Rust 解码核（JNI）+ dadaime-sdk 框架
 - **输入方案**：全拼 / 双拼（含首道）/ 九键（T9）/ 笔画 / 英文 / 乱序
 - **敏感输入保护**：密码/PIN 框自动切英文，不显示剪贴板建议
 - **特色**：九键整词自学习、逐字组词、左侧拼音选音、常用语触发、Emoji 快捷、跨设备传送（同 Wi-Fi 互传文本/图片/文件）
@@ -179,8 +179,8 @@ dadashurufa/
 ├── ime-settings/         # Windows 设置程序（Rust + tao/wry WebView2 + 内嵌前端）
 │   └── frontend/         # 设置程序前端（React + Vite）
 ├── dada-tsf/             # 自研 Windows TSF 壳（发行组件）
-├── yuyanime/             # Android 应用（app + yuyansdk）
-│   └── yuyansdk/         # Android 输入法 SDK
+├── dadaime/             # Android 应用（app + dadaime-sdk）
+│   └── dadaime-sdk/         # Android 输入法 SDK
 └── tools/dictgen/        # 词库生成（MIT 数据源，发行词库来源）
 ```
 
@@ -205,7 +205,7 @@ cd .. && cargo build --release
 ### Android
 
 ```bat
-cd yuyanime
+cd dadaime
 REM 交叉编译 Rust 解码核到 Android（JNI）
 REM 然后 Gradle 构建 APK
 gradlew assembleRelease
@@ -225,5 +225,4 @@ bash packaging/build_rpm.sh   # 在 Fedora 目标机上执行，产物在 ~/rpmb
 - **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（**GNU AGPL-3.0**；允许商用，但衍生作品与**网络服务**须同样以 AGPL-3.0 开源，见许可证第 13 条）。
 - **发行组件**（`dada-tsf` / `dada_engine` / `ime_core` 解码核 / 自建词库）适用上述许可证。
 - 词库生成数据源：THUOCL（MIT）、jieba（MIT）、pinyin-data / phrase-pinyin-data（MIT）等，详见 `docs/THIRD_PARTY.md`。`third_party/vault-core` 为作者自有 DAA 项目的 MIT 源码副本。
-- Android 参考 [YuyanIME](https://github.com/gurecn/YuyanIme)（BSD 3-Clause）。
 - 仓库内 `weasel/`、`rime-ice/`、`_keyviz_ref*/` 等为**开发对照用 GPL 资料，不得随产品分发**；打包请用 `scripts/package_exclude_gpl.ps1`。
