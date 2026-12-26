@@ -574,6 +574,7 @@ textarea.field { min-height: 88px; }
     if (!st) return "";
     if (st.scheme === "full") return "全拼";
     if (st.scheme === "double") return "双拼 · " + dpName(st.doubleScheme);
+    if (st.scheme === "double9") return "九键双拼 · " + dpName(st.doubleScheme);
     if (st.scheme === "wubi") return "五笔86";
     if (st.scheme === "t9") return "中文9键";
     if (st.scheme === "stroke") return "笔画键盘";
@@ -671,7 +672,10 @@ textarea.field { min-height: 88px; }
     setTimeout(function () { refresh(true); }, 220);
   }
   function setDoubleScheme(v) {
-    if (state) { state.doubleScheme = v; state.scheme = "double"; }
+    if (state) {
+      state.doubleScheme = v;
+      if (state.scheme !== "double9") state.scheme = "double";
+    }
     bridge.setDoubleScheme(v);
     render();
     setTimeout(function () { refresh(true); }, 220);
@@ -817,15 +821,17 @@ textarea.field { min-height: 88px; }
   function renderInput() {
     var st = state;
     var isDouble = st.scheme === "double";
+    var isDouble9 = st.scheme === "double9";
     var isFull = st.scheme === "full";
     var html = topbar("输入设置", true) + '<div class="page">';
     html += group("输入方案",
-      rowNav({ title: "全拼", sub: isFull ? "当前输入方案" : "标准拼音全键输入", action: "dadaScheme('full')", check: isFull, noChev: true }) +
-      rowNav({ title: "双拼", sub: isDouble ? "当前：" + dpName(st.doubleScheme) : "按双拼键位输入，可在下方选择键位方案", action: "dadaScheme('double')", check: isDouble, noChev: true })
+      rowNav({ title: "全拼", sub: isFull ? "当前输入方案" : "标准拼音全键输入（26键）", action: "dadaScheme('full')", check: isFull, noChev: true }) +
+      rowNav({ title: "双拼 · 全键", sub: isDouble ? "当前：" + dpName(st.doubleScheme) : "26键双拼，按所选双拼键位输入", action: "dadaScheme('double')", check: isDouble, noChev: true }) +
+      rowNav({ title: "双拼 · 九键", sub: isDouble9 ? "当前：" + dpName(st.doubleScheme) : "九宫格双拼（双拼方案折叠到九键）", action: "dadaScheme('double9')", check: isDouble9, noChev: true })
     );
     html += group("双拼键位方案", DP_SCHEMES.map(function (d) {
-      var cur = isDouble && st.doubleScheme === d[0];
-      return rowNav({ title: d[1], sub: cur ? "当前使用" : "", value: "", action: "dadaDoubleScheme('" + d[0] + "')", check: cur, noChev: true });
+      var cur = (isDouble || isDouble9) && st.doubleScheme === d[0];
+      return rowNav({ title: d[1], sub: cur ? (isDouble9 ? "当前 · 九键" : "当前 · 全键") : "", value: "", action: "dadaDoubleScheme('" + d[0] + "')", check: cur, noChev: true });
     }).join(""));
     html += group("其他方案",
       rowNav({ title: "中文9键", sub: st.scheme === "t9" ? "当前输入方案" : "九宫格拼音输入", action: "dadaScheme('t9')", check: st.scheme === "t9", noChev: true }) +

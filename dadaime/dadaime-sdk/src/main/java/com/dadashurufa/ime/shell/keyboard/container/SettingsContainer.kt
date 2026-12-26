@@ -181,6 +181,7 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         val currentDouble = AppPrefs.getInstance().input.doublePYSchemaMode.getValue()
         if (!keepCategory) {
             mSwitchCategory = when {
+                CustomConstant.isT9DoubleSchema(rimeValue) -> 1
                 rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) -> 1
                 rimeValue == CustomConstant.SCHEMA_ZH_WUBI -> 2
                 rimeValue == CustomConstant.SCHEMA_ZH_STROKE -> 3
@@ -248,11 +249,22 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
                 selectProvider = { _, item -> isMainModeSelected(rimeValue, item.skbMenuMode) }
             }
             1 -> {
+                // 双拼先选键盘布局（全键 / 九键），再选方案；双拼九键复用九宫格布局 + 折叠码。
+                items.add(SkbFunItem("全键双拼", R.drawable.selece_input_mode_dpy26, SkbMenuMode.Pinyin26Double))
+                items.add(SkbFunItem("九键双拼", R.drawable.selece_input_mode_py9, SkbMenuMode.Pinyin26Double))
                 doubleModes.forEachIndexed { index, _ ->
                     items.add(SkbFunItem(doubleNames[index], R.drawable.selece_input_mode_dpy26, SkbMenuMode.Pinyin26Double))
                 }
                 selectProvider = { index, _ ->
-                    rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) && doubleModes[index] == currentDouble
+                    when (index) {
+                        0 -> rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)
+                        1 -> CustomConstant.isT9DoubleSchema(rimeValue)
+                        else -> {
+                            val m = doubleModes[index - 2]
+                            rimeValue.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) && m == currentDouble ||
+                                (CustomConstant.isT9DoubleSchema(rimeValue) && m == currentDouble)
+                        }
+                    }
                 }
             }
             2 -> {
@@ -271,7 +283,14 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         val gridAdapter = MenuAdapter(context, items, selectProvider)
         gridAdapter.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
             if (mSwitchCategory == 1) {
-                onDoubleSchemaClick(doubleModes[position])
+                when (position) {
+                    0 -> onDoubleLayoutClick(false)
+                    1 -> onDoubleLayoutClick(true)
+                    else -> onDoubleSchemaClick(
+                        doubleModes[position - 2],
+                        CustomConstant.isT9DoubleSchema(rimeValue)
+                    )
+                }
             } else {
                 onKeyboardMenuClick(items[position])
             }
@@ -290,14 +309,29 @@ class SettingsContainer(context: Context, inputView: InputView) : BaseContainer(
         else -> false
     }
 
-    private fun onDoubleSchemaClick(mode: DoublePinyinSchemaMode) {
+    private fun onDoubleLayoutClick(t9: Boolean) {
+        val mode = AppPrefs.getInstance().input.doublePYSchemaMode.getValue()
+        InputModeSwitcher.switchModeForSetting(
+            Pair(
+                if (t9) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+                else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+                if (t9) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
+                else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+            )
+        )
+        inputView.resetToIdleState()
+    }
+
+    private fun onDoubleSchemaClick(mode: DoublePinyinSchemaMode, t9: Boolean = false) {
         val prefs = AppPrefs.getInstance()
         prefs.input.doublePYSchemaMode.setValue(mode)
         prefs.input.doublePYSchemaMode.fireChange()
         InputModeSwitcher.switchModeForSetting(
             Pair(
-                InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
-                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+                if (t9) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+                else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+                if (t9) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
+                else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
             )
         )
         inputView.resetToIdleState()

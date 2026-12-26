@@ -309,23 +309,36 @@ object DecoderEngine {
 
     /** 双拼方案 -> JNI scheme id（0..6，必须与 Rust `DoublePinyinScheme::from_i32` 一致）。
      *  非双拼返回 -1。 */
-    private fun doublePinyinSchemeId(schema: String): Int = when (schema) {
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "flypy" -> 0
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "natural" -> 1
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "abc" -> 2
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "mspy" -> 3
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "sogou" -> 4
-        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "ziguang" -> 5
-        CustomConstant.SCHEMA_ZH_DOUBLE_LX17 -> 6
-        CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> 7
-        else -> -1
+    private fun doublePinyinSchemeId(schema: String): Int {
+        // 九键双拼 schema（t9_double_pinyin_flypy）与 26 键双拼共用同一套方案表。
+        val normalized = if (schema.startsWith(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)) {
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY +
+                schema.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
+        } else schema
+        return when (normalized) {
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "flypy" -> 0
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "natural" -> 1
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "abc" -> 2
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "mspy" -> 3
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "sogou" -> 4
+            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "ziguang" -> 5
+            CustomConstant.SCHEMA_ZH_DOUBLE_LX17 -> 6
+            CustomConstant.SCHEMA_ZH_DOUBLE_SHOUDAO -> 7
+            else -> -1
+        }
     }
 
+    /** 当前九键是否使用双拼折叠码（true=九键双拼，false=九键全拼） */
+    var t9DoublePinyin: Boolean = false
+        private set
+
     fun setMode(schema: String) {
-        // 自研解码器覆盖：T9 / 全拼 / 笔画 / 英文 / 全部双拼变体（小鹤/自然码/ABC/微软/搜狗/紫光/乱序17）。
+        // 自研解码器覆盖：T9 / 全拼 / 笔画 / 英文 / 全部双拼变体（小鹤/自然码/ABC/微软/搜狗/紫光/首道）。
         // 手写(handwriting)由独立 libhandwriting 处理，不经过此处。
+        val isT9Double = schema.startsWith(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
         val dpId = doublePinyinSchemeId(schema)
         val m = when {
+            isT9Double -> Mode.T9
             dpId >= 0 -> Mode.DOUBLE_PINYIN
             schema == CustomConstant.SCHEMA_ZH_T9 -> Mode.T9
             schema == CustomConstant.SCHEMA_ZH_STROKE -> Mode.STROKE
@@ -333,12 +346,15 @@ object DecoderEngine {
             schema == CustomConstant.SCHEMA_EN -> Mode.ENGLISH
             else -> Mode.QUANPIN
         }
-        // 双拼变体之间切换（仍停留在 DOUBLE_PINYIN）也需重设方案并清空缓冲
-        val schemeChanged = dpId >= 0 && dpId != currentDpScheme
+        // 双拼变体之间切换（仍停留在 DOUBLE_PINYIN）或九键全拼/九键双拼切换也需重设方案并清空缓冲
+        val schemeChanged = (dpId >= 0 && dpId != currentDpScheme) ||
+            isT9Double != t9DoublePinyin
         if (m != mode || schemeChanged) {
             mode = m
             currentDpScheme = dpId
+            t9DoublePinyin = isT9Double
             if (dpId >= 0) DecoderNative.setDoublePinyinSchemeSafe(dpId)
+            DecoderNative.setT9DoublePinyinModeSafe(isT9Double)
             reset()
         }
     }
@@ -592,7 +608,13 @@ object DecoderEngine {
     }
 
     private fun onDigit(event: KeyEvent) {
-        val d = digitOf(event.keyCode) ?: return
+        // 九键双拼含分号韵母（微软/搜狗/紫光的 ing=;）时，九键「分词」键充当 ';'，
+        // 与搜狗手机版一致用数字 1 表示；全拼九键仍保持分词/符号原义。
+        val d = if (event.keyCode == KeyEvent.KEYCODE_APOSTROPHE && t9DoublePinyin) {
+            '1'
+        } else {
+            digitOf(event.keyCode) ?: return
+        }
         pendingDigits += d
         // 追加数字：保留已选拼音(forced)，仅延伸进行中音节（不重置选音，避免逐字组词/选音丢失）
         DecoderNative.t9AppendDigit(d.toString())
@@ -822,7 +844,7 @@ object DecoderEngine {
             && chosen.isNotEmpty()
         ) {
             val d = pendingDigits.last()
-            if (d.isDigit()) {
+            if (d.isDigit() && d != '1') {
                 DecoderNative.recordUserChoiceSafe(
                     1, "L$d", chosen.first().lowercaseChar().toString(), ""
                 )
@@ -875,7 +897,7 @@ object DecoderEngine {
         // native 下次按该键时该字母排前/默认（L{数字} 特殊键，不污染词库）。
         if (pinyin.length == 1 && pinyin[0].isLetter()) {
             val d = pendingDigits.last()
-            if (d.isDigit()) {
+            if (d.isDigit() && d != '1') {
                 DecoderNative.recordUserChoiceSafe(1, "L$d", pinyin.lowercase(), "")
                 DecoderNative.saveUserDictSafe()
             }
@@ -996,7 +1018,8 @@ object DecoderEngine {
                 // 只在【多字词】消费剩余段时拼锁定段 top 词（实际 + 凹凸 = 实际凹凸）。
                 // 单字消费的是锁定段本身（锁定 dai 选"戴"、锁定 ling 选"领"），
                 // 拼 locked 会把同一个字/同键词重复上屏（戴戴/森森/净领/书球）。
-                preCommitText = if (locked.isNotEmpty() && text.length >= 2) locked + text else text
+                // 九键双拼候选始终是含锁定段的整词，消费也从整串开头，不能再拼 locked。
+                preCommitText = if (!t9DoublePinyin && locked.isNotEmpty() && text.length >= 2) locked + text else text
                 // 关键：把 Kotlin 侧 pendingDigits 重新对齐到 native 的真实剩余数字串。
                 // 否则 Kotlin 仍持有完整旧串（含已上屏音节），随后删除会
                 // t9SetPending(完整旧串) 把已上屏字的拼音/候选又带回（"删除带出已上屏字"bug）。
@@ -1068,7 +1091,7 @@ object DecoderEngine {
     private fun recordUserChoice(word: String) {
         if (word.isEmpty()) return
         val (m, key, pinyin) = when {
-            mode == Mode.T9 -> Triple(1, pendingDigits, "")
+            mode == Mode.T9 -> Triple(if (t9DoublePinyin) 4 else 1, pendingDigits, "")
             // 英文自学习：key=小写输入、word=原词（含大小写/空格/撇号如 No Man's Sky），
             // native 记入英文自学习表，下次精确/前缀命中置顶。
             mode == Mode.ENGLISH -> Triple(3, enBuffer.toString().lowercase(), "")
@@ -1107,7 +1130,7 @@ object DecoderEngine {
     private fun commitT9WordSession() {
         if (t9WordSessionText.length >= 2 && t9WordSessionDigits.isNotEmpty()) {
             android.util.Log.i("DadaT9", "commitT9 digits=${t9WordSessionDigits} text=${t9WordSessionText}")
-            DecoderNative.recordUserChoiceSafe(1, t9WordSessionDigits, t9WordSessionText.toString(), "")
+            DecoderNative.recordUserChoiceSafe(if (t9DoublePinyin) 4 else 1, t9WordSessionDigits, t9WordSessionText.toString(), "")
             scheduleUserDictSave()
         }
         t9WordSessionText.clear()

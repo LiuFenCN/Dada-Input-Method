@@ -297,6 +297,22 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setDoublePinyinSch
     })
 }
 
+/// Java: DecoderNative.setT9DoublePinyinMode(enabled: Boolean): void
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setT9DoublePinyinMode(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    ffi_guard!((), {
+        if let Some(g) = get_session() {
+            g.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_t9_double_pinyin(enabled != 0);
+        }
+    })
+}
+
 
 /// Java: DecoderNative.inputDoublePinyin(input: String): String
 #[no_mangle]

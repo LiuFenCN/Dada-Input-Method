@@ -362,7 +362,12 @@ object InputModeSwitcher {
                     else if (stored.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY)) stored
                     else CustomConstant.SCHEMA_ZH_QWERTY
                 }
-                MASK_SKB_LAYOUT_T9_PINYIN -> CustomConstant.SCHEMA_ZH_T9
+                MASK_SKB_LAYOUT_T9_PINYIN -> {
+                    // 九键布局同时承载「九键全拼」与「九键双拼」：pinyinModeRime
+                    // 若是 t9_double_pinyin_* 需保留，否则退回全拼 T9。
+                    val stored = getInstance().internal.pinyinModeRime.getValue()
+                    if (CustomConstant.isT9DoubleSchema(stored)) stored else CustomConstant.SCHEMA_ZH_T9
+                }
                 MASK_SKB_LAYOUT_LX17 -> CustomConstant.SCHEMA_ZH_DOUBLE_LX17
                 MASK_SKB_LAYOUT_HANDWRITING -> CustomConstant.SCHEMA_ZH_HANDWRITING
                 MASK_SKB_LAYOUT_STROKE -> CustomConstant.SCHEMA_ZH_STROKE

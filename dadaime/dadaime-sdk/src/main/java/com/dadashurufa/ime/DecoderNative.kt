@@ -26,6 +26,8 @@ object DecoderNative {
     external fun getPinyinComments(): Array<String>?
     external fun inputDoublePinyin(input: String): String?
     external fun setDoublePinyinScheme(scheme: Int)
+    /** 九键是否走双拼折叠码（true=九键双拼，false=九键全拼 T9） */
+    external fun setT9DoublePinyinMode(enabled: Boolean)
     /** 只展开、不解码：把双拼码转成可读全拼（nihc -> ni'hao），供候选栏顶部显示 */
     external fun doublePinyinExpand(input: String): String?
     external fun inputStroke(input: String): Array<String>?
@@ -168,6 +170,9 @@ object DecoderNative {
 
     fun t9Syllables(digit: String): List<String> =
         runCatching { inputT9Digit(digit) }.getOrNull()?.toList() ?: emptyList()
+
+    fun setT9DoublePinyinModeSafe(enabled: Boolean) =
+        runCatching { setT9DoublePinyinMode(enabled) }.getOrDefault(Unit)
 
     /** 【v382】五笔同步状态：(组字码, 候选, 自动上屏词)。会话未就绪时返回空三段。 */
     fun wubiSyncSafe(input: String): Triple<String, List<String>, String> =

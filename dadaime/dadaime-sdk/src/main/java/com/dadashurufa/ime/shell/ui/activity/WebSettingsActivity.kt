@@ -605,6 +605,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             val dp = sp.getString("double_pinyin_schema_mode", DoublePinyinSchemaMode.flypy.name)
                 ?: DoublePinyinSchemaMode.flypy.name
             val scheme = when {
+                CustomConstant.isT9DoubleSchema(rime) -> "double9"
                 rime == CustomConstant.SCHEMA_ZH_QWERTY -> "full"
                 rime.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) &&
                     rime != CustomConstant.SCHEMA_ZH_DOUBLE_LX17 -> "double"
@@ -719,6 +720,13 @@ open class WebSettingsActivity : AppCompatActivity() {
                             DoublePinyinSchemaMode.flypy.name
                         )
                     )
+                    "double9" -> Pair(
+                        InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN,
+                        CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + sp.getString(
+                            "double_pinyin_schema_mode",
+                            DoublePinyinSchemaMode.flypy.name
+                        )
+                    )
                     "t9" -> Pair(
                         InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN,
                         CustomConstant.SCHEMA_ZH_T9
@@ -756,10 +764,17 @@ open class WebSettingsActivity : AppCompatActivity() {
             return onUi {
                 prefs.input.doublePYSchemaMode.setValue(mode)
                 prefs.input.doublePYSchemaMode.fireChange()
+                val curRime = sp.getString(
+                    "input_method_pinyin_mode_rime",
+                    CustomConstant.SCHEMA_ZH_T9
+                ) ?: ""
+                val t9Double = CustomConstant.isT9DoubleSchema(curRime)
                 InputModeSwitcher.switchModeForSetting(
                     Pair(
-                        InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
-                        CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+                        if (t9Double) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+                        else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+                        if (t9Double) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
+                        else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
                     )
                 )
                 try {

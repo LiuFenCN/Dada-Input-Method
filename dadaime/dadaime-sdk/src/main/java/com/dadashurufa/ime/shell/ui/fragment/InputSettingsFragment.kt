@@ -22,8 +22,18 @@ class InputSettingsFragment: ManagedPreferenceFragment(AppPrefs.getInstance().in
     private val switchKeyListener = ManagedPreference.OnChangeListener<Boolean> { _, _ ->
         Kernel.nativeUpdateImeOption()
     }
-    private val schemaModeListener = ManagedPreference.OnChangeListener<DoublePinyinSchemaMode> { _, doublePYSchemaMode ->
-        InputModeSwitcher.switchModeForSetting(Pair(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + doublePYSchemaMode))
+    private val schemaModeListener = ManagedPreference.OnChangeListener<DoublePinyinSchemaMode> { _, mode ->
+        val t9 = CustomConstant.isT9DoubleSchema(
+            AppPrefs.getInstance().internal.pinyinModeRime.getValue()
+        )
+        InputModeSwitcher.switchModeForSetting(
+            Pair(
+                if (t9) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+                else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+                if (t9) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
+                else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+            )
+        )
     }
 
     private val dpSchemes = listOf(
@@ -46,7 +56,15 @@ class InputSettingsFragment: ManagedPreferenceFragment(AppPrefs.getInstance().in
 
     private fun switchToDouble(scheme: DoublePinyinSchemaMode) {
         AppPrefs.getInstance().input.doublePYSchemaMode.setValue(scheme)
-        switchTo(InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN, CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + scheme)
+        val t9 = CustomConstant.isT9DoubleSchema(
+            AppPrefs.getInstance().internal.pinyinModeRime.getValue()
+        )
+        switchTo(
+            if (t9) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+            else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
+            if (t9) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + scheme.name
+            else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + scheme.name
+        )
     }
 
     private fun PreferenceCategory.schemeItem(titleRes: Int, key: String, summaryText: String, onClick: () -> Unit) {

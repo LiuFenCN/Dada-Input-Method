@@ -2877,7 +2877,7 @@ static LS17: &[(&str, &[&str])] = &[
     ("zz", &["zhang"]),
 ];
 
-fn table_for(scheme: DoublePinyinScheme) -> &'static [(&'static str, &'static [&'static str])] {
+pub(crate) fn table_for(scheme: DoublePinyinScheme) -> &'static [(&'static str, &'static [&'static str])] {
     match scheme {
         DoublePinyinScheme::Flypy => FLYPY,
         DoublePinyinScheme::Natural => NATURAL,

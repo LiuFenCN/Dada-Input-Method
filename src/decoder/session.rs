@@ -498,6 +498,10 @@ pub struct DecoderSession {
     pub t9_prev_char: Option<char>,
     /// 当前双拼方案（由 `set_scheme` 设置；默认小鹤）
     pub scheme: DoublePinyinScheme,
+    /// 九键是否走「双拼折叠码」解码（true=九键双拼，false=九键全拼 T9）
+    pub t9_double: bool,
+    /// 九键双拼方案索引（按 scheme 懒构建，词库学习后增量补词）
+    dp_t9_index: Option<super::dp_t9::DpT9Index>,
     /// 最近一次 decode_pinyin / decode_double_pinyin 结果（候选词用）
     pub last_pinyin: Option<PinyinResult>,
     /// 当前模糊拼音配置（默认全关）
@@ -523,6 +527,8 @@ impl DecoderSession {
             t9_forced: Vec::new(),
             t9_prev_char: None,
             scheme: DoublePinyinScheme::Flypy,
+            t9_double: false,
+            dp_t9_index: None,
             last_pinyin: None,
             fuzzy_config: FuzzyConfig::empty(),
             assoc_sorted: None,
@@ -546,6 +552,7 @@ impl DecoderSession {
             log::info!("[UserDict] journal replay: {} 条 ({})", replayed, jp.display());
         }
         self.user_dict.apply_to(&mut self.dict);
+        self.dp_t9_index = None;
     }
 
     /// 保存个人词库到已记录路径（若未设置路径则无操作）。
@@ -660,6 +667,17 @@ impl DecoderSession {
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
         }
+        // 九键双拼自学习（mode=4）：key 是九键双拼数字串，不能直接塞进全拼 T9 索引；
+        // 按所选词的标准全拼音节转成规范全拼 T9 键记录，再增量补进双拼九键索引。
+        if mode == 4 {
+            if let Some(canon) = crate::decoder::user_dict::word_t9_digits(&self.dict, word) {
+                if !canon.is_empty() {
+                    self.record_user_choice_with_split(1, &canon, word, "", split_hint);
+                    self.dp_t9_append_word(word);
+                }
+            }
+            return;
+        }
         // 【v399】连续同字噪声归一：中文 3 连及以上只按 2 连叠字学习（"啊啊啊…"→"啊啊"）
         // 否则同字重复串会按长度各存一条词条（aa/aaa/aaaa… 刷屏词库页）。归一后重算
         // 规范拼音，避免把原长串的 spaced pinyin 套到短词上。
@@ -691,6 +709,7 @@ impl DecoderSession {
             self.user_dict.record(mode, &canon, word, pinyin_spaced);
             self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
+            self.dp_t9_append_word(word);
             return;
         }
         // 【v400】记忆层去重①：单音节 → 单字条目与 from_file / serialize 同口径直接拒收。
@@ -1163,6 +1182,7 @@ impl DecoderSession {
         if let Some(path) = &self.user_dict_path {
             self.user_dict = UserDict::from_file(std::path::Path::new(path));
             self.user_dict.apply_to(&mut self.dict);
+            self.dp_t9_index = None;
             log::info!("[dada] reload_user_dict from {}", path);
         }
     }
@@ -1174,6 +1194,7 @@ impl DecoderSession {
         let added = UserDict::import_rime_dict_file(p, &mut self.dict).unwrap_or(0);
         // 重新叠加个人词库（import 可能新增了用户词的底层音节）
         self.user_dict.apply_to(&mut self.dict);
+        self.dp_t9_index = None;
         added
     }
 
@@ -1185,9 +1206,75 @@ impl DecoderSession {
         self.last_pinyin = None;
     }
 
-    /// 设置当前双拼方案。
+    /// 设置当前双拼方案。方案变化时丢弃九键双拼缓存索引，下次解码按新方案重建。
     pub fn set_scheme(&mut self, scheme: DoublePinyinScheme) {
+        if self.scheme != scheme {
+            self.dp_t9_index = None;
+            if self.t9_double {
+                self.t9_digits.clear();
+                self.t9_forced = Vec::new();
+                self.t9_cache = None;
+                self.t9_prev_char = None;
+            }
+        }
         self.scheme = scheme;
+    }
+
+    /// 切换九键是否使用双拼折叠码（九键双拼 / 九键全拼）。
+    pub fn set_t9_double_pinyin(&mut self, enabled: bool) {
+        if self.t9_double != enabled {
+            self.t9_double = enabled;
+            self.t9_digits.clear();
+            self.t9_forced = Vec::new();
+            self.t9_cache = None;
+            self.t9_prev_char = None;
+            if enabled {
+                self.dp_t9_index = None;
+            }
+        }
+    }
+
+    fn ensure_dp_t9_index(&mut self) {
+        let stale = self
+            .dp_t9_index
+            .as_ref()
+            .map_or(true, |idx| idx.scheme != self.scheme);
+        if stale {
+            self.dp_t9_index = Some(super::dp_t9::build_dp_t9_index(&self.dict, self.scheme));
+        }
+    }
+
+    fn redecode_t9_state(&mut self) {
+        if self.t9_double {
+            self.ensure_dp_t9_index();
+            let res = super::dp_t9::decode_dp_t9(
+                &self.t9_digits,
+                &self.t9_forced,
+                self.dp_t9_index.as_ref().unwrap(),
+                &self.dict,
+            );
+            self.t9_cache = Some(res);
+        } else {
+            let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
+            self.t9_cache = Some(res);
+        }
+    }
+
+    /// 把自学习词增量补进当前九键双拼索引，避免重建整张表。
+    fn dp_t9_append_word(&mut self, word: &str) {
+        if self.dp_t9_index.is_none() {
+            return;
+        }
+        let py = self
+            .dict
+            .word_to_pinyin
+            .get(word)
+            .map(|(p, _)| p.clone())
+            .or_else(|| self.user_dict.pinyin_spaced.get(word).cloned())
+            .unwrap_or_else(|| UserDict::rebuild_spaced_pinyin(&self.dict, word));
+        if let Some(idx) = self.dp_t9_index.as_mut() {
+            idx.add_learned_word(word, &py);
+        }
     }
 
     /// 设置模糊拼音配置并立即重新应用到工作词典。
@@ -1653,24 +1740,31 @@ impl DecoderSession {
     /// 返回各切分位置的候选拼音（每段一个 `Vec<String>` 备选，active 排首）。
     /// 追加数字视为新输入，清空强制选音。
     pub fn input_t9_digit(&mut self, ch: char) -> Vec<Vec<String>> {
-        if ch.is_ascii_digit() && ('2'..='9').contains(&ch) {
+        let ok = if self.t9_double {
+            ch.is_ascii_digit() && ('1'..='9').contains(&ch)
+        } else {
+            ch.is_ascii_digit() && ('2'..='9').contains(&ch)
+        };
+        if ok {
             self.t9_digits.push(ch);
         }
         self.t9_forced = Vec::new();
-        let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
-        let sylls = res.syllables.clone();
-        self.t9_cache = Some(res);
-        sylls
+        self.redecode_t9_state();
+        self.t9_cache
+            .as_ref()
+            .map(|r| r.syllables.clone())
+            .unwrap_or_default()
     }
 
     /// 九键退格：删掉当前数字串最后一位，重新切分。返回格式同 `input_t9_digit`。
     pub fn t9_backspace(&mut self) -> Vec<Vec<String>> {
         self.t9_digits.pop();
         self.t9_forced = Vec::new();
-        let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
-        let sylls = res.syllables.clone();
-        self.t9_cache = Some(res);
-        sylls
+        self.redecode_t9_state();
+        self.t9_cache
+            .as_ref()
+            .map(|r| r.syllables.clone())
+            .unwrap_or_default()
     }
 
     /// 直接设置九键数字串（支持退格：上层维护数字串，删一位后整体回设）。
@@ -1678,10 +1772,11 @@ impl DecoderSession {
     pub fn set_t9_pending(&mut self, pending: &str) -> Vec<Vec<String>> {
         self.t9_digits = pending.to_string();
         self.t9_forced = Vec::new();
-        let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
-        let sylls = res.syllables.clone();
-        self.t9_cache = Some(res);
-        sylls
+        self.redecode_t9_state();
+        self.t9_cache
+            .as_ref()
+            .map(|r| r.syllables.clone())
+            .unwrap_or_default()
     }
 
     /// 九键追加一个数字键（保留已选拼音 forced，仅延伸进行中音节）。
@@ -1690,6 +1785,39 @@ impl DecoderSession {
     /// 继续输入时不丢失；当进行中尾音节因本次输入而完成(如 644 + '2' -> ha)，
     /// 把之前所选的下一段首字母(prefix，如 "h")带入已完成段的完整音节。
     pub fn append_t9_digit(&mut self, ch: char) -> Vec<Vec<String>> {
+        if self.t9_double {
+            let ok = ch.is_ascii_digit() && ('1'..='9').contains(&ch);
+            if ok {
+                self.t9_prev_char = None;
+                let old_len = self.t9_digits.len();
+                let had_pending = old_len % 2 == 1;
+                self.t9_digits.push(ch);
+                let new_full = self.t9_digits.len() / 2;
+                let total = new_full + if self.t9_digits.len() % 2 == 1 { 1 } else { 0 };
+                if had_pending {
+                    // 旧的在途尾键现已补成完整音节：之前选的单字母首字母约束失效。
+                    if let Some(f) = self.t9_forced.get_mut(new_full - 1) {
+                        if f.chars().count() == 1 {
+                            f.clear();
+                        }
+                    }
+                    self.t9_forced.truncate(new_full);
+                } else {
+                    self.t9_forced.truncate(total.min(self.t9_forced.len()));
+                }
+                self.redecode_t9_state();
+                return self
+                    .t9_cache
+                    .as_ref()
+                    .map(|r| r.syllables.clone())
+                    .unwrap_or_default();
+            }
+            return self
+                .t9_cache
+                .as_ref()
+                .map(|r| r.syllables.clone())
+                .unwrap_or_default();
+        }
         if ch.is_ascii_digit() && ('2'..='9').contains(&ch) {
             // 继续输入新键：上一字的前字关联不再适用（用户可能换词），清空
             self.t9_prev_char = None;
@@ -1993,6 +2121,11 @@ impl DecoderSession {
     /// 重新给出可选读音（er|468 -> gou 可达，否则 seg1 永远卡在 7468=shou，er gou 打不出）。
     /// 仅当键长一致（同段锁定，如 64 选 ni/mi）时走原路径，保持语义不变。
     pub fn set_t9_forced(&mut self, forced: &[String]) {
+        if self.t9_double {
+            self.t9_forced = forced.to_vec();
+            self.redecode_t9_state();
+            return;
+        }
         let digits = self.t9_digits.clone();
         let (sylls, _pend) = split_t9(&digits, &self.dict);
         let seg_key_len = |s: &str| -> usize {
@@ -2047,6 +2180,20 @@ impl DecoderSession {
     /// 时保持原缓存不变。
     pub fn t9_select_seg_option(&mut self, seg: usize, pinyin: &str) {
         if pinyin.is_empty() || self.t9_digits.is_empty() {
+            return;
+        }
+        if self.t9_double {
+            let full_n = self.t9_digits.chars().filter(|c| c.is_ascii_digit()).count() / 2;
+            let has_pending = self.t9_digits.chars().filter(|c| c.is_ascii_digit()).count() % 2 == 1;
+            let total = full_n + if has_pending { 1 } else { 0 };
+            if seg >= total {
+                return;
+            }
+            let mut forced = self.t9_forced.clone();
+            forced.resize(total, String::new());
+            forced[seg] = pinyin.to_string();
+            self.t9_forced = forced;
+            self.redecode_t9_state();
             return;
         }
         let digits = self.t9_digits.clone();
@@ -2132,6 +2279,22 @@ impl DecoderSession {
     /// 保留剩余音节继续组词。返回 true=成功消费（仍有剩余音节）；
     /// false=无可消费或仍有进行中音节。
     pub fn consume_t9_first_syllable(&mut self) -> bool {
+        if self.t9_double {
+            let digits = self.t9_digits.clone();
+            if digits.len() < 2 || digits.len() % 2 != 0 {
+                return false;
+            }
+            let rest = digits[2..].to_string();
+            let rest_forced: Vec<String> = if self.t9_forced.len() > 1 {
+                self.t9_forced[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.t9_digits = rest;
+            self.t9_forced = rest_forced;
+            self.redecode_t9_state();
+            return true;
+        }
         let digits = self.t9_digits.clone();
         let (sylls, pending) = split_t9(&digits, &self.dict);
         if sylls.is_empty() || !pending.is_empty() {
@@ -2170,6 +2333,22 @@ impl DecoderSession {
         let digits = self.t9_digits.clone();
         if digits.is_empty() {
             return false;
+        }
+        if self.t9_double {
+            if digits.len() < 2 {
+                return false;
+            }
+            let rest = digits[2..].to_string();
+            let rest_forced: Vec<String> = if self.t9_forced.len() > 1 {
+                self.t9_forced[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.t9_digits = rest;
+            self.t9_forced = rest_forced;
+            self.redecode_t9_state();
+            self.t9_prev_char = Some(ch);
+            return true;
         }
         let (sylls, _pending) = split_t9(&digits, &self.dict);
         // syllable_readings_of 已按该字在各读音下的词频降序返回
@@ -2263,6 +2442,25 @@ impl DecoderSession {
         let n = sylls_of_word.len();
         if n == 0 {
             return false;
+        }
+        if self.t9_double {
+            // 九键双拼固定 2 键/音节，整词从输入串开头消费；无跨段重切分。
+            let consumed_len = n * 2;
+            let digits = self.t9_digits.clone();
+            if digits.len() < consumed_len {
+                return false;
+            }
+            let rest = digits[consumed_len..].to_string();
+            let rest_forced: Vec<String> = if self.t9_forced.len() > n {
+                self.t9_forced[n..].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.t9_digits = rest;
+            self.t9_forced = rest_forced;
+            self.redecode_t9_state();
+            self.t9_prev_char = word.chars().last();
+            return true;
         }
         // 按【词读音逐音节的九键键长】累计应消费的数字长度（如 实际=shi(744,3)+ji(54,2)=5 键）。
         // 不能依赖 split_t9 的自动切分段长：744542688 会被切成 shi+jian+tu(744+5426+88)，
