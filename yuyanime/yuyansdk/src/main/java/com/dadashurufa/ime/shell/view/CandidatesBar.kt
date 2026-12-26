@@ -259,7 +259,6 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         mIvMenuSetting.drawable?.setTint(ThemeManager.activeTheme.accentKeyBackgroundColor)
         val mutedIcon = DadaKeyboardSkin.mutedText(ThemeManager.activeTheme)
         mMenuRightArrowBtn.drawable?.setTint(mutedIcon)
-        mRightArrowBtn.drawable?.setTint(mutedIcon)
         mCandidatesMenuAdapter.notifyChanged()  // 点击下拉菜单后，需要刷新菜单栏
     }
 
