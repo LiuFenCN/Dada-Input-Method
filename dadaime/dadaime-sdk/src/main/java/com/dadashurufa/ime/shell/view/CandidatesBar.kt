@@ -370,10 +370,15 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                 lm?.scrollToPosition(target)
             }
             showViewVisibility(mCandidatesDataContainer)
-            // 右上角固定保留「收起输入法」的向下箭头；仅在可展开/清空候选时才显示第二个按钮
-            val level = if (DecodingInfo.isAssociate) 2 else if (KeyboardManager.instance.currentContainer is CandidatesContainer) 1 else 0
+            // 右上角：level 0 = 展开候选（列表图标），level 1 = 收起候选列表（向下箭头），
+            // level 2 = 清空联想（关闭图标）。「收起输入法」的向下箭头只在非候选面板时显示，
+            // 避免展开态出现两个一模一样的向下箭头，也避免展开态点它直接把键盘收掉。
+            val inCandidatesPanel = KeyboardManager.instance.currentContainer is CandidatesContainer
+            val level = if (DecodingInfo.isAssociate) 2 else if (inCandidatesPanel) 1 else 0
             mRightArrowBtn.drawable?.setLevel(level)
-            mRightArrowBtn.visibility = if (level == 0) View.GONE else View.VISIBLE
+            // 修复：level 0 原本被隐藏，导致输入拼音后右上角只剩「收起键盘」，没有展开候选的入口。
+            mRightArrowBtn.visibility = View.VISIBLE
+            mCloseDataBtn.visibility = if (inCandidatesPanel) View.GONE else View.VISIBLE
         }
         activeCandNo = 0
         mCandidatesAdapter.activeCandidates(activeCandNo)

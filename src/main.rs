@@ -210,7 +210,8 @@ fn main() {
     if !sync_enabled {
         log::info!("Clipboard sync disabled by user (ClipboardSyncEnabled=0); LAN sync stays dormant");
     }
-    let mut sync_service = SyncService::new("DadaIME-Windows", DeviceType::Windows, ws_port, &ai_data_dir);
+    let mut sync_service = SyncService::new(
+        &ime_core::sync::default_desktop_device_name(), DeviceType::Windows, ws_port, &ai_data_dir);
     sync_service.set_http_port(http_port);
     let sync_service = Arc::new(sync_service);
     log::info!("Sync service created: device_id={}", sync_service.device_id());

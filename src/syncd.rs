@@ -1096,8 +1096,8 @@ pub fn run() {
     let http_port = pick_port("ClipboardSyncPort", 15987);
     let sync_enabled = reg_read_dword("ClipboardSyncEnabled", 1) != 0;
 
-    let mut sync_service =
-        SyncService::new("DadaIME-Windows", DeviceType::Windows, ws_port, &dir_str);
+    let mut sync_service = SyncService::new(
+        &crate::sync::default_desktop_device_name(), DeviceType::Windows, ws_port, &dir_str);
     sync_service.set_http_port(http_port);
     let sync_service = Arc::new(sync_service);
     log::info!(

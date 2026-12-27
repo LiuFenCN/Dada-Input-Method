@@ -247,8 +247,22 @@ impl PersistState {
             if let Ok(mut s) = serde_json::from_str::<PersistState>(&content) {
                 if !s.device_id.is_empty() {
                     // 旧版本无配对码字段：自动补一个并落盘
+                    let mut dirty = false;
                     if s.pairing_code.is_empty() {
                         s.pairing_code = gen_pairing_code();
+                        dirty = true;
+                    }
+                    // 旧版本只存「输入法名+端」占位（DadaIME-Windows 等），配对列表里分不清是谁：
+                    // 仅在仍是占位/空名时迁到新的默认名（用户名@计算机名 / 手机型号），不覆盖用户自定义名称。
+                    let legacy = matches!(
+                        s.device_name.trim(),
+                        "" | "DadaIME-Windows" | "DadaIME-Linux" | "DadaIME-Android" | "Dadashurufa-Android"
+                    );
+                    if legacy && !device_name.trim().is_empty() && s.device_name != device_name {
+                        s.device_name = device_name.to_string();
+                        dirty = true;
+                    }
+                    if dirty {
                         s.save(&path);
                     }
                     return s;
@@ -266,6 +280,24 @@ impl PersistState {
             let _ = std::fs::create_dir_all(dir);
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+/// 桌面端默认可识别设备名：`计算机用户名@主机名`（如 `liu@DESKTOP-ABC`）。
+/// 旧版固定 `DadaIME-Windows` 在配对列表里分不清是哪台机器。
+pub fn default_desktop_device_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    match (user.trim(), host.trim()) {
+        ("", "") => "DadaIME-PC".to_string(),
+        (u, "") => u.to_string(),
+        ("", h) => h.to_string(),
+        (u, h) => format!("{}@{}", u, h),
     }
 }
 

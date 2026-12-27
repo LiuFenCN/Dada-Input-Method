@@ -100,6 +100,25 @@ class Launcher {
             val androidId = android.provider.Settings.Secure.getString(
                 context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: ""
             com.dadashurufa.ime.ImeCore.initSafe(context.filesDir.absolutePath, androidId)
+            // 设备名称迁移：旧版固定叫「Dadashurufa-Android」，配对列表里同型号手机分不清。
+            // 仅在仍是旧占位名时改成手机厂商+型号；用户自定义过的名称不动。
+            runCatching {
+                val status = org.json.JSONObject(com.dadashurufa.ime.ImeCore.getSyncStatusFullSafe())
+                val current = status.optString("device_name").trim()
+                if (current.isEmpty() || current == "Dadashurufa-Android" || current == "DadaIME-Android") {
+                    val brand = android.os.Build.MANUFACTURER?.trim().orEmpty()
+                    val model = android.os.Build.MODEL?.trim().orEmpty()
+                    val label = when {
+                        brand.isEmpty() -> model
+                        model.isEmpty() -> brand
+                        model.startsWith(brand, ignoreCase = true) -> model
+                        else -> "$brand $model"
+                    }
+                    if (label.isNotBlank()) {
+                        com.dadashurufa.ime.ImeCore.setDeviceNameSafe(label)
+                    }
+                }
+            }.onFailure { android.util.Log.w("Launcher", "迁移设备名称失败（不影响使用）", it) }
             // 密码保险箱（kdbx）：文件固定放在应用私有目录 filesDir/vault.kdbx
             com.dadashurufa.ime.ImeCore.vaultInitSafe(java.io.File(context.filesDir, "vault.kdbx").absolutePath)
             startRemoteClipboardPoller()
