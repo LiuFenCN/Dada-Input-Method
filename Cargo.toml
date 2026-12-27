@@ -43,6 +43,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
+# 4.5MB 纯 Rust 句子语言模型重排器（Apache-2.0，crate 与模型权重同协议；NOTICE 见 models/lm/）
+chinese-ime-lm = "0.2"
+
 # Logging
 log = "0.4"
 env_logger = "0.11"
@@ -72,6 +75,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_Devices_Bluetooth",
+    "Win32_Networking_WinSock",
 ] }
 windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",

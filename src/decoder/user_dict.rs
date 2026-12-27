@@ -206,6 +206,36 @@ pub struct UserDict {
     pub blocked: HashMap<String, std::collections::HashSet<String>>,
 }
 
+/// 学习信号分层：不同来源的选择对自学习词频贡献不同权重，避免默认上屏/拼接词
+/// 与用户明确改选混在一起（改选一次应比默认接受一次上升更快）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LearningSignal {
+    /// 空格/首选默认接受：弱正向信号。
+    DefaultAccept,
+    /// 用户显式点选/数字选词（尤其非首位改选）：最强信号。
+    Explicit,
+    /// 多段拼接整词（由若干已选片段合成）：中等信号，不覆盖显式选择。
+    SentenceCombo,
+}
+
+impl LearningSignal {
+    pub fn weight(self) -> u64 {
+        match self {
+            LearningSignal::DefaultAccept => 1,
+            LearningSignal::Explicit => 3,
+            LearningSignal::SentenceCombo => 2,
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            LearningSignal::DefaultAccept => "default",
+            LearningSignal::Explicit => "explicit",
+            LearningSignal::SentenceCombo => "combo",
+        }
+    }
+}
+
+
 impl UserDict {
     pub fn new() -> Self {
         Self::default()
@@ -342,10 +372,20 @@ impl UserDict {
         v
     }
 
-    /// 记录一次用户选择。
+/// 记录一次用户选择。
     /// `mode`: 0=全拼, 1=九键, 3=英文；`key` 为对应模式的 lookup key（英文=小写）；
     /// `pinyin_spaced` 仅全拼需要（用于 word_to_pinyin）。
     pub fn record(&mut self, mode: u8, key: &str, word: &str, pinyin_spaced: &str) {
+        self.record_counted(mode, key, word, pinyin_spaced, 1);
+    }
+
+    /// 学习信号分层后的加权记录：显式选择/拼接整词/默认接受分别加不同权重。
+    pub fn record_signal(&mut self, mode: u8, key: &str, word: &str, pinyin_spaced: &str, signal: LearningSignal) {
+        self.record_counted(mode, key, word, pinyin_spaced, signal.weight());
+    }
+
+    pub fn record_counted(&mut self, mode: u8, key: &str, word: &str, pinyin_spaced: &str, inc: u64) {
+        let inc = inc.max(1);
         let map = if mode == 1 {
             &mut self.t9
         } else if mode == 3 {
@@ -356,8 +396,8 @@ impl UserDict {
         map.entry(key.to_string())
             .or_default()
             .entry(word.to_string())
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
+            .and_modify(|c| *c = c.saturating_add(inc))
+            .or_insert(inc);
         if mode != 1 && !pinyin_spaced.is_empty() {
             self.pinyin_spaced
                 .entry(word.to_string())

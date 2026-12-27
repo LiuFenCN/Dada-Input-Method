@@ -8,49 +8,25 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import androidx.annotation.IdRes
 import androidx.core.app.NotificationCompat
-import androidx.navigation.NavDeepLinkBuilder
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.application.Launcher
-import com.dadashurufa.ime.shell.ui.activity.SettingsActivity
+import com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity
 import kotlin.system.exitProcess
 
 object AppUtil {
 
-    fun launchSettings(context: Context) {
-        context.startActivity<SettingsActivity> {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
-    }
-
-    private fun launchMainToDest(context: Context, @IdRes dest: Int, arguments: Bundle? = null) {
-        NavDeepLinkBuilder(context)
-            .setComponentName(SettingsActivity::class.java)
-            .setGraph(R.navigation.settings_nav)
-            .setDestination(dest)
-            .setArguments(arguments)
-            .createTaskStackBuilder()
-            /**
-             * [androidx.core.app.TaskStackBuilder.getIntents] would add unwanted flags
-             * [Intent.FLAG_ACTIVITY_CLEAR_TASK] and [Intent.FLAG_ACTIVITY_TASK_ON_HOME]
-             * so we must launch the Intent by ourselves
-             */
-            .editIntentAt(0)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-                context.startActivity(this)
-            }
-    }
+    // 全部统一走 Web 设置壳，彻底杜绝旧原生 SettingsActivity 与 settings_nav 返回栈残留。
+    fun launchSettings(context: Context) = WebSettingsActivity.start(context)
 
     fun launchSettingsToHandwriting(context: Context) =
-        launchMainToDest(context, R.id.handwritingSettingsFragment)
-
+        WebSettingsActivity.start(context, "/handwriting")
 
     fun launchSettingsToKeyboard(context: Context) =
-        launchMainToDest(context, R.id.keyboardFeedbackFragment)
+        WebSettingsActivity.start(context, "/feedback")
 
     fun launchSettingsToPrefix(context: Context, arguments: Bundle? = null) =
-        launchMainToDest(context, R.id.sidebarSymbolFragment, arguments)
+        WebSettingsActivity.start(context, "/keyboard")
 
     fun launchMarketForDada(context: Context){
         val packageName = Launcher.instance.context.packageName
@@ -82,7 +58,7 @@ object AppUtil {
             .setContentTitle(ctx.getText(R.string.app_name))
             .setContentText(ctx.getText(R.string.restart_notify_msg))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setContentIntent(PendingIntent.getActivity(ctx, 0, Intent(ctx, SettingsActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(PendingIntent.getActivity(ctx, 0, Intent(ctx, WebSettingsActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
             .setAutoCancel(true)
             .build()
             .let { ctx.notificationManager.notify(0xdead, it) }

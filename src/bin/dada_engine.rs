@@ -707,7 +707,17 @@ impl Engine {
                 let s = self.sessions.get_mut(&sid);
                 match s {
                     Some(s) => {
-                        let text = std::mem::take(&mut s.pinyin);
+                        // 英文补全态下尚未选词的字母串存在 en_input；Ctrl+Space 切回中文时
+                        // 必须把它原样上屏，不能随 SetAsciiMode 一起清掉（曾经导致已打英文消失）。
+                        let text = if s.ascii_mode && !s.en_input.is_empty() {
+                            let raw = std::mem::take(&mut s.en_input);
+                            s.candidates.clear();
+                            s.page_offset = 0;
+                            s.highlight = 0;
+                            raw
+                        } else {
+                            std::mem::take(&mut s.pinyin)
+                        };
                         s.d().reset();
                         // 【句级学习】上屏的是拼音原文（字母串）→ 纯断句符
                         // （内部学到东西会自己置脏）
@@ -1540,7 +1550,7 @@ fn serve_stats_conn(
             r#"{"ok":true,"app":"dada-stats","port":5558}"#.to_string(),
         ),
         ("GET", "/stats") => match stats.lock() {
-            Ok(s) => ("200 OK", s.snapshot_json().to_string()),
+            Ok(mut s) => ("200 OK", s.snapshot_json().to_string()),
             Err(_) => ("500 Internal Server Error", r#"{"ok":false}"#.to_string()),
         },
         ("GET", "/stats/live") => match stats.lock() {
@@ -1663,6 +1673,14 @@ fn main() {
     println!("[DadaEngine] dict loaded in {:?}", t.elapsed());
 
     let engine = Arc::new(Mutex::new(Engine::new(dict)));
+    // Windows 光标跟随输入指示器（中/英小胶囊）：无全局快捷键依赖，每 100ms 跟随文本光标
+    {
+        let eng_ind = engine.clone();
+        ime_core::indicator_win::spawn(move || {
+            let g = eng_ind.lock().unwrap_or_else(|e| e.into_inner());
+            g.sessions.get(&0u64).map(|s| s.ascii_mode).unwrap_or(false)
+        });
+    }
     // 输入统计服务（落盘 + 127.0.0.1:5558）。放最前面：统计独立成锁，
     // 不依赖词库补齐/托盘等其它线程的进度。
     let stats_service = engine

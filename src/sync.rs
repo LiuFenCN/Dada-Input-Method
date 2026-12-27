@@ -599,15 +599,26 @@ impl SyncService {
             "code": req.code,
             "accepted": accepted,
         });
-        let url = format!("http://{}:{}/sync/pair_response", req.addr, req.port);
+        let (host, real_port) = crate::bt_rfcomm::resolve_endpoint(&req.addr, req.port);
+        if real_port == 0 {
+            log::warn!("[SYNC] 回传配对结果失败: 蓝牙隧道未建立 {}", req.addr);
+            return false;
+        }
+        let url = format!("http://{}:{}/sync/pair_response", host, real_port);
         let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(8))
             .build()
         {
             Ok(c) => c,
             Err(_) => return false,
         };
-        match client.post(&url).json(&body).send().await {
+        let mut rb = client.post(&url).json(&body);
+        if crate::bt_rfcomm::is_bt_addr(&req.addr) {
+            if let Some(local) = crate::bt_rfcomm::local_mac() {
+                rb = rb.header(crate::bt_rfcomm::BT_ADDR_HEADER, local);
+            }
+        }
+        match rb.send().await {
             Ok(resp) => resp.status().is_success(),
             Err(e) => {
                 info!("[SYNC] 回传配对结果失败: {} ({})", e, url);
@@ -630,15 +641,26 @@ impl SyncService {
             "port": self.http_port,
             "is_master": self.is_master.load(Ordering::Relaxed),
         });
-        let url = format!("http://{}:{}/sync/pair", addr, port);
+        let (host, real_port) = crate::bt_rfcomm::resolve_endpoint(addr, port);
+        if real_port == 0 {
+            log::warn!("[SYNC] 蓝牙隧道未建立: {}", addr);
+            return PairOutcome::Rejected;
+        }
+        let url = format!("http://{}:{}/sync/pair", host, real_port);
         let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(10))
             .build()
         {
             Ok(c) => c,
             Err(_) => return PairOutcome::Rejected,
         };
-        match client.post(&url).json(&body).send().await {
+        let mut rb = client.post(&url).json(&body);
+        if crate::bt_rfcomm::is_bt_addr(addr) {
+            if let Some(local) = crate::bt_rfcomm::local_mac() {
+                rb = rb.header(crate::bt_rfcomm::BT_ADDR_HEADER, local);
+            }
+        }
+        match rb.send().await {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     info!("[SYNC] 配对请求被拒绝 ({})", resp.status());
@@ -793,19 +815,29 @@ impl SyncService {
         if peer.addr.is_empty() || peer.port == 0 {
             return;
         }
-        let url = format!("http://{}:{}/sync/remove_paired", peer.addr, peer.port);
+        let (host, real_port) = crate::bt_rfcomm::resolve_endpoint(&peer.addr, peer.port);
+        if real_port == 0 {
+            return;
+        }
+        let url = format!("http://{}:{}/sync/remove_paired", host, real_port);
         let body = serde_json::json!({
             "device_id": self.device_id,
             "peer_triggered": true,
         });
         let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(8))
             .build()
         {
             Ok(c) => c,
             Err(_) => return,
         };
-        match client.post(&url).json(&body).send().await {
+        let mut rb = client.post(&url).json(&body);
+        if crate::bt_rfcomm::is_bt_addr(&peer.addr) {
+            if let Some(local) = crate::bt_rfcomm::local_mac() {
+                rb = rb.header(crate::bt_rfcomm::BT_ADDR_HEADER, local);
+            }
+        }
+        match rb.send().await {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     log::warn!("[SYNC] 通知对端移除配对非成功状态: {} ({})", resp.status(), url);
@@ -1150,9 +1182,39 @@ impl SyncService {
 
     /// 获取已发现的设备列表（mDNS + 信标，未配对）
     pub fn get_devices(&self) -> Vec<DeviceInfo> {
-        self.devices.lock()
+        let mut list: Vec<DeviceInfo> = self
+            .devices
+            .lock()
             .map(|d| d.values().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(windows)]
+        {
+            let paired_addrs: Vec<String> = self
+                .paired
+                .lock()
+                .map(|p| p.values().map(|x| x.addr.clone()).collect())
+                .unwrap_or_default();
+            for (name, addr) in crate::bt_rfcomm::bonded_devices() {
+                if paired_addrs.iter().any(|a| a == &addr) {
+                    continue;
+                }
+                if list.iter().any(|d| d.addr == addr) {
+                    continue;
+                }
+                let id = format!(
+                    "bt-{}",
+                    addr.trim_start_matches("bt:").replace(':', "").to_ascii_lowercase()
+                );
+                list.push(DeviceInfo {
+                    device_id: id,
+                    device_name: name,
+                    device_type: DeviceType::Other,
+                    addr,
+                    port: 0,
+                });
+            }
+        }
+        list
     }
 
     /// 处理收到的同步消息（由 HTTP server 调用）
@@ -1320,7 +1382,7 @@ impl SyncService {
             return;
         }
         let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(12))
             .build()
         {
             Ok(c) => c,
@@ -1330,21 +1392,32 @@ impl SyncService {
             }
         };
         for peer in peers {
-            if peer.addr.is_empty() || peer.port == 0 {
+            if peer.addr.is_empty() {
                 continue;
             }
-            let url = format!("http://{}:{}{}", peer.addr, peer.port, path);
+            let (host, real_port) = crate::bt_rfcomm::resolve_endpoint(&peer.addr, peer.port);
+            if real_port == 0 {
+                log::warn!("[SYNC] 跳过广播到 {}：蓝牙隧道未建立", peer.device_name);
+                continue;
+            }
+            let url = format!("http://{}:{}{}", host, real_port, path);
             let peer_name = peer.device_name.clone();
             let req_body = body.clone();
             let c = client.clone();
+            let bt_header = if crate::bt_rfcomm::is_bt_addr(&peer.addr) {
+                crate::bt_rfcomm::local_mac()
+            } else {
+                None
+            };
             tokio::spawn(async move {
-                if let Err(e) = c
+                let mut rb = c
                     .post(&url)
                     .header("Content-Type", "application/json")
-                    .body(req_body)
-                    .send()
-                    .await
-                {
+                    .body(req_body);
+                if let Some(mac) = bt_header {
+                    rb = rb.header(crate::bt_rfcomm::BT_ADDR_HEADER, mac);
+                }
+                if let Err(e) = rb.send().await {
                     log::warn!("[SYNC] 广播到 {} ({}) 失败: {}", peer_name, url, e);
                 }
             });

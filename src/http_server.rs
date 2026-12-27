@@ -206,6 +206,27 @@ async fn handle_request(
     if !is_local && !path.starts_with("/sync/") {
         return ("403 Forbidden", "text/plain", b"forbidden: local only".to_vec());
     }
+    // 蓝牙隧道把连接落到 127.0.0.1，对端真实身份由发起方在请求头里声明自己的蓝牙地址。
+    // 只信任本机隧道来源，避免公网/局域网伪造。
+    let bt_peer_addr: Option<String> = if is_local {
+        header.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(crate::bt_rfcomm::BT_ADDR_HEADER) {
+                crate::bt_rfcomm::mac_addr_string(v.trim())
+            } else {
+                None
+            }
+        }).or_else(|| {
+            if path == "/sync/pair" || path == "/sync/pair_response" {
+                crate::bt_rfcomm::take_incoming_peer()
+                    .and_then(|m| crate::bt_rfcomm::mac_addr_string(&m))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
 
     // 密码保险箱端点（仅本机；密文走 /sync/payload 同步）
     if path.starts_with("/vault/") {
@@ -443,7 +464,7 @@ async fn handle_request(
                     "Android" => crate::sync::DeviceType::Android,
                     _ => crate::sync::DeviceType::Other,
                 },
-                addr: src_ip.to_string(),
+                addr: bt_peer_addr.clone().unwrap_or_else(|| src_ip.to_string()),
                 port: req.get("port").and_then(|v| v.as_u64()).unwrap_or(9877) as u16,
                 is_master: req.get("is_master").and_then(|v| v.as_bool()).unwrap_or(false),
                 paired_at: crate::sync::now_secs(),
@@ -524,7 +545,8 @@ async fn handle_request(
             let accepted = req.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
             // 【哒哒输入法】对端回传配对结果时带配对码，保存后不再显示「旧版配对」
             let pair_code = req.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            sync_service.handle_pair_response(&device_id, &device_name, device_type, src_ip, port, is_master, &pair_code, accepted);
+            let peer_addr = bt_peer_addr.clone().unwrap_or_else(|| src_ip.to_string());
+            sync_service.handle_pair_response(&device_id, &device_name, device_type, &peer_addr, port, is_master, &pair_code, accepted);
             ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
         }
         // 进入/退出配对模式（设置页调用）
@@ -1230,6 +1252,26 @@ async fn handle_sync_request(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
     let path = path.split('?').next().unwrap_or(path);
+    let is_local = src_ip == "127.0.0.1" || src_ip == "::1" || src_ip.starts_with("127.");
+    let bt_peer_addr: Option<String> = if is_local {
+        header.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(crate::bt_rfcomm::BT_ADDR_HEADER) {
+                crate::bt_rfcomm::mac_addr_string(v.trim())
+            } else {
+                None
+            }
+        }).or_else(|| {
+            if path == "/sync/pair" || path == "/sync/pair_response" {
+                crate::bt_rfcomm::take_incoming_peer()
+                    .and_then(|m| crate::bt_rfcomm::mac_addr_string(&m))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
 
     match (method, path) {
         ("POST", "/sync/clipboard") => {
@@ -1324,7 +1366,7 @@ async fn handle_sync_request(
                     "Android" => crate::sync::DeviceType::Android,
                     _ => crate::sync::DeviceType::Other,
                 },
-                addr: src_ip.to_string(),
+                addr: bt_peer_addr.clone().unwrap_or_else(|| src_ip.to_string()),
                 port: req.get("port").and_then(|v| v.as_u64()).unwrap_or(9877) as u16,
                 is_master: req.get("is_master").and_then(|v| v.as_bool()).unwrap_or(false),
                 paired_at: crate::sync::now_secs(),
@@ -1403,7 +1445,8 @@ async fn handle_sync_request(
             let accepted = req.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
             // 【哒哒输入法】对端回传配对结果时带配对码，保存后不再显示「旧版配对」
             let pair_code = req.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            sync_service.handle_pair_response(&device_id, &device_name, device_type, src_ip, port, is_master, &pair_code, accepted);
+            let peer_addr = bt_peer_addr.clone().unwrap_or_else(|| src_ip.to_string());
+            sync_service.handle_pair_response(&device_id, &device_name, device_type, &peer_addr, port, is_master, &pair_code, accepted);
             ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
         }
         // 向指定已发现设备发起配对（蓝牙式：目标端校验口令并挂起请求，等对方用户确认）

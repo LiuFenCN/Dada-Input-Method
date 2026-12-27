@@ -79,14 +79,14 @@ class PopupComponent private constructor(){
 
     fun showKeyboardMenu(mCurrentKey: SoftKey, bounds: Rect, distanceY: Float) {
         val key = when(mCurrentKey.code) {
-            InputModeSwitcher.USER_KEYCODE_LANG ->  Pair(PopupMenuMode.SwitchIME, "🌐")
-            InputModeSwitcher.USER_KEYCODE_COMMA_EMOJI ->  Pair(PopupMenuMode.EMOJI, "😆")
+            InputModeSwitcher.USER_KEYCODE_LANG ->  Pair(PopupMenuMode.SwitchIME, "切换输入法")
+            InputModeSwitcher.USER_KEYCODE_COMMA_EMOJI ->  Pair(PopupMenuMode.EMOJI, "表情")
             KeyEvent.KEYCODE_SHIFT_LEFT -> {
                 Pair(PopupMenuMode.EnglishCell, if(AppPrefs.getInstance().input.abcSearchEnglishCell.getValue()) "直输模式" else "拼写模式")
             }
-            KeyEvent.KEYCODE_DEL -> Pair(PopupMenuMode.Clear,  "🔙 上滑清空")
+            KeyEvent.KEYCODE_DEL -> Pair(PopupMenuMode.Clear,  "上滑清空")
             InputModeSwitcher.USER_KEYCODE_CURSOR_DIRECTION -> Pair(PopupMenuMode.Move,  "")
-            else ->  Pair(PopupMenuMode.Enter,  "↩️ 换行")
+            else ->  Pair(PopupMenuMode.Enter,  "换行")
         }
         showingEntryUi?.setText("") ?: showPopup("", bounds)
         reallyMenuKeyboard(key, bounds, mCurrentKey.code != KeyEvent.KEYCODE_DEL)

@@ -44,7 +44,12 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             KeyboardManager.instance.clearKeyboard()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Feedback -> inputView.openWebSettings("/feedback")
+        SkbMenuMode.Feedback -> {
+            // 快捷功能不跳设置页：按键音效 / 振动强度在键盘内联小面板里调，和设置共用同一份偏好
+            KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SETTINGS)
+            (KeyboardManager.instance.currentContainer as? SettingsContainer)?.showFeedbackPanel()
+            inputView.updateCandidateBar()
+        }
         SkbMenuMode.NumberRow -> {
             val abcNumberLine = AppPrefs.getInstance().keyboardSetting.abcNumberLine.getValue()
             AppPrefs.getInstance().keyboardSetting.abcNumberLine.setValue(!abcNumberLine)
@@ -83,7 +88,12 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             Kernel.nativeUpdateImeOption()
             KeyboardManager.instance.switchKeyboard()
         }
-        SkbMenuMode.Handwriting -> inputView.openWebSettings("/handwriting")
+        SkbMenuMode.Handwriting -> {
+            // 手写设置也内联调整（笔画粗细 / 识别停顿），不跳设置页
+            KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SETTINGS)
+            (KeyboardManager.instance.currentContainer as? SettingsContainer)?.showHandwritingPanel()
+            inputView.updateCandidateBar()
+        }
         SkbMenuMode.Settings -> inputView.openWebSettings()
         SkbMenuMode.OneHanded -> {
             AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.setValue(!AppPrefs.getInstance().keyboardSetting.oneHandedModSwitch.getValue())
@@ -96,6 +106,20 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
             CustomConstant.flowerTypeface = if(CustomConstant.flowerTypeface == FlowerTypefaceMode.Disabled) FlowerTypefaceMode.Mars else FlowerTypefaceMode.Disabled
             inputView.mSkbCandidatesBarView.showFlowerTypeface()
             KeyboardManager.instance.switchKeyboard()
+        }
+        SkbMenuMode.QuickTranslate -> {
+            val cur = AppPrefs.getInstance().input.quickTranslate.getValue()
+            AppPrefs.getInstance().input.quickTranslate.setValue(!cur)
+            Kernel.nativeUpdateImeOption()
+            inputView.updateCandidateBar()
+        }
+        SkbMenuMode.SymbolPair -> {
+            val cur = AppPrefs.getInstance().input.symbolPairInput.getValue()
+            AppPrefs.getInstance().input.symbolPairInput.setValue(!cur)
+        }
+        SkbMenuMode.Association -> {
+            val cur = AppPrefs.getInstance().input.chinesePrediction.getValue()
+            AppPrefs.getInstance().input.chinesePrediction.setValue(!cur)
         }
         SkbMenuMode.FloatKeyboard -> {
             val keyboardModeFloat = EnvironmentSingleton.instance.keyboardModeFloat
@@ -128,7 +152,10 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
         SkbMenuMode.SettingsMenu -> {
             if (KeyboardManager.instance.isInputKeyboard) {
                 KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.SETTINGS)
-                (KeyboardManager.instance.currentContainer as? SettingsContainer)?.showSettingsView()
+                (KeyboardManager.instance.currentContainer as? SettingsContainer)?.apply {
+                    setNormalMode()
+                    showSettingsView()
+                }
                 inputView.updateCandidateBar()
             } else {
                 KeyboardManager.instance.switchKeyboard()
@@ -139,6 +166,8 @@ fun onSettingsMenuClick(inputView: InputView, skbMenuMode: SkbMenuMode) {
         SkbMenuMode.CandidatesMore -> {
             KeyboardManager.instance.switchKeyboard(KeyboardManager.KeyboardType.CANDIDATES)
             (KeyboardManager.instance.currentContainer as? CandidatesContainer)?.showCandidatesView()
+            // 展开候选后刷新顶栏：右边只保留「收起候选列表」，隐藏重复的「收起键盘」箭头
+            inputView.updateCandidateBar()
         }
         SkbMenuMode.LockClipBoard -> {
             CustomConstant.lockClipBoardEnable = !CustomConstant.lockClipBoardEnable

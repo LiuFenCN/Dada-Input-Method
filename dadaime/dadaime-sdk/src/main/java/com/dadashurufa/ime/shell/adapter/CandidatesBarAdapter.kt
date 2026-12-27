@@ -54,9 +54,15 @@ class CandidatesBarAdapter(context: Context?) :
         holder.textView.typeface = if (active || position == 0) MEDIUM_TYPEFACE else REGULAR_TYPEFACE
         // iOS 候选栏：纯文字、无胶囊底，首候选/激活项用强调色和中等字重区分
         holder.bg.setColor(0x00000000)
+        holder.textView.gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.CENTER_HORIZONTAL
         holder.textView.setPadding(
             (14 * density).toInt(), 0, (14 * density).toInt(), 0
         )
+        // 候选项撑满候选栏高度并在其中垂直居中
+        (holder.itemView.layoutParams as? RecyclerView.LayoutParams)?.let { lp ->
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            holder.itemView.layoutParams = lp
+        }
         if (mOnItemClickListener != null) {
             holder.textView.setOnClickListener { view: View? ->
                 mOnItemClickListener!!.onItemClick(this@CandidatesBarAdapter, view, position)

@@ -1,5 +1,6 @@
 package com.dadashurufa.ime.engine
 
+import com.dadashurufa.ime.DecoderNative
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -27,6 +28,15 @@ object TranslateApi {
         val sb = StringBuilder()
         for (part in splitChunks(text, CHUNK)) {
             if (part.isEmpty()) continue
+            // 【20261227 验收反馈】先查内置本地词典（与候选栏快捷翻译同一份数据）：
+            // MyMemory 对「我们」会把记忆库里的劣质译文 "Us" 放在 responseData 首位，
+            // 而本地词典是 "we"，导致候选栏显示 we、三空格翻译却变成 Us。
+            // 本地词典能精确命中的词直接采用，不联网，既一致又稳定。
+            val local = localExact(part, isZh)
+            if (local != null) {
+                sb.append(local)
+                continue
+            }
             var r = translateMyMemory(part, isZh)
             if (r.isEmpty()) {
                 r = translateGoogle(part, isZh)  // 兜底
@@ -35,6 +45,18 @@ object TranslateApi {
             sb.append(r)
         }
         return sb.toString()
+    }
+
+    /** 内置本地词典精确命中（中文→英文）；保留块首尾空白，未命中返回 null。 */
+    private fun localExact(part: String, isZh: Boolean): String? {
+        if (!isZh) return null
+        val key = part.trim()
+        if (key.isEmpty()) return null
+        val tr = runCatching { DecoderNative.translateLocal(key, "en") }.getOrNull()?.trim()
+        if (tr.isNullOrEmpty()) return null
+        val lead = part.takeWhile { it.isWhitespace() }
+        val trail = part.takeLastWhile { it.isWhitespace() }
+        return lead + tr + trail
     }
 
     /** 含 CJK（汉字）则判为中文，译成英文；否则译成中文。 */

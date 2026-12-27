@@ -314,6 +314,40 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setT9DoublePinyinM
 }
 
 
+/// Java: DecoderNative.setAuxScheme(scheme: Int): void
+/// 0=关闭，1..8 = 墨奇/鹤形/自然码/简单鹤/仓颉首末/虎码首末/五笔前2/汉心码
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setAuxScheme(
+    _env: JNIEnv,
+    _class: JClass,
+    scheme: i32,
+) {
+    ffi_guard!((), {
+        if let Some(g) = get_session() {
+            g.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_aux_scheme(scheme.clamp(0, 8) as u8);
+        }
+    })
+}
+
+/// Java: DecoderNative.setDoublePinyinFolded(folded: Boolean): void
+/// 14 键双拼折叠模式：输入是 14 个代表键（q/e/t/u/o/a/d/g/j/l/z/c/b/m）
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_setDoublePinyinFolded(
+    _env: JNIEnv,
+    _class: JClass,
+    folded: jboolean,
+) {
+    ffi_guard!((), {
+        if let Some(g) = get_session() {
+            g.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_double_pinyin_folded(folded != 0);
+        }
+    })
+}
+
 /// Java: DecoderNative.inputDoublePinyin(input: String): String
 #[no_mangle]
 pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_inputDoublePinyin(
@@ -1108,6 +1142,36 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_recordUserChoice(
 }
 
 
+/// Java: DecoderNative.recordUserChoiceWithSignal(mode, key, word, pinyin, signal)
+/// signal: 0=默认接受 1=显式改选 2=拼接整词（对应 Rust LearningSignal 权重 1/3/2）。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_recordUserChoiceWithSignal(
+    mut env: JNIEnv,
+    _class: JClass,
+    mode: i32,
+    key: JString,
+    word: JString,
+    pinyin: JString,
+    signal: i32,
+) {
+    ffi_guard!((), {
+        let k = jstr(&mut env, &key);
+        let w = jstr(&mut env, &word);
+        let py = jstr(&mut env, &pinyin);
+        let sig = match signal {
+            1 => ime_core::decoder::user_dict::LearningSignal::Explicit,
+            2 => ime_core::decoder::user_dict::LearningSignal::SentenceCombo,
+            _ => ime_core::decoder::user_dict::LearningSignal::DefaultAccept,
+        };
+        if let Some(g) = get_session() {
+            g.lock().unwrap_or_else(|e| e.into_inner())
+                .record_user_choice_with_signal(mode as u8, &k, &w, &py, sig);
+            log::info!("[DecoderJNI] record mode={} key={} word={} signal={}", mode, k, w, sig.code());
+        }
+    })
+}
+
+
 /// Java: DecoderNative.saveUserDict(): void
 #[no_mangle]
 pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_saveUserDict(
@@ -1179,6 +1243,7 @@ const DICT_FILES: &[(&str, &str, bool)] = &[
     ("place", "地名", false),
     ("name", "人名", false),
     ("net", "网络用语", false),
+    ("slang", "黑话词库", false),
     ("poem", "诗词名句", false),
     ("tech", "专业术语", false),
 ];
@@ -1598,20 +1663,44 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwRecognize(
         let k = if top_k > 0 { top_k as usize } else { 20 };
         let strokes = ime_core::decoder::handwriting::split_strokes(&pts);
         // 优先神经网络（准确率远高于模板匹配）；未载入/推理异常时回退模板。
+        // 数字/字母侧通道：NN 只认汉字，当模板槽里载的是 ASCII 模板时把高置信字符前置合并。
         let nn: Option<Vec<char>> = match hw_nn_slot().lock() {
             Ok(g) => g.as_ref().map(|net| net.recognize(&strokes, k)),
             Err(_) => None,
         };
-        let out: Vec<String> = match nn.filter(|v| !v.is_empty()) {
-            Some(v) => v.into_iter().map(|c| c.to_string()).collect(),
-            None => match hw_slot().lock() {
-                Ok(slot) => match slot.as_ref() {
-                    Some(t) => t.recognize(&strokes, k).into_iter().map(|c| c.to_string()).collect(),
-                    None => Vec::new(),
-                },
-                Err(_) => Vec::new(),
+        let mut out_chars: Vec<char> = Vec::new();
+        let mut ascii_hits: Vec<char> = Vec::new();
+        match hw_slot().lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(t) if t.is_ascii_only() && nn.is_some() => {
+                    ascii_hits = t
+                        .recognize_scored(&strokes, 6)
+                        .into_iter()
+                        .filter(|(_, score)| *score >= 620)
+                        .map(|(c, _)| c)
+                        .collect();
+                }
+                Some(t) if nn.is_none() => {
+                    out_chars = t.recognize(&strokes, k);
+                }
+                _ => {}
             },
-        };
+            Err(_) => {}
+        }
+        if let Some(v) = nn {
+            out_chars = v;
+        }
+        if !ascii_hits.is_empty() {
+            let mut merged = ascii_hits;
+            for c in out_chars {
+                if !merged.contains(&c) {
+                    merged.push(c);
+                }
+            }
+            merged.truncate(k);
+            out_chars = merged;
+        }
+        let out: Vec<String> = out_chars.into_iter().map(|c| c.to_string()).collect();
         log::debug!("[HwJNI] hwRecognize strokes={} -> {}", strokes.len(), out.len());
         to_jstring_array(&mut env, &out)
     })
@@ -1665,3 +1754,96 @@ pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_hwCharSet(
     })
 }
 
+
+
+// ============ P1 句子模型重排（Android 启用，20261227） ============
+//
+// 与 Windows 端 `tsf_proto::apply_lm_rerank` 同一份 `ime_core::lm_rerank`（模型 4.5MB safetensors）：
+//   Kotlin 把 APK 内置模型拷到 filesDir 后调 `lmSetModelPath(path)` 载入（仅一次，进程级单例）；
+//   每次候选变化时把前缀上下文 + 前 N 个整词候选传入 `lmRerank`，
+//   由模型给每个候选打分，若首位之外的候选更高分则返回该下标（>0），Kotlin 侧提到首位。
+
+thread_local! {
+    static LM_RERANKER: std::cell::RefCell<Option<chinese_ime_lm::Reranker>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Java: DecoderNative.lmSetModelPath(path: String): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_lmSetModelPath(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jboolean {
+    ffi_guard!(JNI_FALSE, {
+        let p = jstr(&mut env, &path);
+        if p.is_empty() || !Path::new(&p).exists() {
+            log::warn!("[LMJNI] model path missing: {}", p);
+            return JNI_FALSE;
+        }
+        std::env::set_var("DADA_LM_MODEL", &p);
+        let t0 = std::time::Instant::now();
+        let ok = ime_core::lm_rerank::new_reranker().is_some();
+        log::info!("[LMJNI] lmSetModelPath path={} ready={} elapsed={:?}", p, ok, t0.elapsed());
+        if ok { JNI_TRUE } else { JNI_FALSE }
+    })
+}
+
+/// Java: DecoderNative.lmRerank(context: String, candidates: String[], answersKey: BooleanArray, trusted: BooleanArray): Int
+/// 返回 0 = 无需调整/不达标；返回 i>0 = 把 candidates[i] 提到首位；-1 = 模型未就绪或失败。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_DecoderNative_lmRerank(
+    mut env: JNIEnv,
+    _class: JClass,
+    context: JString,
+    candidates: jni::objects::JObjectArray,
+    answers_key: jni::objects::JBooleanArray,
+    trusted: jni::objects::JBooleanArray,
+) -> jint {
+    ffi_guard!(0, {
+        let ctx = jstr(&mut env, &context);
+        let len = match env.get_array_length(&candidates) {
+            Ok(n) => n as usize,
+            Err(_) => return 0,
+        };
+        if len < 2 {
+            return 0;
+        }
+        let mut texts: Vec<String> = Vec::with_capacity(len);
+        for i in 0..len {
+            let obj = match env.get_object_array_element(&candidates, i as i32) {
+                Ok(o) => o,
+                Err(_) => return 0,
+            };
+            let js = JString::from(obj);
+            texts.push(jstr(&mut env, &js));
+        }
+        // Kotlin BooleanArray 对应 JNI boolean[]：必须用 GetBooleanArrayRegion，
+        // 之前误用 convert_byte_array（GetByteArrayRegion）会被 ART 类型检查直接 abort 整个进程。
+        let mut ans: Vec<jboolean> = vec![0; len];
+        let mut tr: Vec<jboolean> = vec![0; len];
+        if env.get_boolean_array_region(&answers_key, 0, &mut ans).is_err() {
+            return 0;
+        }
+        if env.get_boolean_array_region(&trusted, 0, &mut tr).is_err() {
+            return 0;
+        }
+        let ans_b: Vec<bool> = ans.iter().map(|&v| v != 0).collect();
+        let tr_b: Vec<bool> = tr.iter().map(|&v| v != 0).collect();
+        let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+        let out = LM_RERANKER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = ime_core::lm_rerank::new_reranker();
+            }
+            match slot.as_mut() {
+                Some(rr) => match ime_core::lm_rerank::promote_best(rr, &ctx, &refs, &ans_b, &tr_b) {
+                    Some(p) if p > 0 => p as jint,
+                    _ => 0,
+                },
+                None => 0,
+            }
+        });
+        out
+    })
+}

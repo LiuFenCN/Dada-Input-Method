@@ -11,6 +11,7 @@ import com.dadashurufa.ime.shell.data.theme.ThemeManager
 import com.dadashurufa.ime.shell.data.theme.ThemeManager.prefs
 import com.dadashurufa.ime.shell.database.DataBaseKT
 import com.dadashurufa.ime.shell.prefs.AppPrefs
+import com.dadashurufa.ime.shell.prefs.InputFeedbacks
 import com.dadashurufa.ime.shell.service.ClipboardHelper
 import com.dadashurufa.ime.shell.utils.AssetUtils.copyFileOrDir
 import com.dadashurufa.ime.shell.utils.versionCodeCompat
@@ -28,7 +29,11 @@ class Launcher {
     }
 
     private fun currentInit() {
-        AppPrefs.init(PreferenceManager.getDefaultSharedPreferences(context))
+        val sp = PreferenceManager.getDefaultSharedPreferences(context)
+        AppPrefs.init(sp)
+        // 按键音效/振动：旧版档位一次性迁移到 0..100 单滑杆，并提前载入内置音效
+        InputFeedbacks.migratePrefsIfNeeded(sp)
+        InputFeedbacks.warmUp()
         ThemeManager.init(context.resources.configuration)
         DataBaseKT.instance.sideSymbolDao().getAllSideSymbolPinyin()  //操作一次查询，提前创建数据库，避免使用时才创建数据库
         ClipboardHelper.init()
@@ -79,20 +84,22 @@ class Launcher {
                 copyFileOrDir(context, "decoder", "", decoderDir, true)
                 AppPrefs.getInstance().internal.dataDictVersion.setValue(assetsDictVersion)
             }
+            val phraseFile = File(context.filesDir, "phrases.json")
+            val phraseFileExisted = phraseFile.exists()
             com.dadashurufa.ime.engine.DecoderEngine.attach(context)
             com.dadashurufa.ime.engine.PhraseStore.init(context)
-            // 【常用语迁移】历史版本只把常用语写进 Room `phrase` 表（`EditPhrasesView.addPhrasesHandle`），
-            // 而打字时的联想读的是 `PhraseStore`(JSON) ⇒ 升级后用户会看到"常用语全都不关联输入了"。
-            // 这里做一次幂等迁移（按 content+keyword 去重），迁移后 JSON 成为唯一数据源，
-            // Room 仍继续双写以维持旧面板显示。失败不影响输入法启动。
-            runCatching {
-                val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.phraseDao()
-                val legacy = dao.getAll().map {
-                    com.dadashurufa.ime.engine.Phrase(it.content, it.qwerty.ifBlank { it.t9 })
-                }
-                val added = com.dadashurufa.ime.engine.PhraseStore.mergeAll(legacy)
-                if (added > 0) android.util.Log.i("Launcher", "常用语迁移 Room->JSON：$added 条")
-            }.onFailure { android.util.Log.w("Launcher", "常用语迁移失败（不影响使用）", it) }
+            // 【常用语迁移】只在 JSON 文件尚不存在时做一次 Room -> JSON 迁移。
+            // 不能在每次启动都合并：用户删除常用语后若 Room 双写有延迟/失败，旧条目会从 Room 复活。
+            if (!phraseFileExisted) {
+                runCatching {
+                    val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.phraseDao()
+                    val legacy = dao.getAll().map {
+                        com.dadashurufa.ime.engine.Phrase(it.content, it.qwerty.ifBlank { it.t9 })
+                    }
+                    val added = com.dadashurufa.ime.engine.PhraseStore.mergeAll(legacy)
+                    if (added > 0) android.util.Log.i("Launcher", "常用语迁移 Room->JSON：$added 条")
+                }.onFailure { android.util.Log.w("Launcher", "常用语迁移失败（不影响使用）", it) }
+            }
             if (!com.dadashurufa.ime.engine.DecoderEngine.initialized) {
                 com.dadashurufa.ime.engine.DecoderEngine.init(decoderDir)
             }
@@ -100,6 +107,8 @@ class Launcher {
             val androidId = android.provider.Settings.Secure.getString(
                 context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: ""
             com.dadashurufa.ime.ImeCore.initSafe(context.filesDir.absolutePath, androidId)
+            // 蓝牙同步隧道：已授权时启动 RFCOMM 服务并为已系统配对设备注册本地隧道端口
+            runCatching { com.dadashurufa.ime.BtSync.start(context) }
             // 设备名称迁移：旧版固定叫「Dadashurufa-Android」，配对列表里同型号手机分不清。
             // 仅在仍是旧占位名时改成手机厂商+型号；用户自定义过的名称不动。
             runCatching {

@@ -136,6 +136,41 @@ class KeyboardLoaderUtil private constructor() {
                 rows.add(keyBeans)
 
             }
+            InputModeSwitcher.MASK_SKB_LAYOUT_14_PINYIN -> { // 9000 14键双拼
+                rimeValue = AppPrefs.getInstance().internal.pinyinModeRime.getValue()
+                val preset = doubleMnemonicPresetFor(rimeValue)
+                // 三行字母：QW ER TY UI OP / AS DF GH JK L / ZX CV BN M + 退格
+                val rowGroups = listOf(
+                    arrayOf(intArrayOf(KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_W), intArrayOf(KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_R),
+                        intArrayOf(KeyEvent.KEYCODE_T, KeyEvent.KEYCODE_Y), intArrayOf(KeyEvent.KEYCODE_U, KeyEvent.KEYCODE_I),
+                        intArrayOf(KeyEvent.KEYCODE_O, KeyEvent.KEYCODE_P)),
+                    arrayOf(intArrayOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S), intArrayOf(KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_F),
+                        intArrayOf(KeyEvent.KEYCODE_G, KeyEvent.KEYCODE_H), intArrayOf(KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_K),
+                        intArrayOf(KeyEvent.KEYCODE_L)),
+                    arrayOf(intArrayOf(KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_X), intArrayOf(KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_V),
+                        intArrayOf(KeyEvent.KEYCODE_B, KeyEvent.KEYCODE_N), intArrayOf(KeyEvent.KEYCODE_M)),
+                )
+                for ((rowIdx, groups) in rowGroups.withIndex()) {
+                    val keyBeans = createFourteenKeys(groups, preset, if (rowIdx == 2) 0.173f else 0.198f).toMutableList()
+                    if (rowIdx == 0) {
+                        keyBeans.forEachIndexed { i, k -> k.labelSmall = (i + 1).toString() }
+                    } else if (rowIdx == 1) {
+                        val nums = arrayOf("6", "7", "8", "9", "0")
+                        keyBeans.forEachIndexed { i, k -> k.labelSmall = nums.getOrElse(i) { "" } }
+                    }
+                    if (rowIdx == 2) {
+                        // 与全键布局一致：第三行最左为固定的「分词」键（APOSTROPHE），不是大小写切换键
+                        val split = createQwertyPYKeys(arrayOf(KeyEvent.KEYCODE_APOSTROPHE))[0]
+                        split.widthF = 0.147f
+                        keyBeans.add(0, split)
+                        val del = createQwertyPYKeys(arrayOf(KeyEvent.KEYCODE_DEL))[0]
+                        del.widthF = 0.148f
+                        keyBeans.add(del)
+                    }
+                    rows.add(keyBeans)
+                }
+                rows.add(lastRows(skbValue))
+            }
             InputModeSwitcher.MASK_SKB_LAYOUT_HANDWRITING -> {// 3000 手写键盘
                 var keyBeans: MutableList<SoftKey> = LinkedList()
                 val keys = KeyboardData.layoutHandwritingCn[skbStyleMode]!!
@@ -526,9 +561,13 @@ class KeyboardLoaderUtil private constructor() {
 
     private fun doubleMnemonicPresetFor(rimeValue: String?): Map<Int, String> {
         // 九键双拼 schema 是 t9_double_pinyin_<方案>，键位提示与全键双拼共用同一套方案表。
-        val normalized = if (rimeValue != null && CustomConstant.isT9DoubleSchema(rimeValue)) {
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + rimeValue.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
-        } else rimeValue
+        val normalized = when {
+            rimeValue != null && CustomConstant.isT9DoubleSchema(rimeValue) ->
+                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + rimeValue.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
+            rimeValue != null && CustomConstant.isT14DoubleSchema(rimeValue) ->
+                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + rimeValue.removePrefix(CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY)
+            else -> rimeValue
+        }
         return when (normalized) {
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.flypy -> doubleFlyMnemonicPreset
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + DoublePinyinSchemaMode.abc -> doubleAbcMnemonicPreset
@@ -597,6 +636,29 @@ class KeyboardLoaderUtil private constructor() {
             })
         }
         return softKeys.toTypedArray()
+    }
+
+    /** 14 键双拼的合键：label 显示 QW，code 用组内首字母，keyMnemonic 合并两字母的双拼韵母提示。 */
+    private fun createFourteenKeys(
+        groups: Array<IntArray>,
+        preset: Map<Int, String>,
+        width: Float
+    ): Array<SoftKey> {
+        val out = ArrayList<SoftKey>()
+        for (group in groups) {
+            val first = group[0]
+            val label = group.toList().joinToString(" ") { (it - KeyEvent.KEYCODE_A + 'A'.code).toChar().toString() }
+            val hints = ArrayList<String>()
+            for (code in group) {
+                val h = preset[code]
+                if (h != null && h.isNotBlank()) hints.add(h.trim().replace(' ', '/'))
+            }
+            val mnemonic = hints.joinToString(" ")
+            out.add(SoftKey(code = first, label = label, labelSmall = "", keyMnemonic = mnemonic).apply {
+                widthF = width
+            })
+        }
+        return out.toTypedArray()
     }
 
     private fun createQwertyPYKeys(codes: Array<Int>): Array<SoftKey> {

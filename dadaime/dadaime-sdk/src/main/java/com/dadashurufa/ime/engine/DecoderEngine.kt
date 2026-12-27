@@ -34,7 +34,8 @@ object DecoderEngine {
     var preCommitText: String = ""
 
     /**
-     * 常用语（E1）：当前输入缓冲是常用语 keyword 的【前缀】时，把该常用语前置插入候选。
+     * 常用语（E1）：当前输入缓冲是常用语【内容开头】的拼音/首字母/原文前缀时命中
+     * （20261227 起不再按快捷码 keyword 匹配）。
      * 与 showCandidates 分离（不污染解码候选，避免 applyCase 改写常用语大小写，如邮箱）。
      */
     private val inputQuery: String
@@ -50,6 +51,46 @@ object DecoderEngine {
 
     /** 联想候选最多显示个数：过多会挤掉用户真正想看的下一屏。 */
     private const val ASSOCIATION_MAX = 12
+
+    /**
+     * 组词过程中的常用语前缀候选：全拼/双拼按字母前缀、九键按数字/字母双通道匹配。
+     * 自 20261227 验收反馈起，常用语**不再占候选栏**（会顶掉真正的解码候选），
+     * 改由 InputView 的键盘上方浮层（PhraseSuggestBar）展示，点选即整条上屏。
+     */
+    private fun composingPhraseHits(): List<String> {
+        if (isVaultActive() || association.isNotEmpty()) return emptyList()
+        if (mode != Mode.QUANPIN && mode != Mode.DOUBLE_PINYIN && mode != Mode.T9) return emptyList()
+        val q = inputQuery
+        val hits = when (mode) {
+            Mode.T9 -> {
+                val digits = pendingDigits.ifEmpty { showComposition.filter { it.isDigit() } }.replace("'", "")
+                val letters = showComposition.replace("'", "").filter { it.isLetter() }
+                PhraseStore.matchT9(digits, letters)
+            }
+            else -> PhraseStore.match(q.replace("'", ""))
+        }
+        return hits.distinct().take(4)
+    }
+
+    /** 键盘上方常用语浮层的数据源：当前输入缓冲命中的常用语（最多 4 条）。 */
+    fun phraseSuggestionsForUi(): List<String> = composingPhraseHits()
+
+    /** 九键显示序列（快捷翻译 + 首屏 raw）按显示下标取项，滚动超过首屏再落回 raw。 */
+    private fun t9DisplayAt(index: Int): CandidateListItem? {
+        val rawPage = candidatePage(0, CANDIDATE_PAGE_SIZE)
+        val base = rawPage
+        val tr = quickTranslateItem()
+        if (tr != null && base.isNotEmpty()) {
+            // injectQuickTranslate 把译文插在 index 1：0 -> base[0], 1 -> tr, >=2 -> base[index-1]
+            if (index == 0) return base[0]
+            if (index == 1) return tr
+            val bi = index - 1
+            if (bi < base.size) return base[bi]
+            return candidateAt(index - 1)
+        }
+        if (index < base.size) return base[index]
+        return candidateAt(index)
+    }
 
     /** Emoji / 颜文字（E4）：当前输入缓冲精确匹配关键字时，把对应 emoji 插入候选尾部。 */
     /**
@@ -141,13 +182,113 @@ object DecoderEngine {
      *  注：emoji 曾放尾部，但解码候选有 100+ 条（JNI MAX_CAND），emoji 被推到
      *  不可见位置，用户从未看到。现提到中文之前（与 Windows 端"整词后单字前"思路
      *  一致，这里直接置顶更直观），中文候选仍在其后可选，点击即上屏不记词库。 */
-    /** 全拼/双拼候选：候选列表（已放弃拼音注释显示） */
+    /** 全拼/双拼候选：候选列表（已放弃拼音注释显示）；P1 句子模型就绪时对整句候选重排 */
     private fun pinyinCandidatesWithComments(): List<CandidateListItem> {
         val words = DecoderNative.pinyinCandidates()
+        val filtered = words.filter { it.isNotEmpty() }
+        val reranked = if (mode == Mode.QUANPIN || mode == Mode.DOUBLE_PINYIN) {
+            val (_, key) = currentLearnKey()
+            val segCount = showComposition.split('\'').count { it.isNotEmpty() }.coerceAtLeast(1)
+            runCatching { rerankWords(filtered, key, segCount, 0) }.getOrDefault(filtered)
+        } else filtered
         // 已放弃注音：注释统一为空串
-        return words.mapIndexedNotNull { i, w ->
-            if (w.isEmpty()) null else CandidateListItem("", w, "")
+        return reranked.map { w -> CandidateListItem("", w, "") }
+    }
+
+    // ---------- P1 句子模型重排（20261227 Android 启用；与 Windows 端同一套 lm_rerank） ----------
+    @Volatile private var lmReady = false
+    private var lmAttempted = false
+    /** 最近上屏文本尾部（给重排模型作前缀上下文，24 字以内） */
+    private var lastCommitTail: String = ""
+    private var lastCommitAt: Long = 0L
+    private var rerankPendingKey: String? = null
+    private var rerankPendingWord: String? = null
+
+    fun isLmReady(): Boolean = lmReady
+
+    /** 上屏后调用：记录最近输出，供下一次整词重排做上下文（60 秒内有效） */
+    fun noteCommitted(text: String) {
+        if (text.isEmpty()) return
+        lastCommitTail = (lastCommitTail + text).takeLast(24)
+        lastCommitAt = android.os.SystemClock.uptimeMillis()
+    }
+
+    /** 后台把 APK 内置模型拷到 filesDir 并载入（4.6MB，纯拷贝+解析，毫秒~几十毫秒级） */
+    private fun ensureLm(context: Context) {
+        synchronized(this) {
+            if (lmAttempted) return
+            lmAttempted = true
         }
+        try {
+            val dir = java.io.File(context.filesDir, "lm").apply { mkdirs() }
+            val dst = java.io.File(dir, "sentence-model.safetensors")
+            if (!dst.exists() || dst.length() < 1_000_000L) {
+                val tmp = java.io.File(dir, "sentence-model.safetensors.tmp")
+                context.assets.open("lm/sentence-model.safetensors").use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                }
+                if (dst.exists()) dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            val ok = runCatching { DecoderNative.lmSetModelPath(dst.absolutePath) }.getOrDefault(false)
+            lmReady = ok
+            InputStats.rerankSupported = ok
+            android.util.Log.i("DadaLM", "P1 rerank ready=$ok path=${dst.absolutePath} size=${dst.length()}")
+        } catch (t: Throwable) {
+            android.util.Log.w("DadaLM", "P1 rerank init failed: $t")
+        }
+    }
+
+    /**
+     * 对候选做 P1 重排（只处理前 16 个，避免大候选集拖慢按键；仅把「整词且覆盖全部音节」的候选交给模型打分）。
+     * 若模型把非首位候选提到首位：原地重排并记录 pending（用户随后选中它 = 重排命中）。
+     * @param learnMode currentLearnKey 的 mode（0=全拼/双拼，1=T9，4=九键双拼）
+     */
+    private fun rerankWords(
+        words: List<String>,
+        key: String,
+        segCount: Int,
+        learnMode: Int
+    ): List<String> {
+        rerankPendingKey = null
+        rerankPendingWord = null
+        if (!lmReady || words.size < 2 || segCount < 2 || key.isEmpty()) return words
+        if (association.isNotEmpty() || vaultActive) return words
+        val limit = minOf(words.size, 16)
+        val slice = ArrayList<String>(limit)
+        val answers = BooleanArray(limit)
+        var answerCount = 0
+        for (i in 0 until limit) {
+            val w = words[i].trim()
+            slice.add(w)
+            val isWord = w.length == segCount && w.all { it.code in 0x3400..0x9FFF }
+            answers[i] = isWord
+            if (isWord) answerCount++
+        }
+        if (answerCount < 2) return words
+        val trusted = BooleanArray(limit)
+        trusted[0] = isLearnedBefore(learnMode, key, slice[0])
+        val now = android.os.SystemClock.uptimeMillis()
+        val ctx = if (lastCommitAt > 0 && now - lastCommitAt <= 60_000L) lastCommitTail else ""
+        val pos = try {
+            DecoderNative.lmRerank(ctx, slice.toTypedArray(), answers, trusted)
+        } catch (_: Throwable) {
+            0
+        }
+        if (pos in 1 until limit) {
+            val out = words.toMutableList()
+            val promoted = out.removeAt(pos)
+            out.add(0, promoted)
+            rerankPendingKey = key
+            rerankPendingWord = promoted
+            runCatching { InputStats.onRerankTrigger() }
+            android.util.Log.d("DadaLM", "rerank promote idx=$pos word=$promoted ctx='$ctx' key=$key")
+            return out
+        }
+        return words
     }
 
     /**
@@ -171,10 +312,10 @@ object DecoderEngine {
                 // T9 无输入（数字串清空/重置后 raw 已置空）时返回空，防 stale raw 泄漏旧候选
                 if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyList()
                 val page = candidatePage(0, CANDIDATE_PAGE_SIZE)
+                // 常用语不占候选栏（改由键盘上方浮层展示）
                 return injectQuickTranslate(page)
             }
-            // 组词过程中**不掺常用语**（用户明确要求）：候选栏留给真正的解码结果，
-            // 常用语改在上屏后以"联想"形式出现（见 `refreshAssociation`）。
+            // 候选栏只放解码候选 + emoji（常用语改由键盘上方浮层展示）
             val front = showCandidates.take(EMOJI_INSERT_POS)
             val merged = front + emojiCandidates + showCandidates.drop(front.size)
             return injectQuickTranslate(merged)
@@ -223,7 +364,78 @@ object DecoderEngine {
 
     fun attach(context: Context) {
         appContext = context
+        runCatching { InputStats.init(context) }
+        // P1 重排模型（4.6MB）内置在 APK：后台线程拷贝载入，不占主线程
+        if (!lmAttempted) {
+            Thread({ ensureLm(context) }, "DadaLmInit").apply { isDaemon = true }.start()
+        }
     }
+
+    // ---------- 准确率统计用：自学习词命中查询缓存（20261227） ----------
+    // 自学习词库由 native 持有；Android 端不做 P1 重排，也不新增 JNI，
+    // 直接复用已有的 userDictSnapshot（JSON 数组）构建一次内存索引；本端每次选词后增量更新。
+    @Volatile private var learnedPairCache: HashSet<String>? = null
+    @Volatile private var learnedWordCache: HashSet<String>? = null
+
+    private fun learnedPairKey(mode: Int, key: String, word: String) = "$mode\u0001$key\u0001$word"
+
+    private fun loadLearnedCaches(): Pair<HashSet<String>, HashSet<String>> {
+        learnedPairCache?.let { p -> learnedWordCache?.let { w -> return Pair(p, w) } }
+        val pairs = HashSet<String>()
+        val ws = HashSet<String>()
+        try {
+            val arr = org.json.JSONArray(DecoderNative.userDictSnapshotSafe())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val m = o.optInt("mode", 0)
+                val k = o.optString("key")
+                val w = o.optString("word")
+                if (w.isNotEmpty()) {
+                    pairs.add(learnedPairKey(m, k, w))
+                    ws.add(w)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        learnedPairCache = pairs
+        learnedWordCache = ws
+        return Pair(pairs, ws)
+    }
+
+    fun invalidateLearnedCache() {
+        learnedPairCache = null
+        learnedWordCache = null
+    }
+
+    private fun markLearned(mode: Int, key: String, word: String) {
+        if (word.isEmpty()) return
+        learnedPairCache?.add(learnedPairKey(mode, key, word))
+        learnedWordCache?.add(word)
+    }
+
+    private fun isLearnedBefore(mode: Int, key: String, word: String): Boolean {
+        if (key.isEmpty() || word.isEmpty()) return false
+        val (pairs, ws) = loadLearnedCaches()
+        return pairs.contains(learnedPairKey(mode, key, word)) || ws.contains(word)
+    }
+
+    /** 当前选词对应的自学习 lookup key（与 recordUserChoice 同口径）。 */
+    private fun currentLearnKey(): Pair<Int, String> = when {
+        mode == Mode.T9 -> Pair(if (t9DoublePinyin) 4 else 1, pendingDigits)
+        mode == Mode.ENGLISH -> Pair(3, enBuffer.toString().lowercase())
+        mode == Mode.QUANPIN || mode == Mode.DOUBLE_PINYIN -> {
+            val expanded = if (mode == Mode.DOUBLE_PINYIN)
+                DecoderNative.doublePinyinExpandSafe(dpBuffer.toString())
+            else pinyinBuffer.toString()
+            Pair(0, expanded.replace("'", ""))
+        }
+        else -> Pair(0, "")
+    }
+
+    // 误选检测：30 秒内同一自学习码改选了别的词
+    private var lastPickCode: String = ""
+    private var lastPickWord: String = ""
+    private var lastPickMs: Long = 0L
 
     /** 若尚未初始化且本机词库已就位，则自动 init（防御异步拷贝未完成导致的零候选）。 */
     private fun ensureInit(): Boolean {
@@ -311,10 +523,13 @@ object DecoderEngine {
      *  非双拼返回 -1。 */
     private fun doublePinyinSchemeId(schema: String): Int {
         // 九键双拼 schema（t9_double_pinyin_flypy）与 26 键双拼共用同一套方案表。
-        val normalized = if (schema.startsWith(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)) {
-            CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY +
-                schema.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
-        } else schema
+        val normalized = when {
+            schema.startsWith(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY) ->
+                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + schema.removePrefix(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
+            schema.startsWith(CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY) ->
+                CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + schema.removePrefix(CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY)
+            else -> schema
+        }
         return when (normalized) {
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "flypy" -> 0
             CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + "natural" -> 1
@@ -332,10 +547,28 @@ object DecoderEngine {
     var t9DoublePinyin: Boolean = false
         private set
 
+    /** 当前双拼输入是否来自 14 键折叠键盘（QW/ER/TY/... 14 个代表键） */
+    var t14DoubleFolded: Boolean = false
+        private set
+
+    /** 从默认 SharedPreferences 读取辅助码方案（0=关闭，1..8，与 Rust AUX_NAMES 对应）。 */
+    private fun storedAuxScheme(): Int {
+        val ctx = appContext ?: return 0
+        val sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+        return sp.getInt("input_aux_code_scheme", 0).coerceIn(0, 8)
+    }
+
+    /** 读取并应用当前辅助码方案到原生会话（设置变更后也调用这里）。 */
+    @Synchronized
+    fun refreshAuxScheme() {
+        runCatching { DecoderNative.setAuxSchemeSafe(storedAuxScheme()) }
+    }
+
     fun setMode(schema: String) {
         // 自研解码器覆盖：T9 / 全拼 / 笔画 / 英文 / 全部双拼变体（小鹤/自然码/ABC/微软/搜狗/紫光/首道）。
         // 手写(handwriting)由独立 libhandwriting 处理，不经过此处。
         val isT9Double = schema.startsWith(CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY)
+        val isT14Double = schema.startsWith(CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY)
         val dpId = doublePinyinSchemeId(schema)
         val m = when {
             isT9Double -> Mode.T9
@@ -346,17 +579,20 @@ object DecoderEngine {
             schema == CustomConstant.SCHEMA_EN -> Mode.ENGLISH
             else -> Mode.QUANPIN
         }
-        // 双拼变体之间切换（仍停留在 DOUBLE_PINYIN）或九键全拼/九键双拼切换也需重设方案并清空缓冲
+        // 双拼变体之间切换（仍停留在 DOUBLE_PINYIN）或九键/14键折叠切换也需重设方案并清空缓冲
         val schemeChanged = (dpId >= 0 && dpId != currentDpScheme) ||
-            isT9Double != t9DoublePinyin
+            isT9Double != t9DoublePinyin || isT14Double != t14DoubleFolded
         if (m != mode || schemeChanged) {
             mode = m
             currentDpScheme = dpId
             t9DoublePinyin = isT9Double
+            t14DoubleFolded = isT14Double
             if (dpId >= 0) DecoderNative.setDoublePinyinSchemeSafe(dpId)
             DecoderNative.setT9DoublePinyinModeSafe(isT9Double)
+            DecoderNative.setDoublePinyinFoldedSafe(isT14Double)
             reset()
         }
+        refreshAuxScheme()
     }
 
     @Synchronized
@@ -648,6 +884,18 @@ object DecoderEngine {
         // 行5 候选：只存 raw（不 map 全量对象，避免每键构造数百对象卡死主线程），
         // 首屏分页由 candidatePage 惰性构造，滚动追加见 getNextPageCandidates
         t9RawAll = lines[4].split('\u0001').filter { it.isNotEmpty() }
+        // P1 重排：九键整词候选（长度 == 段数）交给句子模型打分，可能把更高分候选提到首位
+        if (t9SyllableAlts.size >= 2 && t9RawAll.size >= 2) {
+            try {
+                t9RawAll = rerankWords(
+                    t9RawAll,
+                    pendingDigits,
+                    t9SyllableAlts.size,
+                    if (t9DoublePinyin) 4 else 1
+                )
+            } catch (_: Throwable) {
+            }
+        }
         showCandidates = candidatePage(0, CANDIDATE_PAGE_SIZE)
         // 行6 segExtra
         t9SegExtraList = parseT9SegExtra(lines[5])
@@ -938,13 +1186,8 @@ object DecoderEngine {
     fun selectCandidate(index: Int): String? {
         // T9：惰性取（显示列表分页累积，滚动加载后 index 可超过首屏 PAGE_SIZE）；
         // 快捷翻译插在第 2 位（index=1），选择时需把显示下标换算回 raw 下标。
-        val tr = if (mode == Mode.T9 && !isVaultActive()) quickTranslateItem() else null
-        val item = if (mode == Mode.T9 && !isVaultActive()) {
-            when {
-                tr != null && index == 1 -> tr
-                tr != null && index > 1 -> candidateAt(index - 1)
-                else -> candidateAt(index)
-            }
+        val item = if (mode == Mode.T9 && !isVaultActive() && association.isEmpty()) {
+            t9DisplayAt(index)
         } else {
             displayCandidates.getOrNull(index)
         } ?: return null
@@ -992,8 +1235,33 @@ object DecoderEngine {
             return toCommit
         }
         val text = item.text
+        // 【准确率 P0】记录「输入码 → 候选 topN → 用户最终选择」选择轨迹，供离线评测与后续负反馈/重排训练；
+        // 仅写本地应用私有目录，不上传。字段：ts/mode/code/idx/pick/top。
+        recordSelectionTrace(text, index, item.comment)
+        // 【准确率统计 20261227】选词前采样：是否首选 / 自学习词是否已学会 / 是否 30 秒内同码误选
+        runCatching {
+            val (lm, lk) = currentLearnKey()
+            val learnedBefore = isLearnedBefore(lm, lk, text)
+            InputStats.onPick(index == 0, learnedBefore)
+            InputStats.onSelection()
+            if (index == 0 && lk.isNotEmpty() && rerankPendingKey == lk && rerankPendingWord == text) {
+                InputStats.onRerankHit()
+            }
+            rerankPendingKey = null
+            rerankPendingWord = null
+            if (lk.isNotEmpty()) {
+                val code = "$lm\u0001$lk"
+                val now = System.currentTimeMillis()
+                if (lastPickCode == code && lastPickWord != text && now - lastPickMs < 30_000) {
+                    InputStats.onMisselect()
+                }
+                lastPickCode = code
+                lastPickWord = text
+                lastPickMs = now
+            }
+        }
         // 自学习：记录用户本次选择的词，使其后续在同输入下浮到候选首位
-        recordUserChoice(text)
+        recordUserChoice(text, index > 0)
         // 九键【灵活组词】：选中候选词后，按该词跨度消费对应音节、保留剩余音节续打，
         // 绝不清空（修复"选多字词后所有候选分词消失"的 bug）。
         // - 多字组合(长度>=2)：调 consumeT9Word 消费前 N 音节（N=该词音节数），保留剩余；
@@ -1088,7 +1356,7 @@ object DecoderEngine {
      * - 全拼/双拼：lookup key = 去撇号连续拼音；pinyin = 带空格拼音（双拼先展开成全拼）。
      * 英文/笔画模式无拼音 key，跳过。记录后立即落盘（文件小，v1 直接写）。
      */
-    private fun recordUserChoice(word: String) {
+    private fun recordUserChoice(word: String, explicit: Boolean = true) {
         if (word.isEmpty()) return
         val (m, key, pinyin) = when {
             mode == Mode.T9 -> Triple(if (t9DoublePinyin) 4 else 1, pendingDigits, "")
@@ -1105,6 +1373,7 @@ object DecoderEngine {
         if (key.isEmpty()) return
         android.util.Log.i("DadaT9", "record mode=$m key=$key word=$word pinyin=$pinyin")
         DecoderNative.recordUserChoiceSafe(m, key, word, pinyin)
+        markLearned(m, key, word)
         scheduleUserDictSave()
     }
 
@@ -1130,7 +1399,8 @@ object DecoderEngine {
     private fun commitT9WordSession() {
         if (t9WordSessionText.length >= 2 && t9WordSessionDigits.isNotEmpty()) {
             android.util.Log.i("DadaT9", "commitT9 digits=${t9WordSessionDigits} text=${t9WordSessionText}")
-            DecoderNative.recordUserChoiceSafe(if (t9DoublePinyin) 4 else 1, t9WordSessionDigits, t9WordSessionText.toString(), "")
+            DecoderNative.recordUserChoiceWithSignalSafe(if (t9DoublePinyin) 4 else 1, t9WordSessionDigits, t9WordSessionText.toString(), "", 2)
+            markLearned(if (t9DoublePinyin) 4 else 1, t9WordSessionDigits, t9WordSessionText.toString())
             scheduleUserDictSave()
         }
         t9WordSessionText.clear()
@@ -1200,11 +1470,21 @@ object DecoderEngine {
         else dpBuffer.toString()
     }
 
+    private val FOLD14_FROM = "qwertyuiopasdfghjklzxcvbnm"
+    private val FOLD14_TO = "qqeettuuooaaddggjjlzzccbbm"
+    /** 14 键折叠：把物理字母键折到所属代表键（q/e/t/u/o/a/d/g/j/l/z/c/b/m），分号/其他原样。 */
+    private fun fold14(ch: Char): Char {
+        if (ch == ';') return ch
+        val idx = FOLD14_FROM.indexOf(ch)
+        return if (idx >= 0) FOLD14_TO[idx] else ch
+    }
+
     private fun onDoublePinyin(event: KeyEvent) {
         val ch = letterOf(event) ?: return
         // 字母（双拼码）+ 分号（部分方案 ing 键，如 ABC/紫光/微软）
         if (ch !in 'a'..'z' && ch !in 'A'..'Z' && ch != ';') return
-        dpBuffer.append(ch.lowercaseChar())
+        val low = ch.lowercaseChar()
+        dpBuffer.append(if (t14DoubleFolded) fold14(low) else low)
         DecoderNative.inputDoublePinyinSafe(dpBuffer.toString())
         showComposition = dpCompositionForDisplay()
         showCandidates = pinyinCandidatesWithComments()
@@ -1381,11 +1661,83 @@ object DecoderEngine {
         if (mode == Mode.T9 && !isVaultActive()) {
             if (pendingDigits.isEmpty() && t9Forced.none { it.isNotEmpty() }) return emptyArray()
             val tr = quickTranslateItem()
-            val rawOffset = if (tr != null && shown > 1) shown - 1 else shown
-            return candidatePage(rawOffset, CANDIDATE_PAGE_SIZE).toTypedArray()
+            val rawOffset = shown - (if (tr != null && shown > 0) 1 else 0)
+            return candidatePage(rawOffset.coerceAtLeast(0), CANDIDATE_PAGE_SIZE).toTypedArray()
         }
         val all = displayCandidates
         return if (shown < all.size) all.drop(shown).toTypedArray() else emptyArray()
+    }
+
+    /** 返回上一个候选字符串（当前无则空串）。离线重排评测会用到。 */
+    fun getCandidateAt(index: Int): CandidateListItem? = displayCandidates.getOrNull(index)
+
+    /**
+     * 选择轨迹日志（P0 准确率基础）：本地 JSONL，记录当前输入码、候选前 10 与最终选中项。
+     * 用于计算 top1/top3 命中率、误选负反馈、以及后续重排模型训练；不改变现有排序行为。
+     */
+    private fun recordSelectionTrace(selected: String, index: Int, comment: String) {
+        val ctx = appContext ?: return
+        try {
+            val tops = when (mode) {
+                Mode.T9 -> allRawCandidates().take(10)
+                else -> showCandidates.take(10).map { it.text }
+            }
+            val sb = StringBuilder(256)
+            sb.append("{\"ts\":").append(System.currentTimeMillis())
+            sb.append(",\"mode\":\"").append(mode.name).append('"')
+            sb.append(",\"code\":\"").append(jsonEscape(inputQuery)).append('"')
+            sb.append(",\"idx\":").append(index)
+            val kb = when {
+                mode == Mode.DOUBLE_PINYIN -> "double_pinyin"
+                mode == Mode.T9 && t9DoublePinyin -> "double_pinyin"
+                mode == Mode.T9 -> "t9_pinyin"
+                else -> "full_pinyin"
+            }
+            sb.append(",\"keyboard\":\"").append(kb).append('"')
+            val layout = when {
+                mode == Mode.DOUBLE_PINYIN && t14DoubleFolded -> "t14"
+                mode == Mode.T9 && t9DoublePinyin -> "t9"
+                mode == Mode.T9 -> "t9"
+                else -> "full"
+            }
+            sb.append(",\"layout\":\"").append(layout).append('"')
+            sb.append(",\"schema\":").append(if (kb == "double_pinyin") 1 else 0)
+            sb.append(",\"dp_scheme\":").append(currentDpScheme)
+            sb.append(",\"aux_scheme\":").append(storedAuxScheme())
+            sb.append(",\"kind\":\"").append(jsonEscape(comment)).append('"')
+            sb.append(",\"pick\":\"").append(jsonEscape(selected)).append('"')
+            sb.append(",\"top\":[")
+            tops.forEachIndexed { i, w ->
+                if (i > 0) sb.append(',')
+                sb.append('"').append(jsonEscape(w)).append('"')
+            }
+            sb.append("]}\n")
+            val file = java.io.File(ctx.filesDir, "selection_trace.jsonl")
+            // 单文件上限 2MB，超出后轮转到 .old，避免长期占用空间
+            if (file.exists() && file.length() > 2L * 1024 * 1024) {
+                val old = java.io.File(ctx.filesDir, "selection_trace.old.jsonl")
+                if (old.exists()) old.delete()
+                file.renameTo(old)
+            }
+            file.appendText(sb.toString())
+        } catch (_: Throwable) {
+            // 日志失败不能影响输入主流程
+        }
+    }
+
+    private fun jsonEscape(s: String): String {
+        val sb = StringBuilder(s.length + 8)
+        for (ch in s) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch < ' ') sb.append(' ') else sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     fun destroy() {

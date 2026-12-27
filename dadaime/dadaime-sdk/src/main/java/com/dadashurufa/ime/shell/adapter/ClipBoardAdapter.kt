@@ -161,15 +161,15 @@ class ClipBoardAdapter(context: Context, datas: MutableList<Clipboard>) :
         when (holder) {
             is SymbolHolder -> {
                 holder.textView.text = data.content.replace("\n", "\\n")
-                holder.ivTopTips.visibility = if (data.isKeep == 1) View.VISIBLE else View.GONE
+                holder.ivTopTips.visibility = View.GONE
             }
             is ImageHolder -> {
                 holder.imageView.setImageBitmap(loadThumbnail(data.uri))
-                holder.ivTopTips.visibility = if (data.isKeep == 1) View.VISIBLE else View.GONE
+                holder.ivTopTips.visibility = View.GONE
             }
             is FileHolder -> {
                 holder.nameView.text = data.content
-                holder.ivTopTips.visibility = if (data.isKeep == 1) View.VISIBLE else View.GONE
+                holder.ivTopTips.visibility = View.GONE
             }
         }
     }

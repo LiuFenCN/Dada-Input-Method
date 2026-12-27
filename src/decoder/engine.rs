@@ -271,7 +271,11 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
     }
     // 【非确定性修复】等权候选（同静态词频的单字）若只按权重排，相对顺序
     // 取决于各来源列表的推送序；补字定序保证跨进程一致。
-    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.sort_by(|a, b| {
+        dict.char_rank_weight(&b.0, b.1)
+            .cmp(&dict.char_rank_weight(&a.0, a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     Some((comp, unique_chars(cands)))
 }
 
@@ -1537,7 +1541,10 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                             seg_cands.extend(list.iter().cloned());
                         }
                     }
-                    seg_cands.sort_by(|a, b| b.1.cmp(&a.1));
+                    seg_cands.sort_by(|a, b| {
+                        dict.char_rank_weight(&b.0, b.1)
+                            .cmp(&dict.char_rank_weight(&a.0, a.1))
+                    });
                     for (c, w) in seg_cands {
                         if seen.insert(c.clone()) {
                             cands.push((c.clone(), w));
@@ -1764,7 +1771,10 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                     char_start = Some(cand.len());
                 }
                 let mut grp: Vec<(String, u64)> = chars.clone();
-                grp.sort_by(|a, b| b.1.cmp(&a.1)); // 段内降序
+                grp.sort_by(|a, b| {
+                    dict.char_rank_weight(&b.0, b.1)
+                        .cmp(&dict.char_rank_weight(&a.0, a.1))
+                }); // 段内降序（多音字按当前读音略加权）
                 cand.extend(grp);
             }
         }
@@ -1881,6 +1891,37 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 merged.extend(cands);
                 cands = merged;
             }
+        }
+        // 黑话词库：精确命中缩写（yyds / awsl / xswl ...）时，把中文释义放在
+        // 原样英文回显之后。空格保持英文直输，数字选择中文释义。
+        let slang_key = full.to_ascii_lowercase();
+        if let Some(list) = dict.slang_by_code.get(&slang_key) {
+            let mut seen: std::collections::HashSet<String> =
+                cands.iter().map(|(c, _)| c.clone()).collect();
+            let mut merged: Vec<(String, u64)> = Vec::new();
+            let mut rest = std::mem::take(&mut cands);
+            let echo_idx = rest
+                .iter()
+                .position(|(c, _)| c.eq_ignore_ascii_case(&full));
+            let mut echo = if let Some(i) = echo_idx {
+                vec![rest.remove(i)]
+            } else {
+                seen.insert(full.clone());
+                vec![(full.clone(), u64::MAX)]
+            };
+            if !seen.iter().any(|x| x.eq_ignore_ascii_case(&full)) {
+                seen.insert(full.clone());
+            }
+            let mut merged_meanings: Vec<(String, u64)> = Vec::new();
+            for (p, w) in list.iter().take(4) {
+                if seen.insert(p.clone()) {
+                    merged_meanings.push((p.clone(), u64::MAX / 2 + *w));
+                }
+            }
+            merged.append(&mut echo);
+            merged.extend(merged_meanings);
+            merged.extend(rest);
+            cands = merged;
         }
         // emoji/颜文字：输入命中关键词（haha -> 😂）时附在整词层之后、单字之前。
         // 权重落在 u64::MAX/4 档（低于整词/自学习 MAX/2，高于普通单字词频），
@@ -2496,7 +2537,10 @@ fn prefix_chars(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             }
         }
     }
-    res.sort_by(|a, b| b.1.cmp(&a.1));
+    res.sort_by(|a, b| {
+        dict.char_rank_weight(&b.0, b.1)
+            .cmp(&dict.char_rank_weight(&a.0, a.1))
+    });
     unique_chars(res)
 }
 
@@ -2518,7 +2562,9 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
     let mut fuzzy: Vec<(&str, u64)> = Vec::new();
     for (k, chars) in dict.char_by_syll.iter() {
         if k.starts_with(prefix) {
-            direct.extend(chars.iter().map(|(c, w)| (c.as_str(), *w)));
+            direct.extend(chars.iter().map(|(c, w)| {
+                (c.as_str(), dict.char_rank_weight(c, *w))
+            }));
             // 【单键自学习修复】用户词库的学习项写在 `word_by_pinyin` 而非
             // `char_by_syll`，而本函数此前只读后者 → 单个字母的输入永远吃不到
             // 学习权重（用户打 81 次 d→的，首位仍是静态最高频的 都）。
@@ -2534,7 +2580,8 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             if let Some(ws) = dict.word_by_pinyin.get(k) {
                 for (wi, w) in ws.iter() {
                     if *w >= USER_LEARN_TIER {
-                        direct.push((dict.word_pool[*wi as usize].as_str(), *w));
+                        let word = dict.word_pool[*wi as usize].as_str();
+                        direct.push((word, dict.char_rank_weight(word, *w)));
                     }
                 }
             }
@@ -2542,7 +2589,9 @@ pub fn prefix_syll_candidates(prefix: &str, dict: &Dict) -> Vec<(String, u64)> {
             // 模糊拼音：k 的等价音节若以 prefix 开头，也把 k 的汉字加入候选。
             if let Some(alts) = dict.fuzzy_syll_map.get(k) {
                 if alts.iter().any(|a| a.starts_with(prefix)) {
-                    fuzzy.extend(chars.iter().map(|(c, w)| (c.as_str(), *w)));
+                    fuzzy.extend(chars.iter().map(|(c, w)| {
+                        (c.as_str(), dict.char_rank_weight(c, *w))
+                    }));
                 }
             }
         }
@@ -4347,7 +4396,10 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                     // 却要先翻过整段 yi 的字（报「候选仍然有 yi 的候选在前边」）。
                     {
                         let mut grp: Vec<(String, u64)> = c.clone();
-                        grp.sort_by(|a, b| b.1.cmp(&a.1));
+                        grp.sort_by(|a, b| {
+                            dict.char_rank_weight(&b.0, b.1)
+                                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                        });
                         grp.truncate(per_seg);
                         selected.extend(grp);
                     }
@@ -4382,8 +4434,14 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         }
         // 【九键·从左到右】selected 在收集时已**按段序分组**排好（见上方 per-group sort），
         // 此处**不能**再全局按词频排序 —— 那会把段序重新打乱（yi 段的 一/以 会跑到最前）。
-        active_others.sort_by(|a, b| b.1.cmp(&a.1));
-        rest_others.sort_by(|a, b| b.1.cmp(&a.1));
+        active_others.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+        });
+        rest_others.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+        });
         if std::env::var("DADA_T9_DEBUG").is_ok() {
             eprintln!(
                 "[t9core] segs={} total_digits={} long={} selected={} active={} rest={}",
@@ -4474,7 +4532,10 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                     // 却要先翻过整段 yi 的字（报「候选仍然有 yi 的候选在前边」）。
                     {
                         let mut grp: Vec<(String, u64)> = c.clone();
-                        grp.sort_by(|a, b| b.1.cmp(&a.1));
+                        grp.sort_by(|a, b| {
+                            dict.char_rank_weight(&b.0, b.1)
+                                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                        });
                         grp.truncate(per_seg);
                         selected.extend(grp);
                     }
@@ -4512,8 +4573,14 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         }
         // 【九键·从左到右】selected 在收集时已**按段序分组**排好（见上方 per-group sort），
         // 此处**不能**再全局按词频排序 —— 那会把段序重新打乱（yi 段的 一/以 会跑到最前）。
-        active_others.sort_by(|a, b| b.1.cmp(&a.1));
-        rest_others.sort_by(|a, b| b.1.cmp(&a.1));
+        active_others.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+        });
+        rest_others.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+        });
         if std::env::var("DADA_T9_DEBUG").is_ok() {
             eprintln!(
                 "[t9core] segs={} total_digits={} long={} selected={} active={} rest={}",
@@ -6193,5 +6260,23 @@ mod tests {
             eprintln!("PROD {raw} -> {segs:?} (expect {expect})");
             assert_eq!(segs.concat(), expect, "raw={raw} segs={segs:?}");
         }
+    }
+
+    #[test]
+    fn test_slang_in_pinyin_full_key() {
+        let mut dict = load_dict();
+        dict.slang_by_code
+            .insert("yyds".to_string(), vec![("永远的神".to_string(), 200)]);
+        let r = decode_pinyin("yyds", &dict);
+        assert!(
+            r.candidates.first().map(|(c, _)| c == "yyds").unwrap_or(false),
+            "原样英文回显应在首位: {:?}",
+            r.candidates.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            r.candidates.iter().skip(1).take(4).any(|(c, _)| c == "永远的神"),
+            "黑话释义应紧随回显出现在前部候选: {:?}",
+            r.candidates.iter().take(6).collect::<Vec<_>>()
+        );
     }
 }

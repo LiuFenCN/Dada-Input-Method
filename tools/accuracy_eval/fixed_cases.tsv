@@ -1,0 +1,23 @@
+# 固定评测集（准确率回归门槛）
+# 列：输入 \t 期望词 \t 最高允许名次(1=首选) \t 键盘(full|dp:小鹤方案序号)
+# 新增用例只追加，不改已有期望以保持回归口径稳定。
+nihao	你好	1	full
+women	我们	1	full
+shurufa	输入法	1	full
+jintian	今天	1	full
+mingtian	明天	2	full
+dianhua	电话	1	full
+shijian	时间	3	full
+gongzuo	工作	1	full
+pengyou	朋友	1	full
+xuexi	学习	1	full
+zhongguo	中国	1	full
+beijing	北京	2	full
+kongjian	空间	1	full
+wangluo	网络	1	full
+shezhi	设置	1	full
+yuyan	语言	1	full
+xingwei	行为	1	full
+hang	行	5	full
+nihc	你好	1	dp:0
+womf	我们	1	dp:0

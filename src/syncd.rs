@@ -1108,6 +1108,7 @@ pub fn run() {
     );
 
     if sync_enabled {
+        crate::bt_rfcomm::start_server();
         match sync_service.start_mdns() {
             Ok(()) => log::info!("mDNS discovery started"),
             Err(e) => log::warn!("mDNS start failed (non-fatal): {}", e),

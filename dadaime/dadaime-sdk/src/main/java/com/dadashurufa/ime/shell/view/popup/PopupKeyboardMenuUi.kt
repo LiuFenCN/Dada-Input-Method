@@ -2,13 +2,14 @@
 package com.dadashurufa.ime.shell.view.popup
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.ViewOutlineProvider
-import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.application.Launcher
 import com.dadashurufa.ime.shell.data.theme.ThemeManager
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.prefs.behavior.PopupMenuMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import splitties.dimensions.dp
@@ -43,9 +44,11 @@ class PopupKeyboardMenuUi(bounds: Rect, onDismissSelf: PopupContainerUi.() -> Un
         }
     }
 
+    // 长按提示菜单（上滑清空/换行等）跟随键盘主题：表面/强调色/危险色全部由当前主题派生。
     private val inactiveBackground = GradientDrawable().apply {
         cornerRadius = radius
-        setColor(ThemeManager.activeTheme.popupBackgroundColor)
+        setColor(DadaKeyboardSkin.keySurface(ThemeManager.activeTheme))
+        setStroke(Launcher.instance.context.dp(1), DadaKeyboardSkin.withAlpha(ThemeManager.activeTheme.keyTextColor, 0x1C))
     }
 
     private val focusBackground = GradientDrawable().apply {
@@ -55,7 +58,8 @@ class PopupKeyboardMenuUi(bounds: Rect, onDismissSelf: PopupContainerUi.() -> Un
 
     private val focusBackgroundClear = GradientDrawable().apply {
         cornerRadius = radius
-        setColor(ctx.getColor(R.color.red_400))
+        val t = ThemeManager.activeTheme
+        setColor(DadaKeyboardSkin.mix(DadaKeyboardSkin.keySurface(t), 0xFFD93025.toInt(), if (t.isDark) 0.55f else 0.82f))
     }
 
     private val rowCount: Int
@@ -119,8 +123,9 @@ class PopupKeyboardMenuUi(bounds: Rect, onDismissSelf: PopupContainerUi.() -> Un
 
     private fun markFocus(index: Int) {
         keyUis.getOrNull(index)?.apply {
-            root.background =  if(popupMenuPair.first == PopupMenuMode.Clear)focusBackgroundClear else focusBackground
-            textView.setTextColor(ThemeManager.activeTheme.keyTextColor)
+            val clear = popupMenuPair.first == PopupMenuMode.Clear
+            root.background = if (clear) focusBackgroundClear else focusBackground
+            textView.setTextColor(if (clear) Color.WHITE else ThemeManager.activeTheme.accentKeyTextColor)
         }
     }
 

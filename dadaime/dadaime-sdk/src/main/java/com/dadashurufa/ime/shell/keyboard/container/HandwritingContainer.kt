@@ -42,24 +42,8 @@ class HandwritingContainer(context: Context?, inputView: InputView) : InputBaseC
     private val mSideSymbolsPinyin:List<SideSymbol>
     // 键盘界面上符号(T9左侧、手写右侧)
     private var mRVRightSymbols: SwipeRecyclerView = inflate(getContext(), R.layout.sdk_view_rv_prefix, null) as SwipeRecyclerView
-    private val mLlAddSymbol : LinearLayout = LinearLayout(context).apply{
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT).apply { margin = (dp(20)) }
-        gravity = Gravity.CENTER
-    }
     init {
-        val ivAddSymbol = ImageView(context).apply {
-            setPadding(dp(5))
-            setImageResource(R.drawable.ic_menu_setting)
-            drawable.setTint(ThemeManager.activeTheme.keyTextColor)
-        }
-        ivAddSymbol.setOnClickListener { _:View ->
-            val arguments = Bundle()
-            arguments.putInt("type", 0)
-            AppUtil.launchSettingsToPrefix(context!!, arguments)
-        }
-        mLlAddSymbol.addView(ivAddSymbol)
+        // 已移除侧边栏旧设置齿轮 footer，不再跳转旧原生 SettingsActivity。
         mSideSymbolsPinyin = DataBaseKT.instance.sideSymbolDao().getAllSideSymbolPinyin()
     }
 
@@ -85,9 +69,6 @@ class HandwritingContainer(context: Context?, inputView: InputView) : InputBaseC
         if (mRVRightSymbols.parent != null) {
             val parent = mRVRightSymbols.parent as ViewGroup
             parent.removeView(mRVRightSymbols)
-        }
-        if (mRVRightSymbols.footerCount <= 0) {
-            mRVRightSymbols.addFooterView(mLlAddSymbol)
         }
 
         val softKeyboard = mMajorView?.getSoftKeyboard()

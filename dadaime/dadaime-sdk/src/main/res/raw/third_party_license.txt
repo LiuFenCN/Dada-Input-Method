@@ -27,6 +27,10 @@ Dada Input Method - Third-Party Notices
 上述数据经 tools/dictgen 处理后生成 core.dict、core_rare.dict、
 idiom.dict、place.dict、name.dict、poem.dict、tech.dict 等词库文件。
 
+3.5) 黑话词库（slang.dict.yaml）
+   整理自公开的 nbnhhsh（能不能好好说话）缩写翻译接口的查询结果，
+   并补充项目人工整理条目；仅收录缩写与中文释义映射，随可选词库提供。
+
 4) CNS11643 全字库笔画码表（用于笔画输入）
    主码表来源：台湾行政院国家发展委员会「CNS11643 中文标准交换码全字库」，
               依「政府资料开放授权条款第 1 版」释出（http://www.cns11643.gov.tw）。

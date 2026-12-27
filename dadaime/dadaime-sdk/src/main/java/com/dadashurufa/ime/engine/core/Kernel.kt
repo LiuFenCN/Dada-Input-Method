@@ -27,6 +27,11 @@ object Kernel {
 
     fun getCurrentRimeSchema(): String = activeSchema
 
+    /** 重新读取并应用辅助码方案（设置页切换后调用）。 */
+    fun refreshAuxScheme() {
+        DecoderEngine.refreshAuxScheme()
+    }
+
     fun inputKeyCode(event: KeyEvent) {
         DecoderEngine.onNormalKey(event)
     }

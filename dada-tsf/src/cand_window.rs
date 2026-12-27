@@ -116,6 +116,47 @@ const HIDE_TIMER: usize = 0x5ADB;
 const ANIM_TIMER: usize = 0x5ADC;
 /// 动画帧间隔：33ms ≈ 30fps。再快 GDI 单线程绘制就会占满 CPU，也没必要。
 const ANIM_MS: u32 = 33;
+/// 苹果式微动效：窗口淡入（110ms ease-out）与选中胶囊滑动（130ms ease-out）共用 16ms 帧定时器
+const FADE_TIMER: usize = 0x5ADD;
+const HL_TIMER: usize = 0x5ADE;
+const FADE_MS: u32 = 110;
+const HL_SLIDE_MS: u32 = 130;
+
+/// 缓出三次方（Apple 默认 ease-out 曲线近似）
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+thread_local! {
+    /// 位置记忆（只在候选窗线程访问，零锁）
+    static PLACE_MEM: std::cell::RefCell<PlaceMem> = std::cell::RefCell::new(PlaceMem::default());
+    /// 淡入动画状态
+    static FADE_ANIM: std::cell::RefCell<Option<std::time::Instant>> = const { std::cell::RefCell::new(None) };
+    /// 高亮胶囊滑动动画：(开始时刻, 起始胶囊rect, 目标胶囊rect, 目标高亮下标)
+    static HL_ANIM: std::cell::RefCell<Option<(std::time::Instant, (i32, i32, i32, i32), (i32, i32, i32, i32), usize)>> =
+        const { std::cell::RefCell::new(None) };
+    /// 上一次高亮绘制基准（用于判断是不是纯高亮变化）
+    static LAST_HL: std::cell::RefCell<Option<(Vec<String>, bool, usize, (i32, i32, i32, i32))>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct PlaceMem {
+    base_x: i32,
+    base_y: i32,
+    placed_x: i32,
+    placed_y: i32,
+    placed_w: i32,
+    placed_h: i32,
+    above: bool,
+    bottom_line: i32,
+    placed_valid: bool,
+    last_composing: bool,
+    rgn_w: i32,
+    rgn_h: i32,
+}
+
 /// 兼容旧日志字段：记录"预计几点收窗"，只用于排查与协调 hide()/update() 竞争。
 static HIDE_GRACE_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -792,43 +833,118 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if show {
                     let (w, h) = measure_size(&s);
-                    // 屏幕边界钳制：光标靠近右缘/下缘时候选窗整体收回屏内，
-                    // 否则连打长句 caret 到 (2400+,380) 时窗口跑到屏外"消失"
-                    let (x, y) = theme::clamp_to_workarea(s.x, s.y, w, h, 4);                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    // 【v313】圆角：候选条一直是直角矩形，高亮块贴着边缘，和设置页的圆角玻璃卡
-                    // 完全不是一个语言。用窗口区域裁圆角（无边框窗口，区域坐标=客户区坐标），
-                    // 每次显示按新的宽高重建一次，成本可忽略。
+                    let was_visible = IsWindowVisible(hwnd).as_bool();
+                    // 【稳位 v405】同一段连续组词/联想期间锚点固定：
+                    // 之前每次选词后残余拼音变短 → GetTextExt 右端 ext.right 左移 →
+                    // 候选窗跟着选词左右爬、注释/展开变高触发 clamp 上下翻。现在只在
+                    // 窗口重新出现或新一轮组词开始时定位一次，之后锚点钉住。
+                    let (px, py, just_faded) = PLACE_MEM.with(|c| {
+                        let mut pm = c.borrow_mut();
+                        let fresh = !was_visible || (!pm.last_composing && s.composing);
+                        pm.last_composing = s.composing;
+                        let wa = unsafe { theme::monitor_workarea(POINT { x: s.x, y: s.y }) };
+                        let (x, y) = compute_stable_pos(&mut pm, s.x, s.y, w, h, wa, fresh);
+                        (x, y, fresh && !was_visible)
+                    });
+                    let need_pos = !was_visible || {
+                        let mut cur = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut cur);
+                        (cur.right - cur.left != w)
+                            || (cur.bottom - cur.top != h)
+                            || cur.left != px
+                            || cur.top != py
+                    };
+                    if need_pos {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            px,
+                            py,
+                            w,
+                            h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    // 【v313/v405】圆角区域只在尺寸变化时重建（WM_PAINT 另有自愈检查），
+                    // 避免每次选词都重建 HRGN 引发边缘闪烁。
                     {
-                        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 14, 14);
-                        if !rgn.is_invalid() {
-                            if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
-                                let _ = DeleteObject(HGDIOBJ(rgn.0));
+                        let prev_rgn_wh = PLACE_MEM.with(|c| (c.borrow().rgn_w, c.borrow().rgn_h));
+                        if prev_rgn_wh != (w, h) {
+                            PLACE_MEM.with(|c| {
+                                let mut m = c.borrow_mut();
+                                m.rgn_w = w;
+                                m.rgn_h = h;
+                            });
+                            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 14, 14);
+                            if !rgn.is_invalid() {
+                                if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                                }
                             }
                         }
                     }
-                    // 【v289】每次显示按当前背景样式设定整体透明度：
-                    //   · 毛玻璃（bg_style=1）→ 约 82% 不透明，能看到背后窗口的内容透过
-                    //     玻璃层，这才是"玻璃"；纯色/流光/星点保持完全不透明。
-                    //   · 用 LWA_ALPHA 的全局透明度（不是逐像素），文字会跟着略透，
-                    //     但 82% 下观感无碍，换来的是零重构风险 —— 逐像素 alpha 需要
-                    //     把整套 GDI 绘制改成 UpdateLayeredWindow，风险远大于收益。
+                    // 【v289/v291/v405】整体透明度：毛玻璃按配置浓度，其余 255。
+                    // 苹果式入场：仅在新出现那一刻做 110ms ease-out 淡入（alpha 比例插值，
+                    // 不重画 GDI），组词过程中绝不反复闪。
+                    let cfg = crate::config::refresh();
+                    let target_alpha: u8 = if cfg.bg_style == 1 {
+                        cfg.glass_alpha.clamp(120, 255) as u8
+                    } else {
+                        255u8
+                    };
+                    FADE_ANIM.with(|c| *c.borrow_mut() = None);
+                    let _ = KillTimer(Some(hwnd), FADE_TIMER);
+                    if just_faded && !s.expanded && !s.candidates.is_empty() {
+                        FADE_ANIM.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            COLORREF(0),
+                            ((target_alpha as f32) * 0.30) as u8,
+                            LWA_ALPHA,
+                        );
+                        let _ = SetTimer(Some(hwnd), FADE_TIMER, 16, None);
+                    } else {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), target_alpha, LWA_ALPHA);
+                    }
+                    // 【v405】高亮胶囊滑动（苹果式连续插值）：只在非展开态、同一批候选里
+                    // 高亮下标变化时触发（方向键/Tab 选行/数字键预高亮），选词上屏/换页不播。
                     {
-                        // 【v291】浓度从主题配置读（注册表 GlassAlpha），不再写死 210
-                        let cfg = crate::config::refresh();
-                        let alpha = if cfg.bg_style == 1 {
-                            cfg.glass_alpha.clamp(120, 255) as u8
+                        let to_pill = measure_pill_rect(&s);
+                        let prev_last = LAST_HL.with(|c| c.borrow().clone());
+                        LAST_HL.with(|c| {
+                            *c.borrow_mut() =
+                                to_pill.map(|r| (s.candidates.clone(), s.expanded, s.highlight, r))
+                        });
+                        let mut next_anim = None;
+                        if !s.expanded
+                            && !s.candidates.is_empty()
+                            && s.highlight < s.candidates.len()
+                        {
+                            if let (Some((pc, pe, ph, pr)), Some(to_r)) = (prev_last, to_pill) {
+                                if pc == s.candidates && !pe && ph != s.highlight && pr != to_r {
+                                    let from_r = HL_ANIM
+                                        .with(|c| {
+                                            if let Some((t0, f0, to0, _)) = *c.borrow() {
+                                                let p = ease_out_cubic(
+                                                    t0.elapsed().as_millis() as f32 / HL_SLIDE_MS as f32,
+                                                );
+                                                Some(lerp_rect(f0, to0, p))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(pr);
+                                    next_anim = Some((std::time::Instant::now(), from_r, to_r, s.highlight));
+                                }
+                            }
+                        }
+                        let anim_on = next_anim.is_some();
+                        HL_ANIM.with(|c| *c.borrow_mut() = next_anim);
+                        if anim_on {
+                            let _ = SetTimer(Some(hwnd), HL_TIMER, 16, None);
                         } else {
-                            255u8
-                        };
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                            let _ = KillTimer(Some(hwnd), HL_TIMER);
+                        }
                     }
                     // 【v304】显示兜底：SWP_SHOWWINDOW 之外再确认一次窗口真的在屏幕上。
                     // Chromium/Edge 这类多进程宿主在焦点切换时会强行改窗口显示状态，
@@ -954,6 +1070,63 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
+            // 苹果式淡入帧：110ms ease-out 到目标不透明度后停表
+            if wparam.0 == FADE_TIMER {
+                let cfg = crate::config::refresh();
+                let target_alpha: u8 = if cfg.bg_style == 1 {
+                    cfg.glass_alpha.clamp(120, 255) as u8
+                } else {
+                    255u8
+                };
+                // 【20261227 闪退修复】不能用 `if let Some(t0) = *c.borrow()` 后再
+                // `c.borrow_mut()`：if-let 的临时 Ref 存活到整个分支结束，动画到 110ms
+                // 收尾时必然触发 "RefCell already borrowed" panic，panic 穿过 wndproc
+                // 的 extern "system" 直接 abort 宿主（Edge / Firefox / Timeflow 闪退）。
+                // 这里只借一次 RefMut，读和清空都在同一个可变借用里完成。
+                let done = FADE_ANIM.with(|c| {
+                    let mut slot = c.borrow_mut();
+                    if let Some(t0) = *slot {
+                        let p = t0.elapsed().as_millis() as f32 / FADE_MS as f32;
+                        if p >= 1.0 {
+                            *slot = None;
+                            true
+                        } else {
+                            let k = 0.30 + 0.70 * ease_out_cubic(p);
+                            let a = ((target_alpha as f32) * k).round().clamp(1.0, 255.0) as u8;
+                            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+                if done {
+                    let _ = KillTimer(Some(hwnd), FADE_TIMER);
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), target_alpha, LWA_ALPHA);
+                }
+                return LRESULT(0);
+            }
+            // 高亮胶囊滑动帧：130ms ease-out，结束后停表并做一帧精确终态绘制
+            if wparam.0 == HL_TIMER {
+                let expired = HL_ANIM.with(|c| {
+                    if let Some((t0, _, _, _)) = *c.borrow() {
+                        t0.elapsed().as_millis() >= HL_SLIDE_MS as u128
+                    } else {
+                        true
+                    }
+                });
+                if expired {
+                    HL_ANIM.with(|c| *c.borrow_mut() = None);
+                    let _ = KillTimer(Some(hwnd), HL_TIMER);
+                }
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    HL_ANIM.with(|c| *c.borrow_mut() = None);
+                    let _ = KillTimer(Some(hwnd), HL_TIMER);
+                }
+                return LRESULT(0);
+            }
             // 【v295】流光/星点动画节拍：只重绘、不碰状态。窗口不可见就自停，
             // 避免隐藏后还在 30fps 空转烧 CPU。
             if wparam.0 == ANIM_TIMER {
@@ -1030,6 +1203,8 @@ unsafe extern "system" fn wnd_proc(
             CLOSING_BY_DROP.store(false, Ordering::SeqCst);
             let _ = KillTimer(Some(hwnd), TOAST_TIMER);
             let _ = KillTimer(Some(hwnd), HIDE_TIMER);
+            let _ = KillTimer(Some(hwnd), FADE_TIMER);
+            let _ = KillTimer(Some(hwnd), HL_TIMER);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Arc<Mutex<CandidateState>>;
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
@@ -1229,6 +1404,170 @@ fn item_label(s: &CandidateState, i: usize, col: usize, word: &str) -> String {
     }
 }
 
+/// 线性插值矩形（输入 t 已做缓动）
+fn lerp_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), t: f32) -> (i32, i32, i32, i32) {
+    let l = |x: i32, y: i32| (x as f32 + (y - x) as f32 * t).round() as i32;
+    (l(a.0, b.0), l(a.1, b.1), l(a.2, b.2), l(a.3, b.3))
+}
+
+/// 稳位定位纯逻辑（可单测）：同一段连续输入锚点不动，选词消耗拼音造成的 s.x 左移被忽略。
+fn compute_stable_pos(
+    pm: &mut PlaceMem,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+    wa: RECT,
+    fresh: bool,
+) -> (i32, i32) {
+    if fresh || !pm.placed_valid {
+        pm.base_x = sx;
+        pm.base_y = sy;
+        pm.above = false;
+        let mut px = sx;
+        if px + w > wa.right - 4 {
+            px = (wa.right - 4 - w).max(wa.left + 4);
+        }
+        if px < wa.left + 4 {
+            px = wa.left + 4;
+        }
+        let py = if sy + h > wa.bottom - 4 {
+            pm.above = true;
+            pm.bottom_line = (sy - 8).max(wa.top + 4 + h);
+            (pm.bottom_line - h).max(wa.top + 4)
+        } else {
+            let y = sy;
+            pm.bottom_line = y + h;
+            y
+        }
+        .max(wa.top + 4);
+        pm.placed_x = px;
+        pm.placed_y = py;
+        pm.placed_w = w;
+        pm.placed_h = h;
+        pm.placed_valid = true;
+        return (px, py);
+    }
+    // 只有跨行（纵向偏移 >24px）或大幅横跳（>420px，如点了别处）才重设锚点
+    if (sy - pm.base_y).abs() > 24 || (sx - pm.base_x).abs() > 420 {
+        return compute_stable_pos(pm, sx, sy, w, h, wa, true);
+    }
+    let mut px = pm.placed_x;
+    if px + w > wa.right - 4 {
+        px = (wa.right - 4 - w).max(wa.left + 4);
+    }
+    if px < wa.left + 4 {
+        px = wa.left + 4;
+    }
+    let py = if pm.above {
+        (pm.bottom_line - h).max(wa.top + 4)
+    } else if pm.placed_y + h > wa.bottom - 4 {
+        pm.above = true;
+        pm.bottom_line = (pm.base_y - 8).max(wa.top + 4 + h);
+        (pm.bottom_line - h).max(wa.top + 4)
+    } else {
+        pm.placed_y
+    };
+    pm.placed_x = px;
+    pm.placed_y = py;
+    pm.placed_w = w;
+    pm.placed_h = h;
+    (px, py)
+}
+
+/// 与 paint() 完全一致的高亮胶囊矩形（客户端坐标）
+unsafe fn pill_rect_for(hdc: HDC, s: &CandidateState, L: &Layout, idx: usize, rect: &RECT) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+    if idx >= s.candidates.len() {
+        return None;
+    }
+    if s.expanded {
+        let col = idx % L.cols.max(1);
+        let row = idx / L.cols.max(1);
+        if row >= 5 {
+            return None;
+        }
+        let x = rect.left + L.pad_x + L.col_x.get(col).copied().unwrap_or(0);
+        let row_y = rect.top + L.pad_y + row as i32 * L.line_h;
+        let label = item_label(s, idx, col, &s.candidates[idx]);
+        let tw = theme::text_width(hdc, &label);
+        Some((x - 4, row_y + 2, x + tw + 10, row_y + L.line_h - 2))
+    } else {
+        let mut x = rect.left + L.pad_x;
+        if !s.hint.is_empty() {
+            x += theme::text_width(hdc, &s.hint) + 12;
+        }
+        let row_y = rect.top + L.pad_y;
+        for (i, c) in s.candidates.iter().enumerate() {
+            let label = item_label(s, i, i, c);
+            let tw = theme::text_width(hdc, &label);
+            if i == idx {
+                return Some((x - 5, row_y + 1, x + tw + 8, row_y + L.line_h - 1));
+            }
+            x += tw + 12;
+        }
+        None
+    }
+    }
+}
+
+fn measure_pill_rect(s: &CandidateState) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return None;
+        }
+        let t = tokens(s);
+        let font = t.make_font(400);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let L = make_layout(hdc, s);
+        let rect = RECT { left: 0, top: 0, right: L.width, bottom: L.height };
+        let r = pill_rect_for(hdc, s, &L, s.highlight, &rect);
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteDC(hdc);
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_window_anchor_stays_put_when_picking_words() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut pm = PlaceMem::default();
+        // 首键在 (500, 300) 起候选
+        let p0 = compute_stable_pos(&mut pm, 500, 300, 360, 42, wa, true);
+        assert_eq!(p0, (500, 300));
+        // 连打全拼，ext.right 从 500 长到 650 → 窗口不跟着漂
+        let p1 = compute_stable_pos(&mut pm, 650, 300, 380, 42, wa, false);
+        assert_eq!(p1, p0);
+        // 选中词后剩余拼音变短，ext.right 缩回 530 → 窗口不左跳
+        let p2 = compute_stable_pos(&mut pm, 530, 300, 310, 42, wa, false);
+        assert_eq!(p2, p0);
+        // 翻页/候选词长变化导致宽度变化 → 左上角仍不动
+        let p3 = compute_stable_pos(&mut pm, 540, 300, 290, 46, wa, false);
+        assert_eq!(p3, p0);
+        // 跨行输入（y 跳到 330）→ 跟随新行
+        let p4 = compute_stable_pos(&mut pm, 90, 330, 300, 42, wa, false);
+        assert_eq!(p4, (90, 330));
+    }
+
+    #[test]
+    fn candidate_window_near_bottom_flips_once_and_stays_above() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut pm = PlaceMem::default();
+        let p0 = compute_stable_pos(&mut pm, 600, 1040, 360, 42, wa, true);
+        assert!(pm.above, "贴近底边应放在光标上方");
+        assert!(p0.1 + 42 <= 1040, "窗口底边应在光标上方之上");
+        // 展开变高（h=260）底边仍固定，不上下翻
+        let p1 = compute_stable_pos(&mut pm, 640, 1040, 500, 260, wa, false);
+        assert_eq!(p1.1 + 260, p0.1 + 42, "上方放置时底边线固定");
+    }
+}
+
 unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
     let t = tokens(s);
     // 背景与描边由统一令牌绘制（四种背景样式全部从主题色推导，见 theme::paint_surface）
@@ -1288,15 +1627,55 @@ unsafe fn paint(hdc: HDC, s: &CandidateState, rect: &RECT) {
             let _ = TextOutW(hdc, x, y, &wide);
             x += hw + 12;
         }
+        // 高亮滑动动画帧：胶囊移到插值位置，文字用「普通色底稿 + 胶囊裁剪内重画高亮色」两色裁切，
+        // 视觉上文字随胶囊经过自然变色，不需要逐帧混色；动画结束后落回精确终态。
+        let slide: Option<((i32, i32, i32, i32), usize)> = HL_ANIM.with(|c| {
+            let mut b = c.borrow_mut();
+            if let Some((t0, f, to, thl)) = *b {
+                if thl == s.highlight && thl < s.candidates.len() {
+                    let p = t0.elapsed().as_millis() as f32 / HL_SLIDE_MS as f32;
+                    if p >= 1.0 {
+                        *b = None;
+                        None
+                    } else {
+                        Some((lerp_rect(f, to, ease_out_cubic(p)), thl))
+                    }
+                } else {
+                    *b = None;
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if let Some((r, _)) = slide {
+            theme::pill(hdc, r.0, r.1, r.2, r.3, 10, s.hl_bg);
+        }
         for (i, c) in s.candidates.iter().enumerate() {
             let label = item_label(s, i, i, c);
             let tw = theme::text_width(hdc, &label);
-            if i == s.highlight {
+            if slide.is_none() && i == s.highlight {
                 theme::pill(hdc, x - 5, row_y + 1, x + tw + 8, row_y + L.line_h - 1, 10, s.hl_bg);
             }
-            let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_fg } else { s.fg }));
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let _ = TextOutW(hdc, x, y, &wide);
+            if let Some((r, thl)) = slide {
+                // 全部先画普通文字色，目标项再叠一层裁剪在滑动胶囊里的高亮色
+                let _ = SetTextColor(hdc, COLORREF(s.fg));
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let _ = TextOutW(hdc, x, y, &wide);
+                if i == thl {
+                    let saved = SaveDC(hdc);
+                    let _ = IntersectClipRect(hdc, r.0, r.1, r.2, r.3);
+                    let _ = SetTextColor(hdc, COLORREF(s.hl_fg));
+                    let _ = TextOutW(hdc, x, y, &wide);
+                    if saved != 0 {
+                        let _ = RestoreDC(hdc, saved);
+                    }
+                }
+            } else {
+                let _ = SetTextColor(hdc, COLORREF(if i == s.highlight { s.hl_fg } else { s.fg }));
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let _ = TextOutW(hdc, x, y, &wide);
+            }
             x += tw + 12;
         }
     }

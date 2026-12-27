@@ -55,11 +55,15 @@ import com.dadashurufa.ime.shell.utils.StringUtils
 import com.dadashurufa.ime.shell.view.CandidatesBar
 import com.dadashurufa.ime.shell.view.EditPhrasesView
 import com.dadashurufa.ime.shell.view.FullDisplayKeyboardBar
+import com.dadashurufa.ime.shell.view.PhraseSuggestBar
 import com.dadashurufa.ime.shell.view.popup.PopupComponent
 import com.dadashurufa.ime.shell.view.preference.ManagedPreference
 import com.dadashurufa.ime.shell.view.widget.LifecycleRelativeLayout
+import com.dadashurufa.ime.shell.utils.FullDisplayConflict
 import com.dadashurufa.ime.engine.CustomEngine
+import com.dadashurufa.ime.engine.InputStats
 import com.dadashurufa.ime.engine.DecoderEngine
+import com.dadashurufa.ime.engine.PhraseStore
 import com.dadashurufa.ime.engine.TranslateApi
 import com.dadashurufa.ime.engine.core.CandidateListItem
 import com.dadashurufa.ime.engine.core.Kernel
@@ -111,6 +115,13 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private var mHoderLayoutRight: LinearLayout
     private lateinit var mOnehandHoderLayout: LinearLayout
     var mAddPhrasesLayout: EditPhrasesView
+    private var mPhraseSuggestBar: PhraseSuggestBar? = null
+    /**
+     * 数字键盘直出数字时（数字键不走组词缓冲，直接 sendKeyEvent 上屏），
+     * 这里记录刚连续输入的纯数字前缀，用于按常用语内容前缀弹出浮层（如常用语 1314520，输 1/13 弹出）。
+     * 输入非数字键、切换输入框或点选后清零。
+     */
+    private var numberPhrasePrefix: String = ""
     private var mLlKeyboardBottomHolder: LinearLayout
     private var mInputKeyboardContainer: RelativeLayout
     private lateinit var mRightPaddingKey: ManagedPreference.PInt
@@ -137,6 +148,18 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         mSkbRoot = LayoutInflater.from(context).inflate(R.layout.sdk_skb_container, this, false) as RelativeLayout
         android.util.Log.i("IME_DEBUG", "InputView init: step4 - addView(mSkbRoot)")
         addView(mSkbRoot)
+        // 常用语浮层：挂在键盘正上方（与快捷输入浮层同位置），组词命中常用语前缀时弹出，不占候选栏
+        mPhraseSuggestBar = PhraseSuggestBar(context).also { bar ->
+            bar.onHidden = { requestLayout() }
+            val margin = (8 * resources.displayMetrics.density).toInt()
+            addView(bar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                addRule(ABOVE, mSkbRoot.id)
+                addRule(ALIGN_LEFT, mSkbRoot.id)
+                leftMargin = margin
+                rightMargin = margin
+                bottomMargin = (6 * resources.displayMetrics.density).toInt()
+            })
+        }
         android.util.Log.i("IME_DEBUG", "InputView init: step5 - findViewById candidates_bar")
         mSkbCandidatesBarView = mSkbRoot.findViewById(R.id.candidates_bar)
         mHoderLayoutLeft = mSkbRoot.findViewById(R.id.ll_skb_holder_layout_left)
@@ -176,6 +199,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                 })
                 mAddPhrasesLayout.handleAddPhrasesView()
             }
+            // 顶部关闭/保存按钮：关闭=取消并回列表（不删旧常用语）；保存=写入后回常用语列表。
+            mAddPhrasesLayout.onCancel = { cancelAddPhrasesEdit() }
+            mAddPhrasesLayout.onSaveClick = { saveAddPhrasesFromButton() }
         } else {
             removeView(mAddPhrasesLayout)
         }
@@ -223,7 +249,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             mLlKeyboardBottomHolder.addView(mIvKeyboardMove)
             mIvKeyboardMove.setOnTouchListener { _, event -> onMoveKeyboardEvent(event) }
         } else {
-            val fullDisplayEnable = appPrefs.internal.fullDisplayKeyboardEnable.getValue()
+            val fullDisplayEnable = appPrefs.internal.fullDisplayKeyboardEnable.getValue() &&
+                !FullDisplayConflict.shouldSuppressOwnBar(context)
             if (fullDisplayEnable && !env.isLandscape) {
                 mFullDisplayKeyboardBar = FullDisplayKeyboardBar(context, this)
                 mLlKeyboardBottomHolder.addView(mFullDisplayKeyboardBar)
@@ -239,6 +266,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             mSkbRoot.rightPadding = mRightPaddingKey.getValue()
         }
         updateTheme()
+        refreshPhraseSuggestBar()
     }
 
     private var initialTouchX = 0f
@@ -309,6 +337,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
         mFullDisplayKeyboardBar?.updateTheme(keyTextColor)
         mAddPhrasesLayout.updateTheme(activeTheme)
+        mPhraseSuggestBar?.updateTheme()
     }
 
     // 角落装饰图（小狗小猫等自定义图），与 Windows 端语义一致：0=右上 1=右下 2=左上 3=左下
@@ -365,7 +394,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     override fun responseLongKeyEvent(result: Pair<PopupMenuMode, String>) {
         val (mode, value) = result
-        if (mode != PopupMenuMode.None && !DecodingInfo.isAssociate && !DecodingInfo.isCandidatesEmpty) {
+        if (mode != PopupMenuMode.None && !DecodingInfo.isAssociate && !DecodingInfo.isCandidatesEmpty
+            && KeyboardManager.instance.currentContainer !is com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
+        ) {
             if (InputModeSwitcher.isChinese || InputModeSwitcher.isEnglish) chooseAndUpdate()
         }
 
@@ -401,6 +432,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         //（若此处有日志但 processKeyUp/processInput 无 → 键被 responseKeyEvent 内分支吞；
         //  若此处也无 → 触摸/UI 层没分发，主线程卡死或视图失效）。
         android.util.Log.d("DecoderVal", "RESP_KEY code=$keyCode label=${sKey.keyLabel}")
+        runCatching { InputStats.onKey() }
         if(sKey.isUserDefKey)processUserDefKey(keyCode, sKey.keyLabel)
         else if(sKey.isUniStrKey){
             if (!DecodingInfo.isAssociate && !DecodingInfo.isCandidatesEmpty) chooseAndUpdate()
@@ -440,6 +472,17 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             spacePressCount = 0
             lastSpacePressTime = 0
         }
+        // 数字键盘布局的 mInputMode 不带语言位（isChinese/isEnglish 都为 false），
+        // 旧代码会掉进 processEnglishKey 直出数字、绕过 processInput。这里先处理数字前缀清理，
+        // 非功能键统一交给 processInput，才能触发常用语按内容数字前缀联想。
+        if (InputModeSwitcher.isNumberSkb &&
+            event.keyCode !in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 &&
+            event.keyCode != KeyEvent.KEYCODE_DEL &&
+            numberPhrasePrefix.isNotEmpty()
+        ) {
+            numberPhrasePrefix = ""
+            refreshPhraseSuggestBar()
+        }
         if(event.isSystem) return processSystemKeys(event)
         if(isFunctionKey(event.keyCode)){
             // 空格/回车等非 Shift 功能键同样消费一次性 Shift（候选文本已在按 Shift 时
@@ -451,6 +494,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             processFunctionKey(event)
             return true
         }
+        if (InputModeSwitcher.isNumberSkb) return processNumberKey(event)
         InputModeSwitcher.resetCharCase()
         val englishCellDisable = InputModeSwitcher.isEnglish && !appPrefs.input.abcSearchEnglishCell.getValue()
         return when {
@@ -459,6 +503,37 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             else -> processEnglishKey(event)
         }
 //        return if(appPrefs.input.abcSearchEnglishCell.getValue() || InputModeSwitcherManager.isChinese)processInput(event) else processEnglishKey(event)
+    }
+
+    /**
+     * 数字键盘按键：数字键直接上屏，同时维护连续数字前缀用于常用语按内容开头联想；
+     * 不能走 processInput（会进 T9 解码，1 被吞、2-9 被当拼音键）。
+     */
+    private fun processNumberKey(event: KeyEvent): Boolean {
+        val kc = event.keyCode
+        when {
+            kc == KeyEvent.KEYCODE_DEL -> {
+                if (numberPhrasePrefix.isNotEmpty()) numberPhrasePrefix = numberPhrasePrefix.dropLast(1)
+                val ret = processEnglishKey(event)
+                refreshPhraseSuggestBar()
+                return ret
+            }
+            kc in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+                if (numberPhrasePrefix.length < 32) {
+                    numberPhrasePrefix += ('0'.code + (kc - KeyEvent.KEYCODE_0)).toChar()
+                }
+                textBeforeCursors.clear()
+                sendKeyEvent(kc)
+                resetToIdleState()
+                refreshPhraseSuggestBar()
+                return true
+            }
+            else -> {
+                if (numberPhrasePrefix.isNotEmpty()) numberPhrasePrefix = ""
+                refreshPhraseSuggestBar()
+                return processEnglishKey(event)
+            }
+        }
     }
 
     private fun processEnglishKey(event: KeyEvent): Boolean {
@@ -569,14 +644,36 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         }
     }
 
+    /**
+     * 三空格翻译（20261227 卡死修复）：
+     * 原实现把 `service.getFullText()`（同步跨进程 getTextBeforeCursor(Int.MAX_VALUE)）与
+     * `replaceAllText()` 的再次回查全放在主线程 —— 在 WebView/部分宿主上单次回查就要卡 2 秒，
+     * 连按空格触发翻译时整个键盘像卡死。现改为：全文读取与网络请求都在后台线程完成，
+     * 主线程只做一次 deleteSurroundingText + commitText；翻译进行中重复触发直接忽略。
+     */
+    @Volatile private var translating = false
+
     private fun triggerTranslateFullText() {
-        val text = service.getFullText()
-        if (text.isBlank()) return
-        // 后台线程异步请求，不卡输入；成功后主线程替换全文
-        thread {
-            val result = TranslateApi.translate(text)
-            if (result.isNotEmpty() && result != text) {
-                post { service.replaceAllText(result) }
+        if (translating) return
+        val ic = service.currentInputConnection ?: return
+        translating = true
+        thread(name = "dada-translate") {
+            try {
+                val before = runCatching { ic.getTextBeforeCursor(Int.MAX_VALUE, 0)?.toString() ?: "" }.getOrDefault("")
+                val after = runCatching { ic.getTextAfterCursor(Int.MAX_VALUE, 0)?.toString() ?: "" }.getOrDefault("")
+                val text = before + after
+                if (text.isBlank()) return@thread
+                val result = TranslateApi.translate(text)
+                if (result.isNotEmpty() && result != text) {
+                    post {
+                        // 焦点/输入框已切换时放弃替换，绝不误改别的输入框
+                        if (service.currentInputConnection === ic) {
+                            service.replaceAllTextRange(result, before.length, after.length, ic)
+                        }
+                    }
+                }
+            } finally {
+                translating = false
             }
         }
     }
@@ -632,6 +729,9 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private fun processInput(event: KeyEvent): Boolean {
         val keyStart = android.os.SystemClock.uptimeMillis()
         val keyCode = event.keyCode
+        val oldNumberPrefix = numberPhrasePrefix
+        // 离开数字键盘布局（切回全键/九键/符号等）即清空纯数字常用语前缀
+        if (!InputModeSwitcher.isNumberSkb) numberPhrasePrefix = ""
         // 【哒哒输入法-卡死诊断 v2】KEY_IN 跟踪：确认按键是否进入 onKeyEvent
         //（定位"按键失灵"到底在输入法外层还是内层）。
         android.util.Log.d("DecoderVal", "KEY_IN keyCode=$keyCode keyCount=${++keyCount}")
@@ -655,6 +755,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             }
             keyCode == KeyEvent.KEYCODE_DEL -> {
                 checkMainThreadBlocked()
+                // 数字键盘退格：同步回退纯数字常用语前缀
+                if (InputModeSwitcher.isNumberSkb && numberPhrasePrefix.isNotEmpty()) {
+                    numberPhrasePrefix = numberPhrasePrefix.dropLast(1)
+                }
                 if (isAddPhrases) {
                     // 常用语/剪贴板编辑态：输入框在输入法自己的布局里，退格必须直达 EditPhrasesView，
                     // 不能依赖宿主输入框的 selStart（宿主常为空，会吞掉删除）。
@@ -682,8 +786,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                         // 一律走解码器侧删除回退最后输入（修复 Bug1：候选空了但拼音还在时
                         // 若去 sendKeyEvent 会导致拼音卡住无法选择/删除）。
                         DecodingInfo.deleteAction()
-                        // 删除后缓冲已空 → 标记下次删除先空吞一次（防误删已上屏文本）
-                        pendingEmptyDelete = Kernel.isFinish
+                        // 本次退格已经消费掉一个未上屏字符/拼音；最后一次删除后
+                        // syncComposingTextToInput 也会清空输入框里的 composing 文本。
+                        // 不再额外吞掉下一次退格（旧逻辑会让用户连按两次才删掉字）。
+                        pendingEmptyDelete = false
                         updateCandidate()
                     } else {
                         // 无候选或仅剩联想候选：清掉残留候选后删除光标前已上屏字符
@@ -737,6 +843,14 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                 true
             }
             keyCode != 0 -> {
+                // 数字键盘数字键：记录刚连续直出的数字前缀，供常用语按内容前缀联想
+                if (InputModeSwitcher.isNumberSkb && keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+                    if (numberPhrasePrefix.length < 32) {
+                        numberPhrasePrefix += ('0'.code + (keyCode - KeyEvent.KEYCODE_0)).toChar()
+                    }
+                } else if (InputModeSwitcher.isNumberSkb) {
+                    numberPhrasePrefix = ""
+                }
                 if (!DecodingInfo.isCandidatesEmpty && !DecodingInfo.isAssociate) chooseAndUpdate()
                 sendKeyEvent(keyCode)
                 resetToIdleState()
@@ -749,6 +863,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             }
             else -> false
         }
+        if (oldNumberPrefix != numberPhrasePrefix) refreshPhraseSuggestBar()
         // 【哒哒输入法-卡死诊断 v2】KEY_OUT + 耗时：>120ms 打印主线程堆栈（真卡点）
         val keyElapsed = android.os.SystemClock.uptimeMillis() - keyStart
         if (keyElapsed > 120) {
@@ -802,11 +917,83 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         } else {
             // 解码器仍有未完成输入（双拼/全拼/笔画的不完整音节缓冲非空）时保留缓冲，
             // 不能因为本键暂无候选就 reset 清空缓冲，否则双拼永远打不出完整词。
-            if (Kernel.isFinish) resetToIdleState()
+            if (Kernel.isFinish) {
+                resetToIdleState()
+                // 删除到空后必须刷新候选栏，否则旧的英文/拼音候选会残留在工具栏上
+                updateCandidateBar()
+            }
         }
     }
 
-    fun updateCandidateBar() = mSkbCandidatesBarView.scheduleShowCandidates()
+    fun updateCandidateBar() {
+        refreshPhraseSuggestBar()
+        mSkbCandidatesBarView.scheduleShowCandidates()
+    }
+
+    /**
+     * 刷新键盘上方常用语浮层：仅在带候选栏的普通键盘（主键盘/九键）且处于组词态时显示，
+     * 面板（符号/表情/剪贴板）或编辑态一律收起。
+     */
+    private fun refreshPhraseSuggestBar() {
+        val bar = mPhraseSuggestBar ?: return
+        // 不在数字键盘布局时，纯数字前缀必须作废：否则切回九键/全键后残留数字会继续命中原常用语
+        if (!InputModeSwitcher.isNumberSkb) numberPhrasePrefix = ""
+        val wasVisible = bar.visibility == View.VISIBLE
+        val container = KeyboardManager.instance.currentContainer
+        val active = !isAddPhrases && (container is CandidatesContainer || container is T9TextContainer)
+        val engineHits = if (active) runCatching { DecoderEngine.phraseSuggestionsForUi() }.getOrDefault(emptyList()) else emptyList()
+        // 数字键盘直出模式下，组词缓冲为空；改用连续数字前缀按常用语内容开头匹配
+        val hits = if (engineHits.isNotEmpty() || numberPhrasePrefix.isEmpty()) engineHits else numberPrefixHits()
+        if (hits.isEmpty()) bar.hide() else bar.showSuggestions(hits) { commitPhraseSuggestion(it) }
+        // 浮层在键盘上方（触摸热区之外），显隐切换要重新布局以触发 onComputeInsets 扩展可触摸区域
+        if (wasVisible != (bar.visibility == View.VISIBLE)) requestLayout()
+    }
+
+    /** 已连续输入的数字前缀 → 内容以该数字串开头的常用语（必须比已输入部分更长）。 */
+    private fun numberPrefixHits(): List<String> {
+        val p = numberPhrasePrefix
+        if (p.isEmpty()) return emptyList()
+        return runCatching {
+            PhraseStore.matchByTextPrefix(p).filter { it.length > p.length }.take(4)
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 常用语浮层当前可见时返回其窗口坐标 [left, top, right, bottom]，
+     * 供 ImeService.onComputeInsets 把触摸热区扩展到浮层上（否则点击会穿透到下层应用）。
+     */
+    fun phraseSuggestBarWindowRect(out: IntArray): Boolean {
+        val bar = mPhraseSuggestBar ?: return false
+        if (bar.visibility != View.VISIBLE || bar.width <= 0 || bar.height <= 0) return false
+        val loc = IntArray(2)
+        bar.getLocationInWindow(loc)
+        out[0] = loc[0]
+        out[1] = loc[1]
+        out[2] = loc[0] + bar.width
+        out[3] = loc[1] + bar.height
+        return true
+    }
+
+    /** 点选常用语浮层条目：丢弃未上屏的输入缓冲，整条常用语上屏。
+     *  若当前是数字键盘已直出的数字前缀（如已输入 13，点选 1314520），先删掉已输入的 13 再整条上屏。 */
+    private fun commitPhraseSuggestion(text: String) {
+        if (text.isEmpty()) return
+        DevicesUtils.tryPlayKeyDown()
+        DevicesUtils.tryVibrate(this)
+        val numPrefixLen = if (numberPhrasePrefix.isNotEmpty() && text.startsWith(numberPhrasePrefix)) numberPhrasePrefix.length else 0
+        numberPhrasePrefix = ""
+        resetToIdleState()
+        val out = StringUtils.converted2FlowerTypeface(text)
+        rememberCommitted(out)
+        if (numPrefixLen > 0) {
+            service.replaceAllTextRange(text, numPrefixLen, 0)
+        } else {
+            service.commitText(out)
+        }
+        runCatching { InputStats.onCommit(out) }
+        service.finishComposingText()
+        updateCandidateBar()
+    }
 
     /** 九键左侧栏点击拼音：选中当前段的某个备选拼音并推进到下一段，刷新顶部与左侧栏 */
     fun selectT9Syllable(position: Int) {
@@ -908,7 +1095,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
             initView(context)
             if (extra != null) {
-                DataBaseKT.instance.phraseDao().deleteByContent(extra.content)
+                // 不在打开编辑时删除旧记录：改到点「保存」时才替换，点关闭取消不会误删。
                 mAddPhrasesLayout.setExtraData(extra)
             } else {
                 mAddPhrasesLayout.clearPhrasesContent()
@@ -917,6 +1104,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             onSettingsMenuClick(this, skbMenuMode)
         }
         mSkbCandidatesBarView.initMenuView()
+        refreshPhraseSuggestBar()
     }
 
     fun selectPrefix(position: Int) {
@@ -965,15 +1153,43 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity.start(service, route)
     }
 
+    /** 关闭常用语/剪贴板编辑：丢弃未保存内容并回到对应列表，不删除原记录。 */
+    private fun cancelAddPhrasesEdit() {
+        val wasClipboard = isClipboardEditing
+        isClipboardEditing = false
+        isAddPhrases = false
+        clipboardEditSave = null
+        initView(context)
+        onSettingsMenuClick(if (wasClipboard) SkbMenuMode.ClipBoard else SkbMenuMode.Phrases)
+        mSkbCandidatesBarView.initMenuView()
+    }
+
+    /** 点击编辑面板「保存」：常用语保存后回常用语列表；剪贴板沿用原回调切回剪贴板。 */
+    private fun saveAddPhrasesFromButton() {
+        if (isClipboardEditing) {
+            mAddPhrasesLayout.addPhrasesHandle()
+            return
+        }
+        val ok = mAddPhrasesLayout.addPhrasesHandle()
+        if (ok) {
+            isAddPhrases = false
+            initView(context)
+            onSettingsMenuClick(SkbMenuMode.Phrases)
+            mSkbCandidatesBarView.initMenuView()
+        }
+    }
+
     private fun sendKeyEvent(keyCode: Int) {
         if (isAddPhrases) {
             val wasClipboardEditing = isClipboardEditing
-            mAddPhrasesLayout.sendKeyEvent(keyCode)
-            // 剪贴板编辑的回调里已经自行切回剪贴板面板，这里不能再按常用语回车流程覆盖成常用语面板
-            if (keyCode == KeyEvent.KEYCODE_ENTER && !wasClipboardEditing) {
-                isAddPhrases = false
-                initView(context)
-                onSettingsMenuClick(SkbMenuMode.Phrases)
+            if (keyCode == KeyEvent.KEYCODE_ENTER) {
+                saveAddPhrasesFromButton()
+            } else {
+                mAddPhrasesLayout.sendKeyEvent(keyCode)
+            }
+            // 兜底：旧路径里非剪贴板常用语回车后如果仍停在编辑态（空白内容未保存），不回列表。
+            if (keyCode == KeyEvent.KEYCODE_ENTER && !wasClipboardEditing && !isAddPhrases && clipboardEditSave == null) {
+                // 已由 saveAddPhrasesFromButton 切回常用语列表，此处无需重复操作。
             }
         } else {
             when (keyCode) {
@@ -1000,8 +1216,18 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         else {
             val out = StringUtils.converted2FlowerTypeface(text)
             rememberCommitted(out)
+            DecoderEngine.noteCommitted(out)
             service.commitText(out)
+            runCatching { InputStats.onCommit(out) }
         }
+    }
+
+    /** 剪贴板点选专用：直接上屏，不走 chooseAndUpdate（避免误选候选并把剪贴板面板切回主键盘）。 */
+    fun commitClipboardText(text: String) {
+        if (text.isEmpty()) return
+        val out = StringUtils.converted2FlowerTypeface(text)
+        rememberCommitted(out)
+        service.commitText(out)
     }
 
     private fun commitPairSymbol(text: String) {
@@ -1044,7 +1270,15 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         val showInInput = InputModeSwitcher.isEnglish ||
                 (InputModeSwitcher.isChinese && appPrefs.input.pinyinInInput.getValue())
         if (!showInInput) return
-        if (comp.isNotEmpty()) setComposingText(comp) else service.finishComposingText()
+        if (comp.isNotEmpty()) {
+            setComposingText(comp)
+        } else {
+            // 组字串删到空：必须先清空输入框中的 composing 区域再结束组字。
+            // finishComposingText() 会把旧组字内容提交成普通文字，导致英文删一个字母删不掉、
+            // 要按两次退格；setComposingText("") 才会真正移除这段未上屏文本。
+            setComposingText("")
+            service.finishComposingText()
+        }
     }
 
     private fun commitDecInfoText(resultText: String?) {
@@ -1055,6 +1289,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         } else {
             val out = StringUtils.converted2FlowerTypeface(resultText)
             rememberCommitted(out)
+            DecoderEngine.noteCommitted(out)
             service.commitText(out)
             if (InputModeSwitcher.isEnglish){
                 service.finishComposingText()
@@ -1076,7 +1311,8 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
             val env = EnvironmentSingleton.instance
             env.systemNavbarWindowsBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            val fullDisplayEnable = appPrefs.internal.fullDisplayKeyboardEnable.getValue()
+            val fullDisplayEnable = appPrefs.internal.fullDisplayKeyboardEnable.getValue() &&
+                    !FullDisplayConflict.shouldSuppressOwnBar(context)
             mLlKeyboardBottomHolder.minimumHeight = when {
                 env.keyboardModeFloat -> 0
                 fullDisplayEnable -> env.heightForFullDisplayBar + env.systemNavbarWindowsBottom
@@ -1091,6 +1327,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         selStart = editorInfo.initialSelStart.coerceAtLeast(0)
         selEnd = editorInfo.initialSelEnd.coerceAtLeast(0)
         recentCommittedText.clear()
+        numberPhrasePrefix = ""
         // 切换输入框（焦点切换）→ 取消未决的三空格翻译，避免触发时翻错输入框内容
         cancelPendingTranslate()
         InputModeSwitcher.requestInputWithSkb(editorInfo)
@@ -1119,14 +1356,16 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     fun onWindowHidden() {
         // 键盘隐藏 → 取消未决的三空格翻译
         cancelPendingTranslate()
+        numberPhrasePrefix = ""
         if (isClipboardEditing) {
             isClipboardEditing = false
             isAddPhrases = false
             clipboardEditSave = null
             initView(context)
         } else if (isAddPhrases) {
-            isAddPhrases = false
+            // 切走/隐藏键盘时自动保存（空白内容不会保存，也不会误删旧常用语）
             mAddPhrasesLayout.addPhrasesHandle()
+            isAddPhrases = false
             initView(context)
         }
         KeyboardManager.instance.switchKeyboard()

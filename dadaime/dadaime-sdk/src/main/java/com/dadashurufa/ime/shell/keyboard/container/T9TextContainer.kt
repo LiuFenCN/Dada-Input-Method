@@ -68,25 +68,9 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
     private var mPrefixIsPinyin: Boolean = false
     // 键盘、候选词界面上符号(T9左侧、手写右侧)、候选拼音ListView
     private val mRVLeftPrefix : SwipeRecyclerView = inflate(getContext(), R.layout.sdk_view_rv_prefix, null) as SwipeRecyclerView
-    private val mLlAddSymbol : LinearLayout = LinearLayout(context).apply{
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT).apply { margin = (dp(20)) }
-        gravity = Gravity.CENTER
-    }
-
     init {
         mSkbValue = skbValue
-        val ivAddSymbol = ImageView(context).apply {
-            setPadding(dp(5))
-            setImageResource(R.drawable.ic_menu_setting)
-            drawable.setTint(ThemeManager.activeTheme.keyTextColor)
-        }
-        ivAddSymbol.setOnClickListener { _:View ->
-            val arguments = Bundle()
-            arguments.putInt("type", if(skbValue == InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER) 1 else 0)
-            AppUtil.launchSettingsToPrefix(context!!, arguments)
-        }
-        mLlAddSymbol.addView(ivAddSymbol)
+        // 已移除侧边栏旧设置齿轮 footer，侧边只保留符号/音节本身，避免误入旧原生设置。
         mSideSymbolsPinyin =  if(skbValue == InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER) DataBaseKT.instance.sideSymbolDao().getAllSideSymbolNumber()
                 else DataBaseKT.instance.sideSymbolDao().getAllSideSymbolPinyin()
     }
@@ -111,15 +95,22 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
     private fun updateKeyboardView() {
         val softKeyboard = mMajorView!!.getSoftKeyboard()
         val softKeySymbolHolder = softKeyboard.getKeyByCode(InputModeSwitcher.USER_KEYCODE_LEFT_SYMBOL) ?: return
-        val prefixLayoutParams = LayoutParams(softKeySymbolHolder.width(), LayoutParams.MATCH_PARENT)
-        prefixLayoutParams.setMargins(
-            softKeyboard.keyXMargin,
-            softKeySymbolHolder.mTop + softKeyboard.keyYMargin,
-            softKeyboard.keyXMargin,
-            EnvironmentSingleton.instance.skbHeight - softKeySymbolHolder.mBottom + softKeyboard.keyYMargin
-        )
+        val keyXMargin = softKeyboard.keyXMargin
+        val keyYMargin = softKeyboard.keyYMargin
+        // ConstraintLayout 下无约束子 View 会忽略 margin 直接贴 (0,0) 并按占位键完整宽度测量，
+        // 而左侧栏真实键帽两侧/上下各有 keyMargin 内缩，导致 RecyclerView 比键帽宽一圈、
+        // 选中项的高亮块向左/右溢出 UI 区域。这里直接把 RecyclerView 对齐到键帽可见矩形。
+        val rvWidth = (softKeySymbolHolder.width() - keyXMargin * 2).coerceAtLeast(0)
+        val rvHeight = (softKeySymbolHolder.height() - keyYMargin * 2).coerceAtLeast(0)
+        val prefixLayoutParams = LayoutParams(rvWidth, rvHeight).apply {
+            startToStart = LayoutParams.PARENT_ID
+            topToTop = LayoutParams.PARENT_ID
+            leftMargin = softKeySymbolHolder.mLeft + keyXMargin
+            topMargin = softKeySymbolHolder.mTop + keyYMargin
+        }
         val prefixLayoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false)
         mRVLeftPrefix.setLayoutManager(prefixLayoutManager)
+        mRVLeftPrefix.clipToPadding = true
         if (mRVLeftPrefix.parent != null) {
             val parent = mRVLeftPrefix.parent as ViewGroup
             parent.removeView(mRVLeftPrefix)
@@ -178,16 +169,10 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
             )
             items = sorted.map { it.first }.toTypedArray()
             clickTargets = sorted.map { it.second }.toTypedArray()
-            if (mRVLeftPrefix.footerCount > 0) {
-                mRVLeftPrefix.removeFooterView(mLlAddSymbol)
-            }
         } else {
-            // 无拼音可选：左栏只显示侧边符号（绝不显示候选词）；候选词在候选栏中点选
+            // 无拼音可选：左栏只显示侧边符号（绝不显示候选词、不挂旧设置齿轮）；候选词在候选栏中点选
             items = mSideSymbolsPinyin.map { it.symbolKey }.toTypedArray()
             clickTargets = emptyArray()
-            if (mRVLeftPrefix.footerCount <= 0) {
-                mRVLeftPrefix.addFooterView(mLlAddSymbol)
-            }
         }
         // 派发用【本次构建的局部快照】，不读可变字段：字段可能在下一帧才更新，
         // 而旧 ViewHolder 还显示着上一批内容，那一次点击就会把新目标配到旧文字上。

@@ -1,84 +1,132 @@
 package com.dadashurufa.ime.shell.view
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.view.setPadding
+import com.dadashurufa.ime.DecoderNative
+import com.dadashurufa.ime.engine.util.LX17PinYinUtils
+import com.dadashurufa.ime.engine.util.T9PinYinUtils
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.data.theme.Theme
 import com.dadashurufa.ime.shell.data.theme.ThemeManager
 import com.dadashurufa.ime.shell.database.DataBaseKT
 import com.dadashurufa.ime.shell.database.entry.Phrase
-import com.dadashurufa.ime.DecoderNative
-import com.dadashurufa.ime.shell.manager.InputModeSwitcher
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
+import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.view.widget.ImeEditText
-import com.dadashurufa.ime.engine.util.LX17PinYinUtils
-import com.dadashurufa.ime.engine.util.T9PinYinUtils
 import splitties.dimensions.dp
-import splitties.views.dsl.core.add
-import splitties.views.dsl.core.lParams
-import splitties.views.dsl.core.matchParent
-import splitties.views.dsl.core.wrapContent
 
-class EditPhrasesView(context: Context) : LinearLayout(context){
+/**
+ * 常用语 / 剪贴板文字编辑面板。
+ * 20261228 重做：键盘同款圆角卡片 + 顶部标题/关闭/保存按钮，内容输入框独立圆角底；
+ * 不再显示旧版「快捷输入是拼音首字母前四位」提示与快捷码框（触发改为常用语前几个字匹配，
+ * 快捷码仍后台自动生成写入数据库，兼容旧数据）。关闭按钮可取消并返回列表，编辑旧常用语时
+ * 直到点保存才替换旧记录，取消不会误删。
+ */
+class EditPhrasesView(context: Context) : LinearLayout(context) {
 
-    private var mEtPhrases: ImeEditText
-    private var mEtPhrasesQuickCode:ImeEditText
-    private var mEtPhrasesTips:TextView
-    private var mTvClipboardTips:TextView
-    private var llTipContainer: LinearLayout
+    private val mEtPhrases: ImeEditText
+    private val mEtPhrasesQuickCode: ImeEditText
+    private val mTvClipboardTips: TextView
+    private val mTitleView: TextView
+    private val mCloseBtn: ImageView
+    private val mSaveBtn: TextView
+    private val mCard: LinearLayout
+
     private var watcherReady = false
     private var isClipboardEdit = false
+    private var editingContent: String? = null
+
     var onClipboardSave: ((String) -> Unit)? = null
+    var onCancel: (() -> Unit)? = null
+    var onSaveClick: (() -> Unit)? = null
+
     init {
         orientation = VERTICAL
+        setPadding(dp(8), dp(6), dp(8), dp(8))
+
+        mCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+        }
+
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36)
+        }
+        mTitleView = TextView(context).apply {
+            text = "添加常用语"
+            textSize = 15f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            maxLines = 1
+        }
+        mCloseBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_menu_close)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            contentDescription = "关闭"
+            setOnClickListener { onCancel?.invoke() }
+        }
+        mSaveBtn = TextView(context).apply {
+            text = "保存"
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(dp(16), 0, dp(16), 0)
+            setOnClickListener { onSaveClick?.invoke() }
+        }
+        header.addView(mTitleView, LayoutParams(0, dp(34), 1f))
+        header.addView(mCloseBtn, LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(8) })
+        header.addView(mSaveBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
+        mCard.addView(header)
+
         mTvClipboardTips = TextView(context).apply {
-            text = "编辑剪贴板内容，回车保存"
-            setPadding(dp(10), dp(4), dp(10), dp(2))
+            text = "编辑剪贴板内容，点保存完成"
             textSize = 12f
             visibility = GONE
         }
-        mEtPhrasesTips = TextView(context).apply {
-            setText(R.string.add_phrases_input_tips)
-            setPadding(dp(5))
-            textSize = 12f
-        }
-        // ⚠️ 快捷码框【只能】用 hint，不能再 setText(tips)：
-        // 之前这里 setText 了与左侧提示 TextView 相同的一句话，一旦内容区是纯数字/标点
-        // （`pinyinHead` 会丢弃它们返回空）就不覆盖 ⇒ 那句提示文案会被当成快捷码存进去。
+        // 隐藏的快捷码输入框：只作为后台自动生成/读写兼容字段，不再展示给用户。
         mEtPhrasesQuickCode = ImeEditText(context).apply {
-            setHint(R.string.add_phrases_code_hint)
-            setPadding(dp(5))
             background = null
-            isCursorVisible = true
-            isFocusable = true
-            isFocusableInTouchMode = true
-            inputType
+            inputType = InputType.TYPE_CLASS_TEXT
             textSize = 12f
+            visibility = GONE
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-       llTipContainer = LinearLayout(context)
-        llTipContainer.add(mEtPhrasesTips, lParams(weight = 0f))
-        llTipContainer.add(mEtPhrasesQuickCode, lParams(weight = 1f))
         mEtPhrases = ImeEditText(context).apply {
-            background = null
             isCursorVisible = true
             isFocusable = true
             isFocusableInTouchMode = true
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP or Gravity.START
             textSize = 16f
-            minLines = 3
-            setPadding(dp(10))
-            setHint(R.string.add_phrases_input_hint)
+            minLines = 2
+            maxLines = 4
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setHint("输入常用语内容（输入前 3 个字即可触发）")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setTextIsSelectable(false)
         }
-        add(mTvClipboardTips, lParams(width = matchParent, height = wrapContent))
-        add(llTipContainer, lParams(width = matchParent,height = wrapContent, weight = 0f))
-        add(mEtPhrases, lParams(width = matchParent,height = wrapContent, weight = 1f))
+        mCard.addView(mTvClipboardTips, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        mCard.addView(mEtPhrases, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+        addView(mCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        updateTheme(ThemeManager.activeTheme)
     }
 
     fun handleAddPhrasesView() {
@@ -89,17 +137,10 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(editable: Editable) {
-                // 剪贴板编辑模式不需要快捷码，也别改隐藏的快捷码框（会触发无谓重绘/焦点异常）
                 if (isClipboardEdit) return
-                // 【许可替换】原 `PinyinHelper.getPinYinHeadChar`（pinyin4j，GPL-2.0）
-                // 已由自研 Rust 核 `DecoderNative.pinyinHead` 等效替代（行为对齐：
-                // 汉字取读音首字母、字母原样保留、标点数字丢弃、截断 4 个）。
-                //
-                // 【无条件同步】此前只在结果非空时才写入 ⇒ 内容被删空、或只剩数字标点时
-                // 快捷码框会残留上一次的值，下一次提交就把过期/错误的码存进去了。
+                // 后台自动码：仅兼容旧数据，不再作为常用语触发依据（触发按内容前几个字）。
                 val src = editable.toString()
                 val code = DecoderNative.pinyinHeadSafe(src, 4)
-                android.util.Log.i("EditPhrases", "autoCode src='$src' -> '$code'")
                 mEtPhrasesQuickCode.setText(code)
                 mEtPhrasesQuickCode.setSelection(code.length)
             }
@@ -108,97 +149,113 @@ class EditPhrasesView(context: Context) : LinearLayout(context){
 
     fun clearPhrasesContent() {
         isClipboardEdit = false
-        llTipContainer.visibility = VISIBLE
+        editingContent = null
+        mTitleView.text = "添加常用语"
         mTvClipboardTips.visibility = GONE
-        mEtPhrasesQuickCode.visibility = VISIBLE
-        mEtPhrasesTips.visibility = VISIBLE
-        mEtPhrases.setHint(R.string.add_phrases_input_hint)
+        mEtPhrases.setHint("输入常用语内容（输入前 3 个字即可触发）")
+        mEtPhrases.background?.let { /* 由 updateTheme 统一设置 */ }
         mEtPhrases.setText("")
         mEtPhrasesQuickCode.setText("")
     }
 
-    /** 切换到「编辑剪贴板条目」模式：只显示正文输入框，回车保存。 */
+    fun setExtraData(extra: Phrase) {
+        isClipboardEdit = false
+        editingContent = extra.content
+        mTitleView.text = "编辑常用语"
+        mTvClipboardTips.visibility = GONE
+        mEtPhrases.setHint("输入常用语内容（输入前 3 个字即可触发）")
+        mEtPhrases.setText(extra.content)
+        mEtPhrases.setSelection(extra.content.length)
+        mEtPhrasesQuickCode.setText(extra.qwerty)
+        mEtPhrasesQuickCode.setSelection(extra.qwerty.length)
+    }
+
+    /** 切换到「编辑剪贴板条目」模式：只显示正文输入框，点保存或回车完成。 */
     fun startClipboardEdit(initial: String) {
         isClipboardEdit = true
-        // 编辑剪贴板条目只保留正文输入框：快捷码提示条整块隐藏，且隐藏快捷码输入框本身，
-        // 避免复用的常用语布局里残留「快捷输入框」看起来莫名其妙。
-        llTipContainer.visibility = GONE
-        mEtPhrasesTips.visibility = GONE
-        mEtPhrasesQuickCode.visibility = GONE
+        editingContent = null
+        mTitleView.text = "编辑剪贴板"
+        mTvClipboardTips.visibility = GONE
         mEtPhrasesQuickCode.setText("")
-        mTvClipboardTips.visibility = VISIBLE
-        mTvClipboardTips.setTextColor(ThemeManager.activeTheme.keyTextColor)
-        mEtPhrases.setHint("编辑剪贴板内容，回车保存")
+        mEtPhrases.setHint("编辑剪贴板内容，点保存或回车完成")
         mEtPhrases.setText(initial)
         mEtPhrases.setSelection(initial.length)
         mEtPhrases.requestFocus()
     }
 
-    fun addPhrasesHandle() {
+    /** 保存当前编辑；返回是否实际保存（空白内容不保存，编辑框保持打开）。 */
+    fun addPhrasesHandle(): Boolean {
         if (isClipboardEdit) {
             val content = mEtPhrases.text.toString().trim()
             onClipboardSave?.invoke(content)
-            return
+            return true
         }
-        val content = mEtPhrases.text.toString()
-        if(content.isNotBlank()) {
-            val pinYinHeadChar  = mEtPhrasesQuickCode.text.toString()
-            val pinYinHeadT9 = pinYinHeadChar.map { T9PinYinUtils.pinyin2T9Key(it)}.joinToString("")
-            val pinYinHeadLX17 = pinYinHeadChar.map { LX17PinYinUtils.pinyin2Lx17Key(it)}.joinToString("")
-            val phrase =  Phrase(content = content, t9 = pinYinHeadT9, qwerty = pinYinHeadChar, lx17 = pinYinHeadLX17)
-            DataBaseKT.instance.phraseDao().insert(phrase)
-            // 【修复】这里此前**只写 Room 表**（供本面板的列表显示），而打字时的常用语联想
-            // 走的是 `PhraseStore`（见 `DecoderEngine.phraseCandidatesFor`）⇒ 在键盘上加的常用语
-            // **永远不会出现在候选里**（用户报"手机的常用语没有自动关联到输入"）。
-            // 双写：Room 保留给本面板列表，PhraseStore 负责输入联想。
-            com.dadashurufa.ime.engine.PhraseStore.add(content, pinYinHeadChar)
-            android.util.Log.i("EditPhrases", "add content='$content' code='$pinYinHeadChar' (Room+PhraseStore)")
-            KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
+        val content = mEtPhrases.text.toString().trim()
+        if (content.isBlank()) return false
+        val pinYinHeadChar = mEtPhrasesQuickCode.text.toString().ifBlank {
+            DecoderNative.pinyinHeadSafe(content, 4)
         }
+        val pinYinHeadT9 = pinYinHeadChar.map { T9PinYinUtils.pinyin2T9Key(it) }.joinToString("")
+        val pinYinHeadLX17 = pinYinHeadChar.map { LX17PinYinUtils.pinyin2Lx17Key(it) }.joinToString("")
+        // 编辑旧常用语：只有真正保存时才替换旧记录；取消/关掉输入框不会误删。
+        val old = editingContent
+        if (old != null) {
+            DataBaseKT.instance.phraseDao().deleteByContent(old)
+            com.dadashurufa.ime.engine.PhraseStore.removeByText(old)
+        }
+        val phrase = Phrase(content = content, t9 = pinYinHeadT9, qwerty = pinYinHeadChar, lx17 = pinYinHeadLX17)
+        DataBaseKT.instance.phraseDao().insert(phrase)
+        com.dadashurufa.ime.engine.PhraseStore.add(content, pinYinHeadChar)
+        editingContent = content
+        android.util.Log.i("EditPhrases", "add content='$content' code='$pinYinHeadChar' (Room+PhraseStore)")
+        KeyboardManager.instance.switchKeyboard(InputModeSwitcher.skbImeLayout)
+        return true
     }
 
-    fun setExtraData(extra:Phrase) {
-        val content = extra.content
-        val qwerty = extra.qwerty
-        mEtPhrases.setText(content)
-        mEtPhrases.setSelection(content.length)
-        mEtPhrasesQuickCode.setText(qwerty)
-        mEtPhrasesQuickCode.setSelection(qwerty.length)
-    }
-
-    fun commitText(text:String) {
-        val currentView = if(mEtPhrasesQuickCode.isFocused)mEtPhrasesQuickCode else mEtPhrases
-        currentView.commitText(text)
+    fun commitText(text: String) {
+        mEtPhrases.commitText(text)
     }
 
     fun sendKeyEvent(keyCode: Int) {
-        val currentView = if(mEtPhrasesQuickCode.isFocused)mEtPhrasesQuickCode else mEtPhrases
-        when(keyCode){
-            KeyEvent.KEYCODE_DEL ->{
-                currentView.onKeyDown(keyCode, KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-                currentView.onKeyUp(keyCode, KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        when (keyCode) {
+            KeyEvent.KEYCODE_DEL -> {
+                mEtPhrases.onKeyDown(keyCode, KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                mEtPhrases.onKeyUp(keyCode, KeyEvent(KeyEvent.ACTION_UP, keyCode))
             }
-            KeyEvent.KEYCODE_ENTER ->{
-                addPhrasesHandle()
-            }
+            KeyEvent.KEYCODE_ENTER -> addPhrasesHandle()
             else -> {
                 val unicodeChar: Char = KeyEvent(KeyEvent.ACTION_DOWN, keyCode).unicodeChar.toChar()
-                if (unicodeChar != Character.MIN_VALUE)currentView.commitText(unicodeChar.toString())
+                if (unicodeChar != Character.MIN_VALUE) mEtPhrases.commitText(unicodeChar.toString())
             }
         }
     }
 
     fun updateTheme(theme: Theme) {
-        val keyTextColor = ThemeManager.activeTheme.keyTextColor
+        val keyText = theme.keyTextColor
         setBackgroundColor(theme.barColor)
-        mEtPhrases.background = GradientDrawable().apply {
-            setColor(ThemeManager.activeTheme.keyBackgroundColor)
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = ThemeManager.prefs.keyRadius.getValue().toFloat()
+        mCard.background = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(DadaKeyboardSkin.tileFill(theme, false))
+            setStroke(dp(1), DadaKeyboardSkin.withAlpha(keyText, 0x14))
         }
-        mEtPhrases.setTextColor(keyTextColor)
-        mEtPhrases.setHintTextColor(keyTextColor)
-        mEtPhrasesTips.setTextColor(keyTextColor)
-        mEtPhrasesQuickCode.setTextColor(keyTextColor)
+        mTitleView.setTextColor(keyText)
+        mCloseBtn.setImageTintList(ColorStateList.valueOf(DadaKeyboardSkin.withAlpha(keyText, 0xCC)))
+        mCloseBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(DadaKeyboardSkin.withAlpha(keyText, 0x14))
+        }
+        mSaveBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(15).toFloat()
+            setColor(theme.accentKeyBackgroundColor)
+        }
+        mSaveBtn.setTextColor(theme.accentKeyTextColor)
+        mEtPhrases.background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(DadaKeyboardSkin.keySurface(theme))
+            setStroke(dp(1), DadaKeyboardSkin.withAlpha(keyText, 0x16))
+        }
+        mEtPhrases.setTextColor(keyText)
+        mEtPhrases.setHintTextColor(DadaKeyboardSkin.mutedText(theme))
+        mTvClipboardTips.setTextColor(DadaKeyboardSkin.mutedText(theme))
     }
 }

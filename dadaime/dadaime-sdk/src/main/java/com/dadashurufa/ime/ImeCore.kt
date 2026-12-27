@@ -45,6 +45,15 @@ object ImeCore {
     /** 设置/取消本机为主设备（主设备词库为权威源）。 */
     external fun setMaster(master: Boolean): Boolean
 
+    /** 蓝牙同步隧道：登记某蓝牙 MAC 在本机的本地 TCP 隧道端口。 */
+    external fun registerBtTunnel(mac: String, port: Int): Boolean
+
+    /** 蓝牙同步隧道：登记本机蓝牙地址（配对回传走蓝牙通道时携带）。 */
+    external fun setBtLocalAddr(mac: String): Boolean
+
+    /** 蓝牙同步隧道：登记刚接入的 RFCOMM 来源设备 MAC（供配对请求识别对端地址）。 */
+    external fun pushBtIncomingPeer(mac: String): Boolean
+
     /** 设置配对口令并进入配对模式；口令少于 4 位返回 false。 */
     external fun enterPairing(code: String): Boolean
 

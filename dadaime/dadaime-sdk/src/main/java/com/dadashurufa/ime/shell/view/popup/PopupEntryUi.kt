@@ -6,6 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.ViewOutlineProvider
 import com.dadashurufa.ime.shell.data.theme.Theme
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
@@ -36,9 +37,11 @@ class PopupEntryUi(override val ctx: Context) : Ui {
         textView.text = text
     }
     fun setBackground( theme: Theme, radius: Float) {
+        // 按键预览气泡与键盘键帽统一材质：键帽表面色 + 主题文字色 + 极淡描边。
         root.background = GradientDrawable().apply {
             cornerRadius = radius
-            setColor(theme.popupBackgroundColor)
+            setColor(DadaKeyboardSkin.keySurface(theme))
+            setStroke(ctx.dp(1), DadaKeyboardSkin.withAlpha(theme.keyTextColor, 0x1C))
         }
         textView.setTextColor(theme.keyTextColor)
     }

@@ -65,22 +65,9 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
     /** 【哒哒输入法】上次渲染的左侧栏拼音内容缓存：内容未变化时跳过 adapter 重建
      *  （每键 setAdapter(null)+new PrefixAdapter 丢弃整个视图状态，是卡顿源之一）。 */
     private var lastPrefixs: Array<String>? = null
-    private val mLlAddSymbol : LinearLayout = LinearLayout(context).apply{
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { margin = (dp(20)) }
-        gravity = Gravity.CENTER
-    }
     init {
         initView(context)
-        val ivAddSymbol = ImageView(context).apply {
-            setPadding(dp(5))
-            setImageResource(R.drawable.ic_menu_setting)
-        }
-        ivAddSymbol.setOnClickListener { _:View ->
-            val arguments = Bundle()
-            arguments.putInt("type", 0)
-            AppUtil.launchSettingsToPrefix(context, arguments)
-        }
-        mLlAddSymbol.addView(ivAddSymbol)
+        // 已移除侧边栏底部的旧版设置齿轮：它跳入原生 SettingsActivity（旧样式）且返回落在旧原生设置首页。
         mSideSymbolsPinyin = DataBaseKT.instance.sideSymbolDao().getAllSideSymbolPinyin()
     }
 
@@ -208,11 +195,8 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
         lastPrefixs = prefixs
         val isPrefixs = prefixs.isNotEmpty()
         var display = prefixs
-        if (!isPrefixs) { // 无候选拼音时显示符号栏
+        if (!isPrefixs) { // 无候选拼音时显示符号栏（不再挂旧设置齿轮 footer）
             display = mSideSymbolsPinyin.map { it.symbolKey }.toTypedArray()
-            if (mRVLeftPrefix.footerCount <= 0) mRVLeftPrefix.addFooterView(mLlAddSymbol)
-        } else{
-            if (mRVLeftPrefix.footerCount > 0) mRVLeftPrefix.removeFooterView(mLlAddSymbol)
         }
         mRVLeftPrefix.setAdapter(null)
         mRVLeftPrefix.setOnItemClickListener{ _: View?, position: Int ->

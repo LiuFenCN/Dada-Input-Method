@@ -27,7 +27,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import com.dadashurufa.ime.DecoderNative
+import com.dadashurufa.ime.BtSync
 import com.dadashurufa.ime.ImeCore
+import com.dadashurufa.ime.engine.InputStats
 import com.dadashurufa.ime.engine.PhraseStore
 import com.dadashurufa.ime.engine.core.Kernel
 import com.dadashurufa.ime.shell.BuildConfig
@@ -240,16 +242,33 @@ open class WebSettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 保留原有首次隐私确认 / 启用引导流程
+        // 保留首次隐私确认：不再跳旧原生 SettingsActivity，直接在当前 Web 壳弹窗确认
         val prefs = AppPrefs.getInstance()
         if (!prefs.internal.privacyPolicySure.getValue()) {
-            startActivity(Intent(this, SettingsActivity::class.java))
-            finish()
+            val policy = runCatching {
+                resources.openRawResource(R.raw.privacypolicy).bufferedReader().use { it.readText() }.take(1500)
+            }.getOrDefault("欢迎使用哒哒输入法。哒哒输入法不搜集、上传、分析用户任何信息。")
+            android.app.AlertDialog.Builder(this)
+                .setTitle("隐私政策与用户协议")
+                .setMessage(policy)
+                .setCancelable(false)
+                .setPositiveButton("同意并继续") { _, _ ->
+                    prefs.internal.privacyPolicySure.setValue(true)
+                    recreate()
+                }
+                .setNegativeButton("不同意并退出") { _, _ -> finish() }
+                .show()
             return
         }
         if (SetupActivity.shouldShowUp()) {
             startActivity(Intent(this, SetupActivity::class.java))
         }
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+            !BtSync.hasPermission(this)) {
+            requestPermissions(arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT), 0x0B7)
+        }
+        BtSync.start(this)
 
         val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
@@ -306,6 +325,16 @@ open class WebSettingsActivity : AppCompatActivity() {
         val route = intent?.getStringExtra(EXTRA_ROUTE)
         val suffix = if (!route.isNullOrBlank()) "#$route" else ""
         webView.loadUrl("file:///android_asset/settings/index.html$suffix")
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val route = intent?.getStringExtra(EXTRA_ROUTE)
+        if (!route.isNullOrBlank() && ::webView.isInitialized) {
+            val safe = route.replace("'", "").replace("\n", "").replace("\r", "")
+            webView.evaluateJavascript("(window.dadaGo ? window.dadaGo('$safe') : (location.hash = '#$safe'));", null)
+        }
     }
 
     override fun onResume() {
@@ -484,6 +513,15 @@ open class WebSettingsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 0x0B7) BtSync.start(this)
+    }
+
     inner class Bridge(private val activity: WebSettingsActivity) {
         private val prefs get() = AppPrefs.getInstance()
 
@@ -498,6 +536,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             "abc_space_auto_enable" to false,
             "emoji_input_enable" to true,
             "symbol_pair_input_enable" to true,
+            "key_press_sound_random" to true,
             "keyboard_balloon_show_enable" to false,
             "keyboard_double_input_pinyin_enable" to true,
             "keyboard_mnemonic_show_enable" to false,
@@ -512,7 +551,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             "key_border" to true,
             "follow_system_dark_mode" to true,
             // 全面屏 / 剪贴板 / 其他
-            "full_display_keyboard_enable" to true,
+            "full_display_keyboard_enable" to false,
             "clipboard_enable" to true,
             "clipboard_suggestion" to true,
             "clipboard_sync" to true,
@@ -536,6 +575,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             // 按键反馈
             "key_press_vibration_amplitude" to 0,
             "key_press_sound_volume" to 0,
+            // 辅助码方案：0=关闭，1..8
+            "input_aux_code_scheme" to 0,
         )
         private val stringKeys = listOf(
             "page_key_mode" to "NONE",
@@ -605,6 +646,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             val dp = sp.getString("double_pinyin_schema_mode", DoublePinyinSchemaMode.flypy.name)
                 ?: DoublePinyinSchemaMode.flypy.name
             val scheme = when {
+                CustomConstant.isT14DoubleSchema(rime) -> "double14"
                 CustomConstant.isT9DoubleSchema(rime) -> "double9"
                 rime == CustomConstant.SCHEMA_ZH_QWERTY -> "full"
                 rime.startsWith(CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY) &&
@@ -677,6 +719,12 @@ open class WebSettingsActivity : AppCompatActivity() {
                     if (key in kernelOptionKeys) {
                         Kernel.nativeUpdateImeOption()
                     }
+                    if (key == "input_aux_code_scheme") {
+                        try {
+                            Kernel.refreshAuxScheme()
+                        } catch (_: Throwable) {
+                        }
+                    }
                     if (key == "ime_hide_icon_enable") {
                         val hide = sp.getBoolean("ime_hide_icon_enable", false)
                         val componentName = ComponentName(packageName, LauncherActivity::class.java.name)
@@ -727,6 +775,13 @@ open class WebSettingsActivity : AppCompatActivity() {
                             DoublePinyinSchemaMode.flypy.name
                         )
                     )
+                    "double14" -> Pair(
+                        InputModeSwitcher.MASK_SKB_LAYOUT_14_PINYIN,
+                        CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY + sp.getString(
+                            "double_pinyin_schema_mode",
+                            DoublePinyinSchemaMode.flypy.name
+                        )
+                    )
                     "t9" -> Pair(
                         InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN,
                         CustomConstant.SCHEMA_ZH_T9
@@ -769,12 +824,19 @@ open class WebSettingsActivity : AppCompatActivity() {
                     CustomConstant.SCHEMA_ZH_T9
                 ) ?: ""
                 val t9Double = CustomConstant.isT9DoubleSchema(curRime)
+                val t14Double = CustomConstant.isT14DoubleSchema(curRime)
                 InputModeSwitcher.switchModeForSetting(
                     Pair(
-                        if (t9Double) InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
-                        else InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN,
-                        if (t9Double) CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
-                        else CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+                        when {
+                            t9Double -> InputModeSwitcher.MASK_SKB_LAYOUT_T9_PINYIN
+                            t14Double -> InputModeSwitcher.MASK_SKB_LAYOUT_14_PINYIN
+                            else -> InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN
+                        },
+                        when {
+                            t9Double -> CustomConstant.SCHEMA_ZH_T9_DOUBLE_FLYPY + mode.name
+                            t14Double -> CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY + mode.name
+                            else -> CustomConstant.SCHEMA_ZH_DOUBLE_FLYPY + mode.name
+                        }
                     )
                 )
                 try {
@@ -801,6 +863,14 @@ open class WebSettingsActivity : AppCompatActivity() {
         fun phraseAdd(text: String, keyword: String): Boolean {
             return onUi {
                 PhraseStore.add(text, keyword)
+                // 双写 Room，保证「常用语」面板（读 Room）与设置页（读 PhraseStore）一致，重启合并不丢不回流
+                val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.phraseDao()
+                val kw = keyword.trim().ifEmpty { PhraseStore.all().lastOrNull { it.text == text.trim() }?.keyword.orEmpty() }
+                if (kw.isNotEmpty()) {
+                    val t9 = kw.map { com.dadashurufa.ime.engine.util.T9PinYinUtils.pinyin2T9Key(it.lowercaseChar()) }.joinToString("")
+                    dao.deleteByContent(text.trim())
+                    dao.insert(com.dadashurufa.ime.shell.database.entry.Phrase(content = text.trim(), t9 = t9, qwerty = kw, lx17 = ""))
+                }
                 true
             } ?: false
         }
@@ -808,22 +878,141 @@ open class WebSettingsActivity : AppCompatActivity() {
         @JavascriptInterface
         fun phraseUpdate(index: Int, text: String, keyword: String): Boolean {
             return onUi {
-                PhraseStore.update(index, text, keyword)
-                true
+                val old = PhraseStore.all().getOrNull(index)
+                if (old != null) doPhraseUpdate(old.text, text, keyword) else false
             } ?: false
+        }
+
+        @JavascriptInterface
+        fun phraseUpdateText(oldText: String, text: String, keyword: String): Boolean {
+            return onUi {
+                doPhraseUpdate(oldText, text, keyword)
+            } ?: false
+        }
+
+        private fun doPhraseUpdate(oldText: String, text: String, keyword: String): Boolean {
+            val oldT = oldText.trim()
+            val newT = text.trim()
+            if (oldT.isEmpty() || newT.isEmpty()) return false
+            val ok = PhraseStore.updateByText(oldT, newT, keyword)
+            val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.phraseDao()
+            dao.deleteByContent(oldT)
+            val kw = keyword.trim().ifEmpty { PhraseStore.all().firstOrNull { it.text == newT }?.keyword.orEmpty() }
+            if (kw.isNotEmpty()) {
+                val t9 = kw.map { com.dadashurufa.ime.engine.util.T9PinYinUtils.pinyin2T9Key(it.lowercaseChar()) }.joinToString("")
+                dao.deleteByContent(newT)
+                dao.insert(com.dadashurufa.ime.shell.database.entry.Phrase(content = newT, t9 = t9, qwerty = kw, lx17 = ""))
+            }
+            return ok
         }
 
         @JavascriptInterface
         fun phraseRemove(index: Int): Boolean {
             return onUi {
-                PhraseStore.removeAt(index)
-                true
+                val old = PhraseStore.all().getOrNull(index) ?: return@onUi false
+                doPhraseRemove(old.text)
             } ?: false
+        }
+
+        @JavascriptInterface
+        fun phraseRemoveText(text: String): Boolean {
+            return onUi {
+                doPhraseRemove(text)
+            } ?: false
+        }
+
+        private fun doPhraseRemove(text: String): Boolean {
+            val t = text.trim()
+            if (t.isEmpty()) return false
+            val removed = PhraseStore.removeByText(t)
+            runCatching {
+                com.dadashurufa.ime.shell.database.DataBaseKT.instance.phraseDao().deleteByContent(t)
+            }
+            return removed
         }
 
         @JavascriptInterface
         fun pinyinHead(text: String): String =
             runCatching { DecoderNative.pinyinHeadSafe(text, 4) }.getOrDefault("")
+
+        // ---------------- 侧栏常驻符号（原原生设置项迁入 Web 设置） ----------------
+
+        private val sideSymbolDefaults: Map<String, List<String>> = mapOf(
+            "pinyin" to listOf("，", "。", "？", "！", "……", "：", "；", "."),
+            "number" to listOf("%", "/", "-", "+", "*", "#", "@"),
+        )
+
+        private fun sideSymbolsOf(type: String): List<String> {
+            val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.sideSymbolDao()
+            val rows = if (type == "number") dao.getAllSideSymbolNumber() else dao.getAllSideSymbolPinyin()
+            return rows.map { it.symbolValue }
+        }
+
+        @JavascriptInterface
+        fun sideSymbolsList(): String {
+            val o = JSONObject()
+            val pinyin = runCatching { onUi { sideSymbolsOf("pinyin") } }.getOrNull() ?: sideSymbolDefaults["pinyin"]!!
+            val number = runCatching { onUi { sideSymbolsOf("number") } }.getOrNull() ?: sideSymbolDefaults["number"]!!
+            o.put("pinyin", JSONArray(pinyin))
+            o.put("number", JSONArray(number))
+            return o.toString()
+        }
+
+        @JavascriptInterface
+        fun sideSymbolsSave(type: String, symbolsJson: String): Boolean {
+            if (type != "pinyin" && type != "number") return false
+            val cleaned = LinkedHashSet<String>()
+            runCatching {
+                val arr = JSONArray(symbolsJson)
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i).trim()
+                    if (s.isNotEmpty() && s.length <= 6) cleaned.add(s)
+                    if (cleaned.size >= 12) break
+                }
+            }
+            return onUi {
+                try {
+                    val dao = com.dadashurufa.ime.shell.database.DataBaseKT.instance.sideSymbolDao()
+                    val other = if (type == "number") sideSymbolsOf("pinyin") else sideSymbolsOf("number")
+                    val toInsert = cleaned.filter { it !in other }
+                    dao.deleteAll(type)
+                    if (toInsert.isNotEmpty()) {
+                        dao.insertAll(toInsert.map {
+                            com.dadashurufa.ime.shell.database.entry.SideSymbol(it, it, type)
+                        })
+                    }
+                    KeyboardLoaderUtil.instance.clearKeyboardMap()
+                    KeyboardManager.instance.clearKeyboard()
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            } ?: false
+        }
+
+        @JavascriptInterface
+        fun sideSymbolsReset(type: String): Boolean {
+            val defs = sideSymbolDefaults[type] ?: return false
+            return sideSymbolsSave(type, JSONArray(defs).toString())
+        }
+
+        // ---------------- 输入统计（安卓端，与 Windows 同口径） ----------------
+
+        @JavascriptInterface
+        fun stats(): String = runCatching { InputStats.snapshotJson() }.getOrDefault("{}")
+
+        @JavascriptInterface
+        fun statsSetEnabled(on: Boolean): Boolean = runCatching {
+            InputStats.setEnabled(on)
+            InputStats.flush()
+            true
+        }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun statsClear(): Boolean = runCatching {
+            InputStats.clear()
+            true
+        }.getOrDefault(false)
 
         // ---------------- 主题 ----------------
 
@@ -929,7 +1118,33 @@ open class WebSettingsActivity : AppCompatActivity() {
         // ---------------- 设备配对 ----------------
 
         @JavascriptInterface
-        fun pairStatus(): String = runCatching { ImeCore.getSyncStatusFullSafe() }.getOrDefault("{}")
+        fun pairStatus(): String = runCatching {
+            val obj = JSONObject(ImeCore.getSyncStatusFullSafe())
+            val arr = obj.optJSONArray("devices") ?: JSONArray()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.optString("addr")?.let { if (it.isNotEmpty()) seen.add(it.uppercase()) }
+            }
+            val pairedArr = obj.optJSONArray("paired")
+            if (pairedArr != null) {
+                for (i in 0 until pairedArr.length()) {
+                    pairedArr.optJSONObject(i)?.optString("addr")?.let { if (it.isNotEmpty()) seen.add(it.uppercase()) }
+                }
+            }
+            BtSync.bondedDevices(activity).forEach { d ->
+                val addr = "bt:${d.mac.uppercase()}"
+                if (seen.add(addr)) {
+                    arr.put(JSONObject()
+                        .put("device_id", "bt-${d.mac.replace(":", "").lowercase()}")
+                        .put("device_name", d.name)
+                        .put("device_type", "蓝牙")
+                        .put("addr", addr)
+                        .put("port", 0))
+                }
+            }
+            obj.put("devices", arr)
+            obj.toString()
+        }.getOrDefault("{}")
 
         @JavascriptInterface
         fun pairSetName(name: String): Boolean =
@@ -954,10 +1169,18 @@ open class WebSettingsActivity : AppCompatActivity() {
             runCatching { ImeCore.exitPairingSafe() }.getOrDefault(false)
 
         @JavascriptInterface
-        fun pairWith(addr: String, port: Int, code: String): Boolean =
-            runCatching {
-                code.trim().length >= 4 && ImeCore.pairWithSafe(addr, port, code.trim())
-            }.getOrDefault(false)
+        fun pairWith(addr: String, port: Int, code: String): Boolean = runCatching {
+            val c = code.trim()
+            if (c.length < 4) return@runCatching false
+            if (addr.startsWith("bt:")) {
+                val app = activity.applicationContext
+                BtSync.start(app)
+                val mac = BtSync.macFromAddr(addr)
+                BtSync.ensureTunnel(app, mac) != null && ImeCore.pairWithSafe(addr, 0, c)
+            } else {
+                ImeCore.pairWithSafe(addr, port, c)
+            }
+        }.getOrDefault(false)
 
         @JavascriptInterface
         fun pairAccept(id: String): Boolean =
@@ -1097,7 +1320,10 @@ open class WebSettingsActivity : AppCompatActivity() {
             val ok = runCatching {
                 DecoderNative.removeUserDictEntrySafe(mode, key, word)
             }.getOrDefault(false)
-            if (ok) invalidateDictData()
+            if (ok) {
+                invalidateDictData()
+                com.dadashurufa.ime.engine.DecoderEngine.invalidateLearnedCache()
+            }
             return ok
         }
 
@@ -1107,6 +1333,7 @@ open class WebSettingsActivity : AppCompatActivity() {
                 DecoderNative.resetUserDictSafe()
                 DecoderNative.saveUserDictSafe()
                 invalidateDictData()
+                com.dadashurufa.ime.engine.DecoderEngine.invalidateLearnedCache()
                 true
             } catch (_: Throwable) {
                 false
@@ -1235,26 +1462,26 @@ open class WebSettingsActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openNative(page: String): Boolean {
-            val dest = when (page) {
-                "theme" -> R.id.themeFragment
-                "feedback" -> R.id.keyboardFeedbackFragment
-                "handwriting" -> R.id.handwritingSettingsFragment
-                "fulldisplay" -> R.id.fullDisplayKeyboardFragment
-                "clipboard" -> R.id.clipboardSettingsFragment
-                "pair" -> R.id.devicePairingFragment
-                "userdict" -> R.id.userDictSettingsFragment
-                "other" -> R.id.otherSettingsFragment
-                "about" -> R.id.aboutFragment
-                "input" -> R.id.inputSettingsFragment
-                "keyboard" -> R.id.keyboardSettingFragment
-                "phrases" -> R.id.phraseSettingsFragment
+            // 兼容旧方法名：不再启动任何原生 Fragment，只在当前 Web 壳内切换 hash 路由
+            val route = when (page) {
+                "theme" -> "/theme"
+                "feedback" -> "/feedback"
+                "handwriting" -> "/handwriting"
+                "fulldisplay" -> "/fulldisplay"
+                "clipboard" -> "/clipboard"
+                "pair" -> "/pair"
+                "userdict" -> "/userdict"
+                "other" -> "/other"
+                "about" -> "/about"
+                "input" -> "/input"
+                "keyboard" -> "/keyboard"
+                "phrases" -> "/phrases"
                 else -> return false
             }
             activity.runOnUiThread {
-                val intent = Intent(activity, SettingsActivity::class.java).apply {
-                    putExtra(SettingsActivity.EXTRA_DEST_ID, dest)
-                }
-                activity.startActivity(intent)
+                activity.webView.evaluateJavascript(
+                    "(window.dadaGo ? window.dadaGo('$route') : (location.hash = '#$route'));", null
+                )
             }
             return true
         }

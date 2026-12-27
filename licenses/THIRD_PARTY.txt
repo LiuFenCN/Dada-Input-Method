@@ -14,6 +14,7 @@ Dada Input Method — Third-Party Notices (desktop build)
 | `core.dict` / `core_rare.dict`  | jieba 词频、THUOCL、pinyin-data、phrase-pinyin-data、mapull（仅词表） |
 | `idiom/place/name/poem/tech.dict` | THUOCL 分类词表                                          |
 | `net.dict.yaml`                 | 项目自研（手工收录的网络热词）                             |
+| `slang.dict.yaml`               | 项目自研整理（公开 nbnhhsh 缩写翻译接口 + 人工补充）        |
 
 1) jieba 词频数据
    上游：https://github.com/fxsjy/jieba
@@ -202,3 +203,27 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---------------------------------------------------------------------
+辅助码表（aux_code.dict）来源
+---------------------------------------------------------------------
+
+1. 墨奇 / 鹤形 / 自然码 / 虎码首末 / 五笔前2 / 汉心码
+   来源：amzxyz/rime_wanxiang（https://github.com/amzxyz/rime_wanxiang）
+   文件：custom/aux_code.csv（分支 wanxiang）
+   许可：Creative Commons Attribution 4.0 International（CC BY 4.0）
+   处理：仅提取纯字母辅助码并重排为 aux_code.dict；未改动原码含义。
+
+2. 简单鹤辅助码
+   来源：ai-zhangjie/rime-JDhe（https://gitee.com/ai-zhangjie/rime-JDhe）
+   文件：cn_dicts/JDhe/JDhe.dict.yaml
+   许可：GPL-3.0（与本项目 AGPL-3.0 兼容）
+   处理：取单字音形码中双拼之后的部分作为辅助码。
+
+3. 仓颉首末辅助码
+   来源：gaboolic/rime-shuangpin-fuzhuma（https://github.com/gaboolic/rime-shuangpin-fuzhuma）
+   文件：cangjie5.dict.yaml（源自《五仓世纪》/惜缘/佛振，GPL）
+   许可：GPL（与本项目 AGPL-3.0 兼容）
+   处理：单字仓颉码取首、末字母。
+
+生成脚本：tools/dictgen/scripts/gen_aux_code.py

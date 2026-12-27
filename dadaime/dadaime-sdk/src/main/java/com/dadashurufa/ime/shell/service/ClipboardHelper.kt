@@ -61,6 +61,7 @@ object ClipboardHelper : OnPrimaryClipChangedListener {
         val item = Launcher.instance.context.clipboardManager.primaryClip?.getItemAt(0)
         val text = item?.takeIf { it.text?.isNotBlank() == true }?.text?.toString()
         if (isClipboardListening && text != null) {
+            clearConsumedKeepItems()
             val data = text.take(20000)
             DataBaseKT.instance.clipboardDao().insert(Clipboard(content = data))
             trimHistory()
@@ -154,10 +155,25 @@ object ClipboardHelper : OnPrimaryClipChangedListener {
 
     /** 写入剪贴板历史（含图片/文件条目），并裁剪超限旧条目（连带删除被裁剪条目的文件）。 */
     private fun insertHistory(uri: String?, content: String, type: Int) {
+        clearConsumedKeepItems()
         DataBaseKT.instance.clipboardDao().insert(
             Clipboard(content = content, type = type, uri = uri)
         )
         trimHistory()
+    }
+
+    /** 新复制到达时移除旧的固定（多为拆分片段）条目：用完即弃，避免历史越堆越多。 */
+    fun clearConsumedKeepItems() {
+        runCatching {
+            val dao = DataBaseKT.instance.clipboardDao()
+            val keep = dao.getAllKeep()
+            if (keep.isNotEmpty()) {
+                keep.forEach { item ->
+                    item.uri?.let { p -> runCatching { java.io.File(p).delete() } }
+                }
+                dao.deleteKeepItems()
+            }
+        }
     }
 
     /** 剪贴板历史超过上限时裁剪最旧条目；被裁剪的图片/文件条目同步删除本地缓存与公共副本，避免文件堆积。 */
@@ -179,11 +195,12 @@ object ClipboardHelper : OnPrimaryClipChangedListener {
         } catch (_: Exception) {}
     }
 
-    /** 清空剪贴板历史（保留置顶项）：先删除被清空条目的文件（缓存 + 公共副本），再清数据库。 */
+    /** 清空剪贴板历史：不再有置顶保留概念，全部清空并清理文件。 */
     fun clearHistoryExceptKeep() {
         try {
             val dao = DataBaseKT.instance.clipboardDao()
             dao.getAllNotKeep().forEach { deleteEntryFiles(it) }
+            dao.getAllKeep().forEach { deleteEntryFiles(it) }
             dao.deleteAllExceptKeep()
         } catch (_: Exception) {}
     }

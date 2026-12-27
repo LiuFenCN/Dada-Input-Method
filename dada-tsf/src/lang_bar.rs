@@ -904,7 +904,7 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
         // 不必再去翻注册表或 grep 日志。曾因加载了旧 DLL 导致多轮修复"看似无效"，
         // 版本可见是防止再次踩坑的最小成本手段。
         let tip = format!(
-            "哒哒输入法 {}：点击切换中/英，右键选择输入方案",
+            "哒哒输入法 {}",
             crate::tsf::DLL_VERSION
         );
         dlog(&format!("CB[{}] GetTooltip CALLED", self.tag));

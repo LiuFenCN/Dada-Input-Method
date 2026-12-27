@@ -57,7 +57,10 @@ object HandWriting {
     private const val TAG = "HWEngine"
 
     /** 模板缓存文件版本：**改了渲染方式/GRID/特征 必须递增**，否则会读到旧缓存。 */
-    private const val CACHE_VERSION = 3
+    private const val CACHE_VERSION = 4
+
+    /** 数字/字母直识侧通道字符集：移动端手写也要能直接写 0-9、a-z、A-Z。 */
+    private const val ASCII_CHARS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
     @Volatile
     private var started = false
@@ -145,26 +148,34 @@ object HandWriting {
             // 载入只需读文件 + 解析 JSON（毫秒级），比渲染 3500 字模板（1~3s）快一个量级，
             // 因此成功时**直接返回**，连模板都不必建。
             if (loadModel(context)) {
+                // 神经网络只覆盖汉字；额外把 ASCII 字形模板灌进模板槽，作为数字/字母直识侧通道
+                val asciiOk = loadAsciiTemplates()
                 ready = true
-                Log.i(TAG, "自研手写：神经网络模型就绪 用时=${System.currentTimeMillis() - t0}ms")
+                Log.i(TAG, "自研手写：神经网络模型就绪 用时=${System.currentTimeMillis() - t0}ms asciiTemplates=$asciiOk")
                 return
             }
             Log.w(TAG, "自研手写：神经网络模型不可用，回退字形模板匹配")
 
             waitDecoderReady()
-            val chars = DecoderNative.hwCharSetSafe(TEMPLATE_CHARS)
-            val n = chars.length
-            if (n == 0) {
+            val baseChars = DecoderNative.hwCharSetSafe(TEMPLATE_CHARS)
+            val baseN = baseChars.length
+            if (baseN == 0) {
                 lastFailed = true
                 Log.e(TAG, "自研手写：词库未就绪，取不到模板字集（hwCharSet 为空），等待下次重试")
                 return
             }
+            // 回退模板路径同样并入 ASCII 模板：数字/字母与汉字一起匹配
+            val chars = baseChars + ASCII_CHARS
+            val n = chars.length
             val per = GRID * GRID
             val bitmapCache = File(context.filesDir, "hw_tpl_v${CACHE_VERSION}_${n}_$GRID.bin")
             // 增强特征缓存：Rust 侧 `new_augmented` 把 7 张仿射变体取均值后的特征，直接落盘。
             // 命中它可跳过 7× 特征提取（否则每次冷启动 3500 字约 9s），实现毫秒级热启动。
             val featCache = File(context.filesDir, "hw_feat_v${CACHE_VERSION}_${n}_$GRID.bin")
-            val freq = freqRanks(n)
+            val freq = IntArray(n) { i ->
+                if (i < baseN) 255 - (i * 200 / baseN.coerceAtLeast(1))
+                else if (i - baseN < 10) 215 else 140
+            }
 
             // ① 命中**特征缓存**：直接热启动（最快路径，跳过一切渲染与特征提取）
             if (featCache.exists() && featCache.length() == n.toLong() * FEAT_DIM) {
@@ -203,6 +214,22 @@ object HandWriting {
             lastFailed = true
             Log.e(TAG, "自研手写模板构建异常", t)
         }
+    }
+
+    /**
+     * 把 0-9 / a-z / A-Z 用系统字体渲染成模板后灌入 Rust 模板槽（不落盘，62 个字耗时极短）。
+     * 神经网络推理仍为主路径；Rust 侧只在高置信时把数字/字母候选前置合并。
+     */
+    private fun loadAsciiTemplates(): Boolean = try {
+        val n = ASCII_CHARS.length
+        val bitmaps = renderGlyphs(ASCII_CHARS)
+        val freq = IntArray(n) { i -> if (i < 10) 230 else 150 }
+        val ok = DecoderNative.hwLoadTemplatesSafe(ASCII_CHARS, bitmaps, GRID, freq)
+        Log.i(TAG, "自研手写：ASCII 数字/字母模板 chars=$n ok=$ok")
+        ok
+    } catch (t: Throwable) {
+        Log.w(TAG, "自研手写：ASCII 模板加载失败（不影响汉字识别）", t)
+        false
     }
 
     /**

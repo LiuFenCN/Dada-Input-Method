@@ -16,7 +16,7 @@ SO_SRC = r'F:\work\vswin\dadashurufa\target\aarch64-linux-android\release\libime
 
 GPL = ['base.dict.yaml', '8105.dict.yaml', 'en.dict.yaml', 'en_ext.dict.yaml']
 # 注意：可选词库存的是完整版 .dict（.dict.yaml 空壳已移出，见 _fix_android_assets.py）
-WANT = ['core.dict', 'core_rare.dict', 'stroke.dict.yaml', 'net.dict.yaml',
+WANT = ['core.dict', 'core_rare.dict', 'stroke.dict.yaml', 'net.dict.yaml', 'slang.dict.yaml',
         'idiom.dict', 'place.dict', 'name.dict', 'poem.dict', 'tech.dict',
         'dict_version.txt']
 

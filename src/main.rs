@@ -217,6 +217,8 @@ fn main() {
     log::info!("Sync service created: device_id={}", sync_service.device_id());
 
     if sync_enabled {
+        // 蓝牙 RFCOMM 同步接入服务（不依赖局域网）
+        ime_core::bt_rfcomm::start_server();
         // 启动 mDNS 服务注册和设备发现
         match sync_service.start_mdns() {
             Ok(()) => log::info!("mDNS discovery started"),

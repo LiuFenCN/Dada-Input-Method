@@ -675,6 +675,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chinese-ime-lm"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42bb8611d7950abc08e2de52426444c2267762fda85ac9a6f29e4a399e0b9a36"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1956,6 +1967,7 @@ name = "ime-android"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "chinese-ime-lm",
  "ime-core",
  "jni",
  "log",
@@ -1968,6 +1980,7 @@ dependencies = [
 name = "ime-core"
 version = "0.1.0"
 dependencies = [
+ "chinese-ime-lm",
  "env_logger",
  "futures-util",
  "if-addrs",

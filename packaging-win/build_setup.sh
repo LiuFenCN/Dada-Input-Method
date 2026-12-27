@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 哒哒输入法 Windows 安装包一键构建：cargo 构建 → 暂存区 → makensis。
-# 用法： ./packaging-win/build_setup.sh   （产物 publish/DadaSetup.exe）
+# 用法： ./packaging-win/build_setup.sh
+# 产物： publish/DadaSetup-<版本号>-<构建时间戳>.exe（版本号取自 dada-tsf/src/tsf.rs 的 DLL_VERSION）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -37,14 +38,19 @@ cp /cygdrive/c/Windows/System32/vcruntime140.dll \
 # stroke.dict.yaml 笔画仅安卓键盘，PC 不随包）。
 DECODER_SRC="dadaime/dadaime-sdk/src/main/assets/decoder"
 cp "$DECODER_SRC/wubi86.dict.yaml" "$DECODER_SRC/en_builtin.dict.yaml" \
-   "$DECODER_SRC/net.dict.yaml" "$DECODER_SRC/custom_core_extra.dict.yaml" \
+   "$DECODER_SRC/net.dict.yaml" "$DECODER_SRC/slang.dict.yaml" "$DECODER_SRC/custom_core_extra.dict.yaml" \
    "$STAGING/data/decoder/"
 [ -f "$DECODER_SRC/dict_version.txt" ] && cp "$DECODER_SRC/dict_version.txt" "$STAGING/data/decoder/"
+# 8 套辅助码表（14 键双拼 / 形码过滤用）
+[ -f "$DECODER_SRC/aux_code.dict" ] && cp "$DECODER_SRC/aux_code.dict" "$STAGING/data/decoder/"
 
 # 手写 int8 模型（同安卓一套 MBV2-int8 + charset）；fp32 权重 / 训练转换件不随包。
 mkdir -p "$STAGING/models/handwritten-ncnn"
 cp models/hw_mbv2_int8.json models/hw_mbv2_int8.bin "$STAGING/models/"
 cp models/handwritten-ncnn/charset.json "$STAGING/models/handwritten-ncnn/"
+# 整句语言模型（P1 重排用；NSIS 安装脚本已列出这两个文件）
+mkdir -p "$STAGING/models/lm"
+cp models/lm/sentence-model.safetensors models/lm/NOTICE.chinese-ime-lm.txt "$STAGING/models/lm/"
 
 # 自定义短语出厂模板（升级时安装器不会覆盖用户已有的）
 cat > "$STAGING/data/decoder/custom_phrases.dict.yaml" <<'EOF'
@@ -66,12 +72,16 @@ STAMP=$(date +%Y%m%d%H%M)
 
 echo "[6/6] makensis ..."
 mkdir -p publish
+# 包体名带版本号 + 构建时间戳：一眼能看出是不是新构建（如 DadaSetup-v408-202612280415.exe）
+APP_VER=$(grep 'pub const DLL_VERSION' dada-tsf/src/tsf.rs | grep -oE '"v[0-9]+' | head -n 1 | tr -d '"')
+[ -n "$APP_VER" ] || APP_VER="v0"
+OUT_NAME="DadaSetup-${APP_VER}-${STAMP}.exe"
 # Git Bash 会把 /D... 参数误当 POSIX 路径转换，禁掉
 MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 \
 "/cygdrive/c/Program Files (x86)/NSIS/makensis.exe" \
   /DSRCDIR='F:\work\vswin\dadashurufa\packaging-win\staging' \
   /DBUILD_STAMP=$STAMP \
-  /DOUTFILE='F:\work\vswin\dadashurufa\publish\DadaSetup.exe' \
+  /DOUTFILE="F:\work\vswin\dadashurufa\publish\\${OUT_NAME}" \
   packaging-win/dadashurufa.nsi
 
-ls -la publish/DadaSetup.exe
+ls -la "publish/${OUT_NAME}"

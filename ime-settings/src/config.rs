@@ -24,9 +24,9 @@ pub const FUZZY_NAMES: [&str; 11] = [
 ];
 
 /// 可选分类词库（与引擎 OPTIONAL_DICTS 顺序一致）
-pub const DICT_OPT_IDS: [&str; 6] = ["idiom", "place", "name", "net", "poem", "tech"];
-pub const DICT_OPT_NAMES: [&str; 6] = [
-    "成语俗语", "地名", "人名", "网络流行语", "诗词名句", "专业术语",
+pub const DICT_OPT_IDS: [&str; 7] = ["idiom", "place", "name", "net", "slang", "poem", "tech"];
+pub const DICT_OPT_NAMES: [&str; 7] = [
+    "成语俗语", "地名", "人名", "网络流行语", "黑话词库", "诗词名句", "专业术语",
 ];
 
 /// AI 提示词模板（词库管理页展示 + 「复制」按钮共用）

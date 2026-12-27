@@ -21,13 +21,22 @@ fn is_plain_english(w: &str) -> bool {
 }
 
 /// 英文解码：返回候选词列表（首项为用户输入本身的直通项）。
-/// 优先级：直通 > 自学习精确词 > 静态完整词 > 自学习前缀词 > 静态前缀词（按词频）> 错字纠正（少打/多打一个字母）。
+/// 优先级：直通 > 黑话词库释义 > 自学习精确词 > 静态完整词 > 自学习前缀词 > 静态前缀词（按词频）> 错字纠正（少打/多打一个字母）。
 pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
     let w = input.to_lowercase();
     if w.is_empty() {
         return vec![];
     }
     let mut out: Vec<String> = vec![input.to_string()];
+    // 黑话词库：仅精确命中缩写时追加中文释义，紧跟在原样回显之后。
+    // 空格仍上屏原样英文（不影响英文直输），数字键选择中文释义。
+    if let Some(list) = dict.slang_by_code.get(&w) {
+        for (meaning, _) in list {
+            if !out.iter().any(|x| x == meaning) {
+                out.push(meaning.clone());
+            }
+        }
+    }
     // 自学习精确词：用户选过的英文词（输入 == 小写 key）置顶（按选中次数）。
     push_learned(&mut out, &w, dict, true, input);
     // 静态完整词置顶（输入 == 词的小写形式）。
@@ -113,7 +122,14 @@ pub fn decode_english(input: &str, dict: &Dict) -> Vec<String> {
             }
         }
     }
-    out.retain(|w| is_plain_english(w));
+    // 普通英文候选仍只保留纯英文词形；黑话词库的释义是唯一允许出现的中文候选。
+    let slang_meanings = dict.slang_by_code.get(&w);
+    out.retain(|c| {
+        is_plain_english(c)
+            || slang_meanings
+                .map(|list| list.iter().any(|(m, _)| m == c))
+                .unwrap_or(false)
+    });
     out
 }
 
@@ -180,6 +196,19 @@ mod tests {
         d.english_words.push(("hi".to_string(), "hi".to_string(), 80));
         d.english_words.push(("hippo".to_string(), "hippo".to_string(), 10));
         d
+    }
+
+    #[test]
+    fn test_slang_after_echo() {
+        let mut d = Dict::default();
+        d.slang_by_code
+            .insert("yyds".to_string(), vec![("永远的神".to_string(), 200)]);
+        let r = decode_english("yyds", &d);
+        assert_eq!(r[0], "yyds", "英文直输回显在首: {:?}", r);
+        assert_eq!(r[1], "永远的神", "黑话释义紧随回显: {:?}", r);
+        // 非精确命中的普通英文不出现中文
+        let r2 = decode_english("yyd", &d);
+        assert!(r2.iter().all(|s| s.is_ascii()), "前缀不应带出中文: {:?}", r2);
     }
 
     #[test]

@@ -357,6 +357,81 @@ export default function StatsPage() {
       </div>
 
       <CollapsibleCard
+        title="准确率与智能排序"
+        desc="自学习词库与 P1 重排（本地小模型重排）的实际生效结果"
+      >
+        <div className="space-y-3 text-sm">
+          {(
+            [
+              {
+                label: "首选命中率",
+                value:
+                  (snap.today.picks ?? 0) > 0
+                    ? `${(((snap.today.top_picks ?? 0) / (snap.today.picks ?? 1)) * 100).toFixed(1)}%`
+                    : "—",
+                hint: `今日选词 ${fmt(snap.today.picks ?? 0)} 次，直接选中第 1 候选 ${fmt(snap.today.top_picks ?? 0)} 次`,
+              },
+              {
+                label: "自学习词命中率",
+                value:
+                  (snap.today.picks ?? 0) > 0
+                    ? `${(((snap.today.learned_picks ?? 0) / (snap.today.picks ?? 1)) * 100).toFixed(1)}%`
+                    : "—",
+                hint: "选中的词在本次选择前已在个人自学习词库中（自学习排序确实帮上了忙）",
+              },
+              {
+                label: "误选纠正",
+                value: fmt(snap.today.misselects ?? 0),
+                hint: "30 秒内同一输入码改选别的词，前一次选择被判定误选并自动降权",
+              },
+              ...(snap.rerank_supported
+                ? [
+                    {
+                      label: "P1 重排触发",
+                      value: fmt(snap.today.rerank_triggers ?? 0),
+                      hint: "小模型重排把非首位的候选提到第一位（有把握时才触发）",
+                    },
+                    {
+                      label: "P1 重排采纳率",
+                      value:
+                        (snap.today.rerank_triggers ?? 0) > 0
+                          ? `${(((snap.today.rerank_hits ?? 0) / (snap.today.rerank_triggers ?? 1)) * 100).toFixed(1)}%`
+                          : "—",
+                      hint: `被重排提上来的词最终被采纳上屏 ${fmt(snap.today.rerank_hits ?? 0)} 次`,
+                    },
+                  ]
+                : []),
+            ] as { label: string; value: string; hint: string }[]
+          ).map((r) => (
+            <div
+              key={r.label}
+              className="flex items-start justify-between gap-4 border-b border-border/40 pb-2.5 last:border-0 last:pb-0"
+            >
+              <div className="min-w-0">
+                <div className="text-sm font-medium">{r.label}</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  {r.hint}
+                </div>
+              </div>
+              <div className="shrink-0 text-lg font-semibold tabular-nums">
+                {r.value}
+              </div>
+            </div>
+          ))}
+          <div className="pt-0.5 text-[11px] text-muted-foreground">
+            累计：选词 {fmt(snap.total_picks ?? 0)} 次 · 首选命中率{" "}
+            {(snap.total_picks ?? 0) > 0
+              ? `${(((snap.total_top_picks ?? 0) / (snap.total_picks ?? 1)) * 100).toFixed(1)}%`
+              : "—"}{" "}
+            · 自学习命中率{" "}
+            {(snap.total_picks ?? 0) > 0
+              ? `${(((snap.total_learned_picks ?? 0) / (snap.total_picks ?? 1)) * 100).toFixed(1)}%`
+              : "—"}
+          </div>
+        </div>
+      </CollapsibleCard>
+
+      <CollapsibleCard
         title="高频词 Top 20"
         desc="按一次上屏为一个词条统计，只用来观察输入习惯"
       >
@@ -389,7 +464,9 @@ export default function StatsPage() {
 
       <div className="rounded-xl border border-border/40 bg-foreground/[0.03] px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
         统计口径：字数 = 上屏文本里的非空白字符（空格、换行不计）；词频按一次上屏为一个词条；
-        速度 = 最近 60 秒的字符量折算成「字/分钟」；连续天数在今天没打字时从昨天往回数。
+        速度 = 最近 60 秒的字符量折算成「字/分钟」；连续天数在今天没打字时从昨天往回数；
+        首选命中率 = 选中第 1 候选次数 / 有效选词次数；自学习词命中率 = 选中的词在本次选择前已在个人自学习词库中的次数 / 有效选词次数；
+        重排触发 = P1 小模型把非首位候选提到第一位的次数，重排采纳 = 被提上来的词最终上屏的次数。
         数据文件：data/input_stats.json（本机，可关闭、可清空）。
       </div>
     </div>

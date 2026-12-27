@@ -4,6 +4,7 @@ use libloading::{Library, Symbol};
 pub mod ffi;
 pub mod ai;
 pub mod sync;
+pub mod bt_rfcomm;
 pub mod engine;
 pub mod server;
 pub mod http_server;
@@ -53,6 +54,9 @@ pub mod theme_state;
 /// 全部代理到本模块起的 HTTP 服务。纯 Windows 桌面用途，Android 不需要。
 #[cfg(windows)]
 pub mod syncd;
+#[cfg(windows)]
+pub mod indicator_win;
+pub mod lm_rerank;
 
 use crate::ffi::*;
 

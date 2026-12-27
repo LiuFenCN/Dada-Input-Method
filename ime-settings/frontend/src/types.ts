@@ -182,6 +182,13 @@ export interface StatsDay {
   commits: number;
   keys: number;
   selections: number;
+  /** 准确率（20261227）：有效选词 / 首选命中 / 自学习词命中 / 误选纠正 / 重排触发 / 重排采纳 */
+  picks?: number;
+  top_picks?: number;
+  learned_picks?: number;
+  misselects?: number;
+  rerank_triggers?: number;
+  rerank_hits?: number;
   peak_cpm: number;
   /** 0-23 点字数 */
   hours: number[];
@@ -210,6 +217,16 @@ export interface StatsSnapshot {
   total_commits: number;
   total_keys: number;
   total_selections: number;
+  /** 准确率累计（口径同 StatsDay） */
+  total_picks?: number;
+  total_top_picks?: number;
+  total_learned_picks?: number;
+  total_misselects?: number;
+  total_rerank_triggers?: number;
+  total_rerank_hits?: number;
+  /** 统计来源平台；rerank_supported 表示是否接入了 P1 语言模型重排（目前仅 Windows） */
+  platform?: string;
+  rerank_supported?: boolean;
   first_ms: number;
   updated_ms: number;
   span_days: number;

@@ -67,6 +67,6 @@ object DevicesUtils {
             KeyEvent.KEYCODE_ENTER -> SoundEffect.Return
             else -> SoundEffect.Standard
         }
-        soundEffect(soundEffect)
+        soundEffect(soundEffect, code)
     }
 }

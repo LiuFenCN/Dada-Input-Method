@@ -43,13 +43,14 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val keyboardRightPadding = int("keyboard_padding_right_normal", DevicesUtils.dip2px(0))     //竖屏非悬浮右边距
         val clipboardUpdateTime = long("clipboard_update_time", 0)     //剪切板更新时间
         val clipboardUpdateContent = string("clipboard_update_content","")     //剪切板更新内容
-        val fullDisplayKeyboardEnable = bool("full_display_keyboard_enable", true)     //全面屏键盘优化
+        val fullDisplayKeyboardEnable = bool("full_display_keyboard_enable", false)     //全面屏键盘优化（默认关闭）
         val fullDisplayKeyModeLeft = string("full_display_key_mode_left", FullDisplayKeyMode.SwitchIme.name)     //全面屏键盘优化:左键盘
         val fullDisplayKeyModeRight = string("full_display_key_mode_right", FullDisplayKeyMode.Clipboard.name)     //全面屏键盘优化：右键盘
         val fullDisplayCenterMode = string("full_display_center_mode", FullDisplayCenterMode.MoveCursor.name)     //全面屏键盘优化：中间区域
 
         val soundOnKeyPress = int("key_press_vibration_amplitude",0)     //按键音量
         val vibrationAmplitude = int("key_press_sound_volume", 0)     //触感强度
+        val soundRandom = bool("key_press_sound_random", true)        //按键音量随机音色开关（默认开）
 
         val privacyPolicySure = bool("privacy_policy_sure", false) //是否同意隐私政策
     }
@@ -84,10 +85,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.quick_translate, "quick_translate_enable", true
         )
 
-        // 拼音组字串显示位置：默认在候选栏（Android 习惯）；开启后改为直接写入应用输入框。
-        // 英文输入始终直接写入输入框，不受此开关影响。
+        // 拼音组字串显示位置：默认直接写入应用输入框（iOS / 主流输入法习惯）；
+        // 关闭后改为显示在候选栏。英文输入始终直接写入输入框，不受此开关影响。
         val pinyinInInput = switch(
-            R.string.pinyin_in_input, "pinyin_in_input_enable", false
+            R.string.pinyin_in_input, "pinyin_in_input_enable", true
         )
 
         // E6 翻页键自定义（实体键盘）：逗号/句号 或 方括号 翻页候选。

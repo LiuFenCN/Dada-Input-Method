@@ -890,11 +890,22 @@ impl HwTemplates {
         self.chars.is_empty()
     }
 
+    /// 模板库是否只包含 ASCII 数字/字母（NN 模型外的轻量字符侧通道）。
+    pub fn is_ascii_only(&self) -> bool {
+        !self.chars.is_empty() && self.chars.iter().all(|c| c.is_ascii())
+    }
+
     /// 识别：按得分降序取前 `top_k` 个字。
     ///
     /// 笔迹先栅格化，再按 [`AUG_M`] 各变形一次；每个模板取**所有变形里的最高分**
     /// （见 `AUG_M` 注释：查询侧变形比"模板多变体"便宜两个数量级）。
     pub fn recognize(&self, strokes: &[Vec<(f32, f32)>], top_k: usize) -> Vec<char> {
+        self.recognize_scored(strokes, top_k).into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// 与 [`Self::recognize`] 同分，但保留相似度得分（cos*1000 + 字频加成），
+    /// 供多引擎融合时判断模板命中是否可信（例如数字/字母模板侧通道）。
+    pub fn recognize_scored(&self, strokes: &[Vec<(f32, f32)>], top_k: usize) -> Vec<(char, i32)> {
         if self.chars.is_empty() || top_k == 0 {
             return Vec::new();
         }
@@ -904,7 +915,7 @@ impl HwTemplates {
             let q = feature_of_bitmap(&warp_affine(&base, self.grid, m), self.grid);
             self.score_into(&q, &mut best);
         }
-        Self::rank(best, top_k, &self.chars)
+        Self::rank_scored(best, top_k, &self.chars)
     }
 
     /// **位图直接识别**（评测/调试用）：跳过笔迹栅格化，输入即 `grid×grid` 灰度图，不形变。
@@ -969,6 +980,10 @@ impl HwTemplates {
     }
 
     fn rank(best: Vec<i32>, top_k: usize, chars: &[char]) -> Vec<char> {
+        Self::rank_scored(best, top_k, chars).into_iter().map(|(c, _)| c).collect()
+    }
+
+    fn rank_scored(best: Vec<i32>, top_k: usize, chars: &[char]) -> Vec<(char, i32)> {
         let mut scored: Vec<(i32, usize)> = best
             .into_iter()
             .enumerate()
@@ -979,7 +994,7 @@ impl HwTemplates {
         scored
             .into_iter()
             .take(top_k)
-            .map(|(_, i)| chars[i])
+            .map(|(s, i)| (chars[i], s))
             .collect()
     }
 }

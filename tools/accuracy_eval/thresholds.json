@@ -1,0 +1,9 @@
+{
+  "min_total": 50,
+  "top1": 0.70,
+  "top3": 0.90,
+  "by_keyboard": {
+    "full_pinyin": {"top1": 0.70, "top3": 0.90},
+    "double_pinyin": {"top1": 0.65, "top3": 0.88}
+  }
+}

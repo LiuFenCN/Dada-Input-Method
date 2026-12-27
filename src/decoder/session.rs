@@ -502,6 +502,10 @@ pub struct DecoderSession {
     pub t9_double: bool,
     /// 九键双拼方案索引（按 scheme 懒构建，词库学习后增量补词）
     dp_t9_index: Option<super::dp_t9::DpT9Index>,
+    /// 辅助码方案：0=关闭，1..8 对应 `aux_code::AUX_NAMES`
+    aux_scheme: u8,
+    /// 双拼输入是否为 14 键折叠键盘（QW/ER/TY... 14 个代表键）
+    dp_folded: bool,
     /// 最近一次 decode_pinyin / decode_double_pinyin 结果（候选词用）
     pub last_pinyin: Option<PinyinResult>,
     /// 当前模糊拼音配置（默认全关）
@@ -529,6 +533,8 @@ impl DecoderSession {
             scheme: DoublePinyinScheme::Flypy,
             t9_double: false,
             dp_t9_index: None,
+            aux_scheme: 0,
+            dp_folded: false,
             last_pinyin: None,
             fuzzy_config: FuzzyConfig::empty(),
             assoc_sorted: None,
@@ -638,6 +644,36 @@ impl DecoderSession {
         self.record_user_choice_with_split(mode, key, word, pinyin_spaced, None);
     }
 
+    /// 统计口径（准确率 20261227）：本次选词**之前**，该词是否已在自学习词库中
+    /// （同一规范拼音键或原始输入键下有正向记录）。供「自学习命中率」埋点使用，
+    /// 只读查询、不改任何状态，可安全的放在按键路径上。
+    pub fn learned_before(&self, mode: u8, key: &str, word: &str) -> bool {
+        if key.is_empty() || word.is_empty() {
+            return false;
+        }
+        let mut keys: Vec<String> = Vec::with_capacity(2);
+        if mode == 1 {
+            keys.push(key.to_string());
+        } else {
+            let canon = self.canonical_pinyin_key(word, key, "");
+            keys.push(canon.clone());
+            if canon != key {
+                keys.push(key.to_string());
+            }
+        }
+        for k in keys {
+            let hit = if mode == 1 {
+                self.user_dict.t9.get(&k).and_then(|m| m.get(word)).copied().unwrap_or(0) > 0
+            } else {
+                self.user_dict.pinyin.get(&k).and_then(|m| m.get(word)).copied().unwrap_or(0) > 0
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 【v400】同 `record_user_choice`，可附带「这个词刚才是由哪几段拼成的」拆分提示
     /// （句级学习相邻两片段组合时传 `a|b`），写入拆分标签。
     pub fn record_user_choice_with_split(
@@ -648,12 +684,37 @@ impl DecoderSession {
         pinyin_spaced: &str,
         split_hint: Option<&str>,
     ) {
+        self.record_user_choice_weighted(mode, key, word, pinyin_spaced, split_hint, 1);
+    }
+
+    /// 【学习信号分层】按 DefaultAccept(1) / SentenceCombo(2) / Explicit(3) 加权记录，
+    /// 显式改选一次相当于默认上屏三次，能更快把用户真正想选的词顶上去。
+    pub fn record_user_choice_with_signal(
+        &mut self,
+        mode: u8,
+        key: &str,
+        word: &str,
+        pinyin_spaced: &str,
+        signal: crate::decoder::user_dict::LearningSignal,
+    ) {
+        self.record_user_choice_weighted(mode, key, word, pinyin_spaced, None, signal.weight());
+    }
+
+    fn record_user_choice_weighted(
+        &mut self,
+        mode: u8,
+        key: &str,
+        word: &str,
+        pinyin_spaced: &str,
+        split_hint: Option<&str>,
+        inc: u64,
+    ) {
         // 九键字母偏好（L{数字} 特殊键，word 为单字母如 "l"）：非词条，不做词读音
         // 校验（"l" 无读音会拒），直接进 user_dict——apply_entry 识别 L 前缀写入
         // dict.t9_letter_freq，不污染词库/候选。
         if mode == 1 && key.starts_with('L') && word.chars().count() == 1 {
             let canon = key.to_string();
-            self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.user_dict.record_counted(mode, &canon, word, pinyin_spaced, inc);
             self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
@@ -662,7 +723,7 @@ impl DecoderSession {
         // 不做中文读音校验，直接进 user_dict——apply_entry 写入 dict.english_extra。
         if mode == 3 && !key.is_empty() && !word.is_empty() {
             let canon = key.to_string();
-            self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.user_dict.record_counted(mode, &canon, word, pinyin_spaced, inc);
             self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             return;
@@ -672,7 +733,7 @@ impl DecoderSession {
         if mode == 4 {
             if let Some(canon) = crate::decoder::user_dict::word_t9_digits(&self.dict, word) {
                 if !canon.is_empty() {
-                    self.record_user_choice_with_split(1, &canon, word, "", split_hint);
+                    self.record_user_choice_weighted(1, &canon, word, "", split_hint, inc);
                     self.dp_t9_append_word(word);
                 }
             }
@@ -706,7 +767,7 @@ impl DecoderSession {
             key.to_string()
         };
         if mode != 0 {
-            self.user_dict.record(mode, &canon, word, pinyin_spaced);
+            self.user_dict.record_counted(mode, &canon, word, pinyin_spaced, inc);
             self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
             self.dp_t9_append_word(word);
@@ -729,7 +790,7 @@ impl DecoderSession {
             .pinyin
             .get(&canon)
             .map_or(false, |m| m.contains_key(word));
-        self.user_dict.record(0, &canon, word, pinyin_spaced);
+        self.user_dict.record_counted(0, &canon, word, pinyin_spaced, inc);
 
         // 【v400/v403】记忆层去重② + 拆分标签：只对 ≥2 字纯汉字词生效。
         // 学的若是长词/长句，把只被它包含的已学短词折进它的拆分标签（不再各存一条）；
@@ -1234,6 +1295,28 @@ impl DecoderSession {
         }
     }
 
+    /// 设置辅助码方案：0=关闭，1..8 见 `aux_code::AUX_NAMES`。
+    pub fn set_aux_scheme(&mut self, scheme_id: u8) {
+        self.aux_scheme = if scheme_id <= super::aux_code::AUX_SCHEME_COUNT {
+            scheme_id
+        } else {
+            0
+        };
+    }
+
+    pub fn aux_scheme(&self) -> u8 {
+        self.aux_scheme
+    }
+
+    /// 切换 14 键折叠双拼输入（QW/ER/TY/UI/OP/AS/DF/GH/JK/L/ZX/CV/BN/M）。
+    pub fn set_double_pinyin_folded(&mut self, folded: bool) {
+        self.dp_folded = folded;
+    }
+
+    pub fn double_pinyin_folded(&self) -> bool {
+        self.dp_folded
+    }
+
     fn ensure_dp_t9_index(&mut self) {
         let stale = self
             .dp_t9_index
@@ -1293,9 +1376,67 @@ impl DecoderSession {
     /// 候选词用 `pinyin_candidates` 取。
     pub fn input_pinyin(&mut self, s: &str) -> String {
         let result = decode_pinyin(s, &self.dict);
+        let result = self.apply_direct_aux(result, s, false);
         let composition = result.composition.clone();
         self.last_pinyin = Some(result);
         composition
+    }
+
+    /// 直接辅助码：音节输入完后追加 1~2 位辅助码字母（或 `base+2位码+/` 强制聚拢）。
+    /// 只把末字匹配的候选提到前面，未命中的保留在后；没有任何命中时原样返回，
+    /// 因此不会把正常的英文/多音节输入抢没。
+    fn apply_direct_aux(&self, original: PinyinResult, raw: &str, double_mode: bool) -> PinyinResult {
+        if self.aux_scheme == 0 {
+            return original;
+        }
+        let Some(aux) = self.dict.aux_codes.as_ref() else {
+            return original;
+        };
+        let s = raw.trim().to_ascii_lowercase();
+        if s.len() < 3 || !s.is_ascii() {
+            return original;
+        }
+        let folded = double_mode && self.dp_folded;
+        let mut attempts: Vec<(String, String)> = Vec::new();
+        if let Some(body) = s.strip_suffix('/') {
+            if body.len() > 2 {
+                attempts.push((body[..body.len() - 2].to_string(), body[body.len() - 2..].to_string()));
+                attempts.push((body[..body.len() - 1].to_string(), body[body.len() - 1..].to_string()));
+            }
+        } else {
+            attempts.push((s[..s.len() - 1].to_string(), s[s.len() - 1..].to_string()));
+        }
+        for (base, suffix) in attempts {
+            if base.is_empty() || suffix.is_empty() {
+                continue;
+            }
+            let base_result = if double_mode {
+                let keys = base.chars().filter(|c| *c != ';').count();
+                if keys < 2 || keys % 2 != 0 {
+                    continue;
+                }
+                if folded {
+                    super::aux_code::decode_double_pinyin_folded(&base, self.scheme, &self.dict)
+                } else {
+                    decode_double_pinyin_scheme(&base, self.scheme, &self.dict)
+                }
+            } else {
+                decode_pinyin(&base, &self.dict)
+            };
+            if base_result.candidates.is_empty() {
+                continue;
+            }
+            if let Some(hit) = super::aux_code::apply_aux_filter(
+                &base_result,
+                aux,
+                self.aux_scheme,
+                &suffix,
+                folded,
+            ) {
+                return hit;
+            }
+        }
+        original
     }
 
     /// 组字区拼音显示（音节分词）："wu hu qi fei" / 进行中 "wo zhi d"。
@@ -1692,16 +1833,25 @@ impl DecoderSession {
     /// 双拼解码（按当前 `scheme`）：把连续键码串（每 2 字符一音节）转为全拼后组词，
     /// 返回最优组词（composition）。
     pub fn input_double_pinyin(&mut self, s: &str) -> String {
-        let result = decode_double_pinyin_scheme(s, self.scheme, &self.dict);
+        let result = if self.dp_folded {
+            super::aux_code::decode_double_pinyin_folded(s, self.scheme, &self.dict)
+        } else {
+            decode_double_pinyin_scheme(s, self.scheme, &self.dict)
+        };
+        let result = self.apply_direct_aux(result, s, true);
         let composition = result.composition.clone();
         self.last_pinyin = Some(result);
         composition
     }
 
     /// 双拼键码串展开成可读全拼（音节间 `'` 分隔），只展开不解码、不改会话状态。
-    /// 候选栏顶部显示它而非原始码（如 `nihc` 显示成 `ni'hao`）。
+    /// 14 键折叠模式会用所有可能的 26 键展开里第一个可解码的音节串展示。
     pub fn double_pinyin_expand(&self, s: &str) -> String {
-        expand_double_pinyin(s, self.scheme)
+        if self.dp_folded {
+            super::aux_code::fold14_display(s, self.scheme, &self.dict)
+        } else {
+            expand_double_pinyin(s, self.scheme)
+        }
     }
 
     // ---- 笔画 ----
@@ -4150,5 +4300,56 @@ mod tests {
         // 单音节单字（a→啊）在记忆层直接拒收
         ss.record_user_choice(0, "a", "啊", "");
         assert!(!ss.user_dict.pinyin.get("a").map_or(false, |m| m.contains_key("啊")));
+    }
+
+    /// 【方向④】固定评测集回归门槛：逐条解码，期望词必须出现在 max_rank 名以内，
+    /// 并要求整体首选率/前五命中率达到门槛。任何模型/权重/纠错改动都跑这一条。
+    #[test]
+    fn test_accuracy_eval_fixed_cases_regression() {
+        let base_dict = load_dict();
+        let cases = include_str!("../../tools/accuracy_eval/fixed_cases.tsv");
+        let mut total = 0usize;
+        let mut top1 = 0usize;
+        let mut hit = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for line in cases.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let (input, expected, max_rank) = (cols[0], cols[1], cols[2].parse::<usize>().unwrap_or(1));
+            let kb = cols[3];
+            let mut s = DecoderSession::new(base_dict.clone());
+            if let Some(rest) = kb.strip_prefix("dp:") {
+                let scheme = crate::decoder::double_pinyin_data::DoublePinyinScheme::from_i32(
+                    rest.parse::<i32>().unwrap_or(0),
+                );
+                s.set_scheme(scheme);
+                s.input_double_pinyin(input);
+            } else {
+                s.input_pinyin(input);
+            }
+            let cands = s.pinyin_candidates();
+            let rank = cands.iter().position(|w| w == expected).map(|i| i + 1);
+            total += 1;
+            if rank == Some(1) {
+                top1 += 1;
+            }
+            match rank {
+                Some(r) if r <= max_rank => hit += 1,
+                other => failures.push(format!("{input}->{expected} allowed<={max_rank} got={other:?} top={:?}", &cands[..cands.len().min(5)])),
+            }
+        }
+        assert!(total >= 15, "固定评测集太少: {total}");
+        assert!(failures.is_empty(), "固定评测集存在未达名次用例: {failures:#?}");
+        let top1_rate = top1 as f64 / total as f64;
+        let hit_rate = hit as f64 / total as f64;
+        eprintln!("[accuracy-eval] total={total} top1={top1_rate:.3} within_rank={hit_rate:.3}");
+        assert!(top1_rate >= 0.80, "首选率低于回归门槛 0.80: {top1_rate:.3}");
+        assert!(hit_rate >= 0.95, "命中率低于回归门槛 0.95: {hit_rate:.3}");
     }
 }

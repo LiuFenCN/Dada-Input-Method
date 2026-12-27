@@ -4193,10 +4193,12 @@ impl DadaTsf {
         // 系统 Ctrl+Space 走 OPENCLOSE 隔间路径时它不翻，读它会与隔间状态打架）。
         if ctrl && !alt && !shift && vkey == 0x20 {
             let new_ascii = !crate::lang_bar::SHARED_ASCII.load(Ordering::SeqCst);
-            if self.composing.load(Ordering::SeqCst) && new_ascii {
+            // 无论切到中文还是英文，只要还有未上屏的组字（中文拼音或英文补全字母），
+            // 都先原样上屏；SetAsciiMode 会清空引擎缓冲，不先提交就会丢掉用户已打的内容。
+            if self.composing.load(Ordering::SeqCst) {
                 let r = self.request(TsfRequest::Commit { sid: cur_sid() });
                 if !r.commit_text.is_empty() {
-                    // 切英文/切模式：不要联想窗（用户接下来要打英文）
+                    // 切换模式：不要联想窗（用户接下来要打另一种语言）
                     self.commit_text(r.commit_text.clone(), false);
                 } else {
                     self.clear_composition();
@@ -4342,21 +4344,24 @@ impl DadaTsf {
         if ctrl && !alt && !shift && vkey == 0x20 && cfg.shortcut_cn_en {
             let st = self.request(TsfRequest::GetState { sid: cur_sid() });
             let new_ascii = !st.ascii_mode;
-            // 组词中切英文：直接上屏当前拼音（状态已变，组词作废）
-            if self.composing.load(Ordering::SeqCst) && new_ascii {
+            // 组词中切换中英（两个方向）：先把当前未上屏内容提交上屏（中文拼音或英文补全字母），
+            // 再切换模式；否则 SetAsciiMode 清空缓冲，已打内容会凭空消失（含英文切中文）。
+            if self.composing.load(Ordering::SeqCst) {
                 let r = self.request(TsfRequest::Commit { sid: cur_sid() });
                 if !r.commit_text.is_empty() {
-                    // 切英文：不要联想窗
+                    // 切换模式：不要联想窗
                     self.commit_text(r.commit_text.clone(), false);
                 } else {
-                    // daemon 未给出 commit：本地把 preedit 当拼音上屏
+                    // daemon 未给出 commit：本地收尾，至少不要把 preedit 留在宿主里
                     self.clear_composition();
                 }
-                let _ = self.request(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii: true });
-                self.set_ascii(true);
+                let _ = self.request(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii: new_ascii });
+                self.set_ascii(new_ascii);
+                self.composing.store(false, Ordering::SeqCst);
+                ANY_COMPOSING.store(false, Ordering::SeqCst);
                 self.game_forced_ascii.store(false, Ordering::SeqCst);
                 LAST_CSPACE_MS.store(now_ms(), Ordering::SeqCst);
-                dlog("Ctrl+Space -> EN, committed pinyin");
+                dlog(&format!("Ctrl+Space -> ascii={new_ascii}, committed composition"));
                 return true;
             }
             let _ = self.request(TsfRequest::SetAsciiMode { sid: cur_sid(), ascii: new_ascii });
@@ -5039,8 +5044,8 @@ pub(crate) fn cspace_toggle_from_hook_posted() {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty();
     let mut committed: Option<String> = None;
-    if composing && new_ascii {
-        // 与 TSF 键路径一致：组词中切英文 = 当前拼音直接上屏（组词作废）
+    if composing {
+        // 与 TSF 键路径一致：无论切中文还是英文，都先把未上屏内容（中文拼音或英文补全字母）提交上屏
         let r = this.request(TsfRequest::Commit { sid: cur_sid() });
         if !r.commit_text.is_empty() {
             committed = Some(r.commit_text.clone());
@@ -5134,7 +5139,7 @@ impl RespExt for TsfResponse {
 ///   1) 写进 dada_tsf.log 的 `ActivateEx ... ver=` 行（按 pid 可查具体进程）；
 ///   2) 显示在语言栏按钮的 tooltip 里（鼠标悬停即可肉眼确认）。
 /// 有这两条，任何"改了没生效"都能 5 秒内定位是不是加载了旧 DLL。
-pub const DLL_VERSION: &str = "v400 2026-12-25 no-schema-hint+scheme-sync+dict-splits (候选窗去掉全部方案标签/设置与语言栏右键方案状态同步/拆分标签与记忆层去重; 含 v399 hide-dp-hint+scheme-groups+dict-compact, v398 sensitive-input-protect+shoudao-dp+settings-search, v397 wechat-ctrl-space-focus-gate)";
+pub const DLL_VERSION: &str = concat!("v408 · ", env!("DADA_BUILD_STAMP"));
 
 impl ITfTextInputProcessorEx_Impl for DadaTsf_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
@@ -7132,11 +7137,17 @@ fn schedule_cand_hide_on_unfocus() {
     if UNFOCUS_HIDE_PENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        UNFOCUS_HIDE_PENDING.store(false, Ordering::SeqCst);
-        hide_cand_if_foreground_left("after 300ms");
-    });
+    // 不能直接 std::thread::spawn：宿主进程正在退出/受限令牌下创建线程会
+    // PermissionDenied(5)，std 的 spawn 失败直接 panic，穿过 extern "system"
+    // 就是整个宿主进程闪退（timeflow 2026-12-27 22:34 即此路径）。失败只是少了
+    // 一次 300ms 后的兜底隐藏，不影响正确性，所以用 Builder 并吞掉错误。
+    let _ = std::thread::Builder::new()
+        .name("dada-unfocus-hide".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            UNFOCUS_HIDE_PENDING.store(false, Ordering::SeqCst);
+            hide_cand_if_foreground_left("after 300ms");
+        });
 }
 
 /// 【v330】钩子线程里的中英切换。

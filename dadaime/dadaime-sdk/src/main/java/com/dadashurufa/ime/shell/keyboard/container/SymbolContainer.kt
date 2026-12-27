@@ -30,6 +30,7 @@ import com.dadashurufa.ime.shell.database.entry.UsedSymbol
 import com.dadashurufa.ime.shell.entity.keyboard.SoftKey
 import com.dadashurufa.ime.shell.prefs.behavior.SymbolMode
 import com.dadashurufa.ime.shell.utils.DevicesUtils
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.keyboard.InputView
 import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import kotlinx.coroutines.CoroutineScope
@@ -60,7 +61,10 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
     private var mVPSymbolsView: ViewPager2
     private var tabLayout: TabLayout
     private val ivDelete: ImageView
+    private val tvWidthToggle: TextView
+    private var mFullWidth = true
     var isLockSymbol = false
+    private var mDeleting = false
     private var mHandler: Handler? = null
 
     companion object {
@@ -73,9 +77,10 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
         if (mHandler == null) {
             mHandler = object : Handler(Looper.getMainLooper()) {
                 override fun handleMessage(msg: Message) {
-                    if (isLockSymbol && repeatKey()) {
-                        val repeat = Message.obtain(this, MSG_REPEAT)
-                        sendMessageDelayed(repeat, REPEAT_INTERVAL)
+                    if (msg.what == MSG_REPEAT) {
+                        mDeleting = true
+                        repeatKey()
+                        sendEmptyMessageDelayed(MSG_REPEAT, REPEAT_INTERVAL)
                     }
                 }
             }
@@ -96,23 +101,25 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
             pressKeyBackground.setCornerRadius(keyRadius.toFloat()) // 设置圆角半径
         }
         val mLLSymbolType = LayoutInflater.from(getContext()).inflate(R.layout.sdk_view_symbols_emoji_type, this, false) as LinearLayout
-        tabLayout = mLLSymbolType.findViewById<TabLayout?>(R.id.tab_symbols_emoji_type).apply {
-            addOnTabSelectedListener(object :TabLayout.OnTabSelectedListener{
-                override fun onTabSelected(tab: TabLayout.Tab?) {
-                    tab?.view?.background = pressKeyBackground
-                }
-                override fun onTabUnselected(tab: TabLayout.Tab?) {
-                    tab?.view?.background = null
-                }
-                override fun onTabReselected(tab: TabLayout.Tab?) {}
-            })
-        }
+        tabLayout = mLLSymbolType.findViewById<TabLayout?>(R.id.tab_symbols_emoji_type)
         mVPSymbolsView = ViewPager2(context)
         mLLSymbolType.visibility = VISIBLE
         val ivReturn:ImageView = mLLSymbolType.findViewById(R.id.iv_symbols_emoji_type_return)
         ivReturn.drawable.setTint(activeTheme.keyTextColor)
         ivDelete = mLLSymbolType.findViewById(R.id.iv_symbols_emoji_type_delete)
         ivDelete.drawable.setTint(activeTheme.keyTextColor)
+        tvWidthToggle = mLLSymbolType.findViewById(R.id.tv_symbols_emoji_type_width)
+        updateWidthToggleUi()
+        tvWidthToggle.setOnClickListener {
+            mFullWidth = !mFullWidth
+            it.animate().scaleX(0.88f).scaleY(0.88f).setDuration(80L)
+                .withEndAction {
+                    it.animate().scaleX(1f).scaleY(1f).setDuration(160L)
+                        .setInterpolator(android.view.animation.OvershootInterpolator(1.6f)).start()
+                }.start()
+            updateWidthToggleUi()
+            refreshSymbolPagesKeepingPage()
+        }
         val isKeyBorder = ThemeManager.prefs.keyBorder.getValue()
         if (isKeyBorder) {
             val keyRadius = ThemeManager.prefs.keyRadius.getValue()
@@ -139,22 +146,22 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
         ivDelete.setOnTouchListener { _, motionEvent ->
             when (motionEvent.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    // 播放按键声音和震动
                     DevicesUtils.tryPlayKeyDown(KeyEvent.KEYCODE_DEL)
                     DevicesUtils.tryVibrate(this)
-                    if(isLockSymbol) {
-                        mHandler?.sendEmptyMessageDelayed(MSG_REPEAT, REPEAT_START_DELAY)
-                    }
+                    mDeleting = false
+                    mHandler?.removeMessages(MSG_REPEAT)
+                    mHandler?.sendEmptyMessageDelayed(MSG_REPEAT, REPEAT_START_DELAY)
                 }
                 MotionEvent.ACTION_UP -> {
-                    if(!isLockSymbol){
-                        isLockSymbol = true
-                        ivDelete.setImageResource(R.drawable.sdk_skb_key_delete_icon)
-                        ivDelete.drawable.setTint(activeTheme.keyTextColor)
-                    } else {
-                        repeatKey()
-                        mHandler?.removeMessages(MSG_REPEAT)
-                    }
+                    val longPressed = mDeleting
+                    mDeleting = false
+                    mHandler?.removeMessages(MSG_REPEAT)
+                    // 轻点删一个字符；长按已由重复消息持续删除，松手不再多删
+                    if (!longPressed) repeatKey()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    mDeleting = false
+                    mHandler?.removeMessages(MSG_REPEAT)
                 }
             }
             true
@@ -176,7 +183,7 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
             DataBaseKT.instance.usedSymbolDao().insert(UsedSymbol(symbol = result))
             val num = max(DataBaseKT.instance.usedSymbolDao().getCount("symbol") - 50, 0)
             DataBaseKT.instance.usedSymbolDao().deleteOldest("symbol", num)
-            if(!isLockSymbol) KeyboardManager.instance.switchKeyboard()
+            // 固定删除键，符号面板保持打开，点选后可连续输入多个符号
             inputView.responseKeyEvent(softKey)
         } else {  //表情、颜文字
             if(!DadaEmojiCompat.isWeChatInput || mVPSymbolsView.currentItem != 1 ) {
@@ -199,29 +206,139 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
         }
     }
 
+    // 全 / 半角统一的符号页：不再分成中英两页、也不给单个符号标注「半」
+    private val halfToFull = mapOf(
+        ',' to '，', '.' to '。', '?' to '？', '!' to '！', ':' to '：', ';' to '；',
+        '\'' to '’', '"' to '”', '(' to '（', ')' to '）', '[' to '［', ']' to '］',
+        '{' to '｛', '}' to '｝', '<' to '＜', '>' to '＞', '@' to '＠', '#' to '＃',
+        '$' to '＄', '%' to '％', '^' to '＾', '&' to '＆', '*' to '＊', '-' to '－',
+        '_' to '＿', '=' to '＝', '+' to '＋', '~' to '～', '\\' to '＼', '|' to '｜',
+        '/' to '／', '`' to '｀', '·' to '・',
+        '0' to '０', '1' to '１', '2' to '２', '3' to '３', '4' to '４',
+        '5' to '５', '6' to '６', '7' to '７', '8' to '８', '9' to '９'
+    )
+    private val fullToHalf: Map<Char, Char> = buildMap {
+        halfToFull.forEach { (k, v) -> put(v, k) }
+        put('。', '.'); put('“', '"'); put('”', '"'); put('‘', '\''); put('’', '\'')
+        put('−', '-'); put('〜', '~'); put('―', '-'); put('・', '·')
+    }
+
+    private fun convertSymbol(symbol: String, full: Boolean): String {
+        if (symbol == "……" || symbol == "…" ) return if (full) "……" else "…"
+        if (symbol == "—") return if (full) "—" else "-"
+        if (symbol.length != 1) return symbol
+        val c = symbol[0]
+        val mapped = if (full) halfToFull[c] else fullToHalf[c]
+        return (mapped ?: c).toString()
+    }
+
+    private fun buildSymbolPages(): Map<Int, List<String>> {
+        val out = LinkedHashMap<Int, List<String>>()
+        for ((key, list) in EmojiconData.symbolData) {
+            if (key == R.drawable.icon_emojibar_recents) {
+                out[key] = emptyList()
+                continue
+            }
+            // 先归一成半角形态去重（去掉同一符号的全半两份），再按当前全/半模式呈现
+            val normalized = LinkedHashSet<String>()
+            for (s in list) normalized.add(convertSymbol(s, full = false))
+            out[key] = normalized.map { convertSymbol(it, full = mFullWidth) }
+        }
+        return out
+    }
+
+    private fun updateWidthToggleUi() {
+        tvWidthToggle.text = if (mFullWidth) "全" else "半"
+        val accent = activeTheme.accentKeyBackgroundColor
+        tvWidthToggle.background = GradientDrawable().apply {
+            cornerRadius = dp(9).toFloat()
+            setColor(DadaKeyboardSkin.withAlpha(accent, if (mFullWidth) 0x30 else 0x18))
+            setStroke(dp(1), DadaKeyboardSkin.withAlpha(accent, if (mFullWidth) 0x99 else 0x4D))
+        }
+        tvWidthToggle.setTextColor(accent)
+    }
+
+    private fun refreshSymbolPagesKeepingPage() {
+        if (mShowType != SymbolMode.Symbol) return
+        val page = mVPSymbolsView.currentItem.coerceAtLeast(0)
+        mVPSymbolsView.adapter = SymbolPagerAdapter(context, buildSymbolPages(), mShowType) { symbol, _ ->
+            onItemClickOperate(symbol)
+        }
+        mVPSymbolsView.setCurrentItem(page, false)
+    }
+
     /**
      * 切换显示界面
      */
     fun setSymbolsView() {
         mShowType = SymbolMode.Symbol
-        isLockSymbol = false   // 符号键默认未锁定，表情键盘默认锁定
-        ivDelete.setImageResource(R.drawable.icon_symbol_lock)
+        isLockSymbol = false
+        ivDelete.setImageResource(R.drawable.sdk_skb_key_delete_icon)
         ivDelete.drawable.setTint(activeTheme.keyTextColor)
-        val mSymbolsEmoji = EmojiconData.symbolData
+        tvWidthToggle.visibility = VISIBLE
+        updateWidthToggleUi()
+        val mSymbolsEmoji = buildSymbolPages()
         mVPSymbolsView.adapter = SymbolPagerAdapter(context, mSymbolsEmoji, mShowType){ symbol, _ ->
             onItemClickOperate(symbol)
         }
-        val data = mSymbolsEmoji.keys.toList()
-        TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
-            tab.view.background = null
-            tab.setCustomView(ImageView(context).apply {
-                setImageDrawable(ContextCompat.getDrawable(context,data[position]).apply {
-                    this?.setTint(activeTheme.keyTextColor)
-                })
-            })
-            tab.view.setPadding(dp(5))
-        }.attach()
+        bindIconTabs(mSymbolsEmoji.keys.toList())
         mVPSymbolsView.currentItem = 0
+    }
+
+    /** 底部图标分类条：选中态 = 强调色图标 + 淡染胶囊底。
+     *  自定义 View 用固定 36×36dp FrameLayout 包住 20dp 图标，胶囊背景画在 FrameLayout 上、
+     *  绝不改 tab.view 的 padding/背景（TabView 选中态会重置 padding，且旧 tabMaxWidth=30dp 会把 22dp 图标裁成半个）。 */
+    private fun makeTabContainer(): android.widget.FrameLayout = android.widget.FrameLayout(context).apply {
+        layoutParams = android.widget.FrameLayout.LayoutParams(dp(36), dp(36))
+        minimumWidth = 0
+        minimumHeight = 0
+    }
+
+    private fun styleTabCell(tab: TabLayout.Tab, selected: Boolean) {
+        tab.view.minimumWidth = 0
+        tab.view.minimumHeight = 0
+        tab.view.setPadding(0, 0, 0, 0)
+        tab.view.background = null
+        val accent = activeTheme.accentKeyBackgroundColor
+        (tab.customView as? android.widget.FrameLayout)?.let { cell ->
+            cell.background = if (selected) GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(DadaKeyboardSkin.withAlpha(accent, 0x24))
+                setStroke(dp(1), DadaKeyboardSkin.withAlpha(accent, 0x88))
+            } else null
+        }
+    }
+
+    private fun bindIconTabs(data: List<Int>) {
+        tabLayout.clearOnTabSelectedListeners()
+        tabLayout.removeAllTabs()
+        tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab?) = applyIconTabState(tab, true)
+            override fun onTabUnselected(tab: TabLayout.Tab?) = applyIconTabState(tab, false)
+            override fun onTabReselected(tab: TabLayout.Tab?) {}
+        })
+        TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
+            val cell = makeTabContainer()
+            val iv = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = android.widget.FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                setImageDrawable(ContextCompat.getDrawable(context, data[position]))
+            }
+            cell.addView(iv)
+            tab.setCustomView(cell)
+        }.attach()
+        for (i in 0 until tabLayout.tabCount) applyIconTabState(tabLayout.getTabAt(i), i == 0)
+    }
+
+    private fun applyIconTabState(tab: TabLayout.Tab?, selected: Boolean) {
+        tab ?: return
+        styleTabCell(tab, selected)
+        val accent = activeTheme.accentKeyBackgroundColor
+        val cell = tab.customView as? android.widget.FrameLayout
+        val iv = cell?.getChildAt(0) as? ImageView
+        iv?.setColorFilter(if (selected) accent else DadaKeyboardSkin.withAlpha(activeTheme.keyTextColor, 0x85))
+        iv?.animate()?.scaleX(if (selected) 1.1f else 1f)?.scaleY(if (selected) 1.1f else 1f)
+            ?.setDuration(150L)?.start()
     }
 
     /**
@@ -229,7 +346,8 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
      */
     fun setEmojisView(showType: SymbolMode) {
         mShowType = showType
-        isLockSymbol = true   // 符号键默认未锁定，表情键盘默认锁定
+        isLockSymbol = true
+        tvWidthToggle.visibility = GONE
         ivDelete.setImageResource(R.drawable.sdk_skb_key_delete_icon)
         ivDelete.drawable.setTint(activeTheme.keyTextColor)
         val mSymbolsEmoji = when (mShowType) {
@@ -263,40 +381,43 @@ class SymbolContainer(context: Context, inputView: InputView) : BaseContainer(co
                 R.drawable.icon_emojibar_flags to "🏁"
             )
             val data = mSymbolsEmoji.keys.toList()
+            tabLayout.clearOnTabSelectedListeners()   // 先清旧监听，再挂选中态样式，最后 attach mediator（绝不能 attach 后再 clear，否则分类点击失效）
             tabLayout.removeAllTabs()
+            tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                override fun onTabSelected(tab: TabLayout.Tab?) = applyEmojiTabState(tab, true)
+                override fun onTabUnselected(tab: TabLayout.Tab?) = applyEmojiTabState(tab, false)
+                override fun onTabReselected(tab: TabLayout.Tab?) {}
+            })
             TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
-                tab.view.background = null
+                val cell = makeTabContainer()
                 val tv = TextView(context).apply {
                     text = tabLabels[data[position]] ?: "🙂"
                     textSize = 19f
                     gravity = Gravity.CENTER
                     setTextColor(activeTheme.keyTextColor)
-                    setPadding(dp(6), 0, dp(6), 0)
-                    alpha = 0.45f
+                    includeFontPadding = false
+                    layoutParams = android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                    )
                 }
-                tab.setCustomView(tv)
-                tab.view.setPadding(dp(2), 0, dp(2), 0)
+                cell.addView(tv)
+                tab.setCustomView(cell)
             }.attach()
-            tabLayout.clearOnTabSelectedListeners()
-            tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-                override fun onTabSelected(tab: TabLayout.Tab?) { tab?.customView?.alpha = 1f }
-                override fun onTabUnselected(tab: TabLayout.Tab?) { tab?.customView?.alpha = 0.45f }
-                override fun onTabReselected(tab: TabLayout.Tab?) {}
-            })
-            tabLayout.getTabAt(0)?.select()
-            tabLayout.getTabAt(0)?.customView?.alpha = 1f
+            for (i in 0 until tabLayout.tabCount) applyEmojiTabState(tabLayout.getTabAt(i), i == 0)
         } else {
-            val data = mSymbolsEmoji.keys.toList()
-            TabLayoutMediator(tabLayout, mVPSymbolsView) { tab, position ->
-                tab.view.background = null
-                tab.setCustomView(ImageView(context).apply {
-                    setImageDrawable(ContextCompat.getDrawable(context,data[position]).apply {
-                        this?.setTint(activeTheme.keyTextColor)
-                    })
-                })
-                tab.view.setPadding(dp(5))
-            }.attach()
+            bindIconTabs(mSymbolsEmoji.keys.toList())
         }
+    }
+
+    private fun applyEmojiTabState(tab: TabLayout.Tab?, selected: Boolean) {
+        tab ?: return
+        styleTabCell(tab, selected)
+        val cell = tab.customView as? android.widget.FrameLayout
+        val tv = cell?.getChildAt(0) as? TextView
+        tv?.alpha = if (selected) 1f else 0.45f
+        tv?.animate()?.scaleX(if (selected) 1.08f else 1f)?.scaleY(if (selected) 1.08f else 1f)
+            ?.setDuration(160L)?.start()
     }
 
     fun getMenuMode(): SymbolMode {

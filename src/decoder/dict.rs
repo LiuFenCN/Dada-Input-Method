@@ -66,6 +66,10 @@ pub struct Dict {
     /// 自定义短语：编码(小写字母/数字) -> 短语列表（来自 custom_phrases.dict.yaml）。
     /// 全拼输入时按原始输入串精确命中（如 `hz` -> 好的），速记码置顶于候选。
     pub word_by_code: HashMap<String, Vec<(String, u64)>>,
+    /// 黑话词库：缩写(小写字母/数字) -> 黑话释义列表（来自 slang.dict.yaml）。
+    /// 与 `word_by_code` 不同：候选顺序是「原样英文回显」在前、中文释义紧随其后，
+    /// 空格直接上屏英文，数字键选择中文释义（避免影响英文直输）。
+    pub slang_by_code: HashMap<String, Vec<(String, u64)>>,
     /// emoji/颜文字：拼音关键词 -> 表情列表（内置默认表 + emoji.dict.yaml 追加）。
     /// 全拼输入命中关键词时（如 haha -> 😂），附在整词层之后、单字之前。
     pub emoji_by_key: HashMap<String, Vec<(String, u64)>>,
@@ -146,6 +150,8 @@ pub struct Dict {
     /// 用途：薄证据（选过不到 3 次）又没有静态词库支撑的词条，不许占整句/整词首位
     /// 去压过「用现有词库组合出来的话」——见 `engine::thin_learned_junk`。
     pub learned_only: HashSet<String>,
+    /// 辅助码表（`aux_code.dict`，8 套音形辅助码）；文件不存在时为 None。
+    pub aux_codes: Option<super::aux_code::AuxCodes>,
 }
 
 const CHAR_PER_T9: usize = 60;
@@ -175,6 +181,7 @@ const OPTIONAL_DICTS: &[(&str, &str)] = &[
     ("place", "地名"),
     ("name", "人名"),
     ("net", "网络流行语"),
+    ("slang", "黑话词库"),
     ("poem", "诗词名句"),
     ("tech", "专业术语"),
 ];
@@ -597,6 +604,11 @@ impl Dict {
         }
         log::info!("[DictLoad]   core.dict 解析 = {:?}", t_parse.elapsed());
         mark!("core.dict 读取+解析");
+        // 辅助码表：独立文件，不参与拼音词库构建；加载失败不影响主词库。
+        d.aux_codes = super::aux_code::AuxCodes::load(&dir.join("aux_code.dict"));
+        if let Some(a) = &d.aux_codes {
+            log::info!("[DictLoad]   aux_code.dict = {} 字", a.len());
+        }
         // 可选分类词库：按启用配置加载（未配置时全部启用）
         for (id, _name) in OPTIONAL_DICTS {
             if !optional_dict_enabled(id) {
@@ -604,7 +616,11 @@ impl Dict {
             }
             for fname in [format!("{}.dict", id), format!("{}.dict.yaml", id)] {
                 if let Ok(content) = std::fs::read_to_string(dir.join(&fname)) {
-                    parse_dict_lines(&mut d, &mut pool_idx, &content);
+                    if *id == "slang" {
+                        parse_slang_dict_lines(&mut d, &content);
+                    } else {
+                        parse_dict_lines(&mut d, &mut pool_idx, &content);
+                    }
                     break;
                 }
             }
@@ -925,6 +941,42 @@ impl Dict {
         self.char_readings.get(&ch).cloned().unwrap_or_default()
     }
 
+    /// 单字是否多音字（有两个及以上读音）。
+    pub fn is_polyphonic(&self, word: &str) -> bool {
+        let mut it = word.chars();
+        let Some(ch) = it.next() else { return false };
+        if it.next().is_some() {
+            return false;
+        }
+        self.char_readings.get(&ch).map_or(false, |v| v.len() > 1)
+    }
+
+    /// 多音字排序权重：在当前读音的词频基础上给多音字一个温和加成（+12.5%）。
+    /// 多音字在非首选读音下常被「只认 word_to_pinyin 单一读音」的排序误伤/沉底，
+    /// 略微加权后既能回到合理位置（如 hang 的「行」回到「航」之后），又不会
+    /// 越过该音节真正的高频首选字。
+    pub fn char_rank_weight(&self, word: &str, weight: u64) -> u64 {
+        if self.is_polyphonic(word) {
+            weight.saturating_add(weight / 8)
+        } else {
+            weight
+        }
+    }
+
+    /// 某单字在指定音节下的词频（`char_by_syll` 里该字的原始权重）。
+    /// 多音字不同读音权重差异很大（行：xing 封顶，hang 268946），
+    /// 排序/校验必须用当前输入音节对应的权重，而不是 word_to_pinyin 里那一个。
+    pub fn char_weight_in_syllable(&self, ch: char, syll: &str) -> Option<u64> {
+        let list = self.char_by_syll.get(syll)?;
+        let mut best: Option<u64> = None;
+        for (c, w) in list {
+            if c.chars().eq(std::iter::once(ch)) {
+                best = Some(best.map_or(*w, |b| b.max(*w)));
+            }
+        }
+        best
+    }
+
     /// 词的读音与查询键是否「互相是前缀」——即这个词确实可能由该键打出来。
     /// 用于**不完整键**（用户当时打的残串）上的自学习提权：旧版把"打到一半的选择"
     /// 记在残键上（`P nengbun 能不不能`，词真实读音 nengbubuneng），解码按残键查词
@@ -932,28 +984,46 @@ impl Dict {
     /// 规范化后的学习（wuh→芜湖：wuhu 以 wuh 开头）不受影响。
     /// 查不到读音时不否决，避免误杀生僻字组成的词。
     pub fn pinyin_key_plausible(&self, word: &str, key: &str) -> bool {
-        // 逐音节而不是逐字母：下面两条否决都要看"每个字各自用掉哪个音节"。
-        let sylls: Vec<String> = match self.word_to_pinyin.get(word) {
-            Some((sp, _)) => sp.split_whitespace().map(|s| s.to_string()).collect(),
-            None => {
-                let mut out: Vec<String> = Vec::with_capacity(word.chars().count());
-                for ch in word.chars() {
-                    match self.syllable_readings_of(&ch.to_string()).first() {
-                        Some(r) => out.push(r.clone()),
-                        None => {
-                            // 【拉丁片段不是拼音】旧版把组句噪声整串学成了
-                            // `P nibuzhidao 你不祖哟玩hi到`，那个 `hi` 没有汉字读音。
-                            // 原来"查不到读音就不否决"正好被它钻过去，让垃圾串在所有
-                            // 提权通道上都是"读音相符"的（用户 2026-10-17 报首位是它）。
-                            // 汉字生僻字仍放行（char_readings 可能没收全），字母不放。
-                            if ch.is_ascii_alphabetic() {
-                                return false;
+        // 单字多音字（行=xing/hang、长=chang/zhang）必须以【本次输入对应的读音】
+        // 做校验：word_to_pinyin 只保留该字词频最高的一个读音，打 hang 选「行」
+        // 会因此被判成“读音不符”，自学习永远记不进去、位置怎么选都上不来。
+        let single = word.chars().count() == 1;
+        let sylls: Vec<String> = if single && !key.is_empty() {
+            let readings = self.syllable_readings_of(word);
+            if let Some(pick) = readings.iter().find(|r| {
+                let rs = r.as_str();
+                rs == key || key.starts_with(rs) || rs.starts_with(key)
+            }) {
+                vec![pick.clone()]
+            } else if let Some((sp, _)) = self.word_to_pinyin.get(word) {
+                sp.split_whitespace().map(|s| s.to_string()).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            // 逐音节而不是逐字母：下面两条否决都要看"每个字各自用掉哪个音节"。
+            match self.word_to_pinyin.get(word) {
+                Some((sp, _)) => sp.split_whitespace().map(|s| s.to_string()).collect(),
+                None => {
+                    let mut out: Vec<String> = Vec::with_capacity(word.chars().count());
+                    for ch in word.chars() {
+                        match self.syllable_readings_of(&ch.to_string()).first() {
+                            Some(r) => out.push(r.clone()),
+                            None => {
+                                // 【拉丁片段不是拼音】旧版把组句噪声整串学成了
+                                // `P nibuzhidao 你不祖哟玩hi到`，那个 `hi` 没有汉字读音。
+                                // 原来"查不到读音就不否决"正好被它钻过去，让垃圾串在所有
+                                // 提权通道上都是"读音相符"的（用户 2026-10-17 报首位是它）。
+                                // 汉字生僻字仍放行（char_readings 可能没收全），字母不放。
+                                if ch.is_ascii_alphabetic() {
+                                    return false;
+                                }
+                                return true;
                             }
-                            return true;
                         }
                     }
+                    out
                 }
-                out
             }
         };
         let full: String = sylls.concat();
@@ -1199,6 +1269,44 @@ pub(crate) fn load_wubi_path(d: &mut Dict, dir: &Path) {
     d.wubi_entries
         .sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
     d.wubi_entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+}
+
+/// 解析黑话词库 `slang.dict.yaml`：每行 `缩写 \t 释义 \t 权重`。
+/// 缩写仅接受小写字母/数字（2..=14 位），只登记到 `slang_by_code`，
+/// 不进入拼音词表，避免污染正常中文候选。
+fn parse_slang_dict_lines(d: &mut Dict, content: &str) {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("---")
+            || line.starts_with("...") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let key = parts[0].trim().to_lowercase();
+        let meaning = parts[1].trim();
+        if !(2..=14).contains(&key.len())
+            || !key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || meaning.is_empty()
+            || !meaning.chars().any(|c| c as u32 > 0x7f)
+        {
+            continue;
+        }
+        let weight: u64 = parts
+            .get(2)
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(100);
+        d.slang_by_code
+            .entry(key)
+            .or_default()
+            .push((meaning.to_string(), weight));
+    }
+    for v in d.slang_by_code.values_mut() {
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.dedup_by(|a, b| a.0 == b.0);
+    }
 }
 
 /// 从同目录加载英文词表（缺失跳过）。

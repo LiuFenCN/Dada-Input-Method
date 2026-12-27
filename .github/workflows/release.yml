@@ -36,9 +36,10 @@ jobs:
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RID}" \
               -f draft=false -f name="$TITLE" >/dev/null
           fi
-          # 一次发布带上全部平台安装包（存在哪个传哪个）：Windows exe / Android apk / Linux rpm
+          # 一次发布带上全部平台安装包（存在哪个传哪个）：Windows 版本号 exe / Windows 免安装 zip / Android apk / Linux rpm
+          # Windows 包名带版本号+构建时间戳（DadaSetup-v408-202612280415.exe），旧的无版本名不再上传。
           assets=()
-          for f in publish/DadaSetup.exe publish/dadashurufa-ime_*_release.apk publish/dadashurufa-*.rpm; do
+          for f in publish/DadaSetup-v*.exe publish/dadashurufa-win-*.zip publish/dadashurufa-ime_*_release.apk publish/dadashurufa-*.rpm; do
             [ -f "$f" ] && assets+=("$f")
           done
           [ "${#assets[@]}" -gt 0 ] && gh release upload "$TAG" "${assets[@]}" --clobber

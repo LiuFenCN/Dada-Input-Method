@@ -9,6 +9,7 @@ import android.view.ViewOutlineProvider
 import com.dadashurufa.ime.shell.application.Launcher
 import com.dadashurufa.ime.shell.data.theme.Theme
 import com.dadashurufa.ime.shell.data.theme.ThemeManager
+import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
 import com.dadashurufa.ime.shell.prefs.behavior.PopupMenuMode
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import com.dadashurufa.ime.shell.utils.StringUtils
@@ -71,9 +72,11 @@ class PopupKeyboardUi(bounds: Rect, onDismissSelf: PopupContainerUi.() -> Unit =
         }
     }
 
+    // 长按多选弹窗与键盘统一主题材质：底色用键盘面/功能键表面，焦点用强调色键帽。
     private val inactiveBackground = GradientDrawable().apply {
         cornerRadius = radius
-        setColor(ThemeManager.activeTheme.popupBackgroundColor)
+        setColor(DadaKeyboardSkin.keySurface(ThemeManager.activeTheme))
+        setStroke(ctx.dp(1), DadaKeyboardSkin.withAlpha(ThemeManager.activeTheme.keyTextColor, 0x1C))
     }
 
     private val focusBackground = GradientDrawable().apply {
@@ -187,8 +190,8 @@ class PopupKeyboardUi(bounds: Rect, onDismissSelf: PopupContainerUi.() -> Unit =
     private fun markFocus(index: Int) {
         keyUis.getOrNull(index)?.apply {
             root.background = focusBackground
-            textView.setTextColor(theme.keyTextColor)
-            textViewSdb.setTextColor(theme.keyTextColor)
+            textView.setTextColor(theme.accentKeyTextColor)
+            textViewSdb.setTextColor(theme.accentKeyTextColor)
         }
     }
 

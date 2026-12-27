@@ -6,21 +6,19 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import com.google.android.flexbox.FlexDirection
-import com.google.android.flexbox.FlexWrap
-import com.google.android.flexbox.JustifyContent
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.data.emojicon.DadaEmojiCompat
 import com.dadashurufa.ime.shell.database.DataBaseKT
 import com.dadashurufa.ime.shell.prefs.behavior.SymbolMode
-import com.dadashurufa.ime.shell.manager.layout.CustomFlexboxLayoutManager
 
 /**
- * 表情或符号界面适配器
+ * 表情或符号界面适配器：统一 5 列整齐网格。
+ * 默认显示 4 行（约 176dp），更长的分类上下滑动查看；不再用参差不齐的 Flexbox 自动换行。
  */
 class SymbolPagerAdapter(context: Context, private val mDatas: Map<Int, List<String>>, val viewType: SymbolMode, private val onClickSymbol: (String, Int) -> Unit) :
     RecyclerView.Adapter<SymbolPagerAdapter.ViewHolder>() {
     private val mContext: Context
+    private val marginPx = (2 * context.resources.displayMetrics.density).toInt()
 
     init {
         mContext = context
@@ -52,18 +50,19 @@ class SymbolPagerAdapter(context: Context, private val mDatas: Map<Int, List<Str
             }
             else -> mDatas[key] ?: emptyList()
         }
-        if (viewType == SymbolMode.Emojicon) {
-            // 标准 emoji：固定 8 列整齐网格，字号与间距统一
-            holder.emojiGroupRv.layoutManager = GridLayoutManager(mContext, 8)
-        } else {
-            val manager = CustomFlexboxLayoutManager(mContext)
-            manager.flexDirection = FlexDirection.ROW
-            manager.flexWrap = FlexWrap.WRAP
-            manager.justifyContent = JustifyContent.SPACE_AROUND
-            holder.emojiGroupRv.layoutManager = manager
+        val columns = if (viewType == SymbolMode.Emoticon) 4 else 5
+        val grid = GridLayoutManager(mContext, columns)
+        grid.orientation = GridLayoutManager.VERTICAL
+        // 表情/符号 5 列，颜文字 4 列；固定行高，超出上下滑动，保证排列整齐
+        grid.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+            override fun getSpanSize(position: Int): Int = 1
         }
-        holder.emojiGroupRv.setPadding(0, 0, 0, 0)
+        holder.emojiGroupRv.layoutManager = grid
+        holder.emojiGroupRv.itemAnimator = null
+        holder.emojiGroupRv.setPadding(marginPx, 0, marginPx, marginPx)
         holder.emojiGroupRv.clipToPadding = false
+        holder.emojiGroupRv.overScrollMode = View.OVER_SCROLL_NEVER
+        holder.emojiGroupRv.isVerticalScrollBarEnabled = false
         val mSymbolAdapter = SymbolAdapter(mContext, viewType, position, onClickSymbol)
         mSymbolAdapter.mDatas = item
         holder.emojiGroupRv.adapter = mSymbolAdapter

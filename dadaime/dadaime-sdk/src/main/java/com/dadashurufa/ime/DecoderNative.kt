@@ -28,6 +28,10 @@ object DecoderNative {
     external fun setDoublePinyinScheme(scheme: Int)
     /** 九键是否走双拼折叠码（true=九键双拼，false=九键全拼 T9） */
     external fun setT9DoublePinyinMode(enabled: Boolean)
+    /** 14 键双拼折叠输入（QW/ER/TY/... 14 个代表键） */
+    external fun setDoublePinyinFolded(folded: Boolean)
+    /** 辅助码方案：0=关闭，1..8=墨奇/鹤形/自然码/简单鹤/仓颉首末/虎码首末/五笔前2/汉心码 */
+    external fun setAuxScheme(scheme: Int)
     /** 只展开、不解码：把双拼码转成可读全拼（nihc -> ni'hao），供候选栏顶部显示 */
     external fun doublePinyinExpand(input: String): String?
     external fun inputStroke(input: String): Array<String>?
@@ -67,6 +71,7 @@ object DecoderNative {
     external fun initUserDict(path: String)
     /** 记录一次用户选择（自学习）。mode: 0=全拼/双拼, 1=九键；key=lookup key；pinyin=带空格拼音(全拼用) */
     external fun recordUserChoice(mode: Int, key: String, word: String, pinyin: String)
+    external fun recordUserChoiceWithSignal(mode: Int, key: String, word: String, pinyin: String, signal: Int)
     /** 保存个人词库到已设路径 */
     external fun saveUserDict()
     /** 重置个人词库（清空记录并从基础词库重建） */
@@ -110,6 +115,20 @@ object DecoderNative {
 
     /** 本地快捷翻译：中文词 → 目标语言（无本地译词时返回 null）。 */
     external fun translateLocal(text: String, lang: String): String?
+
+    // ---- P1 句子模型重排（Android 自 20261227 启用，与 Windows 同一份 4.5MB 模型） ----
+    /** 载入 safetensors 模型文件路径，返回是否就绪。 */
+    external fun lmSetModelPath(path: String): Boolean
+    /**
+     * 给前 N 个整词候选打分重排：返回 0 = 保持原位/不达标；返回 i>0 = 把 candidates[i] 提到首位。
+     * context 为最近上屏的前缀文本（可为空），answersKey 标记「字/词长度 == 音节数」，trusted 标记自学习首选。
+     */
+    external fun lmRerank(
+        context: String,
+        candidates: Array<String>,
+        answersKey: BooleanArray,
+        trusted: BooleanArray
+    ): Int
 
     // ---- 【自研手写识别】替代搜狗手写 SDK（4 个闭源 .so + assets/hw ≈19.8MB） ----
     //
@@ -173,6 +192,12 @@ object DecoderNative {
 
     fun setT9DoublePinyinModeSafe(enabled: Boolean) =
         runCatching { setT9DoublePinyinMode(enabled) }.getOrDefault(Unit)
+
+    fun setDoublePinyinFoldedSafe(folded: Boolean) =
+        runCatching { setDoublePinyinFolded(folded) }.getOrDefault(Unit)
+
+    fun setAuxSchemeSafe(scheme: Int) =
+        runCatching { setAuxScheme(scheme) }.getOrDefault(Unit)
 
     /** 【v382】五笔同步状态：(组字码, 候选, 自动上屏词)。会话未就绪时返回空三段。 */
     fun wubiSyncSafe(input: String): Triple<String, List<String>, String> =
@@ -266,6 +291,8 @@ object DecoderNative {
     fun initUserDictSafe(path: String) = runCatching { initUserDict(path) }.getOrDefault(Unit)
     fun recordUserChoiceSafe(mode: Int, key: String, word: String, pinyin: String) =
         runCatching { recordUserChoice(mode, key, word, pinyin) }.getOrDefault(Unit)
+    fun recordUserChoiceWithSignalSafe(mode: Int, key: String, word: String, pinyin: String, signal: Int) =
+        runCatching { recordUserChoiceWithSignal(mode, key, word, pinyin, signal) }.getOrDefault(Unit)
     fun saveUserDictSafe() = runCatching { saveUserDict() }.getOrDefault(Unit)
 
     fun userDictSnapshotSafe(): String = runCatching { userDictSnapshot() }.getOrDefault("[]")

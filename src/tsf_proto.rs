@@ -678,6 +678,11 @@ pub struct DesktopSession {
     /// 【联想态】整词上屏后进入：候选窗显示"接下来可能要打的内容"，直到用户打字清空。
     /// 仅作状态标记，防止联想候选被当成普通拼音候选处理（如回车/空格语义）。
     pub association_active: bool,
+    /// 【P1 语言模型重排】每会话独立的 chinese-ime-lm 推理器（共享只读模型权重 + 前缀缓存）。
+    pub lm_reranker: Option<chinese_ime_lm::Reranker>,
+    /// 【准确率统计 20261227】最近一次 P1 重排把哪个词提到了首位（输入码, 词）。
+    /// 用户随后选中的正是该词 ⇒ 记为一次「重排采纳」；每次重排评估先清空，防陈旧命中。
+    rerank_pending: Option<(String, String)>,
     /// 是否产出联想候选。桌面（TSF）默认开；**游戏通道（sid=0）关**：
     /// 游戏里没有"挑候选"的心智，上屏后候选窗继续挂着联想词，用户按数字想输数字、
     /// 按空格想打空格，却被当成"选联想词" ⇒ 输入框里不断冒出毫不相干的词。
@@ -884,6 +889,8 @@ impl DesktopSession {
             en_completion: true,
             en_input: String::new(),
             preedit_in_candidate: false,
+            lm_reranker: crate::lm_rerank::new_reranker(),
+            rerank_pending: None,
         }
     }
 
@@ -1278,6 +1285,34 @@ impl DesktopSession {
                 }
             }
         }
+        // 【准确率方向③】双拼键位纠错：交换/尾键邻键误触/多打一键。
+        // 结果只追加到 correct_tail（显示在首页末尾），不覆盖精确首选。
+        if self.schema == 1 && correct_tail.len() < 3 && self.pinyin.is_ascii() {
+            let scheme = crate::decoder::double_pinyin_data::DoublePinyinScheme::from_i32(self.dp_scheme);
+            let budget = std::time::Instant::now();
+            for var in crate::decoder::aux_code::double_pinyin_typo_variants(&self.pinyin) {
+                if budget.elapsed().as_millis() >= 5 {
+                    break;
+                }
+                let r = crate::decoder::double_pinyin_data::decode_double_pinyin_scheme(
+                    &var, scheme, &d.dict,
+                );
+                for (w, _) in r.candidates.iter().take(2) {
+                    if w.chars().count() >= 2
+                        && !exact_dp.contains(w)
+                        && !correct_tail.contains(w)
+                    {
+                        correct_tail.push(w.clone());
+                        if correct_tail.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if correct_tail.len() >= 3 {
+                    break;
+                }
+            }
+        }
         self.correct_tail = correct_tail;
         let exact = exact_dp;
         let mut cands: Vec<(String, String)> = Vec::new();
@@ -1331,12 +1366,13 @@ impl DesktopSession {
             // 而英文直输回显的候选是连写的原串（`time` / `design`）。比较前必须去空格，
             // 否则永远比不等 —— 实测 `time` 的原串因此停在「题么」后面第 2 位。
             let raw_exact: String = raw2.chars().filter(|c| !c.is_whitespace()).collect();
-            let match_len = |w: &str| -> usize {
-                let Some(v) = d.dict.word_to_pinyin.get(w) else {
-                    return 0;
-                };
-                let s: &str = &v.0;
+            // 单条读音（或整词按空格分音节）与输入串的匹配置信度：
+            // 全拼共同前缀长度优先；其次完整首字母串匹配。
+            let reading_match_len = |s: &str| -> usize {
                 let k: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+                if k.is_empty() {
+                    return 0;
+                }
                 let mut n = 0usize;
                 for i in 1..=k.len().min(raw2.len()) {
                     if raw2.starts_with(&k[..i]) {
@@ -1362,13 +1398,24 @@ impl DesktopSession {
                 }
                 0
             };
-            let weight_of = |w: &str| -> u64 {
-                d
-                    .dict
-                    .word_to_pinyin
-                    .get(w)
-                    .map(|v| v.1)
-                    .unwrap_or(0)
+            let match_len = |w: &str| -> usize {
+                // 多音字（行=xing/hang）：按【所有读音里与输入最合的那个】算匹配度。
+                // 旧实现只读 word_to_pinyin 里的单一读音（行=xing），打 hang 时
+                // 行 match_len=0，被航/杭/绗/夯等字压到很后甚至消失。
+                if w.chars().count() == 1 {
+                    let readings = d.dict.syllable_readings_of(w);
+                    if !readings.is_empty() {
+                        return readings
+                            .iter()
+                            .map(|r| reading_match_len(r))
+                            .max()
+                            .unwrap_or(0);
+                    }
+                }
+                let Some(v) = d.dict.word_to_pinyin.get(w) else {
+                    return 0;
+                };
+                reading_match_len(&v.0)
             };
             // 【v248】匹配档次：**读音与输入完全对得上**的排前面。
             //
@@ -1394,6 +1441,19 @@ impl DesktopSession {
                 if in_sylls.is_empty() || !in_rem.is_empty() {
                     return 0;
                 }
+                // 多音字按全部读音判档：打 hang 时「行」有 hang 读音，应与航/杭同档 0，
+                // 不能因为 word_to_pinyin 只存了首选读音 xing 被降成 2 档沉底。
+                if w.chars().count() == 1 {
+                    let readings = d.dict.syllable_readings_of(w);
+                    if !readings.is_empty() {
+                        let first_ok = readings.iter().any(|r| r == &in_sylls[0]);
+                        return if first_ok {
+                            if in_sylls.len() == 1 { 0 } else { 1 }
+                        } else {
+                            2
+                        };
+                    }
+                }
                 let Some(v) = d.dict.word_to_pinyin.get(w) else {
                     return 3;
                 };
@@ -1414,6 +1474,33 @@ impl DesktopSession {
                 .iter()
                 .map(|(w, _)| (w.clone(), tier_of(w)))
                 .collect();
+            // 单音节完整输入时，多音字按【本次读音】的 char_by_syll 词频参与排序，
+            // 并叠加多音字温和加成；否则 hang 的「行」会拿 xing 的封顶词频压过「航」，
+            // 或拿不到对应读音的词频。
+            let single_syll = if in_sylls.len() == 1 && in_rem.is_empty() {
+                Some(in_sylls[0].as_str())
+            } else {
+                None
+            };
+            let weights: std::collections::HashMap<String, u64> = cands
+                .iter()
+                .map(|(w, _)| {
+                    let base = if w.chars().count() == 1 {
+                        single_syll
+                            .and_then(|s| {
+                                w.chars()
+                                    .next()
+                                    .and_then(|ch| d.dict.char_weight_in_syllable(ch, s))
+                            })
+                            .or_else(|| d.dict.word_to_pinyin.get(w).map(|v| v.1))
+                            .unwrap_or(0)
+                    } else {
+                        d.dict.word_to_pinyin.get(w).map(|v| v.1).unwrap_or(0)
+                    };
+                    (w.clone(), d.dict.char_rank_weight(w, base))
+                })
+                .collect();
+            let weight_of = |w: &str| -> u64 { weights.get(w).copied().unwrap_or(0) };
             // 【v322】简拼（nzbc/wm/wh 这类没有完整音节、只剩残串的输入）必须让
             // **词库里真有的整词**压过 assoc 拼出来的伪整词。
             //
@@ -1444,6 +1531,12 @@ impl DesktopSession {
                 };
                 let Some(lead) = raw_lead else { return 0 };
                 let key = first.to_string();
+                if w.chars().count() == 1 {
+                    let readings = d.dict.syllable_readings_of(w);
+                    if !readings.is_empty() {
+                        return u8::from(readings.iter().any(|r| r.starts_with(lead)));
+                    }
+                }
                 match d.dict.word_to_pinyin.get(&key) {
                     Some((sp, _)) => {
                         let reading: String =
@@ -1525,6 +1618,14 @@ impl DesktopSession {
             let input = self.effective_pinyin(d);
             self.candidates.retain(|(w, _)| {
                 if w.chars().count() == 1 {
+                    // 多音字任一读音符合输入都保留（如 ha 下的「行」hang，
+                    // 旧实现只看 word_to_pinyin 的 xing，长度 4 > max_py=3 被误删）。
+                    let readings = d.dict.syllable_readings_of(w);
+                    if readings.iter().any(|r| {
+                        r.starts_with(&input) || input.starts_with(r.as_str())
+                    }) {
+                        return true;
+                    }
                     if let Some((sp, _)) = d.dict.word_to_pinyin.get(w) {
                         let reading: String =
                             sp.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1646,7 +1747,15 @@ impl DesktopSession {
                 let mut s = learned.get(w).copied().unwrap_or(0);
                 // 词的拼音是当前输入前缀也算（women 词 → womenzuguo）
                 if s == 0 {
-                    if let Some(v) = d.dict.word_to_pinyin.get(w) {
+                    if w.chars().count() == 1
+                        && d.dict.syllable_readings_of(w).iter().any(|r| {
+                            raw.starts_with(r.as_str()) || r.starts_with(raw.as_str())
+                        })
+                    {
+                        // 多音字按任一读音命中当前输入都算前缀候选，不能只看 word_to_pinyin
+                        // 的首选读音（否则 hang 下的「行」xing 拿不到 s=1，被其它单字提权挤后）。
+                        s = 1;
+                    } else if let Some(v) = d.dict.word_to_pinyin.get(w) {
                         let py: &str = &v.0;
                         let key: String = py.chars().filter(|c| !c.is_whitespace()).collect();
                         if raw.starts_with(&key) || key.starts_with(&raw) {
@@ -1771,11 +1880,17 @@ impl DesktopSession {
                 })
                 .unwrap_or(0)
             };
-            for (i, item) in dp_list.iter().enumerate() {
+            // 只钉多字/整句 DP 项：单字顺序已经过上面的匹配/多音字权重排序，
+            // 这里再按 dp_list 原序钉一遍会把「行(hang)」重新压到「杭/绗」后面。
+            let mut dp_pos = 0usize;
+            for item in dp_list.iter() {
+                if item.0.chars().count() < 2 {
+                    continue;
+                }
                 self.candidates.retain(|(x, _)| x != &item.0);
                 let pos = if self.last_rem.is_empty() {
                     // 完整音节输入：保持原语义（DP 顺序直接钉最前）。
-                    i
+                    dp_pos
                 } else {
                     // 带残键（jix/wom）：别让静态 DP 词越过高分自学习词。
                     let own = learn_of(&item.0);
@@ -1786,6 +1901,7 @@ impl DesktopSession {
                 };
                 let pos = pos.min(self.candidates.len());
                 self.candidates.insert(pos, item.clone());
+                dp_pos += 1;
             }
         }
         // 尾部半截（wom→m）：仅当存在未完成音节时补 men/ma/… 的高频字（们/吗），
@@ -2107,6 +2223,111 @@ impl DesktopSession {
         self.highlight = 0;
     }
 
+    /// 【P1】调用 4.5MB chinese-ime-lm 句子模型做上下文重排：只把更优候选提到首位。
+    /// 自学习已学首选 / 完整按键上的精确词典首选 / 用户 pin 首选视为可信命中，不推翻；
+    /// 门控规则遵循 crate 的 `best_where`（首选须覆盖整个按键，且至少两个候选可比）。
+    fn apply_lm_rerank(&mut self, d: &crate::decoder::session::DecoderSession) {
+        self.rerank_pending = None;
+        if self.lm_reranker.is_none() {
+            return;
+        }
+        if self.ascii_mode || self.phrase_active || self.association_active || self.pinyin.is_empty() {
+            return;
+        }
+        if self.candidates.first().map(|(_, c)| c.as_str()) == Some("语") {
+            return;
+        }
+        if !self.last_rem.is_empty() || self.last_sylls.len() < 2 || self.page_offset != 0 {
+            return;
+        }
+        if self.candidates.len() < 2 {
+            return;
+        }
+        if d.user_dict.pinned.get(&self.pinyin).map_or(false, |p| !p.is_empty()) {
+            return;
+        }
+        let key_pinyin: String = self.last_sylls.join("");
+        let leader_text = self.candidates[0].0.clone();
+        let leader_learned = d
+            .user_dict
+            .pinyin
+            .get(&key_pinyin)
+            .and_then(|m| m.get(&leader_text))
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || d
+                .user_dict
+                .pinyin
+                .get(&self.pinyin)
+                .and_then(|m| m.get(&leader_text))
+                .copied()
+                .unwrap_or(0)
+                > 0;
+        let leader_in_dict = d
+            .dict
+            .word_by_pinyin
+            .get(&key_pinyin)
+            .map_or(false, |list| {
+                list.iter().any(|(wi, wt)| d.dict.word_at(*wi, *wt).0 == leader_text)
+            });
+        let expanded_key: String = if self.schema == 1 {
+            key_pinyin.clone()
+        } else {
+            self.preedit_cache
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let uncorrected_key = !self.last_edit_fix && expanded_key == self.pinyin;
+        let trusted_leader = leader_learned || (uncorrected_key && leader_in_dict);
+
+        let answers_key: Vec<bool> = self
+            .candidates
+            .iter()
+            .map(|(w, c)| {
+                if c == "英" || c == "联" || c == "延" || c == "语" || c == "译" {
+                    return false;
+                }
+                w.chars().count() == self.last_sylls.len()
+                    && w.chars().all(|ch| Self::is_cjk_char(ch))
+            })
+            .collect();
+        if answers_key.iter().filter(|&&b| b).count() < 2 {
+            return;
+        }
+        let trusted: Vec<bool> = (0..self.candidates.len()).map(|i| i == 0 && trusted_leader).collect();
+        let texts: Vec<&str> = self.candidates.iter().map(|(w, _)| w.as_str()).collect();
+        let now_ms = Self::now_ms_u64();
+        let context: String = if now_ms.saturating_sub(self.raw_tail_ms) <= 60_000 {
+            self.raw_tail
+                .chars()
+                .rev()
+                .take(24)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect()
+        } else {
+            String::new()
+        };
+        let promoted = {
+            let rr = self.lm_reranker.as_mut().unwrap();
+            crate::lm_rerank::promote_best(rr, &context, &texts, &answers_key, &trusted)
+        };
+        if let Some(pos) = promoted {
+            if pos > 0 && pos < self.candidates.len() {
+                let item = self.candidates.remove(pos);
+                self.candidates.insert(0, item);
+                let promoted_word = self.candidates.first().map(|(w, _)| w.clone()).unwrap_or_default();
+                self.rerank_pending = Some((self.pinyin.clone(), promoted_word));
+                crate::stats::acc::on_rerank_trigger();
+                log::info!("[LM] promote pos={} for key={} ctx={:?}", pos, key_pinyin, context);
+            }
+        }
+    }
+
     fn build_response_inner(&mut self, d: &mut crate::decoder::session::DecoderSession) -> TsfResponse {
         // 【v285】组词中把联想词并进主候选尾部（旧的"上屏后常驻联想窗"已取消）。
         // 放在最前面：后续的 preedit/候选分页都基于 `self.candidates`，先并进去就不漏。
@@ -2302,6 +2523,42 @@ impl DesktopSession {
                 log::debug!("[v365] correction boost {:?} -> {:?}", key_full, boosts);
             }
         }
+        // 【常用语字母码前缀联想】纯字母触发码（如 dz / wddh）：输入前几个字母即把
+        // 对应常用语插到候选前列；数字/符号触发码仍保持 v222 整串精确命中规则。
+        if self.schema != 2
+            && self.pinyin.len() >= 2
+            && self.pinyin.chars().all(|c| c.is_ascii_lowercase())
+            && !self.phrase_active
+            && !self.association_active
+            && self.page_offset == 0
+        {
+            let q = self.pinyin.as_str();
+            let mut seen_w: std::collections::HashSet<&str> =
+                self.candidates.iter().map(|(w, _)| w.as_str()).collect();
+            let mut phrase_front: Vec<(String, String)> = Vec::new();
+            for (k, list) in d.dict.word_by_code.iter() {
+                if k.starts_with(q) && k.chars().all(|c| c.is_ascii_lowercase()) {
+                    for (w, _) in list {
+                        if seen_w.insert(w.as_str()) {
+                            phrase_front.push((w.clone(), "语".to_string()));
+                            if phrase_front.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if phrase_front.len() >= 3 {
+                    break;
+                }
+            }
+            if !phrase_front.is_empty() {
+                phrase_front.extend(self.candidates.drain(..));
+                self.candidates = phrase_front;
+            }
+        }
+        // 【P1】句子语言模型上下文重排（放在常规重排之后、译文第 2 位钉死与 cand_gen 对比之前）
+        self.apply_lm_rerank(d);
+
         // 【v382】译文落位：必须放在**所有**候选重排之后。
         //
         // 上面那段落位在 index 1，但后续还有两处会往首位后面插东西 ——
@@ -3432,8 +3689,27 @@ impl DesktopSession {
         // → 下次还排第 1 → 再被记住 …… 自我强化成死循环，用户体感就是
         // "打字越来越乱、尽出莫名其妙的字"。单字首选交给主词库词频决定。
         let skip_single_char_learn = word.chars().count() == 1 && !explicit;
+        // 【准确率统计 20261227】选词前采样三个口径（只读哈希查询，不写盘、不抢统计锁）：
+        //  - 首选命中：用户选的是当前候选第 1 位；
+        //  - 自学习命中：这个词在本次选择之前已在自学习词库中（自学习排名帮到了这次选择）；
+        //  - 重排采纳：本次首位正是 P1 语言模型重排刚提上来的词。
+        {
+            let stat_learned = d.learned_before(0, &full_input, &word);
+            crate::stats::acc::on_pick(index == 0, stat_learned);
+            if let Some((rk, rw)) = self.rerank_pending.take() {
+                if rk == full_input && rw == word {
+                    crate::stats::acc::on_rerank_hit();
+                }
+            }
+        }
+        let mut trace_misselect_of: Option<String> = None;
+        let learn_signal = if explicit {
+            crate::decoder::user_dict::LearningSignal::Explicit
+        } else {
+            crate::decoder::user_dict::LearningSignal::DefaultAccept
+        };
         if !word.is_empty() && !full_input.is_empty() && !skip_single_char_learn {
-            d.record_user_choice(0, &full_input, &word, "");
+            d.record_user_choice_with_signal(0, &full_input, &word, "", learn_signal);
             // 内存即时生效（record_user_choice 内已 apply_entry），磁盘写限频 3s。
             self.user_dict_dirty = true;
             let now = std::time::SystemTime::now()
@@ -3447,6 +3723,8 @@ impl DesktopSession {
                 && self.last_choice_word != word
                 && now.saturating_sub(self.last_choice_ms) < 30_000
             {
+                trace_misselect_of = Some(self.last_choice_word.clone());
+                crate::stats::acc::on_misselect();
                 d.user_dict.remove(0, &self.last_choice_key, &self.last_choice_word);
                 self.user_dict_dirty = true;
             }
@@ -3456,6 +3734,31 @@ impl DesktopSession {
             // 按键路径【不写盘】：只标脏，由 daemon 的后台线程按 USER_DICT_SAVE_INTERVAL
             // 合并落盘（Reset / 空闲复位仍会立即 flush）。此前这里同步 save 一次，
             // 300KB 写盘发生在引擎全局锁内、直接拖慢下一次按键。
+        }
+        // 【PC 选择轨迹】记录按键码、当时候选序列、选中项、上文尾部与误选负反馈信号（非阻塞异步入队）
+        {
+            let trace_cands: Vec<String> =
+                self.candidates.iter().take(10).map(|(w, _)| w.clone()).collect();
+            let trace_ctx = if Self::now_ms_u64().saturating_sub(self.raw_tail_ms) <= 60_000 {
+                self.raw_tail.clone()
+            } else {
+                String::new()
+            };
+            crate::lm_rerank::trace_event(serde_json::json!({
+                "platform": "pc",
+                "code": full_input,
+                "preedit": self.preedit_cache,
+                "cands": trace_cands,
+                "index": index,
+                "word": word,
+                "explicit": explicit,
+                "context": trace_ctx,
+                "misselect_of": trace_misselect_of,
+                "schema": self.schema,
+                "dp_scheme": self.dp_scheme,
+                "keyboard": if self.schema == 1 { "double_pinyin" } else { "full_pinyin" },
+                "signal": learn_signal.code(),
+            }));
         }
         // 判断剩余拼音（选词续打）
         let remaining = d.pinyin_input_remaining(&word);
@@ -3469,7 +3772,13 @@ impl DesktopSession {
                     self.phrase_key.clone()
                 };
                 if whole.chars().count() >= 2 && !key.is_empty() {
-                    d.record_user_choice(0, &key, &whole, "");
+                    d.record_user_choice_with_signal(
+                        0,
+                        &key,
+                        &whole,
+                        "",
+                        crate::decoder::user_dict::LearningSignal::SentenceCombo,
+                    );
                     self.user_dict_dirty = true;
                 }
                 self.phrase_accum.clear();
@@ -4089,6 +4398,34 @@ mod tests {
             "剩余拼音应为 le 或 kuai，实际 = {:?}",
             sess.pinyin
         );
+    }
+
+    #[test]
+    fn test_hang_polyphonic_rank_and_explicit_learning() {
+        let dir = Path::new(r"F:\work\vswin\dadashurufa\dadaime\dadaime-sdk\src\main\assets\decoder");
+        if !dir.exists() {
+            return;
+        }
+        let dict = Dict::from_rime_dict_dir(dir);
+        let dec = DecoderSession::new(dict);
+        let mut sess = DesktopSession::new(dec);
+        for ch in "hang".chars() {
+            sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+        }
+        let cands: Vec<String> = sess.candidates.iter().map(|(w, _)| w.clone()).collect();
+        println!("hang 初始候选: {:?}", cands.iter().take(8).collect::<Vec<_>>());
+        let idx = cands.iter().position(|w| w == "行").expect("hang 候选里应有 行");
+        println!("行 初始位置 = {}", idx);
+        assert!(idx <= 3, "行 初始应靠前，实际位置 {idx}");
+        // 显式选择「行」→ 自学习记到 hang→行；同会话重新输入 hang 应升到首位
+        sess.select_candidate(idx);
+        sess.handle_key(0x1B, '\u{1b}', false, false, false);
+        for ch in "hang".chars() {
+            sess.handle_key(ch.to_ascii_uppercase() as u32, ch, false, false, false);
+        }
+        let after: Vec<String> = sess.candidates.iter().take(5).map(|(w, _)| w.clone()).collect();
+        println!("选择一次后 hang 候选: {:?}", after);
+        assert_eq!(after.first().map(|s| s.as_str()), Some("行"), "显式选过 行 后应升首位");
     }
 
     #[test]

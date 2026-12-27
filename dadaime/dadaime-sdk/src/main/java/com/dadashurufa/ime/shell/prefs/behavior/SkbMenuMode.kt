@@ -36,7 +36,11 @@ enum class SkbMenuMode {
     Emojicon,
     Emoticon,
     LockClipBoard,
-    TextEdit;
+    TextEdit,
+    /** 从设置页补进 Logo 菜单的快捷开关 */
+    QuickTranslate,
+    SymbolPair,
+    Association;
 
     companion object : ManagedPreference.StringLikeCodec<SkbMenuMode> {
         override fun decode(raw: String): SkbMenuMode =

@@ -49,7 +49,7 @@ print('  ==> %s' % ('合规 ✓' if not bad else '🔴 合规失败'))
 print()
 print('=== C. 词库齐全 ===')
 WANT = ['core.dict', 'core_rare.dict', 'dict_version.txt', 'stroke.dict.yaml',
-        'idiom.dict', 'place.dict', 'name.dict', 'poem.dict', 'tech.dict']
+        'slang.dict.yaml', 'idiom.dict', 'place.dict', 'name.dict', 'poem.dict', 'tech.dict']
 for w in WANT:
     hits = [x for x in names if x.endswith('/' + w)]
     sz = z.getinfo(hits[0]).file_size if hits else 0

@@ -461,6 +461,24 @@ class ImeService : InputMethodService() {
                         touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
                         touchableRegion.setEmpty()
                     }
+                    // 【常用语浮层】它画在键盘上方，默认热区（键盘本体）收不到点击，
+                    // 会把点击穿透给下层应用/设置页按钮；可见时把热区向上扩到浮层顶部。
+                    // 不动 contentTopInsets：应用内容不因浮层出现而重新排版跳动。
+                    val iv = mInputView
+                    if (iv != null) {
+                        val barRect = IntArray(4)
+                        if (iv.phraseSuggestBarWindowRect(barRect)) {
+                            val rootLoc = IntArray(2)
+                            iv.mSkbRoot.getLocationInWindow(rootLoc)
+                            touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                            touchableRegion.set(
+                                barRect[0] + gestureLeft,
+                                barRect[1],
+                                barRect[2] - gestureRight,
+                                rootLoc[1] + iv.mSkbRoot.height
+                            )
+                        }
+                    }
                 }
             } else {
                 contentTopInsets = EnvironmentSingleton.instance.mScreenHeight
@@ -706,13 +724,30 @@ class ImeService : InputMethodService() {
         val ic = currentInputConnection ?: return
         val beforeLen = ic.getTextBeforeCursor(Int.MAX_VALUE, 0)?.length ?: 0
         val afterLen = ic.getTextAfterCursor(Int.MAX_VALUE, 0)?.length ?: 0
-        val len = beforeLen + afterLen
         ic.beginBatchEdit()
         try {
-            ic.setSelection(0, len)
+            ic.setSelection(0, beforeLen + afterLen)
             ic.commitText(StringUtils.converted2FlowerTypeface(text), text.length)
         } finally {
             ic.endBatchEdit()
+        }
+    }
+
+    /**
+     * 三空格翻译上屏（主线程调用）：长度已在后台线程量好，不再回查 getTextBeforeCursor
+     * （WebView/Chromium 的同步回查会阻塞主线程 ~2s）。直接批量删全文再插入译文。
+     */
+    fun replaceAllTextRange(text: String, beforeLen: Int, afterLen: Int, expected: Any? = null) {
+        val ic = currentInputConnection ?: return
+        if (expected != null && ic !== expected) return
+        try {
+            ic.beginBatchEdit()
+            if (beforeLen > 0) ic.deleteSurroundingText(beforeLen, 0)
+            if (afterLen > 0) ic.deleteSurroundingText(0, afterLen)
+            ic.commitText(StringUtils.converted2FlowerTypeface(text), 1)
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { ic.endBatchEdit() }
         }
     }
 

@@ -19,7 +19,7 @@ import com.dadashurufa.ime.shell.prefs.AppPrefs
  */
 class KeyboardManager {
     enum class KeyboardType {
-        T9, QWERTY, LX17, QWERTYABC, NUMBER, SYMBOL, SETTINGS, HANDWRITING, STROKE, CANDIDATES, ClipBoard, TEXTEDIT
+        T9, QWERTY, PINYIN14, LX17, QWERTYABC, NUMBER, SYMBOL, SETTINGS, HANDWRITING, STROKE, CANDIDATES, ClipBoard, TEXTEDIT
     }
     private lateinit var mInputView: InputView
     private lateinit var mKeyboardRootView: InputViewParent
@@ -42,6 +42,7 @@ class KeyboardManager {
     fun switchKeyboard(layout: Int = InputModeSwitcher.skbLayout) {
         val keyboardName = when (layout) {
             0x1000 -> KeyboardType.QWERTY
+            0x9000 -> KeyboardType.PINYIN14
             0x4000 -> KeyboardType.QWERTYABC
             0x3000 -> KeyboardType.HANDWRITING
             0x5000 -> KeyboardType.NUMBER
@@ -63,6 +64,7 @@ class KeyboardManager {
                 KeyboardType.HANDWRITING -> HandwritingContainer(Launcher.instance.context, mInputView)
                 KeyboardType.NUMBER -> T9TextContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER)
                 KeyboardType.QWERTY -> QwertyContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_PINYIN)
+                KeyboardType.PINYIN14 -> QwertyContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_14_PINYIN)
                 KeyboardType.SETTINGS -> SettingsContainer(Launcher.instance.context, mInputView)
                 KeyboardType.SYMBOL -> SymbolContainer(Launcher.instance.context, mInputView)
                 KeyboardType.QWERTYABC -> QwertyContainer(Launcher.instance.context, mInputView, InputModeSwitcher.MASK_SKB_LAYOUT_QWERTY_ABC)

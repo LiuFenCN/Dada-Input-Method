@@ -143,6 +143,9 @@ object InputModeSwitcher {
      */
     const val MASK_SKB_LAYOUT_TEXTEDIT= 0x8000
 
+    /** 14 键双拼（QW/ER/TY/UI/OP/AS/DF/GH/JK/L/ZX/CV/BN/M） */
+    const val MASK_SKB_LAYOUT_14_PINYIN = 0x9000
+
     /**
      * 第6位指明语言。
      */
@@ -367,6 +370,14 @@ object InputModeSwitcher {
                     // 若是 t9_double_pinyin_* 需保留，否则退回全拼 T9。
                     val stored = getInstance().internal.pinyinModeRime.getValue()
                     if (CustomConstant.isT9DoubleSchema(stored)) stored else CustomConstant.SCHEMA_ZH_T9
+                }
+                MASK_SKB_LAYOUT_14_PINYIN -> {
+                    // 14 键布局只承载 14 键双拼；pinyinModeRime 若是 t14_double_pinyin_* 保留方案，否则默认小鹤。
+                    val stored = getInstance().internal.pinyinModeRime.getValue()
+                    val normalized = if (CustomConstant.isT14DoubleSchema(stored)) stored
+                    else CustomConstant.SCHEMA_ZH_T14_DOUBLE_FLYPY + "flypy"
+                    if (normalized != stored) getInstance().internal.pinyinModeRime.setValue(normalized)
+                    normalized
                 }
                 MASK_SKB_LAYOUT_LX17 -> CustomConstant.SCHEMA_ZH_DOUBLE_LX17
                 MASK_SKB_LAYOUT_HANDWRITING -> CustomConstant.SCHEMA_ZH_HANDWRITING

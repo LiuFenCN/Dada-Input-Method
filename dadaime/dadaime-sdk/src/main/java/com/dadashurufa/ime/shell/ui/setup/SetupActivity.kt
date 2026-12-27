@@ -23,7 +23,7 @@ import androidx.viewpager2.widget.ViewPager2
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.databinding.ActivitySetupBinding
 import com.dadashurufa.ime.shell.prefs.AppPrefs
-import com.dadashurufa.ime.shell.ui.activity.SettingsActivity
+import com.dadashurufa.ime.shell.ui.activity.WebSettingsActivity
 import com.dadashurufa.ime.shell.ui.setup.SetupPage.Companion.firstUndonePage
 import com.dadashurufa.ime.shell.ui.setup.SetupPage.Companion.isLastPage
 import com.dadashurufa.ime.shell.utils.InputMethodUtil
@@ -86,7 +86,7 @@ class SetupActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         if(!AppPrefs.getInstance().internal.privacyPolicySure.getValue()){
-            startActivity<SettingsActivity>()
+            WebSettingsActivity.start(this)
             finish()
             return
         }else if(InputMethodUtil.isSelected()){

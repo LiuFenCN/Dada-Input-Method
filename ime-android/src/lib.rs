@@ -393,6 +393,50 @@ pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_setDeviceName(
     jni::sys::JNI_TRUE
 }
 
+/// Java: ImeCore.registerBtTunnel(mac: String, port: Int): Boolean
+/// Kotlin 侧为本机已系统配对的蓝牙设备建立本地 TCP 隧道后，把端口登记进 Rust 核心。
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_registerBtTunnel(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac: JString,
+    port: jint,
+) -> jboolean {
+    let mac: String = env.get_string(&mac).map(|s| s.into()).unwrap_or_default();
+    if port <= 0 || port > 65535 {
+        return jni::sys::JNI_FALSE;
+    }
+    ime_core::bt_rfcomm::register_tunnel(&mac, port as u16);
+    log::info!("[JNI] registerBtTunnel: {} -> 127.0.0.1:{}", mac, port);
+    jni::sys::JNI_TRUE
+}
+
+/// Java: ImeCore.pushBtIncomingPeer(mac: String): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_pushBtIncomingPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac: JString,
+) -> jboolean {
+    let mac: String = env.get_string(&mac).map(|s| s.into()).unwrap_or_default();
+    ime_core::bt_rfcomm::push_incoming_peer(&mac);
+    log::info!("[JNI] pushBtIncomingPeer: {}", mac);
+    jni::sys::JNI_TRUE
+}
+
+/// Java: ImeCore.setBtLocalAddr(mac: String): Boolean
+#[no_mangle]
+pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_setBtLocalAddr(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac: JString,
+) -> jboolean {
+    let mac: String = env.get_string(&mac).map(|s| s.into()).unwrap_or_default();
+    ime_core::bt_rfcomm::set_local_mac(&mac);
+    log::info!("[JNI] setBtLocalAddr: {}", mac);
+    jni::sys::JNI_TRUE
+}
+
 /// Java: ImeCore.setMaster(master: Boolean): Boolean
 #[no_mangle]
 pub extern "system" fn Java_com_dadashurufa_ime_ImeCore_setMaster(

@@ -17,6 +17,82 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// 准确率计数的无锁累加器（20261227）。
+///
+/// 选词/误选/重排发生在 `TsfProto` 内部（按键路径，引擎大锁内），不能去抢
+/// `StatsStore` 的互斥锁；这里只做一次 `fetch_add`，由 `StatsStore` 在快照/落盘
+/// 时「折叠」进持久字段。关闭统计时（`ENABLED=false`）一个字节都不记。
+pub mod acc {
+    use super::{AtomicBool, AtomicU64, Ordering};
+
+    static ENABLED: AtomicBool = AtomicBool::new(true);
+    static PICKS: AtomicU64 = AtomicU64::new(0);
+    static TOP_PICKS: AtomicU64 = AtomicU64::new(0);
+    static LEARNED_PICKS: AtomicU64 = AtomicU64::new(0);
+    static MISSELECTS: AtomicU64 = AtomicU64::new(0);
+    static RERANK_TRIGGERS: AtomicU64 = AtomicU64::new(0);
+    static RERANK_HITS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_enabled(on: bool) {
+        ENABLED.store(on, Ordering::Relaxed);
+    }
+
+    /// 一次有效选词：`top`=选的是第 1 候选（首选命中），`learned`=该词本次选之前已在自学习词库中。
+    pub fn on_pick(top: bool, learned: bool) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        PICKS.fetch_add(1, Ordering::Relaxed);
+        if top {
+            TOP_PICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        if learned {
+            LEARNED_PICKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 30 秒内同一输入码改选了别的词 ⇒ 前一次是误选。
+    pub fn on_misselect() {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        MISSELECTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// P1 重排器把非首位候选提到首位（一次触发机会）。
+    pub fn on_rerank_trigger() {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        RERANK_TRIGGERS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 被重排提到首位的词最终被采纳上屏。
+    pub fn on_rerank_hit() {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        RERANK_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 折叠：原子读取并清零，返回 [picks, top, learned, misselect, rerank_triggers, rerank_hits]。
+    pub(crate) fn take() -> [u64; 6] {
+        [
+            PICKS.swap(0, Ordering::Relaxed),
+            TOP_PICKS.swap(0, Ordering::Relaxed),
+            LEARNED_PICKS.swap(0, Ordering::Relaxed),
+            MISSELECTS.swap(0, Ordering::Relaxed),
+            RERANK_TRIGGERS.swap(0, Ordering::Relaxed),
+            RERANK_HITS.swap(0, Ordering::Relaxed),
+        ]
+    }
+
+    pub(crate) fn reset() {
+        let _ = take();
+    }
+}
 
 /// 词频表上限。超了就砍掉低频长尾，防止文件无限膨胀。
 const MAX_WORDS: usize = 20_000;
@@ -42,6 +118,19 @@ pub struct DayStats {
     pub keys: u64,
     #[serde(default)]
     pub selections: u64,
+    /// 准确率（20261227）：有效中文选词次数 / 首选命中 / 自学习词命中 / 误选纠正 / 重排触发 / 重排采纳
+    #[serde(default)]
+    pub picks: u64,
+    #[serde(default)]
+    pub top_picks: u64,
+    #[serde(default)]
+    pub learned_picks: u64,
+    #[serde(default)]
+    pub misselects: u64,
+    #[serde(default)]
+    pub rerank_triggers: u64,
+    #[serde(default)]
+    pub rerank_hits: u64,
     #[serde(default)]
     pub peak_cpm: u64,
     /// 0-23 点各自的字数（热力图直接用）。
@@ -68,6 +157,19 @@ pub struct StatsData {
     pub total_keys: u64,
     #[serde(default)]
     pub total_selections: u64,
+    /// 准确率累计（同上口径）
+    #[serde(default)]
+    pub total_picks: u64,
+    #[serde(default)]
+    pub total_top_picks: u64,
+    #[serde(default)]
+    pub total_learned_picks: u64,
+    #[serde(default)]
+    pub total_misselects: u64,
+    #[serde(default)]
+    pub total_rerank_triggers: u64,
+    #[serde(default)]
+    pub total_rerank_hits: u64,
     /// 第一次有记录的时间（毫秒时间戳，0 = 还没有）。
     #[serde(default)]
     pub first_ms: u64,
@@ -90,6 +192,12 @@ impl Default for StatsData {
             total_commits: 0,
             total_keys: 0,
             total_selections: 0,
+            total_picks: 0,
+            total_top_picks: 0,
+            total_learned_picks: 0,
+            total_misselects: 0,
+            total_rerank_triggers: 0,
+            total_rerank_hits: 0,
             first_ms: 0,
             updated_ms: 0,
             days: BTreeMap::new(),
@@ -121,6 +229,7 @@ impl StatsStore {
             .ok()
             .and_then(|s| serde_json::from_str::<StatsData>(&s).ok())
             .unwrap_or_default();
+        acc::set_enabled(data.enabled);
         Self {
             path,
             data,
@@ -149,9 +258,41 @@ impl StatsStore {
     /// 开关。关闭时连「按键数」都不记。
     pub fn set_enabled(&mut self, enabled: bool) {
         if self.data.enabled != enabled {
+            self.fold_live();
             self.data.enabled = enabled;
+            acc::set_enabled(enabled);
             self.dirty = true;
         }
+    }
+
+    /// 把无锁累加器里的准确率计数折叠进持久字段（快照/落盘/清空前调用）。
+    fn fold_live(&mut self) {
+        let [picks, top, learned, mis, rt, rh] = acc::take();
+        if !self.data.enabled {
+            return;
+        }
+        if picks == 0 && top == 0 && learned == 0 && mis == 0 && rt == 0 && rh == 0 {
+            return;
+        }
+        let now = now_ms();
+        if self.data.first_ms == 0 {
+            self.data.first_ms = now;
+        }
+        self.data.updated_ms = now;
+        self.data.total_picks = self.data.total_picks.saturating_add(picks);
+        self.data.total_top_picks = self.data.total_top_picks.saturating_add(top);
+        self.data.total_learned_picks = self.data.total_learned_picks.saturating_add(learned);
+        self.data.total_misselects = self.data.total_misselects.saturating_add(mis);
+        self.data.total_rerank_triggers = self.data.total_rerank_triggers.saturating_add(rt);
+        self.data.total_rerank_hits = self.data.total_rerank_hits.saturating_add(rh);
+        let day = self.day_mut(now);
+        day.picks = day.picks.saturating_add(picks);
+        day.top_picks = day.top_picks.saturating_add(top);
+        day.learned_picks = day.learned_picks.saturating_add(learned);
+        day.misselects = day.misselects.saturating_add(mis);
+        day.rerank_triggers = day.rerank_triggers.saturating_add(rt);
+        day.rerank_hits = day.rerank_hits.saturating_add(rh);
+        self.dirty = true;
     }
 
     /// 一次 KeyDown。
@@ -270,6 +411,7 @@ impl StatsStore {
 
     /// 序列化用于落盘（在锁外写文件，调用方负责）。
     pub fn serialize(&mut self) -> Option<String> {
+        self.fold_live();
         if !self.dirty {
             return None;
         }
@@ -298,6 +440,7 @@ impl StatsStore {
     /// 清空（内存 + 文件），保留开关状态。
     pub fn clear(&mut self) {
         let enabled = self.data.enabled;
+        acc::reset();
         self.data = StatsData {
             enabled,
             ..Default::default()
@@ -311,7 +454,8 @@ impl StatsStore {
     }
 
     /// 完整快照（设置页与外部消费者共用）。字段名与前端 TS 类型一一对应。
-    pub fn snapshot_json(&self) -> serde_json::Value {
+    pub fn snapshot_json(&mut self) -> serde_json::Value {
+        self.fold_live();
         let now = now_ms();
         let today_key = day_key(now);
         let empty = DayStats::default();
@@ -328,6 +472,12 @@ impl StatsStore {
                     "commits": v.commits,
                     "keys": v.keys,
                     "selections": v.selections,
+                    "picks": v.picks,
+                    "top_picks": v.top_picks,
+                    "learned_picks": v.learned_picks,
+                    "misselects": v.misselects,
+                    "rerank_triggers": v.rerank_triggers,
+                    "rerank_hits": v.rerank_hits,
                     "peak_cpm": v.peak_cpm,
                     "hours": v.hours,
                     "estimated": v.estimated,
@@ -358,6 +508,15 @@ impl StatsStore {
             "total_commits": self.data.total_commits,
             "total_keys": self.data.total_keys,
             "total_selections": self.data.total_selections,
+            // 准确率（20261227）：与安卓端同口径，另附平台标识供设置页区分是否含 P1 重排
+            "total_picks": self.data.total_picks,
+            "total_top_picks": self.data.total_top_picks,
+            "total_learned_picks": self.data.total_learned_picks,
+            "total_misselects": self.data.total_misselects,
+            "total_rerank_triggers": self.data.total_rerank_triggers,
+            "total_rerank_hits": self.data.total_rerank_hits,
+            "platform": "windows",
+            "rerank_supported": true,
             "first_ms": self.data.first_ms,
             "updated_ms": self.data.updated_ms,
             "span_days": span_days,
@@ -369,6 +528,12 @@ impl StatsStore {
                 "commits": today.commits,
                 "keys": today.keys,
                 "selections": today.selections,
+                "picks": today.picks,
+                "top_picks": today.top_picks,
+                "learned_picks": today.learned_picks,
+                "misselects": today.misselects,
+                "rerank_triggers": today.rerank_triggers,
+                "rerank_hits": today.rerank_hits,
                 "peak_cpm": today.peak_cpm,
                 "hours": today.hours,
             },

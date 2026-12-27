@@ -176,6 +176,7 @@ Section "哒哒输入法" SecMain
   File "/oname=$INSTDIR\data\decoder\wubi86.dict.yaml" "${SRCDIR}\data\decoder\wubi86.dict.yaml"
   File "/oname=$INSTDIR\data\decoder\en_builtin.dict.yaml" "${SRCDIR}\data\decoder\en_builtin.dict.yaml"
   File "/oname=$INSTDIR\data\decoder\net.dict.yaml" "${SRCDIR}\data\decoder\net.dict.yaml"
+  File "/oname=$INSTDIR\data\decoder\slang.dict.yaml" "${SRCDIR}\data\decoder\slang.dict.yaml"
   File "/oname=$INSTDIR\data\decoder\custom_core_extra.dict.yaml" "${SRCDIR}\data\decoder\custom_core_extra.dict.yaml"
   ; 【v385】资源清单 + 安装版本标记（引擎启动时校验 md5 / 记录版本）
   File "/oname=$INSTDIR\data\manifest.txt" "${SRCDIR}\data\manifest.txt"
@@ -185,6 +186,9 @@ Section "哒哒输入法" SecMain
   File "/oname=$INSTDIR\models\hw_mbv2_int8.json" "${SRCDIR}\models\hw_mbv2_int8.json"
   File "/oname=$INSTDIR\models\hw_mbv2_int8.bin" "${SRCDIR}\models\hw_mbv2_int8.bin"
   File "/oname=$INSTDIR\models\handwritten-ncnn\charset.json" "${SRCDIR}\models\handwritten-ncnn\charset.json"
+  CreateDirectory "$INSTDIR\models\lm"
+  File "/oname=$INSTDIR\models\lm\sentence-model.safetensors" "${SRCDIR}\models\lm\sentence-model.safetensors"
+  File "/oname=$INSTDIR\models\lm\NOTICE.chinese-ime-lm.txt" "${SRCDIR}\models\lm\NOTICE.chinese-ime-lm.txt"
   ; 自定义短语是用户数据：升级时不覆盖
   ClearErrors
   IfFileExists "$INSTDIR\data\decoder\custom_phrases.dict.yaml" +2 0
@@ -281,12 +285,16 @@ Section "Uninstall"
   Delete "$INSTDIR\data\decoder\wubi86.dict.yaml"
   Delete "$INSTDIR\data\decoder\en_builtin.dict.yaml"
   Delete "$INSTDIR\data\decoder\net.dict.yaml"
+  Delete "$INSTDIR\data\decoder\slang.dict.yaml"
   Delete "$INSTDIR\data\decoder\custom_core_extra.dict.yaml"
   RMDir "$INSTDIR\data\decoder"
   ; 手写模型
   Delete "$INSTDIR\models\hw_mbv2_int8.json"
   Delete "$INSTDIR\models\hw_mbv2_int8.bin"
   Delete "$INSTDIR\models\handwritten-ncnn\charset.json"
+  Delete "$INSTDIR\models\lm\sentence-model.safetensors"
+  Delete "$INSTDIR\models\lm\NOTICE.chinese-ime-lm.txt"
+  RMDir "$INSTDIR\models\lm"
   RMDir "$INSTDIR\models\handwritten-ncnn"
   RMDir "$INSTDIR\models"
   ; data 里的自学习词库与日志是用户数据，留在原处
