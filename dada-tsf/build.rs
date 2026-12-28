@@ -12,6 +12,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 fn main() {
+    // 故意指向不存在的文件：强制 cargo 每次构建都重跑 build.rs，
+    // 否则旧 DLL 未重链时 DADA_BUILD_STAMP 会停留在几小时前，tooltip 看起来像没更新。
+    println!("cargo:rerun-if-changed=build-stamp.always-rerun");
     // 每次构建注入真实构建时间（北京时间 UTC+8）。语言栏 tooltip 只显示短版本，
     // 鼠标悬停即可确认已加载的 DLL 是否是新构建，避免“版本号一直不变”。
     let secs = std::time::SystemTime::now()
