@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -40,6 +42,7 @@ import com.dadashurufa.ime.shell.keyboard.KeyboardManager
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
 import com.dadashurufa.ime.shell.prefs.AppPrefs.Companion.getInstance
 import com.dadashurufa.ime.shell.prefs.behavior.SkbMenuMode
+import com.dadashurufa.ime.shell.prefs.behavior.VoiceLanguage
 import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.ui.activity.VoicePermissionActivity
@@ -68,8 +71,12 @@ class ImeService : InputMethodService() {
     var isKeyboardWindowVisible = false
         private set
     private var consumeBackKeyUp = false
-    /** 语音识别器（长按空格直呼，无弹窗；SpeechRecognizer 本身不显示任何 UI） */
+    /** 语音识别器（长按空格直呼；键盘内语音面板提供状态与实时字幕） */
     private var voiceRecognizer: SpeechRecognizer? = null
+    private var voiceActive = false
+    private var voiceAwaitingPermission = false
+    private var voiceSessionToken = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var isHardwareKeyboard = false
     private var isSoftKeyboard = false
     private var mInputView: InputView? = null
@@ -212,7 +219,7 @@ class ImeService : InputMethodService() {
 
     override fun onDestroy() {
         if (instance == this) instance = null
-        destroyVoiceRecognizer()
+        cancelVoiceInput()
         runCatching { com.dadashurufa.ime.engine.DecoderEngine.flushUserDictSave() }
         super.onDestroy()
         removeOnChangedListener(onThemeChangeListener)
@@ -220,15 +227,20 @@ class ImeService : InputMethodService() {
     }
 
     /**
-     * 长按空格：直接开始语音识别，无弹窗。
-     * 直接在 IME 服务内使用 SpeechRecognizer（不启动任何 Activity，避免焦点/输入连接丢失），
-     * 识别完成后把结果经当前 InputConnection 上屏。
+     * 长按空格：调起键盘内语音面板并开始语音识别。
+     * 直接在 IME 服务内使用 SpeechRecognizer（不启动系统语音 UI），
+     * 识别状态、实时字幕和错误重试都绘制在键盘自己的语音面板中。
      */
     fun startVoiceInput() {
-        if (voiceRecognizer != null) return // 已有识别进行中
+        if (voiceActive || voiceAwaitingPermission) return
+        if (!getInstance().voice.voiceInputEnabled.getValue()) return
+        voiceActive = true
+        voiceSessionToken++
+        mInputView?.showVoicePreparing()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            voiceAwaitingPermission = true
             // IME 服务(InputMethodService)无法接收 onRequestPermissionsResult，
             // 改由透明 Activity 请求录音权限；授权后经 onVoicePermissionResult 回传并启动识别。
             try {
@@ -237,7 +249,9 @@ class ImeService : InputMethodService() {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             } catch (_: Exception) {
-                Toast.makeText(this, "无法弹出录音授权", Toast.LENGTH_SHORT).show()
+                voiceAwaitingPermission = false
+                voiceActive = false
+                showVoiceError("无法弹出录音授权")
             }
             return
         }
@@ -246,17 +260,63 @@ class ImeService : InputMethodService() {
 
     /** 由 VoicePermissionActivity 回传录音授权结果；授权后直接开始识别（无"说话"弹窗）。 */
     fun onVoicePermissionResult(granted: Boolean) {
+        voiceAwaitingPermission = false
         if (granted) {
-            // 权限对话框期间输入法窗口可能被系统隐藏，先恢复窗口，保证识别结果能经
-            // InputConnection 上屏（SpeechRecognizer 本身无 UI，授权后即可直接说话）。
+            // 权限对话框期间输入法窗口可能被系统隐藏，先恢复窗口，保证键盘语音面板可见、结果能上屏。
             try {
                 if (!isInputViewShown) showWindow(true)
             } catch (_: Exception) {
             }
+            voiceActive = true
+            mInputView?.showVoicePreparing()
             startVoiceRecognizer()
         } else {
-            Toast.makeText(this, "需要录音权限才能使用语音输入", Toast.LENGTH_SHORT).show()
+            voiceActive = false
+            try {
+                if (!isInputViewShown) showWindow(true)
+            } catch (_: Exception) {
+            }
+            showVoiceError("需要录音权限才能使用语音输入")
         }
+    }
+
+    fun finishVoiceInput() {
+        if (!voiceActive) return
+        val sr = voiceRecognizer
+        if (sr == null) {
+            cancelVoiceInput()
+            return
+        }
+        mInputView?.showVoiceProcessing()
+        try {
+            sr.stopListening()
+        } catch (_: Exception) {
+            cancelVoiceInput()
+        }
+    }
+
+    fun cancelVoiceInput() {
+        voiceAwaitingPermission = false
+        voiceActive = false
+        voiceSessionToken++
+        runCatching { voiceRecognizer?.cancel() }
+        destroyVoiceRecognizer()
+        mInputView?.hideVoiceOverlay()
+    }
+
+    fun retryVoiceInput() {
+        runCatching { voiceRecognizer?.cancel() }
+        destroyVoiceRecognizer()
+        voiceActive = false
+        voiceAwaitingPermission = false
+        mInputView?.hideVoiceOverlay()
+        startVoiceInput()
+    }
+
+    private fun showVoiceError(message: String) {
+        val view = mInputView
+        if (view != null) view.showVoiceError(message)
+        else Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     /** 优先小米语音引擎（MIUI 的 RecognitionService），找不到再回退系统默认引擎。 */
@@ -283,6 +343,7 @@ class ImeService : InputMethodService() {
     }
 
     private fun startVoiceRecognizer() {
+        voiceSessionToken++
         val engine = findVoiceEngine()
         val sr = try {
             engine?.let { SpeechRecognizer.createSpeechRecognizer(this, it) }
@@ -291,55 +352,95 @@ class ImeService : InputMethodService() {
             null
         }
         if (sr == null) {
-            Toast.makeText(this, "无法创建语音识别器", Toast.LENGTH_SHORT).show()
+            voiceActive = false
+            showVoiceError("无法创建语音识别器")
             return
         }
         voiceRecognizer = sr
         sr.setRecognitionListener(voiceListener)
+        val voicePrefs = getInstance().voice
+        val languageTag = when (voicePrefs.voiceLanguage.getValue()) {
+            VoiceLanguage.SYSTEM -> java.util.Locale.getDefault().toLanguageTag()
+            VoiceLanguage.ZH_CN -> "zh-CN"
+            VoiceLanguage.EN_US -> "en-US"
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toString())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, voicePrefs.voicePartialResults.getValue())
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         try {
             sr.startListening(intent)
         } catch (e: Exception) {
-            Toast.makeText(this, "无法启动语音识别：${e.message}", Toast.LENGTH_SHORT).show()
+            voiceActive = false
             destroyVoiceRecognizer()
+            showVoiceError("无法启动语音识别：${e.message ?: "未知错误"}")
         }
     }
 
     private val voiceListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (voiceActive) mInputView?.showVoiceListening()
+        }
+
+        override fun onBeginningOfSpeech() {
+            if (voiceActive) mInputView?.showVoiceListening()
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {
+            if (voiceActive) mInputView?.updateVoiceRms(rmsdB)
+        }
+
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEndOfSpeech() {
+            if (voiceActive) mInputView?.showVoiceProcessing()
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!voiceActive) return
+            if (!getInstance().voice.voicePartialResults.getValue()) return
+            val text = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                .orEmpty()
+            if (text.isNotEmpty()) mInputView?.updateVoicePartial(text)
+        }
+
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onResults(results: Bundle?) {
+            if (!voiceActive) return
+            voiceActive = false
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-            if (!text.isNullOrEmpty()) {
-                currentInputConnection?.commitText(text, 1)
-            } else {
-                Toast.makeText(this@ImeService, "未能识别到语音内容", Toast.LENGTH_SHORT).show()
-            }
             destroyVoiceRecognizer()
+            if (!text.isNullOrEmpty()) {
+                mInputView?.commitVoiceResult(text)
+                mInputView?.showVoiceSuccess(text)
+                val token = voiceSessionToken
+                mainHandler.postDelayed({
+                    if (voiceSessionToken == token) mInputView?.hideVoiceOverlay()
+                }, 650L)
+            } else {
+                showVoiceError("未能识别到语音内容")
+            }
         }
 
         override fun onError(error: Int) {
+            if (!voiceActive) return
+            voiceActive = false
             val msg = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH -> "未识别到语音，请再试一次"
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没有听到声音，已结束"
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没有听到声音，请再试一次"
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少录音权限"
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "网络异常，识别失败"
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "语音引擎繁忙，请稍后再试"
+                SpeechRecognizer.ERROR_AUDIO -> "录音失败，请检查麦克风"
                 else -> "语音识别失败（$error）"
             }
-            Toast.makeText(this@ImeService, msg, Toast.LENGTH_SHORT).show()
             destroyVoiceRecognizer()
+            showVoiceError(msg)
         }
     }
 
@@ -525,6 +626,7 @@ class ImeService : InputMethodService() {
     override fun onWindowHidden() {
         android.util.Log.i("IME_DEBUG", "onWindowHidden()")
         isKeyboardWindowVisible = false
+        if (!voiceAwaitingPermission) cancelVoiceInput()
         if(isSoftKeyboard) mInputView?.onWindowHidden()
         super.onWindowHidden()
     }

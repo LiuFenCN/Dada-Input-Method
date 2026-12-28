@@ -615,6 +615,7 @@ textarea.field { min-height: 88px; }
   // 其他 / 关于
   var vault = null;
   var about = null;
+  var updateState = { status: "idle", info: null, progress: 0, error: "" };
 
   var app = document.getElementById("app");
   var overlay = document.getElementById("overlay");
@@ -940,6 +941,11 @@ textarea.field { min-height: 88px; }
     html += group("英文输入",
       rowSwitch({ title: "英文补全", sub: "显示英文单词候选；空格提交原样字母，数字或点选候选", key: "search_english_cell_enable", def: true }) +
       rowSwitch({ title: "首字母自动大写", sub: "英文候选首字母自动大写", key: "abc_auto_capitalize_enable", def: false })
+    );
+    html += group("语音输入",
+      rowSwitch({ title: "长按空格语音输入", sub: "按住键盘空格启动语音识别，识别完成后自动上屏", key: "voice_input_enable", def: true }) +
+      rowSwitch({ title: "实时显示识别结果", sub: "说话时在语音面板中实时预览识别文字", key: "voice_partial_results", def: true }) +
+      rowSelect({ title: "识别语言", sub: "语音识别的语言；跟随系统会使用当前系统语言", key: "voice_input_language", def: "SYSTEM", options: [["SYSTEM", "跟随系统"], ["ZH_CN", "普通话"], ["EN_US", "English"]] })
     );
     html += group("表情与符号",
       rowSwitch({ title: "表情输入", sub: "输入表情关键词时显示 emoji 候选", key: "emoji_input_enable", def: true }) +
@@ -2086,6 +2092,7 @@ textarea.field { min-height: 88px; }
       rowNav({ title: "第三方组件与数据源", sub: "词库数据来源与开源许可声明", action: "dadaAboutLicense('thirdparty','第三方组件与数据源')" })
     );
     html += group("应用版本",
+      rowNav({ title: "检查更新", sub: updateState.status === "checking" ? "正在检查…" : "通过 GitHub Releases 检查并安装新版本", value: updateState.info && updateState.info.hasUpdate ? "有更新" : "", action: "dadaCheckUpdate()" }) +
       rowNav({ title: "版本", value: "v" + esc(a.version || ""), action: "dadaAboutOpen('latest')" }) +
       rowNav({ title: "构建哈希", value: esc(String(a.commit || "").split("-")[0]), action: "dadaAboutOpen('commit')" }) +
       '<div class="row"><span class="row-main"><span class="row-title">构建时间</span></span><span class="row-value" style="max-width:60%">' + esc(a.buildTime || "") + '</span></div>'
@@ -2120,6 +2127,69 @@ textarea.field { min-height: 88px; }
     renderOverlay();
   };
   window.dadaAboutCrash = function () { bridge.exportCrashLogs(); };
+
+  // ---------- GitHub 检查更新 / 在线更新 ----------
+  window.dadaCheckUpdate = function () {
+    updateState = { status: "checking", info: null, progress: 0, error: "" };
+    modal = { type: "update" };
+    renderOverlay();
+    if (!bridge.checkForUpdates) {
+      window.dadaUpdateError("当前版本不支持在线检查更新");
+      return;
+    }
+    bridge.checkForUpdates();
+  };
+  window.dadaUpdateCheck = function (raw) {
+    try {
+      var d = typeof raw === "string" ? JSON.parse(raw) : raw;
+      updateState.info = d;
+      updateState.status = d.hasUpdate ? "available" : "latest";
+      updateState.error = "";
+    } catch (e) {
+      updateState.status = "error";
+      updateState.error = "更新信息解析失败";
+    }
+    renderOverlay();
+    if (route === "/about") rerenderKeepScroll();
+  };
+  window.dadaUpdateError = function (msg) {
+    updateState.status = "error";
+    updateState.error = String(msg || "检查更新失败");
+    renderOverlay();
+  };
+  window.dadaUpdateDownload = function () {
+    if (!updateState.info || updateState.status === "downloading") return;
+    updateState.status = "downloading";
+    updateState.progress = 0;
+    renderOverlay();
+    bridge.downloadUpdate();
+  };
+  window.dadaUpdateProgress = function (p) {
+    updateState.progress = Math.max(0, Math.min(100, Number(p) || 0));
+    var bar = document.getElementById("dadaUpdateBar");
+    var pct = document.getElementById("dadaUpdatePct");
+    var txt = document.getElementById("dadaUpdateDownloadingText");
+    if (bar) bar.style.width = updateState.progress + "%";
+    if (pct) pct.textContent = updateState.progress + "%";
+    if (txt) txt.textContent = "正在下载更新 " + updateState.progress + "%";
+  };
+  window.dadaUpdateDownloaded = function () {
+    updateState.status = "downloaded";
+    renderOverlay();
+  };
+  window.dadaUpdatePermission = function () {
+    updateState.status = "permission";
+    renderOverlay();
+  };
+  window.dadaUpdateInstall = function () {
+    if (bridge.installDownloadedUpdate) bridge.installDownloadedUpdate();
+  };
+  window.dadaUpdateOpenRelease = function () {
+    if (updateState.info && updateState.info.releaseUrl) bridge.openUrl(updateState.info.releaseUrl);
+  };
+  window.dadaUpdateOpenPermission = function () {
+    if (bridge.installDownloadedUpdate) bridge.installDownloadedUpdate();
+  };
 
   // ---------- 页面调度 ----------
   function render() {
@@ -2273,6 +2343,49 @@ textarea.field { min-height: 88px; }
           ? '<button class="btn btn-danger" onclick="dadaVaultLock()">锁定</button>'
           : '<button class="btn btn-primary" onclick="dadaVaultSubmit()">' + (v.exists ? '解锁' : '创建并解锁') + '</button>') +
         '</div></div></div>';
+    } else if (modal.type === "update") {
+      var ust = updateState;
+      var uinfo = ust.info || {};
+      var curVer = uinfo.currentVersion || ((about && about.version) || "");
+      var ub = '<div class="confirm-msg">当前版本：v' + esc(curVer) + '</div>';
+      if (ust.status === "checking") {
+        ub += '<div class="confirm-msg">正在连接 GitHub Releases 检查更新…</div>';
+      } else if (ust.status === "error") {
+        ub += '<div class="confirm-msg">' + esc(ust.error || "检查更新失败") + '</div>';
+      } else if (uinfo.hasUpdate) {
+        ub += '<div class="confirm-msg">发现新版本 <b>' + esc(uinfo.tag || "") + '</b> · v' + esc(uinfo.versionName || "") + '</div>';
+        if (uinfo.releaseNotes) {
+          ub += '<pre class="license-text" style="max-height:160px;white-space:pre-wrap">' + esc(uinfo.releaseNotes) + '</pre>';
+        }
+        if (ust.status === "downloading") {
+          ub += '<div class="confirm-msg" id="dadaUpdateDownloadingText">正在下载更新 ' + ust.progress + '%</div>' +
+            '<div style="height:6px;background:rgba(128,128,128,.22);border-radius:3px;overflow:hidden;margin:8px 0 2px">' +
+            '<div id="dadaUpdateBar" style="height:100%;width:' + ust.progress + '%;background:var(--blue);transition:width .15s"></div></div>' +
+            '<div style="text-align:right;font-size:12px;color:var(--muted);margin-top:4px" id="dadaUpdatePct">' + ust.progress + '%</div>';
+        } else if (ust.status === "permission") {
+          ub += '<div class="confirm-msg">请在系统设置中允许「哒哒输入法」安装未知应用，返回后会自动继续安装。</div>';
+        } else if (ust.status === "downloaded") {
+          ub += '<div class="confirm-msg">下载完成，正在调起系统安装器…</div>';
+        }
+      } else if (ust.status === "latest") {
+        ub += '<div class="confirm-msg">已是最新版本' + (uinfo.tag ? '（' + esc(uinfo.tag) + '）' : '') + '。</div>';
+      }
+      var uactions = '<button class="btn btn-secondary" onclick="dadaCloseModal()">关闭</button>';
+      if (ust.status === "error") {
+        uactions += '<button class="btn btn-primary" onclick="dadaCheckUpdate()">重试</button>';
+      } else if (ust.status === "available" || ust.status === "permission" || ust.status === "downloaded") {
+        if (ust.status === "available") uactions += '<button class="btn btn-secondary" onclick="dadaUpdateOpenRelease()">Release 页面</button>';
+        if (ust.status === "available") uactions += '<button class="btn btn-primary" onclick="dadaUpdateDownload()">下载并更新</button>';
+        else if (ust.status === "permission") uactions += '<button class="btn btn-primary" onclick="dadaUpdateOpenPermission()">打开系统设置</button>';
+        else uactions += '<button class="btn btn-primary" onclick="dadaUpdateInstall()">重新安装</button>';
+      } else if (ust.status === "downloading") {
+        uactions += '<button class="btn btn-primary" disabled>下载中…</button>';
+      }
+      overlay.innerHTML =
+        '<div class="sheet-mask" onclick="if(event.target===this)dadaCloseModal()">' +
+        '<div class="sheet"><div class="sheet-grab"></div>' +
+        '<div class="sheet-title">检查更新</div>' + ub +
+        '<div class="sheet-actions">' + uactions + '</div></div></div>';
     }
   }
   function openPhraseModal(index, textOverride) {

@@ -56,6 +56,7 @@ import com.dadashurufa.ime.shell.view.CandidatesBar
 import com.dadashurufa.ime.shell.view.EditPhrasesView
 import com.dadashurufa.ime.shell.view.FullDisplayKeyboardBar
 import com.dadashurufa.ime.shell.view.PhraseSuggestBar
+import com.dadashurufa.ime.shell.view.VoiceInputOverlay
 import com.dadashurufa.ime.shell.view.popup.PopupComponent
 import com.dadashurufa.ime.shell.view.preference.ManagedPreference
 import com.dadashurufa.ime.shell.view.widget.LifecycleRelativeLayout
@@ -116,6 +117,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private lateinit var mOnehandHoderLayout: LinearLayout
     var mAddPhrasesLayout: EditPhrasesView
     private var mPhraseSuggestBar: PhraseSuggestBar? = null
+    private var mVoiceOverlay: VoiceInputOverlay? = null
     /**
      * 数字键盘直出数字时（数字键不走组词缓冲，直接 sendKeyEvent 上屏），
      * 这里记录刚连续输入的纯数字前缀，用于按常用语内容前缀弹出浮层（如常用语 1314520，输 1/13 弹出）。
@@ -179,6 +181,17 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             })
         }
         android.util.Log.i("IME_DEBUG", "InputView init: step9 - DecodingInfo observer")
+        // 语音输入面板：与键盘同宽、覆盖候选栏与键盘区域，触摸事件完全由面板消费。
+        val env = EnvironmentSingleton.instance
+        mVoiceOverlay = VoiceInputOverlay(context).also { overlay ->
+            overlay.onStop = { service.finishVoiceInput() }
+            overlay.onCancel = { service.cancelVoiceInput() }
+            overlay.onRetry = { service.retryVoiceInput() }
+            addView(overlay, LayoutParams(env.skbWidth, env.skbHeight + env.heightForCandidatesArea).apply {
+                addRule(ALIGN_BOTTOM, mSkbRoot.id)
+                addRule(ALIGN_LEFT, mSkbRoot.id)
+            })
+        }
         DecodingInfo.candidatesLiveData.observe(this) {
             updateCandidateBar()
             (KeyboardManager.instance.currentContainer as? CandidatesContainer)?.showCandidatesView()
@@ -229,6 +242,12 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         mLlKeyboardBottomHolder.removeAllViews()
         mLlKeyboardBottomHolder.layoutParams.width = env.skbWidth
         mInputKeyboardContainer.layoutParams.width = env.inputAreaWidth
+        mVoiceOverlay?.let { overlay ->
+            overlay.layoutParams = (overlay.layoutParams as LayoutParams).apply {
+                width = env.skbWidth
+                height = env.skbHeight + env.heightForCandidatesArea
+            }
+        }
         if (env.keyboardModeFloat) {
             val isLand = env.isLandscape
             val internal = appPrefs.internal
@@ -1211,6 +1230,47 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     /** 长按空格：调起语音输入 */
     fun startVoiceInput() = service.startVoiceInput()
+
+    fun showVoicePreparing() {
+        mVoiceOverlay?.showPreparing()
+    }
+
+    fun showVoiceListening() {
+        mVoiceOverlay?.showListening()
+    }
+
+    fun updateVoicePartial(text: String) {
+        mVoiceOverlay?.updatePartial(text)
+    }
+
+    fun updateVoiceRms(rmsdB: Float) {
+        mVoiceOverlay?.updateRms(rmsdB)
+    }
+
+    fun showVoiceProcessing() {
+        mVoiceOverlay?.showProcessing()
+    }
+
+    fun showVoiceError(message: String) {
+        mVoiceOverlay?.showError(message)
+    }
+
+    fun showVoiceSuccess(text: String) {
+        mVoiceOverlay?.showSuccess(text)
+    }
+
+    fun hideVoiceOverlay() {
+        mVoiceOverlay?.hidePanel()
+    }
+
+    fun commitVoiceResult(text: String) {
+        if (text.isEmpty()) return
+        val out = StringUtils.converted2FlowerTypeface(text)
+        rememberCommitted(out)
+        DecoderEngine.noteCommitted(out)
+        service.commitText(out)
+        runCatching { InputStats.onCommit(out) }
+    }
 
     private fun commitText(text: String) {
         pendingEmptyDelete = false

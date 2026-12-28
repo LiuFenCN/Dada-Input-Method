@@ -27,6 +27,14 @@
     <string name="setting_ime_keyboard_show">键盘效果</string>
     <string name="setting_ime_keyboard_height">键盘调节</string>
     <string name="ime_settings_voice">语音识别</string>
+    <string name="voice_input_enable">长按空格语音输入</string>
+    <string name="voice_input_enable_summary">按住空格触发语音识别，识别完成后自动上屏</string>
+    <string name="voice_partial_results">实时显示识别结果</string>
+    <string name="voice_partial_results_summary">说话时在语音面板中实时预览识别文字</string>
+    <string name="voice_input_language">识别语言</string>
+    <string name="voice_language_system">跟随系统</string>
+    <string name="voice_language_zh_cn">普通话</string>
+    <string name="voice_language_en_us">English</string>
     <string name="ime_settings_handwriting">手写设置</string>
     <string name="phrase">常用语</string>
     <string name="phrase_summary">设置常用语，输入触发文本即可在候选中快速选择（如账号、邮箱）</string>

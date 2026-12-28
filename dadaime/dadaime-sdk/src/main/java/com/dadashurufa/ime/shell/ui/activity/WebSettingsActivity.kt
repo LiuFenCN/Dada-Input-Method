@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -25,6 +27,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.updateLayoutParams
 import com.dadashurufa.ime.DecoderNative
 import com.dadashurufa.ime.BtSync
@@ -48,6 +51,7 @@ import com.dadashurufa.ime.shell.ui.fragment.theme.CustomThemeActivity
 import com.dadashurufa.ime.shell.ui.setup.SetupActivity
 import com.dadashurufa.ime.shell.utils.AppUtil
 import com.dadashurufa.ime.shell.utils.DevicesUtils
+import com.dadashurufa.ime.shell.utils.GithubUpdateManager
 import com.dadashurufa.ime.shell.utils.KeyboardLoaderUtil
 import com.dadashurufa.ime.shell.utils.TimeUtils
 import com.dadashurufa.ime.shell.utils.queryFileName
@@ -87,6 +91,134 @@ open class WebSettingsActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var root: FrameLayout
+    private var latestUpdate: GithubUpdateManager.UpdateInfo? = null
+    private var updateDownloading = false
+    private var pendingInstallAfterPermission = false
+    private val updateHandler = Handler(Looper.getMainLooper())
+
+    private fun evalUpdateJs(script: String) {
+        if (!::webView.isInitialized) return
+        updateHandler.post {
+            if (::webView.isInitialized) runCatching { webView.evaluateJavascript(script, null) }
+        }
+    }
+
+    private fun localVersionCode(): Int {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt()
+            else @Suppress("DEPRECATION") info.versionCode
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun checkGithubUpdate() {
+        if (updateDownloading) return
+        val localCode = localVersionCode()
+        Thread {
+            val result = GithubUpdateManager.fetchLatest(localCode)
+            result.onSuccess { info ->
+                latestUpdate = info
+                val json = JSONObject().apply {
+                    put("hasUpdate", info.hasUpdate)
+                    put("tag", info.tag)
+                    put("versionName", info.versionName)
+                    put("versionCode", info.versionCode)
+                    put("apkName", info.apkName)
+                    put("apkUrl", info.apkUrl)
+                    put("apkSize", info.apkSize)
+                    put("releaseUrl", info.releaseUrl)
+                    put("releaseNotes", info.releaseNotes)
+                    put("publishedAt", info.publishedAt)
+                    put("currentVersion", BuildConfig.versionName)
+                    put("currentVersionCode", localCode)
+                }.toString()
+                evalUpdateJs("window.dadaUpdateCheck && window.dadaUpdateCheck(${JSONObject.quote(json)})")
+            }.onFailure { e ->
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "检查更新失败，请检查网络连接"
+                evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError(${JSONObject.quote(msg)})")
+            }
+        }.start()
+    }
+
+    private fun downloadGithubUpdate() {
+        val info = latestUpdate
+        if (info == null) {
+            evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError('请先检查更新')")
+            return
+        }
+        if (updateDownloading) return
+        updateDownloading = true
+        Thread {
+            val dest = GithubUpdateManager.downloadedApk(this)
+            var lastNotify = 0L
+            val result = GithubUpdateManager.downloadApk(info.apkUrl, dest) { pct ->
+                val now = SystemClock.elapsedRealtime()
+                if (pct >= 100 || now - lastNotify >= 180L) {
+                    lastNotify = now
+                    evalUpdateJs("window.dadaUpdateProgress && window.dadaUpdateProgress($pct)")
+                }
+            }
+            updateHandler.post {
+                updateDownloading = false
+                result.onSuccess { file ->
+                    val archive = packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                    if (archive == null || archive.packageName != packageName) {
+                        file.delete()
+                        evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError('下载的安装包校验失败')")
+                        return@onSuccess
+                    }
+                    evalUpdateJs("window.dadaUpdateDownloaded && window.dadaUpdateDownloaded()")
+                    installDownloadedUpdate()
+                }.onFailure { e ->
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "下载更新失败"
+                    evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError(${JSONObject.quote(msg)})")
+                }
+            }
+        }.start()
+    }
+
+    private fun installDownloadedUpdate() {
+        val apk = GithubUpdateManager.downloadedApk(this)
+        if (!apk.exists() || apk.length() < 1024 * 1024) {
+            evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError('更新包不存在，请重新下载')")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstallAfterPermission = true
+            evalUpdateJs("window.dadaUpdatePermission && window.dadaUpdatePermission()")
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.onFailure {
+                evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError('无法打开安装权限设置')")
+            }
+            return
+        }
+        launchApkInstaller(apk)
+    }
+
+    private fun launchApkInstaller(apk: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Throwable) {
+            val msg = "无法调起安装器：${e.message ?: "未知错误"}"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            evalUpdateJs("window.dadaUpdateError && window.dadaUpdateError(${JSONObject.quote(msg)})")
+        }
+    }
 
     private data class UserDictEntry(
         val mode: Int,
@@ -347,6 +479,12 @@ open class WebSettingsActivity : AppCompatActivity() {
             )
             webView.evaluateJavascript("window.dadaRefresh && window.dadaRefresh()", null)
         }
+        if (pendingInstallAfterPermission &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
+        ) {
+            pendingInstallAfterPermission = false
+            installDownloadedUpdate()
+        }
     }
 
     override fun onStop() {
@@ -530,6 +668,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             "chinese_association_enable" to true,
             "chinese_association_date_enable" to true,
             "quick_translate_enable" to true,
+            "voice_input_enable" to true,
+            "voice_partial_results" to true,
             "pinyin_in_input_enable" to false,
             "search_english_cell_enable" to true,
             "abc_auto_capitalize_enable" to false,
@@ -591,6 +731,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             "full_display_center_mode" to "MoveCursor",
             // 剪贴板
             "clipboard_layout_mode" to "ListView",
+            "voice_input_language" to "SYSTEM",
         )
         private val kernelOptionKeys = setOf(
             "chinese_jian_fan_enable",
@@ -1418,6 +1559,24 @@ open class WebSettingsActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun checkForUpdates(): Boolean {
+            activity.checkGithubUpdate()
+            return true
+        }
+
+        @JavascriptInterface
+        fun downloadUpdate(): Boolean {
+            activity.downloadGithubUpdate()
+            return true
+        }
+
+        @JavascriptInterface
+        fun installDownloadedUpdate(): Boolean {
+            activity.runOnUiThread { activity.installDownloadedUpdate() }
+            return true
+        }
+
+        @JavascriptInterface
         fun licenseText(kind: String): String {
             val rawId = when (kind) {
                 "dada" -> R.raw.dada_license
@@ -1506,3 +1665,4 @@ open class WebSettingsActivity : AppCompatActivity() {
         }
     }
 }
+

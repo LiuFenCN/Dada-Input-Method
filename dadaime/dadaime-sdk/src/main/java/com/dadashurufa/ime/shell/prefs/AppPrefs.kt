@@ -18,6 +18,7 @@ import com.dadashurufa.ime.shell.prefs.behavior.FullDisplayKeyMode
 import com.dadashurufa.ime.shell.prefs.behavior.HalfWidthSymbolsMode
 import com.dadashurufa.ime.shell.prefs.behavior.KeyboardOneHandedMod
 import com.dadashurufa.ime.shell.prefs.behavior.PageKeyMode
+import com.dadashurufa.ime.shell.prefs.behavior.VoiceLanguage
 import com.dadashurufa.ime.shell.utils.DevicesUtils
 import com.dadashurufa.ime.shell.view.preference.ManagedPreference
 
@@ -237,7 +238,30 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val showVirtualKeyboardOnPhysicalKeyboard = switch(R.string.show_virtual_keyboard_with_external, "show_virtual_keyboard_with_external", false)
     }
     inner class Voice : ManagedPreferenceCategory(R.string.setting_ime_input, sharedPreferences) {
-//        val titleChinese = category(R.string.chinese_input_setting)
+        val voiceInputEnabled = switch(
+            R.string.voice_input_enable,
+            "voice_input_enable",
+            true,
+            R.string.voice_input_enable_summary
+        )
+        val voicePartialResults = switch(
+            R.string.voice_partial_results,
+            "voice_partial_results",
+            true,
+            R.string.voice_partial_results_summary
+        ) { voiceInputEnabled.getValue() }
+        val voiceLanguage = list(
+            R.string.voice_input_language,
+            "voice_input_language",
+            VoiceLanguage.SYSTEM,
+            VoiceLanguage,
+            listOf(VoiceLanguage.SYSTEM, VoiceLanguage.ZH_CN, VoiceLanguage.EN_US),
+            listOf(
+                R.string.voice_language_system,
+                R.string.voice_language_zh_cn,
+                R.string.voice_language_en_us
+            )
+        ) { voiceInputEnabled.getValue() }
     }
 
     inner class Other : ManagedPreferenceCategory(R.string.setting_ime_other, sharedPreferences) {

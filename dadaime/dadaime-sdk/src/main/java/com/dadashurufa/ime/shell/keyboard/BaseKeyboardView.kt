@@ -65,8 +65,11 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                         }
 
                         MSG_LONGPRESS -> {
-                            if (mCurrentKey?.code == KeyEvent.KEYCODE_SPACE) {
-                                // 长按空格：调起系统语音识别（不弹符号气泡）
+                            if (mCurrentKey?.code == KeyEvent.KEYCODE_SPACE &&
+                                com.dadashurufa.ime.shell.prefs.AppPrefs.getInstance()
+                                    .voice.voiceInputEnabled.getValue()
+                            ) {
+                                // 长按空格：调起键盘内语音面板（不弹符号气泡）
                                 mAbortKey = true
                                 mLongPressKey = false
                                 removeMessages()
