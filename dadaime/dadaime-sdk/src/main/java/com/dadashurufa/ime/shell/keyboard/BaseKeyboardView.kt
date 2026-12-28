@@ -202,6 +202,7 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
                 mCurrentKey = getKeyIndices(me.x.toInt(), me.y.toInt())
                 mAbortKey = false
                 mLongPressKey = false
+                deleteSwipedUp = false
                 if(mCurrentKey != null){
                     if (mCurrentKey!!.repeatable()) {
                         // 删除键等长按菜单弹出后再启动连删，避免“长按还没上滑”就先吞掉若干字符
@@ -245,6 +246,7 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
     private var currentDistanceY:Float = 0f
     private var currentDistanceX:Float = 0f
     private var lastEventActionIndex:Int = 0
+    private var deleteSwipedUp:Boolean = false
     // 处理手势滑动
     private fun dispatchGestureEvent(downEvent: MotionEvent?, currentEvent: MotionEvent, distanceX: Float, distanceY: Float) : Boolean {
         var result = false
@@ -262,6 +264,24 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
         }
         val relDiffX = abs(currentX - lastEventX)
         val relDiffY = abs(currentY - lastEventY)
+
+        // 删除键“上滑清空”：以按下点为基准累计上滑距离（旧实现用每帧位移且阈值过大，几乎无法触发）。
+        // 达到阈值后立即选中菜单的“上滑清空”，并停掉长按连删，松手即一次性清空光标前文本。
+        val swipedUp: Float = if (downEvent != null) downEvent.y - currentEvent.y else 0f
+        if (mCurrentKey?.code == KeyEvent.KEYCODE_DEL && swipedUp > 16f * mDensity) {
+            if (deleteSwipedUp) return true
+            deleteSwipedUp = true
+            mAbortKey = true
+            removeMessages()
+            if (!mLongPressKey) openPopupIfRequired()
+            mLongPressKey = true
+            popupComponent.onGestureEvent(swipedUp)
+            lastEventX = currentX
+            lastEventY = currentY
+            lastEventActionIndex = currentEvent.actionIndex
+            return true
+        }
+
         val isVertical = relDiffX * 1.5 < relDiffY  //横向、竖向滑动距离接近时，优先触发左右滑动
         val symbolSlideUp = EnvironmentSingleton.instance.heightForCandidatesArea / when(ThemeManager.prefs.symbolSlideUpMod.getValue()){
             KeyboardSymbolSlideUpMod.SHORT -> 3;KeyboardSymbolSlideUpMod.MEDIUM -> 2;else -> 1
@@ -309,6 +329,7 @@ open class BaseKeyboardView(mContext: Context?) : View(mContext) {
     private fun repeatKey(): Boolean {
         if (mCurrentKey != null && mCurrentKey!!.repeatable()) {
             if(mCurrentKey!!.code == KeyEvent.KEYCODE_DEL && mLongPressKey) {
+                    if (deleteSwipedUp) return false
                     if (currentDistanceX.absoluteValue >= currentDistanceY.absoluteValue ) {
                         if (currentDistanceX >= -2) {
                             mService?.responseKeyEvent(SoftKey(KeyEvent.KEYCODE_DEL))

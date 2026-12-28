@@ -62,9 +62,10 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
     private var mCandidatesAdapter: CandidatesAdapter? = null
     private var mRVLeftPrefix = inflate(getContext(), R.layout.sdk_view_rv_prefix, null) as SwipeRecyclerView
     private var isLoadingMore = false // 正在加载更多
-    /** 【哒哒输入法】上次渲染的左侧栏拼音内容缓存：内容未变化时跳过 adapter 重建
-     *  （每键 setAdapter(null)+new PrefixAdapter 丢弃整个视图状态，是卡顿源之一）。 */
-    private var lastPrefixs: Array<String>? = null
+    private var mPrefixAdapter: PrefixAdapter? = null
+    private var mPrefixAttached: Boolean = false
+    private var mLastRail: T9LeftRailSnapshot? = null
+    private var mRailSnapshot: T9LeftRailSnapshot = T9LeftRailSnapshot(emptyArray(), emptyArray(), false)
     init {
         initView(context)
         // 已移除侧边栏底部的旧版设置齿轮：它跳入原生 SettingsActivity（旧样式）且返回落在旧原生设置首页。
@@ -162,53 +163,71 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
      */
     fun showCandidatesView() {
         if (DecodingInfo.isCandidatesEmpty || DecodingInfo.isAssociate){
+            mRVLeftPrefix.visibility = GONE
             mRVSymbolsView.removeAllViews()
         } else {
+            val showRail = InputModeSwitcher.isChineseT9
+            mRVLeftPrefix.visibility = if (showRail) VISIBLE else GONE
+            if (showRail) updatePrefixsView()
             // 【哒哒输入法】adapter 只创建一次，按键后复用 + notifyDataSetChanged：
             // 此前 activeCandidate 每键重置为 0，走 if 分支每键 new adapter + setAdapter
             // （重建视图树，卡顿主因）。现在仅首帧创建，后续只刷新数据。
             if (mCandidatesAdapter == null) {
-                mCandidatesAdapter = CandidatesAdapter(context)
-                mCandidatesAdapter?.setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
-                    DevicesUtils.tryPlayKeyDown()
-                    DevicesUtils.tryVibrate(this)
-                    inputView.chooseAndUpdate(position)
+                mCandidatesAdapter = CandidatesAdapter(context).apply {
+                    railVisible = showRail
+                    setOnItemClickLitener { _: RecyclerView.Adapter<*>?, _: View?, position: Int ->
+                        DevicesUtils.tryPlayKeyDown()
+                        DevicesUtils.tryVibrate(this@CandidatesContainer)
+                        inputView.chooseAndUpdate(position)
+                    }
                 }
                 mRVSymbolsView.setAdapter(mCandidatesAdapter)
             } else {
+                mCandidatesAdapter?.railVisible = showRail
                 mCandidatesAdapter?.notifyDataSetChanged()
             }
 //            if(DecodingInfo.candidateSize > DecodingInfo.activeCandidate) mRVSymbolsView.scrollToPosition(DecodingInfo.activeCandidate)
-            if (InputModeSwitcher.isChineseT9) {
-                mRVLeftPrefix.visibility = VISIBLE
-                updatePrefixsView()
-            }
         }
     }
 
-    //更新左侧拼音显示
+    //更新左侧拼音显示：与九键键盘左栏完全同源（当前段拼音可点选，空闲回退符号，最多 5 项）
     private fun updatePrefixsView() {
-        val prefixs = DecodingInfo.prefixs
-        // 【哒哒输入法】内容未变化时跳过重建：左栏 setAdapter(null)+new PrefixAdapter 会丢弃
-        // 整个视图状态并触发重排，是每键固定开销（卡顿源之一）。仅内容变化才重建。
-        if (lastPrefixs?.contentEquals(prefixs) == true) return
-        lastPrefixs = prefixs
-        val isPrefixs = prefixs.isNotEmpty()
-        var display = prefixs
-        if (!isPrefixs) { // 无候选拼音时显示符号栏（不再挂旧设置齿轮 footer）
-            display = mSideSymbolsPinyin.map { it.symbolKey }.toTypedArray()
-        }
-        mRVLeftPrefix.setAdapter(null)
-        mRVLeftPrefix.setOnItemClickListener{ _: View?, position: Int ->
-            if (isPrefixs) {
-                inputView.selectPrefix(position)
-            } else {
-                val softKey = SoftKey(label = mSideSymbolsPinyin.map { it.symbolValue }[position])
-                DevicesUtils.tryPlayKeyDown()
-                DevicesUtils.tryVibrate(this)
-                inputView.responseKeyEvent(softKey)
+        val snap = buildT9LeftRail(
+            DecodingInfo.t9ActiveSegmentAlts,
+            DecodingInfo.t9ActiveSegmentIndex,
+            DecodingInfo.t9ActiveSegExtra,
+            mSideSymbolsPinyin
+        )
+        if (mPrefixAdapter != null && mLastRail == snap) return
+        mLastRail = snap
+        mRailSnapshot = snap
+        val adapter = mPrefixAdapter ?: PrefixAdapter(context, snap.labels, snap.isPinyin).also { created ->
+            mPrefixAdapter = created
+            mRVLeftPrefix.setOnItemClickListener { _: View?, position: Int ->
+                val cur = mRailSnapshot
+                if (cur.isPinyin) {
+                    val t = cur.targets.getOrNull(position) ?: return@setOnItemClickListener
+                    when (t) {
+                        is T9ClickTarget.Segment -> inputView.selectT9SyllableBySeg(t.segment, t.pinyin)
+                        is T9ClickTarget.SegOpt -> inputView.selectT9SegOption(t.segment, t.pinyin)
+                    }
+                } else {
+                    val symbol = mSideSymbolsPinyin.map { it.symbolValue }.getOrNull(position) ?: return@setOnItemClickListener
+                    val softKey = SoftKey(label = symbol)
+                    DevicesUtils.tryPlayKeyDown()
+                    DevicesUtils.tryVibrate(this@CandidatesContainer)
+                    inputView.responseKeyEvent(softKey)
+                }
             }
         }
-        mRVLeftPrefix.setAdapter(PrefixAdapter(context, display))
+        if (!mPrefixAttached) {
+            mRVLeftPrefix.adapter = adapter
+            mPrefixAttached = true
+        } else {
+            adapter.updateItems(snap.labels, snap.isPinyin)
+            if (mRVLeftPrefix.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                mRVLeftPrefix.scrollToPosition(0)
+            }
+        }
     }
 }

@@ -20,7 +20,10 @@ import com.dadashurufa.ime.shell.singleton.EnvironmentSingleton.Companion.instan
 class CandidatesAdapter(context: Context?) :
     RecyclerView.Adapter<CandidatesAdapter.SymbolHolder>() {
     private val inflater: LayoutInflater = LayoutInflater.from(context)
+    private val density: Float = context?.resources?.displayMetrics?.density ?: 1f
     private val textColor: Int = activeTheme.keyTextColor
+    /** 左侧是否显示拼音/符号栏：候选网格每行固定 6 列，宽度按实际内容区计算 */
+    var railVisible: Boolean = false
     private var mOnItemClickListener: OnRecyclerItemClickListener? = null
     fun setOnItemClickLitener(mOnItemClickLitener: OnRecyclerItemClickListener?) {
         mOnItemClickListener = mOnItemClickLitener
@@ -28,8 +31,7 @@ class CandidatesAdapter(context: Context?) :
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SymbolHolder {
         val view = inflater.inflate(R.layout.sdk_item_recyclerview_candidates, parent, false)
-        // 【哒哒输入法】候选容器固定五行：每行高度 = 键盘高度/5，一屏恰好五行。
-        // 在创建时（首次测量前）就钉死行高，避免 onBind 时机过晚导致首屏行数漂移。
+        // 【哒哒输入法】候选容器固定五行、每行六列；创建与绑定阶段都校正尺寸，避免首帧漂移。
         applyRowHeight(view)
         return SymbolHolder(view)
     }
@@ -37,6 +39,20 @@ class CandidatesAdapter(context: Context?) :
     override fun onBindViewHolder(holder: SymbolHolder, position: Int) {
         val item = DecodingInfo.candidates[position]
         holder.textView.text = item.text
+        // 每行六列后单格变窄：长候选词按宽度等比收一点字号，避免被裁掉或撑出格子。
+        val contentWidth = instance.skbWidth * (if (railVisible) 0.82f else 1f)
+        val maxTextWidth = (contentWidth / 6f - 8f * density).coerceAtLeast(10f * density)
+        val basePx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            instance.candidateTextSize.toFloat(),
+            inflater.context.resources.displayMetrics
+        )
+        holder.textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, basePx)
+        val measured = holder.textView.paint.measureText(item.text)
+        if (measured > maxTextWidth && measured > 0f) {
+            val fitted = (basePx * maxTextWidth / measured).coerceAtLeast(11f * density)
+            holder.textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, fitted)
+        }
         holder.textView.setOnClickListener { view: View? ->
             mOnItemClickListener?.onItemClick(this@CandidatesAdapter, view, position)
         }
@@ -52,14 +68,18 @@ class CandidatesAdapter(context: Context?) :
         applyRowHeight(holder.itemView)
     }
 
-    /** 【哒哒输入法】固定候选行高 = 键盘高度/5，保证每屏恰好五行（翻页不漂移）。 */
+    /** 【哒哒输入法】固定候选行高 = 键盘高度/5，宽度 = 内容区宽度/6（有左侧拼音栏时扣除 18%）。 */
     private fun applyRowHeight(itemView: View) {
+        val totalWidth = instance.skbWidth
+        val contentWidth = if (railVisible) (totalWidth * 0.82f).toInt() else totalWidth
+        val columnWidth = (contentWidth / 6).coerceAtLeast(1)
         val rowHeight = instance.skbHeight / 5
-        if (rowHeight <= 0) return
+        if (totalWidth <= 0 || rowHeight <= 0) return
         val lp = itemView.layoutParams
         if (lp == null) {
-            itemView.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, rowHeight)
-        } else if (lp.height != rowHeight) {
+            itemView.layoutParams = ViewGroup.LayoutParams(columnWidth, rowHeight)
+        } else if (lp.width != columnWidth || lp.height != rowHeight) {
+            lp.width = columnWidth
             lp.height = rowHeight
             itemView.layoutParams = lp
         }

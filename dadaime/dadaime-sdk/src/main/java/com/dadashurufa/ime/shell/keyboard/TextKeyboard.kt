@@ -153,7 +153,9 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             clipRect(clip)
             drawColor(0x00000000, PorterDuff.Mode.CLEAR)
             drawColor(canvasColor)
-            for (softKeys in mSoftKeyboard!!.mKeyRows) {
+            val rows = mSoftKeyboard!!.mKeyRows
+            rows.forEachIndexed { rowIndex, softKeys ->
+                val isBottomRow = rowIndex == rows.lastIndex
                 for (softKey in softKeys) {
                     if (!full) {
                         val kb = Rect(
@@ -162,7 +164,7 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
                         )
                         if (!Rect.intersects(clip, kb)) continue
                     }
-                    drawSoftKey(this, softKey, keyXMargin, keyYMargin.toInt())
+                    drawSoftKey(this, softKey, keyXMargin, keyYMargin.toInt(), isBottomRow)
                 }
             }
         }
@@ -184,7 +186,7 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
                 (code < 0 && !isAccentKey(code)) ||
                 code in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT
 
-    private fun drawSoftKey(canvas: Canvas, softKey: SoftKey, keyXMargin: Int, keyYMargin: Int) {
+    private fun drawSoftKey(canvas: Canvas, softKey: SoftKey, keyXMargin: Int, keyYMargin: Int, isBottomRow: Boolean) {
         val left = softKey.mLeft + keyXMargin
         val top = softKey.mTop + keyYMargin
         val right = softKey.mRight - keyXMargin
@@ -272,7 +274,12 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
         } else if (!TextUtils.isEmpty(keyLabel)) {
             mPaint.color = textColor
             mPaint.typeface = if (keyboardFontBold) Typeface.DEFAULT_BOLD else mKeyTypeface
-            val scale = if (function && keyLabel.length > 1) 0.80f else 1f
+            val scale = when {
+                // 最下一排（符号/123/空格/中英/回车等）统一字号，避免单字键大、多字键小看起来参差
+                isBottomRow -> 0.84f
+                function && keyLabel.length > 1 -> 0.80f
+                else -> 1f
+            }
             mPaint.textSize = mNormalKeyTextSize.toFloat() * scale
             val fm = mPaint.fontMetrics
             val hasSmallTop = keyboardSymbol && !TextUtils.isEmpty(keyLabelSmall)

@@ -995,16 +995,28 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         updateCandidateBar()
     }
 
+    /** 九键选音后的统一刷新：候选栏、输入框内组字串（hu'ba 不能还停留在 gu'ba）和左栏（键盘/展开面板） */
+    private fun refreshAfterT9RailPick() {
+        DecodingInfo.updateDecodingCandidate()
+        updateCandidateBar()
+        syncComposingTextToInput()
+        val container = KeyboardManager.instance.currentContainer
+        (container as? T9TextContainer)?.updateSymbolListView()
+        (container as? CandidatesContainer)?.showCandidatesView()
+    }
+
+    private fun refreshT9RailOnly() {
+        val container = KeyboardManager.instance.currentContainer
+        (container as? T9TextContainer)?.updateSymbolListView()
+        (container as? CandidatesContainer)?.showCandidatesView()
+    }
+
     /** 九键左侧栏点击拼音：选中当前段的某个备选拼音并推进到下一段，刷新顶部与左侧栏 */
     fun selectT9Syllable(position: Int) {
         DevicesUtils.tryPlayKeyDown()
         DevicesUtils.tryVibrate(this)
         val changed = DecoderEngine.selectT9Syllable(position)
-        if (changed) {
-            DecodingInfo.updateDecodingCandidate()
-            updateCandidateBar()
-            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
-        }
+        if (changed) refreshAfterT9RailPick() else refreshT9RailOnly()
     }
 
     /** 九键左侧栏点击：精确选中【指定段】的某个备选拼音（左栏按段并排展示时用），刷新顶部与左侧栏 */
@@ -1012,11 +1024,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         DevicesUtils.tryPlayKeyDown()
         DevicesUtils.tryVibrate(this)
         val changed = DecoderEngine.selectT9SyllableAt(segment, altIndex)
-        if (changed) {
-            DecodingInfo.updateDecodingCandidate()
-            updateCandidateBar()
-            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
-        }
+        if (changed) refreshAfterT9RailPick() else refreshT9RailOnly()
     }
 
     /** 九键左侧栏点击：按【拼音文本】锁定指定段（T9ClickTarget.Segment 走这条）。
@@ -1026,12 +1034,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         DevicesUtils.tryPlayKeyDown()
         DevicesUtils.tryVibrate(this)
         if (!DecoderEngine.selectT9SyllableBySeg(segment, pinyin)) {
-            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
+            refreshT9RailOnly()
             return
         }
-        DecodingInfo.updateDecodingCandidate()
-        updateCandidateBar()
-        (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
+        refreshAfterT9RailPick()
     }
 
     /** 九键左侧栏点击某段的额外读音（短音/单字母）：整串重切分并刷新候选与左栏。
@@ -1040,11 +1046,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         DevicesUtils.tryPlayKeyDown()
         DevicesUtils.tryVibrate(this)
         val changed = DecoderEngine.selectT9SegOption(segment, pinyin)
-        if (changed) {
-            DecodingInfo.updateDecodingCandidate()
-            updateCandidateBar()
-            (KeyboardManager.instance.currentContainer as? T9TextContainer)?.updateSymbolListView()
-        }
+        if (changed) refreshAfterT9RailPick() else refreshT9RailOnly()
     }
 
     private fun resetCandidateWindow() {

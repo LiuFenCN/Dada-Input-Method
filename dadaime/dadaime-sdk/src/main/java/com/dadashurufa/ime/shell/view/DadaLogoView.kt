@@ -128,10 +128,15 @@ class DadaLogoView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        val viewW = width.toFloat()
+        val viewH = height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+        // 猫猫视觉高度向右侧工具栏 22dp 图标看齐：整枚 Logo 在 40dp 视图内等比缩到约 62%（猫身约 23dp）
+        val w = viewW * LOGO_CONTENT_SCALE
+        val h = viewH * LOGO_CONTENT_SCALE
         val cx = w / 2f
+        canvas.save()
+        canvas.translate((viewW - w) / 2f, (viewH - h) / 2f)
 
         val holeOpen = smooth(0.16f, 0.34f, intro)
         val fallD = smooth(0.30f, 0.52f, intro)
@@ -168,6 +173,7 @@ class DadaLogoView @JvmOverloads constructor(
             drawCat(canvas, cx, w, h, catPeek, idle)
             canvas.restore()
         }
+        canvas.restore()
     }
 
     private fun drawFallingLetter(
@@ -284,5 +290,9 @@ class DadaLogoView @JvmOverloads constructor(
         if (edge1 <= edge0) return if (x >= edge1) 1f else 0f
         val v = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
         return v * v * (3f - 2f * v)
+    }
+
+    companion object {
+        private const val LOGO_CONTENT_SCALE = 0.62f
     }
 }
