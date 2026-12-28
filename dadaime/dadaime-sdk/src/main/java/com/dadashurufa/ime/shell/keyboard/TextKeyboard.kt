@@ -321,6 +321,9 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
     private fun isFunctionKey(code: Int): Boolean =
         code == KeyEvent.KEYCODE_DEL ||
                 code == KeyEvent.KEYCODE_SHIFT_LEFT || code == KeyEvent.KEYCODE_SHIFT_RIGHT ||
+                code == KeyEvent.KEYCODE_APOSTROPHE || // 分词
+                code == KeyEvent.KEYCODE_CLEAR || // 重输
+                code == KeyEvent.KEYCODE_AT || // @ 与左侧功能列同色
                 code == InputModeSwitcher.USER_KEYCODE_CURSOR_DIRECTION ||
                 (code < 0 && !isAccentKey(code)) ||
                 code in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT
@@ -433,9 +436,13 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             mPaint.color = textColor
             mPaint.typeface = if (keyboardFontBold) Typeface.DEFAULT_BOLD else mKeyTypeface
             val scale = when {
+                // 光学补偿：@ 字形窄圆、数字墨高天然偏矮，纯按同字号渲染会显得比字母小一截。
+                keyLabel == "@" -> 1.09f
+                keyLabel == "123" -> 1.02f
                 // 最下一排（符号/123/空格/中英/回车等）统一字号，避免单字键大、多字键小看起来参差
                 isBottomRow -> 0.84f
-                function && keyLabel.length > 1 -> 0.80f
+                // 汉字多字标签（分词/重输等）按底排汉字同比例缩放，避免比符号/空格大 20%
+                function && keyLabel.length > 1 -> 0.84f
                 else -> 1f
             }
             mPaint.textSize = mNormalKeyTextSize.toFloat() * scale

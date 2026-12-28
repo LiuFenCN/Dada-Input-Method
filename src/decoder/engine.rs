@@ -208,43 +208,77 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
     }
     let mut cands: Vec<(String, u64)> = Vec::new();
     let mut comp = String::new();
+    // 精确音节内部仍分两层：先列该音节的单字，再列无声调拼音同键的多字词。
+    // 两字词（如“西安/西岸/西案”，xi an 去空格后同样是 "xian"）不能混进单字按词频排，
+    // 更不能因为个人词库里学过就插到单字前面；用户输入完整单音节 xian 时应先看到
+    // 现/先/线/显/限…，拆分两字词排在单字之后。
+    let mut exact_chars: Vec<(String, u64)> = Vec::new();
+    let mut exact_words: Vec<(String, u64)> = Vec::new();
     // 精确音节优先：用户输入完整音节只取该音节（不走模糊，避免 "kuang" 混进
     // "kuan" 的 宽/款…）。
     if let Some(list) = dict.char_by_syll.get(full) {
         if let Some((c, _w)) = list.first() {
             comp = c.clone();
-            cands.push((c.clone(), u64::MAX / 4)); // 默认提交=最高频单字，置顶
+            exact_chars.push((c.clone(), u64::MAX / 4)); // 默认提交=最高频单字，置顶
         }
         for (c, w) in list.iter().skip(1) {
-            cands.push((c.clone(), *w));
+            exact_chars.push((c.clone(), *w));
         }
         if let Some(words) = dict.word_by_pinyin.get(full) {
             for (wi, ww) in words.iter() {
-                cands.push(dict.word_at(*wi, *ww));
+                exact_words.push(dict.word_at(*wi, *ww));
             }
         }
+        exact_chars.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        exact_words.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        cands.extend(exact_chars);
+        cands.extend(exact_words);
         // 模糊等价音节候选殿后：zang(z~zh) 补 zhang 的字（长/张…）、lan(an~ang)
         // 补 lang 的字（狼/浪…）。精确音节仍在最前；模糊关闭时 fuzzy_syll_map 为空，
         // 自然不混入，故 "kuang" 不会被 "kuan" 的 宽/款 淹没。
         if let Some(alts) = dict.fuzzy_syll_map.get(full) {
+            let mut fuzzy_chars: Vec<(String, u64)> = Vec::new();
+            let mut fuzzy_words: Vec<(String, u64)> = Vec::new();
             for alt in alts {
                 if alt == full {
                     continue;
                 }
                 if let Some(l) = dict.char_by_syll.get(alt) {
                     for (c, w) in l.iter() {
-                        cands.push((c.clone(), *w));
+                        fuzzy_chars.push((c.clone(), *w));
                     }
                 }
                 if let Some(ws) = dict.word_by_pinyin.get(alt) {
                     for (wi, wt) in ws.iter() {
-                        cands.push(dict.word_at(*wi, *wt));
+                        fuzzy_words.push(dict.word_at(*wi, *wt));
                     }
                 }
             }
+            fuzzy_chars.sort_by(|a, b| {
+                dict.char_rank_weight(&b.0, b.1)
+                    .cmp(&dict.char_rank_weight(&a.0, a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            fuzzy_words.sort_by(|a, b| {
+                dict.char_rank_weight(&b.0, b.1)
+                    .cmp(&dict.char_rank_weight(&a.0, a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            cands.extend(fuzzy_chars);
+            cands.extend(fuzzy_words);
         }
     } else if let Some(alts) = dict.fuzzy_syll_map.get(full) {
         // 精确查不到、只能靠模糊等价（罕见但合法音节）时，合并各等价音节候选。
+        let mut fuzzy_chars: Vec<(String, u64)> = Vec::new();
+        let mut fuzzy_words: Vec<(String, u64)> = Vec::new();
         for alt in alts {
             if let Some(list) = dict.char_by_syll.get(alt) {
                 if let Some((c, _w)) = list.first() {
@@ -253,15 +287,27 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
                     }
                 }
                 for (c, w) in list.iter() {
-                    cands.push((c.clone(), *w));
+                    fuzzy_chars.push((c.clone(), *w));
                 }
                 if let Some(words) = dict.word_by_pinyin.get(alt) {
                     for (wi, ww) in words.iter() {
-                        cands.push(dict.word_at(*wi, *ww));
+                        fuzzy_words.push(dict.word_at(*wi, *ww));
                     }
                 }
             }
         }
+        fuzzy_chars.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        fuzzy_words.sort_by(|a, b| {
+            dict.char_rank_weight(&b.0, b.1)
+                .cmp(&dict.char_rank_weight(&a.0, a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        cands.extend(fuzzy_chars);
+        cands.extend(fuzzy_words);
         if !comp.is_empty() {
             cands.push((comp.clone(), u64::MAX / 4));
         }
@@ -269,13 +315,6 @@ fn single_syllable_candidates(full: &str, dict: &Dict) -> Option<(String, Vec<(S
     if cands.is_empty() {
         return None;
     }
-    // 【非确定性修复】等权候选（同静态词频的单字）若只按权重排，相对顺序
-    // 取决于各来源列表的推送序；补字定序保证跨进程一致。
-    cands.sort_by(|a, b| {
-        dict.char_rank_weight(&b.0, b.1)
-            .cmp(&dict.char_rank_weight(&a.0, a.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
     Some((comp, unique_chars(cands)))
 }
 
@@ -793,19 +832,24 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
     if n == 0 {
         return Vec::new();
     }
-    // 整串精确命中词库/自学习词：直接整词返回，不再拆段。
-    // 否则 3 个自学习短词（地下+成语+勇士）分会压过 1 个整词（地下城与勇士）。
-    if let Some((w, _)) = pick_dp_word(dict, raw, true) {
-        return vec![w];
-    }
-    // 【完整拼音优先】整串就是一个合法音节：直接出该音节字（dian→点），
-    // 绝不拆成 di+an（的+按 两段高词频加总会压过 点）。
+    // 【完整拼音优先】整串就是一个合法音节：直接出该音节字（dian→点 / xian→现），
+    // 绝不拆成 di+an / xi+an（的+按、西安等两字词）压过单音节整串结果。
+    //
+    // 必须放在「整串精确命中词库」之前：word_by_pinyin 的键是去掉空格的无声调拼音，
+    // 两字词“西安/西岸/希安”（xi an → "xian"）与真正的单音节 xian 同键；
+    // 若先做整串精确词短路，会直接返回这些两字词，后面的完整音节优先分支永远走不到，
+    // 打 xian 首位就成了拆分词（再叠加个人词库里的学习权重更会把“西案”顶到第一）。
     if (2..=6).contains(&n) {
         if let Some(chars) = dict.char_by_syll.get(raw) {
             if let Some((c, _)) = pick_syll_char(chars) {
                 return vec![c.clone()];
             }
         }
+    }
+    // 整串精确命中词库/自学习词（多音节词，如 nihao/zhongguo）：直接整词返回，不再拆段。
+    // 否则 3 个自学习短词（地下+成语+勇士）分会压过 1 个整词（地下城与勇士）。
+    if let Some((w, _)) = pick_dp_word(dict, raw, true) {
+        return vec![w];
     }
     const SEG_PEN: i64 = 400;
     /// 句末/虚词尾：词若以这些字结尾且可拆出独立虚词，则略降权，

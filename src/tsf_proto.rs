@@ -1103,6 +1103,11 @@ impl DesktopSession {
         // 长句排序：整句 → 长分词 → 短词 → 单字；模糊音进 fuzzy_tail
         // 双拼的 pinyin 缓冲是键码（如 nihc）不是拼音，DP/整句必须用展开后的音节串
         let raw = self.effective_pinyin(d);
+        // 完整单音节输入（xian/tian/jian…）：必须由该音节的单字结果占前排。
+        // 无声调拼音同键的两字词（西安/西岸/西案 xi+an、提案 ti+an…）后续仍可露出，
+        // 但不能借 DP 钉回、自学习 boost 或整串精确词通道压到单字前面。
+        let single_syllable_full =
+            self.last_sylls.len() == 1 && self.last_rem.is_empty();
         // 最优切分 DP：nijintian → 你+今天（不是 泥金+天池）
         let (exact_dp, fuzzy) = {
             let segs = crate::decoder::engine::best_cover_segments(&raw, &d.dict);
@@ -1143,9 +1148,11 @@ impl DesktopSession {
             // 兜底：旧 sentence_candidates
             if e.len() < 3 {
                 let (e2, f) = crate::decoder::engine::sentence_candidates(&raw, &d.dict);
-                for w in e2 {
-                    if !e.contains(&w) {
-                        e.push(w);
+                if !single_syllable_full {
+                    for w in e2 {
+                        if !e.contains(&w) {
+                            e.push(w);
+                        }
                     }
                 }
                 (e, f)
@@ -1329,26 +1336,30 @@ impl DesktopSession {
         // match_len/自学习重排时被「字数×3」的 decode 组合挤下去。
         let dp_list: Vec<(String, String)> = cands.clone();
         // 整串精确命中词库词：全部露出（含低频词如 唯美 294），选中一次即可学会
-        if let Some(list) = d.dict.word_by_pinyin.get(&raw) {
-            let mut extra: Vec<(String, String)> = Vec::new();
-            for (wi, _) in list.iter().take(16) {
-                let w = d.dict.word_pool.get(*wi as usize).cloned().unwrap_or_default();
-                if w.is_empty() || cands.iter().any(|(x, _)| x == &w) {
-                    continue;
+        // 完整单音节输入不在这里提前塞多字同键词：单字候选由 decode_pinyin 垫前，
+        // 同键拆分两字词（西安/西案/提案…）随解码列表排在单字之后。
+        if !single_syllable_full {
+            if let Some(list) = d.dict.word_by_pinyin.get(&raw) {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for (wi, _) in list.iter().take(16) {
+                    let w = d.dict.word_pool.get(*wi as usize).cloned().unwrap_or_default();
+                    if w.is_empty() || cands.iter().any(|(x, _)| x == &w) {
+                        continue;
+                    }
+                    // raw 是用户当时的缓冲串（打到一半也算），读音不符的脏词条不露出
+                    if !d.dict.pinyin_key_plausible(&w, &raw) {
+                        continue;
+                    }
+                    let c = d
+                        .dict
+                        .word_to_pinyin
+                        .get(&w)
+                        .map(|v| v.0.clone())
+                        .unwrap_or_default();
+                    extra.push((w, c));
                 }
-                // raw 是用户当时的缓冲串（打到一半也算），读音不符的脏词条不露出
-                if !d.dict.pinyin_key_plausible(&w, &raw) {
-                    continue;
-                }
-                let c = d
-                    .dict
-                    .word_to_pinyin
-                    .get(&w)
-                    .map(|v| v.0.clone())
-                    .unwrap_or_default();
-                extra.push((w, c));
+                cands.extend(extra);
             }
-            cands.extend(extra);
         }
         // 补足 decode 原列表里还没出现的（保持可选）
         for c in d.pinyin_candidates_with_comments() {
@@ -1790,6 +1801,11 @@ impl DesktopSession {
                 // 给得出），但不许把现有词组合挤下首位；选满 3 次自动转正。
                 // 组合不出多段结果的（唯美 只能盖出冷僻单词 微没）不提权。
                 if user_score(&c.0) == 0 {
+                    continue;
+                }
+                // 完整单音节输入：只允许该音节的单字按学习次数提权，
+                // 同键拆分的两字词（西安/西案）不能靠学习次数越过单字。
+                if single_syllable_full && c.0.chars().count() > 1 {
                     continue;
                 }
                 let wwt = crate::decoder::engine::word_weight_on_key(&d.dict, &raw, &c.0);
