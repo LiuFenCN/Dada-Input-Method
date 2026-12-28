@@ -944,7 +944,7 @@ textarea.field { min-height: 88px; }
     );
     html += group("语音输入",
       rowSwitch({ title: "长按空格语音输入", sub: "按住键盘空格启动语音识别，识别完成后自动上屏", key: "voice_input_enable", def: true }) +
-      rowSwitch({ title: "实时显示识别结果", sub: "说话时在语音面板中实时预览识别文字", key: "voice_partial_results", def: true }) +
+      rowSwitch({ title: "实时显示识别结果", sub: "说话时在候选栏实时预览识别文字", key: "voice_partial_results", def: true }) +
       rowSelect({ title: "识别语言", sub: "语音识别的语言；跟随系统会使用当前系统语言", key: "voice_input_language", def: "SYSTEM", options: [["SYSTEM", "跟随系统"], ["ZH_CN", "普通话"], ["EN_US", "English"]] })
     );
     html += group("表情与符号",
@@ -2091,6 +2091,10 @@ textarea.field { min-height: 88px; }
       rowNav({ title: "许可", value: esc(a.licenseName || ""), action: "dadaAboutLicense('dada','许可')" }) +
       rowNav({ title: "第三方组件与数据源", sub: "词库数据来源与开源许可声明", action: "dadaAboutLicense('thirdparty','第三方组件与数据源')" })
     );
+    html += group("开发者与社区",
+      rowNav({ title: "哔哩哔哩", sub: "space.bilibili.com/37411464", action: "dadaAboutLink('bilibili')" }) +
+      rowNav({ title: "QQ 群", sub: "点满兴趣的冒险者公会 · 点击加入", action: "dadaAboutLink('qq')" })
+    );
     html += group("应用版本",
       rowNav({ title: "检查更新", sub: updateState.status === "checking" ? "正在检查…" : "通过 GitHub Releases 检查并安装新版本", value: updateState.info && updateState.info.hasUpdate ? "有更新" : "", action: "dadaCheckUpdate()" }) +
       rowNav({ title: "版本", value: "v" + esc(a.version || ""), action: "dadaAboutOpen('latest')" }) +
@@ -2112,6 +2116,10 @@ textarea.field { min-height: 88px; }
       var c = String(about.commit || "").split("-")[0];
       if (c) bridge.openUrl(repo + "/commit/" + c);
     }
+  };
+  window.dadaAboutLink = function (kind) {
+    if (kind === "bilibili") bridge.openUrl("https://space.bilibili.com/37411464");
+    else if (kind === "qq") bridge.openUrl("https://qm.qq.com/q/rVih1yqIIU");
   };
   window.dadaAboutLicense = function (kind, title) {
     var text = bridge.licenseText(kind) || "";

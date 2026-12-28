@@ -36,6 +36,7 @@ import com.dadashurufa.ime.shell.entity.StringQueue
 import com.dadashurufa.ime.shell.entity.keyboard.SoftKey
 import com.dadashurufa.ime.shell.keyboard.container.CandidatesContainer
 import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
+import com.dadashurufa.ime.shell.keyboard.container.InputBaseContainer
 import com.dadashurufa.ime.shell.keyboard.container.SymbolContainer
 import com.dadashurufa.ime.shell.keyboard.container.T9TextContainer
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
@@ -56,7 +57,6 @@ import com.dadashurufa.ime.shell.view.CandidatesBar
 import com.dadashurufa.ime.shell.view.EditPhrasesView
 import com.dadashurufa.ime.shell.view.FullDisplayKeyboardBar
 import com.dadashurufa.ime.shell.view.PhraseSuggestBar
-import com.dadashurufa.ime.shell.view.VoiceInputOverlay
 import com.dadashurufa.ime.shell.view.popup.PopupComponent
 import com.dadashurufa.ime.shell.view.preference.ManagedPreference
 import com.dadashurufa.ime.shell.view.widget.LifecycleRelativeLayout
@@ -117,7 +117,10 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     private lateinit var mOnehandHoderLayout: LinearLayout
     var mAddPhrasesLayout: EditPhrasesView
     private var mPhraseSuggestBar: PhraseSuggestBar? = null
-    private var mVoiceOverlay: VoiceInputOverlay? = null
+    /** 语音输入改为空格键内联动效 + 候选栏横幅，不再添加遮挡键盘的浮层。 */
+    private val voiceErrorHideRunnable = Runnable {
+        if (VoiceKeyState.mode == VoiceKeyState.Mode.ERROR) hideVoiceOverlay()
+    }
     /**
      * 数字键盘直出数字时（数字键不走组词缓冲，直接 sendKeyEvent 上屏），
      * 这里记录刚连续输入的纯数字前缀，用于按常用语内容前缀弹出浮层（如常用语 1314520，输 1/13 弹出）。
@@ -181,17 +184,6 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
             })
         }
         android.util.Log.i("IME_DEBUG", "InputView init: step9 - DecodingInfo observer")
-        // 语音输入面板：与键盘同宽、覆盖候选栏与键盘区域，触摸事件完全由面板消费。
-        val env = EnvironmentSingleton.instance
-        mVoiceOverlay = VoiceInputOverlay(context).also { overlay ->
-            overlay.onStop = { service.finishVoiceInput() }
-            overlay.onCancel = { service.cancelVoiceInput() }
-            overlay.onRetry = { service.retryVoiceInput() }
-            addView(overlay, LayoutParams(env.skbWidth, env.skbHeight + env.heightForCandidatesArea).apply {
-                addRule(ALIGN_BOTTOM, mSkbRoot.id)
-                addRule(ALIGN_LEFT, mSkbRoot.id)
-            })
-        }
         DecodingInfo.candidatesLiveData.observe(this) {
             updateCandidateBar()
             (KeyboardManager.instance.currentContainer as? CandidatesContainer)?.showCandidatesView()
@@ -242,12 +234,6 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
         mLlKeyboardBottomHolder.removeAllViews()
         mLlKeyboardBottomHolder.layoutParams.width = env.skbWidth
         mInputKeyboardContainer.layoutParams.width = env.inputAreaWidth
-        mVoiceOverlay?.let { overlay ->
-            overlay.layoutParams = (overlay.layoutParams as LayoutParams).apply {
-                width = env.skbWidth
-                height = env.skbHeight + env.heightForCandidatesArea
-            }
-        }
         if (env.keyboardModeFloat) {
             val isLand = env.isLandscape
             val internal = appPrefs.internal
@@ -447,6 +433,19 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
 
     override fun responseKeyEvent(sKey: SoftKey) {
         val keyCode = sKey.code
+        val voiceMode = VoiceKeyState.mode
+        if (voiceMode != VoiceKeyState.Mode.HIDDEN) {
+            if (keyCode == KeyEvent.KEYCODE_SPACE) {
+                when (voiceMode) {
+                    VoiceKeyState.Mode.LISTENING -> service.finishVoiceInput()
+                    VoiceKeyState.Mode.ERROR -> service.retryVoiceInput()
+                    else -> Unit
+                }
+                return
+            }
+            // 任意其它按键：取消语音后继续按原逻辑处理该键，不阻塞正常输入
+            service.cancelVoiceInput()
+        }
         // 【哒哒输入法-卡死诊断 v3】键盘点击入口：确认按键是否到达软键盘层
         //（若此处有日志但 processKeyUp/processInput 无 → 键被 responseKeyEvent 内分支吞；
         //  若此处也无 → 触摸/UI 层没分发，主线程卡死或视图失效）。
@@ -1109,6 +1108,7 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     }
 
     fun onSettingsMenuClick(skbMenuMode: SkbMenuMode, extra: Phrase? = null) {
+        if (VoiceKeyState.isActive) service.cancelVoiceInput()
         if (skbMenuMode == SkbMenuMode.AddPhrases) {
             isClipboardEditing = false
             clipboardEditSave = null
@@ -1231,36 +1231,60 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
     /** 长按空格：调起语音输入 */
     fun startVoiceInput() = service.startVoiceInput()
 
+    private fun refreshVoiceKeyVisual() {
+        (KeyboardManager.instance.currentContainer as? InputBaseContainer)?.refreshVoiceKeyVisual()
+    }
+
     fun showVoicePreparing() {
-        mVoiceOverlay?.showPreparing()
+        VoiceKeyState.preparing()
+        refreshVoiceKeyVisual()
+        mSkbCandidatesBarView.showVoiceBanner("正在准备语音识别…")
     }
 
     fun showVoiceListening() {
-        mVoiceOverlay?.showListening()
+        VoiceKeyState.listening()
+        refreshVoiceKeyVisual()
+        val hint = if (VoiceKeyState.transcript.isEmpty()) "正在聆听… 点按空格结束" else "正在聆听：${VoiceKeyState.transcript}"
+        mSkbCandidatesBarView.showVoiceBanner(hint)
     }
 
     fun updateVoicePartial(text: String) {
-        mVoiceOverlay?.updatePartial(text)
+        VoiceKeyState.updateTranscript(text)
+        if (VoiceKeyState.mode == VoiceKeyState.Mode.LISTENING && VoiceKeyState.transcript.isNotEmpty()) {
+            mSkbCandidatesBarView.showVoiceBanner("正在聆听：${VoiceKeyState.transcript}")
+        }
     }
 
     fun updateVoiceRms(rmsdB: Float) {
-        mVoiceOverlay?.updateRms(rmsdB)
+        VoiceKeyState.updateRms(rmsdB)
     }
 
     fun showVoiceProcessing() {
-        mVoiceOverlay?.showProcessing()
+        VoiceKeyState.processing()
+        refreshVoiceKeyVisual()
+        val t = VoiceKeyState.transcript
+        mSkbCandidatesBarView.showVoiceBanner(if (t.isEmpty()) "正在识别…" else "正在识别：$t")
     }
 
     fun showVoiceError(message: String) {
-        mVoiceOverlay?.showError(message)
+        VoiceKeyState.error(message)
+        refreshVoiceKeyVisual()
+        mSkbCandidatesBarView.showVoiceBanner(message)
+        removeCallbacks(voiceErrorHideRunnable)
+        postDelayed(voiceErrorHideRunnable, 2400L)
     }
 
     fun showVoiceSuccess(text: String) {
-        mVoiceOverlay?.showSuccess(text)
+        VoiceKeyState.success()
+        refreshVoiceKeyVisual()
+        mSkbCandidatesBarView.hideVoiceBanner()
     }
 
     fun hideVoiceOverlay() {
-        mVoiceOverlay?.hidePanel()
+        removeCallbacks(voiceErrorHideRunnable)
+        VoiceKeyState.reset()
+        refreshVoiceKeyVisual()
+        mSkbCandidatesBarView.hideVoiceBanner()
     }
 
     fun commitVoiceResult(text: String) {

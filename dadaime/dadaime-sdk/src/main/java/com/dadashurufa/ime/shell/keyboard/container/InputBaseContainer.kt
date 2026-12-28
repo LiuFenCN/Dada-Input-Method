@@ -23,4 +23,9 @@ open class InputBaseContainer(context: Context?, inputView: InputView) : BaseCon
     fun updateStates() {
         mMajorView!!.updateStates()
     }
+
+    /** 语音状态变化时刷新空格键的声纹/状态动效。 */
+    fun refreshVoiceKeyVisual() {
+        mMajorView?.onVoiceStateChanged()
+    }
 }

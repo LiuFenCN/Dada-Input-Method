@@ -3,6 +3,7 @@ package com.dadashurufa.ime.shell.view
 import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
@@ -63,6 +64,8 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
     private lateinit var mRVCandidates: RecyclerView    //候选词列表
     private lateinit var mIvMenuSetting: DadaLogoView
     private lateinit var mLlContainer: LinearLayout
+    /** 语音输入时覆盖候选栏显示实时识别文字/提示，不遮挡键盘。 */
+    private var mVoiceBanner: TextView? = null
     private lateinit var mFlowerType: TextView
     private lateinit var mCandidatesAdapter: CandidatesBarAdapter
     private lateinit var mRVContainerMenu:RecyclerView   // 候选词栏菜单
@@ -554,6 +557,51 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         mCandidatesAdapter.notifyChanged()
         mCandidatesMenuAdapter.notifyChanged()
         mFlowerType.setTextColor(textColor)
+        mVoiceBanner?.let {
+            it.setTextColor(ThemeManager.activeTheme.keyTextColor)
+            it.background = barBg()
+            if (it.visibility == VISIBLE) {
+                it.bringToFront()
+                mRightArrowBtn.bringToFront()
+            }
+        }
+    }
+
+    /** 候选栏内联语音横幅：只占用顶部候选栏区域，键盘和空格键保持可见可操作。 */
+    private fun ensureVoiceBanner(): TextView {
+        val existing = mVoiceBanner
+        if (existing != null && existing.parent === this) return existing
+        val tv = TextView(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(22), 0, dp(54), 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            isClickable = true
+            isFocusable = false
+            visibility = GONE
+        }
+        addView(tv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        mVoiceBanner = tv
+        return tv
+    }
+
+    fun showVoiceBanner(text: String) {
+        if (text.isEmpty()) {
+            hideVoiceBanner()
+            return
+        }
+        val tv = ensureVoiceBanner()
+        tv.text = text
+        tv.setTextColor(ThemeManager.activeTheme.keyTextColor)
+        tv.background = barBg()
+        tv.visibility = VISIBLE
+        tv.bringToFront()
+        if (::mRightArrowBtn.isInitialized) mRightArrowBtn.bringToFront()
+    }
+
+    fun hideVoiceBanner() {
+        mVoiceBanner?.visibility = GONE
     }
 
     private enum class TopRightMode {

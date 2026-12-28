@@ -1,16 +1,21 @@
 package com.dadashurufa.ime.shell.keyboard
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Paint.FontMetricsInt
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.KeyEvent
+import android.view.animation.LinearInterpolator
+import kotlin.math.abs
+import kotlin.math.sin
 import com.dadashurufa.ime.shell.data.theme.Theme
 import com.dadashurufa.ime.shell.data.theme.ThemeManager.activeTheme
 import com.dadashurufa.ime.shell.data.theme.ThemeManager.prefs
@@ -46,6 +51,13 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
     private val mKeyBg: GradientDrawable = GradientDrawable()
     private val mKeyTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private var mDensity = 1f
+    private var mVoiceAnimator: ValueAnimator? = null
+    private var mVoicePhase = 0f
+    private val mVoicePaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        isDither = false
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
 
     init {
         mPaint.isAntiAlias = true
@@ -94,6 +106,46 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
         keyboardSymbol = prefs.keyboardSymbol.getValue()
         keyboardMnemonic = AppPrefs.getInstance().keyboardSetting.keyboardMnemonic.getValue()
         invalidateFull()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (VoiceKeyState.isActive) onVoiceStateChanged()
+    }
+
+    /** 由 InputView 在语音状态变化时调用：启动/停止空格键声纹动画并重绘该键。 */
+    fun onVoiceStateChanged() {
+        when (VoiceKeyState.mode) {
+            VoiceKeyState.Mode.PREPARING,
+            VoiceKeyState.Mode.LISTENING,
+            VoiceKeyState.Mode.PROCESSING -> startVoiceAnimator()
+            else -> stopVoiceAnimator()
+        }
+        invalidateVoiceKey()
+    }
+
+    private fun startVoiceAnimator() {
+        if (mVoiceAnimator?.isStarted == true) return
+        mVoiceAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 900L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                mVoicePhase = it.animatedValue as Float
+                invalidateVoiceKey()
+            }
+            start()
+        }
+    }
+
+    private fun stopVoiceAnimator() {
+        mVoiceAnimator?.cancel()
+        mVoiceAnimator = null
+    }
+
+    private fun invalidateVoiceKey() {
+        val key = mSoftKeyboard?.getKeyByCode(KeyEvent.KEYCODE_SPACE) ?: return
+        invalidateKeyRegion(key)
     }
 
     private fun invalidateFull() {
@@ -174,6 +226,93 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
         mDirtyRect.setEmpty()
     }
 
+    /**
+     * 空格键上的语音输入状态动效：聆听时随实时音量跳动的声纹，准备/识别时三点脉冲，
+     * 失败显示“语音失败 · 点按重试”，完成短暂显示对勾。全部使用主题强调色，深浅色自适应。
+     */
+    private fun drawVoiceInlineKey(
+        canvas: Canvas,
+        left: Float, top: Float, right: Float, bottom: Float,
+        mode: VoiceKeyState.Mode
+    ) {
+        val w = right - left
+        val h = bottom - top
+        val cx = (left + right) / 2f
+        val cy = (top + bottom) / 2f
+        val p = mVoicePaint
+        p.style = Paint.Style.FILL
+        val accentText = mActiveTheme.accentKeyTextColor
+        val twoPi = (Math.PI * 2.0).toFloat()
+        when (mode) {
+            VoiceKeyState.Mode.LISTENING -> {
+                p.color = accentText
+                val count = when {
+                    w >= dp(280f) -> 13
+                    w >= dp(200f) -> 11
+                    w >= dp(110f) -> 9
+                    else -> 7
+                }
+                val barW = (w * 0.016f).coerceIn(dp(2.2f), dp(3.4f))
+                val gap = barW * 1.05f
+                val total = count * barW + (count - 1) * gap
+                val maxH = (h * 0.54f).coerceIn(dp(14f), dp(26f))
+                val minH = barW
+                val amplitude = 0.30f + VoiceKeyState.rmsLevel * 0.70f
+                val centerIndex = (count - 1) / 2f
+                for (i in 0 until count) {
+                    val dist = abs(i - centerIndex) / centerIndex.coerceAtLeast(1f)
+                    val envelope = 1f - 0.48f * dist * dist
+                    val waveA = sin(mVoicePhase * twoPi + i * 0.86f)
+                    val waveB = sin(mVoicePhase * twoPi * 0.5f - i * 0.54f + 1.1f)
+                    val breathe = 0.62f + 0.38f * waveA * waveB
+                    val level = ((0.26f + 0.74f * amplitude) * envelope * breathe).coerceIn(0f, 1f)
+                    val bh = minH + (maxH - minH) * level
+                    val x = cx - total / 2f + i * (barW + gap)
+                    canvas.drawRoundRect(x, cy - bh / 2f, x + barW, cy + bh / 2f, barW / 2f, barW / 2f, p)
+                }
+            }
+            VoiceKeyState.Mode.PREPARING, VoiceKeyState.Mode.PROCESSING -> {
+                val spacing = dp(17f)
+                val baseR = dp(4.0f)
+                for (i in 0..2) {
+                    val phase = (mVoicePhase + i * 0.20f) % 1f
+                    val pulse = ((sin(phase * twoPi - Math.PI.toFloat() / 2f) + 1f) / 2f).coerceIn(0f, 1f)
+                    val r = baseR * (0.62f + 0.55f * pulse)
+                    p.color = DadaKeyboardSkin.withAlpha(accentText, (255 * (0.38f + 0.62f * pulse)).toInt())
+                    canvas.drawCircle(cx + (i - 1) * spacing, cy, r, p)
+                }
+            }
+            VoiceKeyState.Mode.ERROR -> {
+                p.color = mActiveTheme.keyTextColor
+                p.textAlign = Paint.Align.CENTER
+                p.typeface = Typeface.DEFAULT
+                p.textSize = mNormalKeyTextSize.toFloat() * 0.84f
+                val label = "语音失败 · 点按重试"
+                val maxW = (w - dp(18f)).coerceAtLeast(dp(20f))
+                val tw = p.measureText(label)
+                if (tw > maxW && tw > 0f) {
+                    p.textSize = (p.textSize * maxW / tw).coerceAtLeast(dp(9f))
+                }
+                val fm = p.fontMetrics
+                canvas.drawText(label, cx, cy - (fm.ascent + fm.descent) / 2f, p)
+            }
+            VoiceKeyState.Mode.SUCCESS -> {
+                p.color = accentText
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = dp(3.2f)
+                val s = min(w, h) * 0.16f
+                val path = Path().apply {
+                    moveTo(cx - s * 0.95f, cy + s * 0.02f)
+                    lineTo(cx - s * 0.25f, cy + s * 0.68f)
+                    lineTo(cx + s * 1.05f, cy - s * 0.62f)
+                }
+                canvas.drawPath(path, p)
+                p.style = Paint.Style.FILL
+            }
+            VoiceKeyState.Mode.HIDDEN -> Unit
+        }
+    }
+
     private fun isAccentKey(code: Int): Boolean =
         code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_SEARCH ||
                 code == InputModeSwitcher.USER_KEYCODE_RETURN
@@ -195,6 +334,8 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
 
         val accent = isAccentKey(softKey.code)
         val function = isFunctionKey(softKey.code)
+        val voiceMode = if (softKey.code == KeyEvent.KEYCODE_SPACE) VoiceKeyState.mode else VoiceKeyState.Mode.HIDDEN
+        val voiceActive = voiceMode != VoiceKeyState.Mode.HIDDEN
         val selectionPressed = mService?.hasSelection == true &&
                 softKey.code == InputModeSwitcher.USER_KEYCODE_SELECT_MODE
         val pressed = softKey.pressed || selectionPressed
@@ -216,9 +357,19 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
         }
         mKeyBg.setStroke(0, 0)
         mKeyBg.cornerRadius = radius
-        mKeyBg.setColor(DadaKeyboardSkin.keyFill(mActiveTheme, function, accent, pressed))
+        mKeyBg.setColor(
+            when {
+                voiceActive && voiceMode == VoiceKeyState.Mode.ERROR -> DadaKeyboardSkin.functionSurface(mActiveTheme)
+                voiceActive -> mActiveTheme.accentKeyBackgroundColor
+                else -> DadaKeyboardSkin.keyFill(mActiveTheme, function, accent, pressed)
+            }
+        )
         mKeyBg.setBounds(left, top, right, bottom)
         mKeyBg.draw(canvas)
+        if (voiceActive) {
+            drawVoiceInlineKey(canvas, left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), voiceMode)
+            return
+        }
 
         var keyLabel = if (InputModeSwitcher.isLower && InputModeSwitcher.isEnglish) {
             softKey.keyLabel.lowercase()
@@ -347,6 +498,7 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
     }
 
     override fun onDetachedFromWindow() {
+        stopVoiceAnimator()
         super.onDetachedFromWindow()
         closing()
     }
