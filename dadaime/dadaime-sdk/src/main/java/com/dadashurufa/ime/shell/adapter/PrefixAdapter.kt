@@ -12,8 +12,11 @@ import androidx.recyclerview.widget.RecyclerView
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.data.theme.ThemeManager.activeTheme
 import com.dadashurufa.ime.shell.keyboard.DadaKeyboardSkin
+import com.dadashurufa.ime.shell.keyboard.container.T9_LEFT_RAIL_MAX_ITEMS
 import com.dadashurufa.ime.shell.utils.StringUtils.sbc2dbcCase
 import com.dadashurufa.ime.shell.view.popup.AutoScaleTextView
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 九键左侧拼音选择栏。
@@ -29,11 +32,32 @@ class PrefixAdapter(
     private val inflater: LayoutInflater = LayoutInflater.from(context)
     private val density: Float = context?.resources?.displayMetrics?.density ?: 1f
     private val textColor: Int = activeTheme.keyTextColor
+    private var railHeightPx: Int = 0
 
     fun updateItems(items: Array<String>, highlightActive: Boolean) {
         mDatas = items
         this.highlightActive = highlightActive
         notifyDataSetChanged()
+    }
+
+    /** 左栏容器高度变化时重算每项高度，保证一屏恰好均匀分布 5 项（不足 5 项则均分整栏）。 */
+    fun setRailHeight(heightPx: Int) {
+        if (heightPx > 0 && heightPx != railHeightPx) {
+            railHeightPx = heightPx
+            notifyDataSetChanged()
+        }
+    }
+
+    private fun resolveItemHeight(holder: SymbolTypeHolder): Int {
+        val railHeight = if (railHeightPx > 0) {
+            railHeightPx
+        } else {
+            ((holder.itemView.parent as? RecyclerView)?.height ?: 0)
+        }
+        val visibleCount = min(T9_LEFT_RAIL_MAX_ITEMS, max(1, itemCount))
+        val minItem = (34f * density).toInt()
+        return if (railHeight > 0) (railHeight / visibleCount).coerceAtLeast(minItem)
+        else (64f * density).toInt()
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SymbolTypeHolder {
@@ -44,8 +68,16 @@ class PrefixAdapter(
     override fun onBindViewHolder(holder: SymbolTypeHolder, position: Int) {
         val active = highlightActive && position == 0
         val raw = mDatas[position]
+        val itemHeight = resolveItemHeight(holder)
+        val lp = holder.itemView.layoutParams ?: RecyclerView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, itemHeight
+        )
+        lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+        lp.height = itemHeight
+        holder.itemView.layoutParams = lp
         holder.tvSymbolType.text = sbc2dbcCase(raw) ?: raw
         holder.tvSymbolType.gravity = Gravity.CENTER
+        holder.tvSymbolType.minHeight = 0
         holder.tvSymbolType.setPadding(
             (3 * density).toInt(), (4 * density).toInt(),
             (3 * density).toInt(), (4 * density).toInt()
@@ -57,13 +89,6 @@ class PrefixAdapter(
         holder.tvSymbolType.setTypeface(
             Typeface.DEFAULT,
             if (active) Typeface.BOLD else Typeface.NORMAL
-        )
-        // 左侧候选分词在自适应高度下同时露出的条数过多、显得拥挤；把分词态每项
-        // 最小高度从 38dp 提到 58dp，约少同时显示 2 项（符号列表仍保持 38dp 紧凑）。
-        holder.tvSymbolType.minHeight = ((if (highlightActive) 58 else 38) * density).toInt()
-        holder.tvSymbolType.setPadding(
-            (3 * density).toInt(), (6 * density).toInt(),
-            (3 * density).toInt(), (6 * density).toInt()
         )
         holder.bg.setColor(
             if (active) DadaKeyboardSkin.leftRailActiveBg(activeTheme) else 0x00000000

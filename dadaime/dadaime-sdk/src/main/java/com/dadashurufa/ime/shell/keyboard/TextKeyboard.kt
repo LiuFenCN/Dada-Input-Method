@@ -232,6 +232,13 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             keyLabel = "分词"
             keyIcon = null
         }
+        val isLangKey = softKey.code == InputModeSwitcher.USER_KEYCODE_LANG
+        if (isLangKey) {
+            // 中英切换键不再使用过小的矢量图标，改由下方按底行统一字号绘制「中/En」，
+            // 让「中」与符号/123/空格/搜索保持同一视觉大小，并共享同一垂直居中基线。
+            keyIcon = null
+            keyLabel = "中"
+        }
 
         val textColor = when {
             accent -> mActiveTheme.accentKeyTextColor
@@ -282,14 +289,36 @@ open class TextKeyboard(context: Context?) : BaseKeyboardView(context){
             }
             mPaint.textSize = mNormalKeyTextSize.toFloat() * scale
             val fm = mPaint.fontMetrics
-            val hasSmallTop = keyboardSymbol && !TextUtils.isEmpty(keyLabelSmall)
             val cx = (left + right) / 2f
-            val cy = (top + bottom) / 2f + if (hasSmallTop) mNormalKeyTextSize * 0.06f else 0f
+            // 主标签统一按字体度量垂直居中；右下角小字/角标不再把主标签整体往下推，
+            // 否则空格等键会比同排其他键低半截（用户反馈“空格靠下”）。
+            val cy = (top + bottom) / 2f
             // 多行双拼提示时把主标签略上移，避免与底部两行韵母提示重叠
             val labelShift = if (mnemonicLines.size > 1) mNormalKeyTextSizeSmall * 0.42f else 0f
-            val x = cx - mPaint.measureText(keyLabel) / 2f
-            val y = cy - labelShift - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(keyLabel, x, y, mPaint)
+            if (isLangKey) {
+                val primary = if (InputModeSwitcher.isChinese) "中" else "En"
+                val suffix = if (InputModeSwitcher.isChinese) "/En" else "/中"
+                mPaint.textSize = mNormalKeyTextSize.toFloat() * scale
+                val primaryW = mPaint.measureText(primary)
+                val fmPrimary = mPaint.fontMetrics
+                val suffixSize = mNormalKeyTextSize.toFloat() * scale * 0.72f
+                mPaint.textSize = suffixSize
+                val suffixW = mPaint.measureText(suffix)
+                val total = primaryW + suffixW
+                var x = cx - total / 2f
+                mPaint.textSize = mNormalKeyTextSize.toFloat() * scale
+                val primaryY = cy - labelShift - (fmPrimary.ascent + fmPrimary.descent) / 2f
+                canvas.drawText(primary, x, primaryY, mPaint)
+                x += primaryW
+                mPaint.textSize = suffixSize
+                val fmSuffix = mPaint.fontMetrics
+                val suffixY = cy - labelShift - (fmSuffix.ascent + fmSuffix.descent) / 2f
+                canvas.drawText(suffix, x, suffixY, mPaint)
+            } else {
+                val x = cx - mPaint.measureText(keyLabel) / 2f
+                val y = cy - labelShift - (fm.ascent + fm.descent) / 2f
+                canvas.drawText(keyLabel, x, y, mPaint)
+            }
         }
 
         if (mnemonicLines.isNotEmpty()) {

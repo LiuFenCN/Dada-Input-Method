@@ -56,6 +56,10 @@ open class T9TextContainer(context: Context?, inputView: InputView, skbValue: In
         // 已移除侧边栏旧设置齿轮 footer，侧边只保留符号/音节本身，避免误入旧原生设置。
         mSideSymbolsPinyin =  if(skbValue == InputModeSwitcher.MASK_SKB_LAYOUT_NUMBER) DataBaseKT.instance.sideSymbolDao().getAllSideSymbolNumber()
                 else DataBaseKT.instance.sideSymbolDao().getAllSideSymbolPinyin()
+        mRVLeftPrefix.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val h = mRVLeftPrefix.height
+            if (h > 0) mRVLeftPrefix.post { mPrefixAdapter?.setRailHeight(h) }
+        }
     }
 
     /**

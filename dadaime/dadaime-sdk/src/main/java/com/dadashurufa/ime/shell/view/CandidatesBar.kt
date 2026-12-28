@@ -41,6 +41,7 @@ import com.dadashurufa.ime.shell.keyboard.container.ClipBoardContainer
 import com.dadashurufa.ime.shell.keyboard.container.InputBaseContainer
 import com.dadashurufa.ime.shell.manager.InputModeSwitcher
 import com.dadashurufa.ime.shell.manager.layout.CustomLinearLayoutManager
+import com.dadashurufa.ime.shell.utils.KeyboardLoaderUtil
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
@@ -232,6 +233,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             marginStart = dp(4)
             gravity = Gravity.CENTER_VERTICAL
         }
+        updateLogoAlignment()
         mIvMenuSetting.setPadding(dp(4), dp(4), dp(4), dp(4))
         mIvMenuSetting.background = null
         mIvMenuSetting.setLogoColor(ThemeManager.activeTheme.keyTextColor)
@@ -374,10 +376,32 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         }
     }
 
+    private fun updateLogoAlignment() {
+        if (!::mIvMenuSetting.isInitialized) return
+        val lp = mIvMenuSetting.layoutParams as? LinearLayout.LayoutParams ?: return
+        val iconSize = if (lp.width > 0) lp.width else dp(40)
+        val layout = InputModeSwitcher.skbLayout
+        // 猫猫 Logo 水平居中对齐当前键盘最左列键帽：九键/数字键即左侧符号栏中心，
+        // 全键/14 键即首列字母键中心；手写布局首行左侧是手写占位键，不按其对齐。
+        val keyCenter = if (layout != InputModeSwitcher.MASK_SKB_LAYOUT_HANDWRITING) runCatching {
+            val kb = KeyboardLoaderUtil.instance.getSoftKeyboard(layout)
+            val first = kb.mKeyRows.firstOrNull()?.firstOrNull()
+            if (first != null && first.mRight > first.mLeft) (first.mLeft + first.mRight) / 2f else null
+        }.getOrNull() else null
+        val margin = if (keyCenter != null) {
+            (keyCenter - iconSize / 2f).toInt().coerceAtLeast(dp(2))
+        } else dp(4)
+        if (lp.marginStart != margin) {
+            lp.marginStart = margin
+            mIvMenuSetting.layoutParams = lp
+        }
+    }
+
     /**
      * 显示候选词
      */
     fun showCandidates() {
+        updateLogoAlignment()
         // 拼音显示位置：中文开启「显示在输入框」时，候选栏不再重复显示组字串；
         // 英文始终显示在输入框，这里同样不显示，避免重复。
         val hideComposing = InputModeSwitcher.isEnglish ||

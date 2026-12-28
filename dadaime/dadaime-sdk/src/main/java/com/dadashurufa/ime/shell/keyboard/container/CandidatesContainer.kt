@@ -83,6 +83,10 @@ class CandidatesContainer(context: Context, inputView: InputView) : BaseContaine
             leftOfParent(0)
         })
         mRVLeftPrefix.visibility = GONE
+        mRVLeftPrefix.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val h = mRVLeftPrefix.height
+            if (h > 0) mRVLeftPrefix.post { mPrefixAdapter?.setRailHeight(h) }
+        }
         add(mRVSymbolsView, lParams(width = 0, height = matchParent).apply {
             startToEnd = mRVLeftPrefix.id
             endOfParent(0)
