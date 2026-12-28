@@ -1510,6 +1510,24 @@ impl DecoderSession {
             return out;
         }
 
+        // ①.5 完整单音节（xian / tian / jian…）：与 Windows 端同一规则——本音节单字优先，
+        // 无声调同键的两字拆分词（西安/西案 xi+an、提案 ti+an…）一律排在单字之后。
+        // 安卓 / Linux 直接走这里，补这一层后即使词库学习/其他解码路径把拆分词顶前，
+        // 也不会再压过完整音节的单字结果。
+        if sylls.len() == 1 && rem.is_empty() {
+            let mut chars: Vec<(String, u64)> = Vec::with_capacity(out.len());
+            let mut words: Vec<(String, u64)> = Vec::new();
+            for item in out.drain(..) {
+                if item.0.chars().count() <= 1 {
+                    chars.push(item);
+                } else {
+                    words.push(item);
+                }
+            }
+            chars.extend(words);
+            return chars;
+        }
+
         // ② 多音节：先把整词置前，单字按音节归属分组，且**每个音节先露 2 个**再轮转。
         //
         // 「第一音节优先」是历史要求（pianyi：片/骗/偏 要在 应/硬 前），但不能把第一
@@ -3009,6 +3027,32 @@ mod tests {
             "单键 d 首位异常: {:?}",
             &cands[..cands.len().min(5)]
         );
+    }
+
+    /// 【多端一致】完整单音节 xian 的候选必须单字在前，同键拆分两字词（西案/西安）不能压首位。
+    /// 安卓/Linux 共用 `DecoderSession::pinyin_candidates()`，这里锁住三端同一行为。
+    #[test]
+    fn test_shared_single_syllable_xian_chars_before_split_words() {
+        let d = load_dict();
+        let mut ss = DecoderSession::new(d);
+        // 模拟个人词库把「西案」(xi an) 学了很多次
+        ss.record_user_choice_with_split(0, "xian", "西案", "xi an", Some("xi an"));
+        ss.input_pinyin("xian");
+        let cands = ss.pinyin_candidates();
+        assert!(!cands.is_empty(), "xian 应有候选");
+        assert_eq!(
+            cands[0].chars().count(),
+            1,
+            "xian 首位必须是完整音节单字，不能是拆分词: {:?}",
+            &cands[..cands.len().min(8)]
+        );
+        if let Some(pos) = cands.iter().position(|w| w.chars().count() > 1) {
+            assert!(
+                cands[..pos].iter().all(|w| w.chars().count() == 1),
+                "多字拆分词前不能夹杂/抢在单字前: {:?}",
+                &cands[..cands.len().min(12)]
+            );
+        }
     }
 
     /// 【v329】九键逐字组词：选了前面的字之后，剩余多音节必须把**组合词**排在第一页，

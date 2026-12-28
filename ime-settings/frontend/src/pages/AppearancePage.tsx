@@ -405,8 +405,8 @@ export default function AppearancePage({
       >
         <CardContent>
           <div className="space-y-3">
-            {/* 大类：三张同款选项卡（全拼 / 双拼 / 五笔86），样式完全一致 */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {/* 大类：全拼 / 双拼 / 五笔86，一行一个 */}
+            <div className="grid grid-cols-1 gap-2">
               {SCHEMA_MODES.map((m) => {
                 const active = schemaMode === m.v;
                 return (
@@ -422,7 +422,7 @@ export default function AppearancePage({
                       }
                     }}
                     className={cn(
-                      "rounded-lg border px-3 py-2.5 text-left transition-colors",
+                      "w-full rounded-lg border px-3 py-2.5 text-left transition-colors",
                       active
                         ? "border-primary bg-primary/10 text-primary"
                         : "border-input text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -435,11 +435,11 @@ export default function AppearancePage({
               })}
             </div>
 
-            {/* 双拼键位：只有选中「双拼」才展开，按钮样式与上面的大类卡保持一致 */}
+            {/* 双拼键位：只有选中「双拼」才展开；键位同样一行一个，避免多列挤在一起 */}
             {schemaMode === 1 && (
               <div className="space-y-2">
                 <div className="text-xs font-medium text-muted-foreground">双拼键位方案</div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="grid grid-cols-1 gap-2">
                   {DP_SCHEMES.map((x) => {
                     const active = dpScheme === x.v;
                     return (
@@ -447,7 +447,7 @@ export default function AppearancePage({
                         key={x.v}
                         onClick={() => saveDpScheme(x.v)}
                         className={cn(
-                          "rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                          "w-full rounded-lg border px-3 py-2.5 text-left text-sm font-medium transition-colors",
                           active
                             ? "border-primary bg-primary/10 text-primary"
                             : "border-input text-muted-foreground hover:bg-accent hover:text-foreground",
