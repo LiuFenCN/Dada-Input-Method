@@ -33,6 +33,8 @@ object ThemeManager {
         ThemePreset.Cathi,
         ThemePreset.Dongsen,
         ThemePreset.Endfield,
+        ThemePreset.RhineLight,
+        ThemePreset.RhineDark,
         ThemePreset.LiquidGlass,
         ThemePreset.LiquidGlassDark,
     )

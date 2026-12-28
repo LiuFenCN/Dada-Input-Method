@@ -46,6 +46,9 @@ sealed class Theme : Parcelable {
      * 判据改为**从主题自己的 token 推导**：键盘底色带透明度（alpha < 0xE0）即视为玻璃。
      * 这样任何自定义主题/用户主题只要把底色设成半透明，就自动获得玻璃窗口行为。
      */
+    /** 莱茵生命主题：直接使用专属的画布与功能键配色，而不是从 iOS 中性灰微调。 */
+    val isRhine: Boolean get() = name == "RhineLight" || name == "RhineDark"
+
     val glass: Boolean get() = (keyboardColor ushr 24) < 0xE0
 
     /** 玻璃浓度（0~255）：键盘底色的 alpha 即浓度，供设置页/候选条等派生使用。 */

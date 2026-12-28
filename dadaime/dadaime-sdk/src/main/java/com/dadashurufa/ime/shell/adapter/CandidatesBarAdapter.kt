@@ -49,7 +49,7 @@ class CandidatesBarAdapter(context: Context?) :
         holder.textView.text = candidate.text
         holder.textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, instance.candidateTextSize)
         holder.textView.setTextColor(
-            if (active) activeTheme.accentKeyBackgroundColor else activeTheme.keyTextColor
+            if (active) DadaKeyboardSkin.accentText(activeTheme) else activeTheme.keyTextColor
         )
         holder.textView.typeface = if (active || position == 0) MEDIUM_TYPEFACE else REGULAR_TYPEFACE
         // iOS 候选栏：纯文字、无胶囊底，首候选/激活项用强调色和中等字重区分

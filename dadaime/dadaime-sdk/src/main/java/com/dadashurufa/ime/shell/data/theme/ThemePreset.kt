@@ -331,6 +331,40 @@ object ThemePreset {
         functionKeyPressHighlightColor = 0x1f0a84ff,
     )
 
+    // ---- 莱茵生命·白昼（暖白档案纸 + 墨黑 + 信号橙 + 酸橙绿功能键）----
+    val RhineLight = Theme.Builtin(
+        name = "RhineLight",
+        isDark = false,
+        keyboardResources = 0x0,
+        barColor = 0xffe9e6da,
+        keyboardColor = 0xffefede3,
+        keyBackgroundColor = 0xfffbfaf3,
+        keyTextColor = 0xff131712,
+        accentKeyBackgroundColor = 0xffff6a1a,
+        accentKeyTextColor = 0xff131712,
+        keyPressHighlightColor = 0x33ff6a1a,
+        popupBackgroundColor = 0xfff3f0e5,
+        functionKeyBackgroundColor = 0xffdde4c9,
+        functionKeyPressHighlightColor = 0x33b8430d,
+    )
+
+    // ---- 莱茵生命·深夜（墨绿黑 + 酸橙绿强调 + 纸白字）----
+    val RhineDark = Theme.Builtin(
+        name = "RhineDark",
+        isDark = true,
+        keyboardResources = 0x0,
+        barColor = 0xff161c14,
+        keyboardColor = 0xff11160f,
+        keyBackgroundColor = 0xff232b20,
+        keyTextColor = 0xfff1efe3,
+        accentKeyBackgroundColor = 0xffc7f266,
+        accentKeyTextColor = 0xff131712,
+        keyPressHighlightColor = 0x55c7f266,
+        popupBackgroundColor = 0xff1c241a,
+        functionKeyBackgroundColor = 0xff2e3b24,
+        functionKeyPressHighlightColor = 0x55c7f266,
+    )
+
     // ---- 液态玻璃·夜色（同一套玻璃语言，深色版）----
     //
     // 【为什么必须成对】只有浅色玻璃的话，系统切到深色模式时用户要么被迫用浅色
