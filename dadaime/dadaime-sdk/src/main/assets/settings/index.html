@@ -114,6 +114,26 @@ a { color: inherit; text-decoration: none; }
 }
 .row.has-icon + .row.has-icon::before { left: 55px; }
 button.row:active { background: var(--fill); }
+
+/* 输入方案等选项：紧凑双列卡片，避免长列表逐行铺开 */
+.scheme-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+.scheme-tile {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 44px; padding: 8px 8px; border-radius: 11px;
+  background: var(--fill); color: var(--text);
+  font-size: 15px; font-weight: 500; letter-spacing: -.01em; line-height: 1.25;
+  text-align: center; transition: background .15s, color .15s, box-shadow .15s;
+}
+.scheme-tile:active { opacity: .62; }
+.scheme-tile.on {
+  color: var(--blue); background: rgba(0, 113, 227, .13); font-weight: 600;
+  box-shadow: inset 0 0 0 1.5px rgba(0, 113, 227, .55);
+}
+:root[data-dark="1"] .scheme-tile.on {
+  background: rgba(10, 132, 255, .18);
+  box-shadow: inset 0 0 0 1.5px rgba(10, 132, 255, .65);
+}
+.scheme-tile svg { width: 16px; height: 16px; flex: none; }
 .row-main { flex: 1; min-width: 0; }
 .row-title { display: block; font-size: 16px; font-weight: 450; letter-spacing: -.01em; }
 .row-sub { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); line-height: 1.35; }
@@ -787,6 +807,10 @@ textarea.field { min-height: 88px; }
       (o.value ? '<span class="row-value">' + o.value + '</span>' : '') +
       (o.check ? icon("check", "check") : (o.noChev ? "" : icon("chev", "chev"))) + '</button>';
   }
+  function schemeTile(o) {
+    return '<button class="scheme-tile' + (o.check ? " on" : "") + '" aria-pressed="' + (o.check ? "true" : "false") + '" onclick="' + o.action + '">' +
+      '<span>' + o.title + '</span>' + (o.check ? icon("check", "check") : '') + '</button>';
+  }
   function rowSwitch(o) {
     return rowSwitchCustom({
       title: o.title, sub: o.sub, tile: o.tile, icon: o.icon, disabled: o.disabled,
@@ -911,25 +935,25 @@ textarea.field { min-height: 88px; }
     var isFull = st.scheme === "full";
     var isDoubleAny = isDouble || isDouble9 || isDouble14;
     var html = topbar("输入设置", true) + '<div class="page">';
-    html += group("输入方案",
-      rowNav({ title: "全拼", sub: isFull ? "当前输入方案" : "标准拼音全键输入（26键）", action: "dadaScheme('full')", check: isFull, noChev: true }) +
-      rowNav({ title: "双拼 · 全键", sub: isDouble ? "当前：" + dpName(st.doubleScheme) : "26键双拼，按所选双拼键位输入", action: "dadaScheme('double')", check: isDouble, noChev: true }) +
-      rowNav({ title: "双拼 · 九键", sub: isDouble9 ? "当前：" + dpName(st.doubleScheme) : "九宫格双拼（双拼方案折叠到九键）", action: "dadaScheme('double9')", check: isDouble9, noChev: true }) +
-      rowNav({ title: "双拼 · 14键", sub: isDouble14 ? "当前：" + dpName(st.doubleScheme) : "QW/ER/TY/UI/OP 等 14 个合键，支持辅助码", action: "dadaScheme('double14')", check: isDouble14, noChev: true })
-    );
-    html += group("双拼键位方案", DP_SCHEMES.map(function (d) {
+    html += group("输入方案", '<div class="scheme-grid">' +
+      schemeTile({ title: "全拼", action: "dadaScheme('full')", check: isFull }) +
+      schemeTile({ title: "双拼 · 全键", action: "dadaScheme('double')", check: isDouble }) +
+      schemeTile({ title: "双拼 · 九键", action: "dadaScheme('double9')", check: isDouble9 }) +
+      schemeTile({ title: "双拼 · 14键", action: "dadaScheme('double14')", check: isDouble14 }) +
+      '</div>');
+    html += group("双拼键位方案", '<div class="scheme-grid">' + DP_SCHEMES.map(function (d) {
       var cur = isDoubleAny && st.doubleScheme === d[0];
-      return rowNav({ title: d[1], sub: cur ? (isDouble14 ? "当前 · 14键" : (isDouble9 ? "当前 · 九键" : "当前 · 全键")) : "", value: "", action: "dadaDoubleScheme('" + d[0] + "')", check: cur, noChev: true });
-    }).join(""));
+      return schemeTile({ title: d[1], action: "dadaDoubleScheme('" + d[0] + "')", check: cur });
+    }).join("") + '</div>');
     html += group("辅助码（音形，可选）",
       rowSelect({ title: "辅助码方案", sub: "打完整音节后追加 1 位辅助码缩小同音字；留空/关闭为普通拼音", key: "input_aux_code_scheme", def: 0, options: [["0","关闭"],["1","墨奇"],["2","鹤形"],["3","自然码"],["4","简单鹤"],["5","仓颉首末"],["6","虎码首末"],["7","五笔前2"],["8","汉心码"]] })
     );
-    html += group("其他方案",
-      rowNav({ title: "中文9键", sub: st.scheme === "t9" ? "当前输入方案" : "九宫格拼音输入", action: "dadaScheme('t9')", check: st.scheme === "t9", noChev: true }) +
-      rowNav({ title: "五笔86", sub: st.scheme === "wubi" ? "当前输入方案" : "五笔字型 86 版", action: "dadaScheme('wubi')", check: st.scheme === "wubi", noChev: true }) +
-      rowNav({ title: "笔画键盘", sub: st.scheme === "stroke" ? "当前输入方案" : "横竖撇捺折五笔画", action: "dadaScheme('stroke')", check: st.scheme === "stroke", noChev: true }) +
-      rowNav({ title: "手写输入", sub: st.scheme === "hand" ? "当前输入方案" : "手写识别输入", action: "dadaScheme('hand')", check: st.scheme === "hand", noChev: true })
-    );
+    html += group("其他方案", '<div class="scheme-grid">' +
+      schemeTile({ title: "中文9键", action: "dadaScheme('t9')", check: st.scheme === "t9" }) +
+      schemeTile({ title: "五笔86", action: "dadaScheme('wubi')", check: st.scheme === "wubi" }) +
+      schemeTile({ title: "笔画键盘", action: "dadaScheme('stroke')", check: st.scheme === "stroke" }) +
+      schemeTile({ title: "手写输入", action: "dadaScheme('hand')", check: st.scheme === "hand" }) +
+      '</div>');
     html += group("中文输入",
       rowSwitch({ title: "简繁切换", sub: "候选与上屏转为繁体", key: "chinese_jian_fan_enable", def: false }) +
       rowSwitch({ title: "上屏后联想", sub: "上屏后继续推荐相关候选词", key: "chinese_association_enable", def: true }) +
