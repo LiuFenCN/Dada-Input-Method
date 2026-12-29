@@ -816,10 +816,13 @@ class InputView(context: Context, private val service: ImeService) : LifecycleRe
                             // 空删除：缓冲刚从"有"删到"空"，本次不真正删除已上屏文本
                             pendingEmptyDelete = false
                         } else {
-                            // 只在缓存选区确有内容时发 DEL。
-                            // 不在退格热路径同步调用 getTextBeforeCursor：WebView 的
-                            // InputConnection 查询在部分机型会阻塞约 2s，直接卡死退格。
-                            if (selStart > 0 || selStart != selEnd) sendKeyEvent(keyCode)
+                            // 无组字输入时一律把 DEL 交给宿主输入框。
+                            // 旧逻辑只在缓存 selStart>0 时才发 DEL，但 QQ 等宿主用表情搜索/自带表情改写
+                            // 输入框后不一定回调 onUpdateSelection，缓存选区还停在 0，退格会被整段吞掉
+                            // （表现为"能打字、退格没反应"）。空输入框收到 DEL 本身是安全的 no-op，
+                            // 不能再用可能过期的缓存选区来决定是否删除。
+                            android.util.Log.d("DecoderVal", "DEL host sel=$selStart/$selEnd")
+                            sendKeyEvent(keyCode)
                         }
                     }
                 }

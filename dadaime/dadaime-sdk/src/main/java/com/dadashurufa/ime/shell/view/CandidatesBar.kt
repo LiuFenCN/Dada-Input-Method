@@ -153,7 +153,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         })
         mCandidatesDataContainer.gravity = Gravity.CENTER_VERTICAL
         mComposingView.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
-        mCandidatesAdapter.notifyChanged()
+        mCandidatesAdapter.submitItems(DecodingInfo.candidates, activeCandNo, force = true)
         if (::mRightArrowBtn.isInitialized) mRightArrowBtn.bringToFront()
     }
 
@@ -462,8 +462,11 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
             setTopRightMode(mode)
         }
         activeCandNo = 0
-        mCandidatesAdapter.activeCandidates(activeCandNo)
-        mCandidatesAdapter.notifyChanged()
+        // 只有候选内容/激活项真的变化时才 notify；重复刷新不再把正在按下的候选 View 重绑。
+        mCandidatesAdapter.submitItems(
+            if (DecodingInfo.isCandidatesEmpty) emptyList() else DecodingInfo.candidates,
+            activeCandNo
+        )
     }
 
     /**
@@ -474,8 +477,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         mCandidatesMenuAdapter.items = listOf(menuSkbFunsPreset[SkbMenuMode.Emoticon]!!,menuSkbFunsPreset[SkbMenuMode.Emojicon]!!)
         mCandidatesMenuAdapter.notifyChanged()
         activeCandNo = 0
-        mCandidatesAdapter.activeCandidates(activeCandNo)
-        mCandidatesAdapter.notifyChanged()
+        mCandidatesAdapter.submitItems(DecodingInfo.candidates, activeCandNo)
     }
 
     /**
@@ -491,8 +493,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
                     if(++activeCandNo > DecodingInfo.candidateSize) activeCandNo = DecodingInfo.candidateSize
                 }
             }
-            mCandidatesAdapter.activeCandidates(activeCandNo)
-            mCandidatesAdapter.notifyChanged()
+            mCandidatesAdapter.submitItems(DecodingInfo.candidates, activeCandNo)
             mRVCandidates.layoutManager?.scrollToPosition(if(activeCandNo - 1 > 0) activeCandNo - 1 else 0 )
         }
     }
@@ -526,7 +527,10 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val heightMeasure = MeasureSpec.makeMeasureSpec(instance.heightForCandidatesArea, MeasureSpec.EXACTLY)
-        val widthMeasure = MeasureSpec.makeMeasureSpec(instance.skbWidth, MeasureSpec.EXACTLY)
+        // 横屏平板分体键盘下键盘本体铺满全宽，候选栏/工具栏也必须铺满全宽；
+        // 否则候选栏停在屏幕左侧 70%，右边留一块空白，候选和箭头都挤在左半屏。
+        val barWidth = if (instance.isSplitKeyboardActive) instance.inputAreaWidth else instance.skbWidth
+        val widthMeasure = MeasureSpec.makeMeasureSpec(barWidth, MeasureSpec.EXACTLY)
         super.onMeasure(widthMeasure, heightMeasure)
     }
 
@@ -554,7 +558,7 @@ class CandidatesBar(context: Context?, attrs: AttributeSet?) : RelativeLayout(co
         mIvMenuSetting.setLogoColor(ThemeManager.activeTheme.keyTextColor)
         mComposingView.setTextColor(DadaKeyboardSkin.mutedText(ThemeManager.activeTheme))
         mRightArrowBtn.drawable?.setTint(topRightTint())
-        mCandidatesAdapter.notifyChanged()
+        mCandidatesAdapter.submitItems(DecodingInfo.candidates, activeCandNo, force = true)
         mCandidatesMenuAdapter.notifyChanged()
         mFlowerType.setTextColor(textColor)
         mVoiceBanner?.let {

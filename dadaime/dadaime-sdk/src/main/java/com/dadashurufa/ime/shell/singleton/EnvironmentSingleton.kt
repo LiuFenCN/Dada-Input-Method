@@ -77,9 +77,21 @@ class EnvironmentSingleton private constructor() {
         } else {
             keyboardHeightRatio = AppPrefs.getInstance().internal.keyboardHeightRatio.getValue()
         }
-        skbHeight = (screenHeightVertical * keyboardHeightRatio).toInt()
-        heightForcomposing = (screenHeightVertical * candidatesHeightRatio *
+        // 平板纵向空间大，按屏幕宽/高比例算出的键盘会把小半个屏幕吃掉（横屏甚至超过 60%），
+        // 这里对平板非悬浮键盘加 dp 上限：横屏分体键盘更矮，竖屏略高但同样收回多余高度。
+        val density = dm.density
+        val rawSkbHeight = (screenHeightVertical * keyboardHeightRatio).toInt()
+        var composingHeight = (screenHeightVertical * candidatesHeightRatio *
                 AppPrefs.getInstance().keyboardSetting.candidateTextSize.getValue() / 100f).toInt()
+        if (isTablet && !keyboardModeFloat) {
+            val maxComposingDp = if (isLandscape) 24f else 26f
+            val maxSkbHeightDp = if (isLandscape) 268f else 300f
+            composingHeight = min(composingHeight, (maxComposingDp * density).toInt())
+            skbHeight = min(rawSkbHeight, (maxSkbHeightDp * density).toInt())
+        } else {
+            skbHeight = rawSkbHeight
+        }
+        heightForcomposing = composingHeight
         // 哒哒自有节奏：候选区收紧，候选字约 21-22sp，避免候选行吃掉半个键盘
         heightForCandidates = (heightForcomposing * 1.55).toInt()
         heightForCandidatesArea = (heightForcomposing * 2.55).toInt()

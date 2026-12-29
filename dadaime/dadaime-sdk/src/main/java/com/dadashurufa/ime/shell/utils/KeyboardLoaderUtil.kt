@@ -498,7 +498,9 @@ class KeyboardLoaderUtil private constructor() {
     private fun buildSplitRows(rows: List<List<SoftKey>>): List<List<SoftKey>> {
         val env = EnvironmentSingleton.instance
         val total = env.inputAreaWidth.toFloat()
-        val half = total * 0.38f
+        // 左右各 44%：中间留 12% 握持/中线安全区。旧 38% 在 14 寸平板横屏会留出近 1/4 屏宽的
+        // 巨大空洞，左右键盘像两块分离的拼图；44% 仍保留分体手感，同时版面更完整。
+        val half = total * 0.44f
         val gap = total - half * 2f
         return rows.map { row ->
             val out = ArrayList<SoftKey>(row.size + 1)

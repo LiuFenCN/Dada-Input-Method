@@ -2601,46 +2601,47 @@ impl DecoderSession {
     /// 只消费该词对应的【前 N 个音节】，保留剩余音节继续组词。
     /// 返回 true=成功消费；false=词典无此词或音节不足。
     pub fn consume_t9_word(&mut self, word: &str) -> bool {
-        // 由词读音反推音节（word_to_pinyin 的拼音按空格切分即音节数）
-        let p = match self.dict.word_to_pinyin.get(word) {
-            Some((p, _)) => p.clone(),
-            None => return false, // 词典无此词（或单字走 consumeT9FirstSyllable），交由上层 fallback
-        };
-        let sylls_of_word: Vec<&str> = p.split_whitespace().collect();
-        let n = sylls_of_word.len();
-        if n == 0 {
+        let word_chars: Vec<char> = word.chars().collect();
+        let word_chars_n = word_chars.len();
+        if word_chars_n == 0 {
             return false;
         }
+        // 词读音：仅当拼音音节数与字数一致时才可信。
+        // 自学习词在读音校验失败时会把整段输入键（含未选音节）写成该词的 word_to_pinyin
+        // （如 2 字词被记成 3 音节 "chi fan le"），旧逻辑按 3 音节消费，会把用户还没选的
+        // 下一段拼音一起吃掉，表现为"选了前面的词，后面的拼音丢了"。
+        let trusted_sylls: Option<Vec<String>> = self
+            .dict
+            .word_to_pinyin
+            .get(word)
+            .map(|(p, _)| {
+                p.split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| v.len() == word_chars_n);
+
         if self.t9_double {
             // 九键双拼固定 2 键/音节，整词从输入串开头消费；无跨段重切分。
-            let consumed_len = n * 2;
+            // 用词字数而不是 word_to_pinyin 音节数，避免脏读音多消费。
+            let consumed_len = word_chars_n * 2;
             let digits = self.t9_digits.clone();
             if digits.len() < consumed_len {
                 return false;
             }
             let rest = digits[consumed_len..].to_string();
-            let rest_forced: Vec<String> = if self.t9_forced.len() > n {
-                self.t9_forced[n..].to_vec()
+            let rest_forced: Vec<String> = if self.t9_forced.len() > word_chars_n {
+                self.t9_forced[word_chars_n..].to_vec()
             } else {
                 Vec::new()
             };
             self.t9_digits = rest;
             self.t9_forced = rest_forced;
             self.redecode_t9_state();
-            self.t9_prev_char = word.chars().last();
+            self.t9_prev_char = word_chars.last().copied();
             return true;
         }
-        // 按【词读音逐音节的九键键长】累计应消费的数字长度（如 实际=shi(744,3)+ji(54,2)=5 键）。
-        // 不能依赖 split_t9 的自动切分段长：744542688 会被切成 shi+jian+tu(744+5426+88)，
-        // 若按前 2 段消费 3+4=7 键，剩余 88 只剩 tu，用户后续选不到「凹凸」。
-        // 按词读音消费后剩余 2688(ao tu)，候选回到「凹凸」。
-        let mut consumed_len = 0usize;
-        for s in &sylls_of_word {
-            match self.dict.syll_to_t9.get(*s) {
-                Some(k) => consumed_len += k.chars().count(),
-                None => return false,
-            }
-        }
+
         let digits = self.t9_digits.clone();
         // 前缀连续锁定段（左侧已选拼音）：词消费从锁定段之后开始。
         // 如锁定 shi|ji(74454) 后选"凹凸"：consumed_len=4，消费位置 5+4，剩余空；
@@ -2663,12 +2664,96 @@ impl DecoderSession {
                     .unwrap_or(0)
             })
             .sum();
+        if locked_len > digits.len() {
+            return false;
+        }
+        let remaining = &digits[locked_len..];
+
+        // 1) 可信读音（音节数 == 字数）优先，并且必须与当前剩余数字前缀吻合。
+        // 2) 读音不可信/与输入不符时，逐字用真实读音在剩余数字上贪心匹配。
+        // 3) 仍不匹配（自学习脏词、生僻词/旧词库无读音）时，按 split_t9 的音节数消费
+        //    `词字数` 个音节，只保留尾部未选输入，绝不整段清空。
+        let mut consumed_len = 0usize;
+        let mut consume_sylls = 0usize;
+        let mut consumed_ok = false;
+        if let Some(sylls) = trusted_sylls.as_ref() {
+            let mut len = 0usize;
+            let mut joined = String::new();
+            let mut ok = true;
+            for s in sylls {
+                match self.dict.syll_to_t9.get(s) {
+                    Some(k) => {
+                        len += k.chars().count();
+                        joined.push_str(k);
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && len > 0 && len <= remaining.len() && remaining.starts_with(&joined) {
+                consumed_len = len;
+                consume_sylls = sylls.len();
+                consumed_ok = true;
+            }
+        }
+        if !consumed_ok {
+            let mut cursor = 0usize;
+            let mut matched_sylls = 0usize;
+            for ch in &word_chars {
+                let mut best: Option<&str> = None;
+                if let Some(readings) = self.dict.char_readings.get(ch) {
+                    for r in readings {
+                        if let Some(k) = self.dict.syll_to_t9.get(r) {
+                            if !k.is_empty()
+                                && remaining[cursor..].starts_with(k.as_str())
+                                && best.map_or(true, |b| k.len() > b.len())
+                            {
+                                best = Some(k.as_str());
+                            }
+                        }
+                    }
+                }
+                match best {
+                    Some(k) => {
+                        cursor += k.len();
+                        matched_sylls += 1;
+                    }
+                    None => break,
+                }
+            }
+            if matched_sylls == word_chars_n && cursor > 0 {
+                consumed_len = cursor;
+                consume_sylls = matched_sylls;
+                consumed_ok = true;
+            }
+        }
+        if !consumed_ok {
+            let (segments, _) = crate::decoder::engine::split_t9(remaining, &self.dict);
+            let take = word_chars_n.min(segments.len());
+            if take == 0 {
+                return false;
+            }
+            let mut len = 0usize;
+            for s in &segments[..take] {
+                match self.dict.syll_to_t9.get(s) {
+                    Some(k) => len += k.chars().count(),
+                    None => return false,
+                }
+            }
+            if len == 0 || len > remaining.len() {
+                return false;
+            }
+            consumed_len = len;
+            consume_sylls = take;
+        }
         if locked_len + consumed_len > digits.len() {
-            return false; // 键不足（词比当前输入长），交由上层 fallback
+            return false;
         }
         let rest = digits[locked_len + consumed_len..].to_string();
-        let rest_forced: Vec<String> = if self.t9_forced.len() > locked_n + n as usize {
-            self.t9_forced[(locked_n + n as usize)..].to_vec()
+        let rest_forced: Vec<String> = if self.t9_forced.len() > locked_n + consume_sylls {
+            self.t9_forced[(locked_n + consume_sylls)..].to_vec()
         } else {
             Vec::new()
         };
@@ -2680,7 +2765,7 @@ impl DecoderSession {
         self.t9_cache = Some(res);
         // 前字 = 词最后一个字：剩余段候选按它重排（选「我想吃」剩 1 段，
         // 候选按「吃→X」关联提升，如 吃→饭/面/亏）
-        self.t9_prev_char = word.chars().last();
+        self.t9_prev_char = word_chars.last().copied();
         true
     }
 

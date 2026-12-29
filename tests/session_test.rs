@@ -81,6 +81,40 @@ fn t9_consume_word_trims_digits() {
 }
 
 #[test]
+fn t9_consume_word_tolerates_dirty_pinyin_keeps_tail() {
+    // 复现自学习脏读音：2 字词“吃饭”的 word_to_pinyin 被写成 3 音节 "chi fan le"，
+    // 用户输入 24432653 选“吃饭”时只能消费 2 个音节，必须保留尾部 53(le)。
+    let mut d = mini_dict();
+    d.char_by_syll
+        .insert("chi".to_string(), vec![("吃".to_string(), 1u64)]);
+    d.char_by_syll
+        .insert("fan".to_string(), vec![("饭".to_string(), 1u64)]);
+    d.char_by_syll
+        .insert("le".to_string(), vec![("了".to_string(), 1u64)]);
+    d.syll_to_t9.insert("chi".to_string(), "244".to_string());
+    d.syll_to_t9.insert("fan".to_string(), "326".to_string());
+    d.syll_to_t9.insert("le".to_string(), "53".to_string());
+    d.syll_by_t9
+        .insert("53".to_string(), vec!["le".to_string()]);
+    d.char_readings
+        .insert('吃', vec!["chi".to_string()]);
+    d.char_readings
+        .insert('饭', vec!["fan".to_string()]);
+    d.word_to_pinyin
+        .insert("吃饭".to_string(), ("chi fan le".to_string(), 100u64));
+    let mut s = DecoderSession::new(d);
+    for ch in "24432653".chars() {
+        s.input_t9_digit(ch);
+    }
+    assert!(s.consume_t9_word("吃饭"), "脏读音词应仍能消费成功");
+    assert_eq!(
+        s.get_t9_digits(),
+        "53",
+        "只能消费“吃饭”2 个音节，尾部 le(53) 必须保留"
+    );
+}
+
+#[test]
 fn t9_consume_first_syllable_keeps_remainder() {
     let mut s = DecoderSession::new(mini_dict());
     for ch in ['6', '4', '4', '2', '6'] {
