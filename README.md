@@ -90,14 +90,14 @@
 
 ## 📦 下载
 
-三端安装包统一发布在 [GitHub Release · v409](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v409)：
+三端安装包统一发布在 [GitHub Release · v410](https://github.com/LiuFenCN/Dada-Input-Method/releases/tag/v410)：
 
 | 平台 | 安装包 | 版本 |
 |---|---|---|
-| Windows 10 / 11 | [`DadaSetup-v409-202612282307.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v409/DadaSetup-v409-202612282307.exe) | v409 |
-| Windows 便携版 | [`dadashurufa-win-v409-202612282308-portable.zip`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v409/dadashurufa-win-v409-202612282308-portable.zip) | v409 |
-| Android 9+ | [`dadashurufa-ime_12282230_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v409/dadashurufa-ime_12282230_release.apk) | 20261228.2230 |
-| Linux（Fedora 45 x86_64 · KDE Wayland） | [`dadashurufa-0.1.4-1.fc45.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v409/dadashurufa-0.1.4-1.fc45.x86_64.rpm) | 0.1.4 |
+| Windows 10 / 11 | [`DadaSetup-v410-202612310635.exe`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v410/DadaSetup-v410-202612310635.exe) | v410 |
+| Windows 便携版 | [`dadashurufa-win-v410-202612310636-portable.zip`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v410/dadashurufa-win-v410-202612310636-portable.zip) | v410 |
+| Android 9+ | [`dadashurufa-ime_12310537_release.apk`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v410/dadashurufa-ime_12310537_release.apk) | 20261231.0537 |
+| Linux（Fedora 45 x86_64 · KDE Wayland） | [`dadashurufa-0.1.4-1.fc45.x86_64.rpm`](https://github.com/LiuFenCN/Dada-Input-Method/releases/download/v410/dadashurufa-0.1.4-1.fc45.x86_64.rpm) | 0.1.4（沿用旧包） |
 
 Linux 安装：`sudo dnf install ./dadashurufa-0.1.4-1.fc45.x86_64.rpm`，装完重启输入法服务或重新登录即可生效。
 
