@@ -367,6 +367,15 @@ input[type=range] {
 }
 .field:focus { border-color: var(--blue); }
 textarea.field { min-height: 88px; }
+.ai-form { padding: 4px 2px 2px; }
+.ai-form .field { margin-bottom: 10px; }
+.ai-form select.field { appearance: auto; }
+.ai-status { margin-top: 10px; font-size: 13px; line-height: 1.45; color: var(--muted); word-break: break-word; }
+.ai-status.testing { color: var(--blue); }
+.ai-status.ok { color: #1f9d55; }
+.ai-status.err { color: var(--red); }
+.ai-help { padding: 12px 14px; font-size: 13.5px; line-height: 1.55; color: var(--muted); }
+.ai-help b { color: var(--text); font-weight: 600; }
 .sheet-actions { display: flex; gap: 10px; margin-top: 16px; flex: none; }
 .btn {
   flex: 1; height: 46px; border-radius: 12px; font-size: 15.5px; font-weight: 600;
@@ -491,6 +500,7 @@ textarea.field { min-height: 88px; }
         abc_space_auto_enable: false, emoji_input_enable: true, symbol_pair_input_enable: true,
         candidate_size: 55, keyboard_balloon_show_enable: false, long_press_timeout: 400,
         keyboard_double_input_pinyin_enable: true, keyboard_mnemonic_show_enable: false,
+        keyboard_inline_handwriting_enable: false,
         space_swipe_move_cursor: true, swipe_move_cursor_speed: 10, keyboard_one_handed_mod_enable: false,
         keyboard_one_handed_mod: "LEFT", half_width_symbols_tips: "All",
         keyboard_menu_lock_english_enable: false, keyboard_abc_number_line_enable: false,
@@ -507,7 +517,9 @@ textarea.field { min-height: 88px; }
       },
       phrases: [{ text: "北京市朝阳区建国路 88 号", keyword: "dz" }, { text: "我的电话 13800000000", keyword: "wddh" }]
     };
+    var auxInfo = { custom: false, count: 2, names: ["仓颉首末", "哒哒鹤形"] };
     var vault = { exists: false, unlocked: false, entry_count: 0 };
+    var localAi = { installed: false, downloading: false, downloaded: 0, error: "" };
     var dictEntries = [
       { mode: 0, key: "duan", word: "端", count: 42 },
       { mode: 0, key: "ni", word: "你", count: 31 },
@@ -577,6 +589,13 @@ textarea.field { min-height: 88px; }
       userDictReset: function () { dictEntries = []; return true; },
       exportUserDict: function () { toast("预览模式：导出个人词库"); return true; },
       importUserDict: function () { toast("预览模式：导入个人词库"); return true; },
+      auxSchemes: function () { return JSON.stringify(auxInfo); },
+      importAuxCode: function () { toast("预览模式：选择 DADAAUX 辅助码表文件"); return true; },
+      resetAuxCode: function () {
+        auxInfo = { custom: false, count: 2, names: ["仓颉首末", "哒哒鹤形"] };
+        toast("预览模式：已恢复内置辅助码表");
+        return true;
+      },
       vaultStatus: function () { return JSON.stringify(vault); },
       vaultCreate: function (pw) { vault = { exists: true, unlocked: true, entry_count: 3 }; return true; },
       vaultUnlock: function (pw) { if (vault.exists) { vault.unlocked = true; return true; } return false; },
@@ -584,14 +603,39 @@ textarea.field { min-height: 88px; }
       exportUserData: function () { toast("预览模式：导出用户数据"); return true; },
       importUserData: function () { toast("预览模式：导入用户数据"); return true; },
       aboutInfo: function () {
-        return JSON.stringify({ version: s.version, commit: "abcdef12345-dirty", buildTime: "2026-12-26T01:34:00+08:00", repo: "https://github.com/LiuFenCN/Dada-Input-Method", licenseName: "GNU Affero General Public License v3.0", feedbackRepo: "https://github.com/LiuFenCN/Dada-Input-Method/issues" });
+        return JSON.stringify({ version: s.version, commit: "abcdef12345-dirty", buildTime: "2026-12-26T01:34:00+08:00", repo: "https://github.com/LiuFenCN/Dada-Input-Method", licenseName: "LiuFenCN NonCommercial Attribution License 1.0", author: "LiuFenCN（六六）", contact: "792818521@qq.com", feedbackRepo: "https://github.com/LiuFenCN/Dada-Input-Method/issues" });
       },
       licenseText: function (kind) { return "（预览模式）" + kind + " 许可全文"; },
       privacyPolicy: function () { return "欢迎使用哒哒输入法。\n\n哒哒输入法不搜集、上传、分析用户任何信息。"; },
       exportCrashLogs: function () { toast("预览模式：导出崩溃日志"); return true; },
       openNative: function (p) { toast("预览模式：打开原生页 " + p); return true; },
       openSetup: function () { toast("预览模式：去启用输入法"); return true; },
-      openUrl: function (u) { toast("预览模式：" + u); return true; }
+      openUrl: function (u) { toast("预览模式：" + u); return true; },
+      localAiStatus: function () {
+        var total = 624951336;
+        var done = localAi.installed ? total : localAi.downloaded;
+        return JSON.stringify({
+          bundledBge: true, bgeBytes: 24342519,
+          qwenInstalled: localAi.installed, downloading: localAi.downloading,
+          totalBytes: total, downloadedBytes: done,
+          progress: localAi.installed ? 100 : Math.floor(done * 100 / total),
+          currentFile: localAi.downloading ? "model_quantized.onnx" : "",
+          error: localAi.error, qwenModelBytes: 613527631, qwenTokenizerBytes: 11423705,
+          source: "huggingface.co/onnx-community/Qwen3-Embedding-0.6B-ONNX"
+        });
+      },
+      localAiDownload: function () {
+        if (!localAi.installed) { localAi.downloading = true; localAi.downloaded = Math.max(localAi.downloaded, 11423705); localAi.error = ""; }
+        return this.localAiStatus();
+      },
+      localAiCancel: function () { localAi.downloading = false; return this.localAiStatus(); },
+      localAiDelete: function () { localAi.installed = false; localAi.downloading = false; localAi.downloaded = 0; localAi.error = ""; return this.localAiStatus(); },
+      aiTest: function (base, key, model) {
+        setTimeout(function () {
+          if (window.dadaAiTestResult) window.dadaAiTestResult(true, "预览模式：模型响应正常");
+        }, 300);
+        return true;
+      }
     };
   }
 
@@ -723,6 +767,7 @@ textarea.field { min-height: 88px; }
     query = "";
     modal = null;
     stopPairPoll();
+    stopLocalAiPoll();
     clearTimeout(dictSearchTimer);
     renderOverlay();
     if (route === "/phrases") loadPhrases();
@@ -757,6 +802,9 @@ textarea.field { min-height: 88px; }
     } else if (route === "/stats") {
       loadStats();
       renderStats();
+    } else if (route === "/localai") {
+      loadLocalAi(true);
+      startLocalAiPoll();
     }
   }
   window.addEventListener("hashchange", onRoute);
@@ -791,6 +839,7 @@ textarea.field { min-height: 88px; }
     else if (route === "/about") loadAbout();
     else if (route === "/stats") { loadStats(); renderStats(); }
     else if (route === "/userdict" && !dictSourcesData) loadDictSources(false);
+    else if (route === "/localai") { loadLocalAi(true); startLocalAiPoll(); }
   };
 
   // ---------- 通用控件 ----------
@@ -880,7 +929,9 @@ textarea.field { min-height: 88px; }
           { title: "剪贴板", sub: "剪贴板历史与跨端同步", tile: "t-cyan", icon: "clipboard", action: "dadaGo('/clipboard')" },
           { title: "设备配对", sub: "局域网设备配对与词库同步", tile: "t-indigo", icon: "globe", action: "dadaGo('/pair')" },
           { title: "词库管理", sub: "用户词库与自学习词条", tile: "t-gray", icon: "book", action: "dadaGo('/userdict')" },
-          { title: "输入统计", sub: "字数、速度与准确率量化", tile: "t-blue", icon: "sliders", action: "dadaGo('/stats')" }
+          { title: "输入统计", sub: "字数、速度与准确率量化", tile: "t-blue", icon: "sliders", action: "dadaGo('/stats')" },
+          { title: "本地 AI", sub: "离线语义模型：BGE 内置 · Qwen 按需下载管理", tile: "t-green", icon: "sliders", action: "dadaGo('/localai')" },
+          { title: "AI 接口", sub: "接入大模型：整句润色与上下文预测", tile: "t-purple", icon: "globe", action: "dadaGo('/ai')" }
         ]
       },
       {
@@ -928,6 +979,20 @@ textarea.field { min-height: 88px; }
   }
 
   // ---------- 输入设置 ----------
+  function auxSchemeInfo() {
+    try {
+      if (typeof bridge.auxSchemes === "function") {
+        var o = JSON.parse(bridge.auxSchemes());
+        if (o && o.names && o.names.length) return o;
+      }
+    } catch (e) {}
+    return { custom: false, count: 2, names: ["仓颉首末", "哒哒鹤形"] };
+  }
+  function auxSchemeOptions(info) {
+    var opts = [["0", "关闭"]];
+    (info.names || []).forEach(function (n, i) { opts.push([String(i + 1), n]); });
+    return opts;
+  }
   function renderInput() {
     var st = state;
     var isDouble = st.scheme === "double";
@@ -935,6 +1000,7 @@ textarea.field { min-height: 88px; }
     var isDouble14 = st.scheme === "double14";
     var isFull = st.scheme === "full";
     var isDoubleAny = isDouble || isDouble9 || isDouble14;
+    var auxInfo = auxSchemeInfo();
     var html = topbar("输入设置", true) + '<div class="page">';
     html += group("输入方案", '<div class="scheme-grid">' +
       schemeTile({ title: "全拼", action: "dadaScheme('full')", check: isFull }) +
@@ -947,7 +1013,9 @@ textarea.field { min-height: 88px; }
       return schemeTile({ title: d[1], action: "dadaDoubleScheme('" + d[0] + "')", check: cur });
     }).join("") + '</div>');
     html += group("辅助码（音形，可选）",
-      rowSelect({ title: "辅助码方案", sub: "打完整音节后追加 1 位辅助码缩小同音字；留空/关闭为普通拼音", key: "input_aux_code_scheme", def: 0, options: [["0","关闭"],["1","墨奇"],["2","鹤形"],["3","自然码"],["4","简单鹤"],["5","仓颉首末"],["6","虎码首末"],["7","五笔前2"],["8","汉心码"]] })
+      rowSelect({ title: "辅助码方案", sub: "打完整音节后追加 1 位辅助码缩小同音字；留空/关闭为普通拼音", key: "input_aux_code_scheme", def: 0, options: auxSchemeOptions(auxInfo) }) +
+      rowNav({ title: "导入辅助码表", sub: auxInfo.custom ? "当前使用自定义表（" + auxInfo.count + " 套）· 重新导入可覆盖，或恢复内置表" : "支持旧版 aux_code.dict（DADAAUX 格式）· 导入后整表替换内置表", action: "dadaAuxImport()" }) +
+      rowNav({ title: "恢复内置辅助码表", sub: auxInfo.custom ? "删除自定义表，恢复内置 2 套（仓颉首末、哒哒鹤形）" : "当前已是内置 2 套（仓颉首末、哒哒鹤形）", action: "dadaAuxReset()" })
     );
     html += group("其他方案", '<div class="scheme-grid">' +
       schemeTile({ title: "中文9键", action: "dadaScheme('t9')", check: st.scheme === "t9" }) +
@@ -991,6 +1059,7 @@ textarea.field { min-height: 88px; }
       rowSlider({ title: "长按时间", key: "long_press_timeout", def: 400, min: 100, max: 700, step: 50, unit: " ms", sub: "长按弹出符号或次级字符所需时间" }) +
       rowSwitch({ title: "双拼显示完整拼音", sub: "双拼输入时组字栏展开显示完整拼音", key: "keyboard_double_input_pinyin_enable", def: true }) +
       rowSwitch({ title: "双拼键位提示", sub: "在双拼键盘按键下方显示韵母提示", key: "keyboard_mnemonic_show_enable", def: false }) +
+      rowSwitch({ title: "键盘直接手写", sub: "在普通拼音键盘上直接滑动写字，抬手后候选栏显示识别结果；功能键仍为按键", key: "keyboard_inline_handwriting_enable", def: false }) +
       rowSwitch({ title: "空格滑动移动光标", sub: "按住空格左右滑动移动光标", key: "space_swipe_move_cursor", def: true }) +
       rowSlider({ title: "滑动灵敏度", key: "swipe_move_cursor_speed", def: 10, min: 1, max: 50, step: 1, unit: " px", sub: "空格滑动时的光标移动速度", disabled: !pref("space_swipe_move_cursor", true) }) +
       rowSwitch({ title: "单手模式", sub: "键盘偏向一侧显示", key: "keyboard_one_handed_mod_enable", def: false }) +
@@ -2105,7 +2174,7 @@ textarea.field { min-height: 88px; }
     if (route === "/about") rerenderKeepScroll();
   }
   function renderAbout() {
-    var a = about || { version: "", commit: "", buildTime: "", licenseName: "" };
+    var a = about || { version: "", commit: "", buildTime: "", licenseName: "", author: "LiuFenCN（六六）", contact: "792818521@qq.com" };
     var html = topbar("关于", true) + '<div class="page">';
     html += '<div class="hero" style="flex-direction:column;text-align:center;justify-content:center;gap:6px;padding-bottom:6px">' +
       '<div class="hero-logo" style="width:64px;height:64px;font-size:32px">哒</div>' +
@@ -2113,6 +2182,8 @@ textarea.field { min-height: 88px; }
     html += group("关于",
       rowNav({ title: "隐私政策", sub: "权限说明与隐私承诺", action: "dadaAboutPrivacy()" }) +
       rowNav({ title: "源代码", sub: "LiuFenCN/Dada-Input-Method", action: "dadaAboutOpen('repo')" }) +
+      '<div class="row"><span class="row-main"><span class="row-title">作者</span></span><span class="row-value">' + esc(a.author || "LiuFenCN（六六）") + '</span></div>' +
+      '<div class="row"><span class="row-main"><span class="row-title">联系方式</span></span><span class="row-value">' + esc(a.contact || "792818521@qq.com") + '</span></div>' +
       rowNav({ title: "许可", value: esc(a.licenseName || ""), action: "dadaAboutLicense('dada','许可')" }) +
       rowNav({ title: "第三方组件与数据源", sub: "词库数据来源与开源许可声明", action: "dadaAboutLicense('thirdparty','第三方组件与数据源')" })
     );
@@ -2224,6 +2295,231 @@ textarea.field { min-height: 88px; }
     if (bridge.installDownloadedUpdate) bridge.installDownloadedUpdate();
   };
 
+  // ---------- AI 接口 ----------
+  var AI_PRESETS = {
+    openai: { name: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    deepseek: { name: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+    qwen: { name: "通义千问 DashScope", url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+    ollama: { name: "Ollama（本地）", url: "http://127.0.0.1:11434/v1", model: "qwen3:4b" },
+    custom: { name: "自定义 OpenAI 兼容接口", url: "", model: "" }
+  };
+  function renderAi() {
+    var provider = pref("ai_provider", "openai");
+    var base = pref("ai_base_url", "https://api.openai.com/v1");
+    var key = pref("ai_api_key", "");
+    var model = pref("ai_model", "gpt-4o-mini");
+    var trigger = pref("ai_trigger_mode", "pause");
+    var prompt = pref("ai_custom_prompt", "请只输出修正后的完整中文句子，不要解释。");
+    var html = topbar("AI 接口", true) + '<div class="page">';
+    html += group("启用",
+      rowSwitch({ title: "AI 上下文增强", sub: "输入停顿后异步请求大模型润色/预测整句；关闭时保持纯离线", key: "ai_enable", def: false })
+    );
+    html += '<div class="group-label">接口配置</div><div class="card"><div class="ai-form">';
+    html += '<div class="field-label">服务商</div><select class="field" onchange="dadaAiProvider(this.value)">' +
+      Object.keys(AI_PRESETS).map(function (k) {
+        return '<option value="' + k + '"' + (provider === k ? " selected" : "") + '>' + esc(AI_PRESETS[k].name) + '</option>';
+      }).join("") + '</select>';
+    html += '<div class="field-label">Base URL（OpenAI 兼容接口）</div>' +
+      '<input id="aiBaseUrl" class="field" type="url" autocapitalize="off" autocomplete="off" spellcheck="false" value="' + esc(base) + '" placeholder="https://api.example.com/v1" oninput="dadaAiField(\'ai_base_url\',this.value)">';
+    html += '<div class="field-label">API Key（仅保存在本机，不上传）</div>' +
+      '<input id="aiApiKey" class="field" type="password" autocomplete="off" spellcheck="false" value="' + esc(key) + '" placeholder="sk-… 或本地模型留空" oninput="dadaAiField(\'ai_api_key\',this.value)">';
+    html += '<div class="field-label">模型名称</div>' +
+      '<input id="aiModel" class="field" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="' + esc(model) + '" placeholder="gpt-4o-mini / qwen-plus / qwen3:4b" oninput="dadaAiField(\'ai_model\',this.value)">';
+    html += '<div class="field-label">触发时机</div><select class="field" onchange="dadaAiField(\'ai_trigger_mode\',this.value)">' +
+      [["pause", "输入停顿后（推荐）"], ["sentence", "整句上屏前"], ["manual", "仅手动触发"]].map(function (o) {
+        return '<option value="' + o[0] + '"' + (trigger === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
+      }).join("") + '</select>';
+    html += '<div class="field-label">自定义提示词</div>' +
+      '<textarea id="aiPrompt" class="field" placeholder="告诉模型如何润色当前整句" oninput="dadaAiField(\'ai_custom_prompt\',this.value)">' + esc(prompt) + '</textarea>';
+    html += '<div class="btn-row">' +
+      '<button class="btn btn-secondary" onclick="dadaAiTest()">测试连接</button>' +
+      '<button class="btn btn-primary" onclick="dadaAiSave()">保存配置</button></div>';
+    html += '<div id="aiTestStatus" class="ai-status">保存后可直接测试接口连通性</div>';
+    html += '</div></div>';
+    html += '<div class="group-label">说明</div><div class="card"><div class="ai-help">' +
+      '<b>本地优先</b>：关闭开关或断网时，输入法仍使用本地引擎与本地小模型重排，不影响打字。<br>' +
+      '<b>异步增强</b>：开启后仅在停顿/整句阶段请求接口，不阻塞按键与候选栏；超时自动回退本地结果。<br>' +
+      '<b>隐私</b>：API Key 仅保存在本机设置中；请求直连你填写的服务端点，不经过第三方中转。支持 OpenAI、DeepSeek、通义千问、本地 Ollama 等 OpenAI 兼容接口。' +
+      '</div></div>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  function saveAiField(key, val) {
+    if (state && state.prefs) state.prefs[key] = val;
+    try { bridge.setPref(key, String(val)); } catch (e) {}
+  }
+  window.dadaAiField = function (key, val) { saveAiField(key, val); };
+  window.dadaAiProvider = function (v) {
+    saveAiField("ai_provider", v);
+    var p = AI_PRESETS[v];
+    if (p && v !== "custom") {
+      saveAiField("ai_base_url", p.url);
+      saveAiField("ai_model", p.model);
+    }
+    render();
+    toast("已切换服务商，填好 Key 后可测试连接");
+  };
+  window.dadaAiSave = function () {
+    var ids = [["aiBaseUrl", "ai_base_url"], ["aiApiKey", "ai_api_key"], ["aiModel", "ai_model"], ["aiPrompt", "ai_custom_prompt"]];
+    ids.forEach(function (pair) {
+      var el = document.getElementById(pair[0]);
+      if (el) saveAiField(pair[1], el.value);
+    });
+    var sel = document.querySelector('.ai-form select[onchange*="ai_trigger_mode"]');
+    if (sel) saveAiField("ai_trigger_mode", sel.value);
+    toast("AI 接口配置已保存");
+  };
+  window.dadaAiTest = function () {
+    window.dadaAiSave();
+    var baseEl = document.getElementById("aiBaseUrl");
+    var keyEl = document.getElementById("aiApiKey");
+    var modelEl = document.getElementById("aiModel");
+    var base = baseEl ? baseEl.value : pref("ai_base_url", "");
+    var key = keyEl ? keyEl.value : pref("ai_api_key", "");
+    var model = modelEl ? modelEl.value : pref("ai_model", "");
+    var el = document.getElementById("aiTestStatus");
+    if (el) { el.textContent = "正在连接 " + (base || "接口") + " …"; el.className = "ai-status testing"; }
+    if (typeof bridge.aiTest !== "function") {
+      if (el) { el.textContent = "当前版本不支持测试连接"; el.className = "ai-status err"; }
+      return;
+    }
+    bridge.aiTest(base, key, model);
+  };
+  window.dadaAiTestResult = function (ok, msg) {
+    var el = document.getElementById("aiTestStatus");
+    if (el) {
+      el.textContent = (ok ? "连接成功：" : "连接失败：") + (msg || "");
+      el.className = "ai-status " + (ok ? "ok" : "err");
+    }
+    toast(ok ? "连接成功" : "连接失败");
+  };
+
+  // ---------- 本地 AI 模型管理 ----------
+  var localAiData = null;
+  var localAiPollTimer = 0;
+  function stopLocalAiPoll() {
+    if (localAiPollTimer) { clearInterval(localAiPollTimer); localAiPollTimer = 0; }
+  }
+  function defaultLocalAiData() {
+    return { bundledBge: true, bgeBytes: 24342519, qwenInstalled: false, downloading: false,
+      totalBytes: 624951336, downloadedBytes: 0, progress: 0, currentFile: "", error: "",
+      qwenModelBytes: 613527631, qwenTokenizerBytes: 11423705,
+      source: "huggingface.co/onnx-community/Qwen3-Embedding-0.6B-ONNX" };
+  }
+  function loadLocalAi(update) {
+    try {
+      if (typeof bridge.localAiStatus === "function") {
+        var raw = bridge.localAiStatus();
+        if (raw) localAiData = JSON.parse(raw);
+      }
+    } catch (e) {}
+    if (!localAiData) localAiData = defaultLocalAiData();
+    if (update && route === "/localai") updateLocalAiView();
+  }
+  function startLocalAiPoll() {
+    stopLocalAiPoll();
+    localAiPollTimer = setInterval(function () { loadLocalAi(true); }, 600);
+  }
+  function fmtBytes(n) {
+    if (!n) return "0 MB";
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+    return (n / 1048576).toFixed(1) + " MB";
+  }
+  function localAiActionsHtml(d) {
+    if (d.qwenInstalled) {
+      return '<button class="btn btn-secondary" onclick="dadaLocalAiDelete()">删除 Qwen 模型</button>' +
+        '<button class="btn btn-secondary" onclick="dadaLocalAiRefresh()">刷新状态</button>';
+    }
+    if (d.downloading) {
+      return '<button class="btn btn-secondary" onclick="dadaLocalAiCancel()">取消下载</button>';
+    }
+    var partial = (d.downloadedBytes || 0) > 0;
+    return '<button class="btn btn-primary" onclick="dadaLocalAiDownload()">' +
+      (partial ? "继续下载 Qwen 模型" : "下载 Qwen 模型（约 596 MB）") + '</button>' +
+      (partial ? '<button class="btn btn-secondary" onclick="dadaLocalAiDelete()">清除进度</button>' : '');
+  }
+  function localAiStatusText(d) {
+    if (d.qwenInstalled) return "已下载并校验完整 · 可用于离线语义推理";
+    if (d.downloading) return "正在下载 " + (d.currentFile || "") + " · " + fmtBytes(d.downloadedBytes) + " / " + fmtBytes(d.totalBytes);
+    if (d.error) return "下载未完成：" + d.error;
+    if ((d.downloadedBytes || 0) > 0) return "已暂停 / 中断 · 已缓存 " + fmtBytes(d.downloadedBytes) + "，可继续下载";
+    return "未下载 · 不影响内置 BGE 和正常打字";
+  }
+  function updateLocalAiView() {
+    var d = localAiData || defaultLocalAiData();
+    var statusEl = document.getElementById("localAiQwenStatus");
+    if (statusEl) {
+      statusEl.textContent = localAiStatusText(d);
+      statusEl.className = "row-sub " + (d.error && !d.qwenInstalled ? "ai-status err" : "");
+    }
+    var fill = document.getElementById("localAiProgressFill");
+    var bar = document.getElementById("localAiProgressBar");
+    if (bar) bar.style.display = (d.qwenInstalled || d.downloading || (d.downloadedBytes || 0) > 0) ? "" : "none";
+    if (fill) fill.style.width = Math.max(0, Math.min(100, d.progress || 0)) + "%";
+    var ptxt = document.getElementById("localAiProgressText");
+    if (ptxt) ptxt.textContent = d.qwenInstalled ? "100% · " + fmtBytes(d.totalBytes) : (d.progress || 0) + "% · " + fmtBytes(d.downloadedBytes || 0) + " / " + fmtBytes(d.totalBytes);
+    var actions = document.getElementById("localAiActions");
+    if (actions) actions.innerHTML = localAiActionsHtml(d);
+    if (!d.downloading && localAiPollTimer) stopLocalAiPoll();
+  }
+  function renderLocalAi() {
+    loadLocalAi(false);
+    var d = localAiData || defaultLocalAiData();
+    var html = topbar("本地 AI", true) + '<div class="page">';
+    html += group("总开关",
+      rowSwitch({ title: "启用本地 AI 模型", sub: "本地语义模型用于离线候选重排与相关词扩展；关闭不影响正常打字", key: "local_ai_enable", def: true })
+    );
+    html += '<div class="group-label">模型管理</div><div class="card">' +
+      '<div class="row"><div class="row-main"><div class="row-title">BGE-small-zh-v1.5</div>' +
+      '<div class="row-sub">随安装包内置 · 约 ' + fmtBytes(d.bgeBytes || 24342519) + ' · int8 量化 · 中英文，中文重排精度高、延迟约 2~10 ms</div></div>' +
+      '<div class="row-right" style="white-space:nowrap">' + (d.bundledBge ? "已内置" : "未内置") + '</div></div>' +
+      '<div class="row" style="display:block">' +
+      '<div class="row-main"><div class="row-title">Qwen3-Embedding-0.6B（可选下载）</div>' +
+      '<div id="localAiQwenStatus" class="row-sub ' + (d.error && !d.qwenInstalled ? "ai-status err" : "") + '">' + esc(localAiStatusText(d)) + '</div>' +
+      '<div style="margin-top:6px;font-size:12px;opacity:.65">模型 ' + fmtBytes(d.qwenModelBytes || 613527631) + ' + 分词器 ' + fmtBytes(d.qwenTokenizerBytes || 11423705) + ' · 仅保存在本机，不上传</div>' +
+      '<div id="localAiProgressBar" style="height:8px;border-radius:4px;background:rgba(128,128,128,.25);overflow:hidden;margin-top:10px;display:' +
+      ((d.qwenInstalled || d.downloading || (d.downloadedBytes || 0) > 0) ? "" : "none") + '">' +
+      '<div id="localAiProgressFill" style="height:100%;width:' + (d.progress || 0) + '%;background:#4c8dff;transition:width .25s"></div></div>' +
+      '<div id="localAiProgressText" style="margin-top:6px;font-size:12px;opacity:.75">' + esc(d.qwenInstalled ? "100% · " + fmtBytes(d.totalBytes) : (d.progress || 0) + "% · " + fmtBytes(d.downloadedBytes || 0) + " / " + fmtBytes(d.totalBytes)) + '</div>' +
+      '<div id="localAiActions" class="btn-row" style="margin-top:12px">' + localAiActionsHtml(d) + '</div>' +
+      '</div></div></div>';
+    html += '<div class="group-label">说明</div><div class="card"><div class="ai-help">' +
+      '<b>分包下载</b>：Qwen3-Embedding-0.6B 体积较大，不随主安装包分发，只在你点击下载后联网获取；建议连接 Wi-Fi。<br>' +
+      '<b>断点续传</b>：下载中断后会保留已下载部分，下次点击“继续下载”从断点恢复；取消/删除会释放占用空间。<br>' +
+      '<b>模型来源</b>：' + esc(d.source || "") + '（Hugging Face 官方社区 ONNX 转换，国内镜像自动回退）。<br>' +
+      '<b>实测参考</b>：真机（Android 15，CPU 4 线程）BGE 短句约 2.1 ms / 长句约 10.1 ms；Qwen 短句约 31.4 ms / 长句约 66.8 ms、加载约 3 秒。' +
+      '</div></div>';
+    html += '</div>';
+    app.innerHTML = html;
+  }
+  window.dadaLocalAiRefresh = function () { loadLocalAi(false); updateLocalAiView(); };
+  window.dadaLocalAiDownload = function () {
+    try {
+      if (typeof bridge.localAiDownload === "function") {
+        var raw = bridge.localAiDownload(); if (raw) localAiData = JSON.parse(raw);
+      }
+    } catch (e) { if (localAiData) localAiData.error = "无法启动下载：" + e; }
+    updateLocalAiView();
+    startLocalAiPoll();
+    toast("已开始下载 Qwen 模型，建议保持 Wi-Fi 连接");
+  };
+  window.dadaLocalAiCancel = function () {
+    try {
+      if (typeof bridge.localAiCancel === "function") {
+        var raw = bridge.localAiCancel(); if (raw) localAiData = JSON.parse(raw);
+      }
+    } catch (e) {}
+    stopLocalAiPoll(); updateLocalAiView(); toast("已取消下载，已下载部分保留用于续传");
+  };
+  window.dadaLocalAiDelete = function () {
+    try {
+      if (typeof bridge.localAiDelete === "function") {
+        var raw = bridge.localAiDelete(); if (raw) localAiData = JSON.parse(raw);
+      }
+    } catch (e) {}
+    stopLocalAiPoll(); updateLocalAiView(); toast("已删除 Qwen 模型文件");
+  };
+
   // ---------- 页面调度 ----------
   function render() {
     if (!state) return;
@@ -2241,6 +2537,8 @@ textarea.field { min-height: 88px; }
     else if (route === "/userdict") renderUserDict();
     else if (route === "/userdict/entries") renderUserDictEntries();
     else if (route === "/other") renderOther();
+    else if (route === "/localai") renderLocalAi();
+    else if (route === "/ai") renderAi();
     else if (route === "/about") renderAbout();
     else renderHome();
   }
@@ -2441,6 +2739,16 @@ textarea.field { min-height: 88px; }
   window.dadaNative = function (page) { bridge.openNative(page); };
   window.dadaSetup = function () { bridge.openSetup(); };
   window.dadaFeedback = function () { bridge.openUrl("https://github.com/LiuFenCN/Dada-Input-Method/issues"); };
+  window.dadaAuxImport = function () {
+    openConfirm("导入辅助码表", "导入后将整表替换内置辅助码表（支持旧版 8 套 DADAAUX 码表）；随时可恢复内置 2 套。", "选择文件", function () {
+      if (typeof bridge.importAuxCode !== "function" || !bridge.importAuxCode()) toast("无法打开文件选择器");
+    });
+  };
+  window.dadaAuxReset = function () {
+    openConfirm("恢复内置辅助码表", "将删除自定义辅助码表并恢复内置 2 套（仓颉首末、哒哒鹤形）。", "恢复", function () {
+      if (typeof bridge.resetAuxCode !== "function" || !bridge.resetAuxCode()) toast("恢复失败");
+    });
+  };
   window.dadaSearch = function (v) { query = v; filterHome(); };
   window.dadaSlideInput = function (key, val, max, min, unit) {
     var v = Number(val);
@@ -2473,6 +2781,9 @@ textarea.field { min-height: 88px; }
       else if (route === "/userdict/entries") loadDictPage();
     } else if (kind === "userdata_export" || kind === "userdata_import" || kind === "crash_export") {
       if (route === "/other") loadVault();
+    } else if (kind === "auxcode_import") {
+      refresh(true);
+      if (route === "/input") render();
     }
   };
   window.dadaPhraseTextInput = function (v) {

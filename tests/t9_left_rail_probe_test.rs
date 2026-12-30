@@ -101,3 +101,41 @@ fn probe_key468() {
         println!("gou len={} top10={:?}", l.len(), l.iter().take(10).map(|x| x.0.as_str()).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn probe_suoruan_a() {
+    let mut s = load();
+    let digits = "2848663494264326484234736249466478265342";
+    s.set_t9_pending(digits);
+    println!("AUTO digits={} segs={:?} forced={:?} comp={:?}", s.get_t9_digits(), s.get_t9_syllables(), s.get_t9_forced(), s.get_t9_composition());
+    let words = s.get_t9_words();
+    println!("WORDS n={} top20={:?}", words.len(), words.iter().take(20).collect::<Vec<_>>());
+    let chars = s.get_t9_chars();
+    println!("CHARS n={} top15={:?}", chars.len(), chars.iter().take(15).collect::<Vec<_>>());
+}
+
+#[test]
+fn probe_lei_a_resplit() {
+    let mut s = load();
+    let digits = "2848663494264326484234736249466478265342";
+    s.set_t9_pending(digits);
+    let segs = s.get_t9_syllables();
+    println!("before: comp={:?} n={} last3={:?}", s.get_t9_composition(), segs.len(), &segs[segs.len()-3..]);
+    let extras = s.get_t9_seg_extra();
+    println!("extra last3={:?}", &extras[extras.len()-3..]);
+    // 末尾段 "42" 的单字母选项只能来自首键 4（g/h/i），不能把第二键 2 的 a/b/c 挂到段首，
+    // 否则点 a 会消费键 4、右侧再切出一个 a，出现重复的 "a a"。
+    let last_extra = extras.last().cloned().unwrap_or_default();
+    assert!(!last_extra.iter().any(|(p, k)| *k == 1 && matches!(p.as_str(), "a" | "b" | "c")),
+        "末尾段不应提供非首键单字母选项: {:?}", last_extra);
+    // 倒数第二段 "53" 必须保留跨段长音节 lei（覆盖 534，右侧剩 2 -> a）。
+    assert!(extras[extras.len() - 2].iter().any(|(p, k)| p == "lei" && *k == 3),
+        "缺少跨段长音节 lei: {:?}", extras[extras.len() - 2]);
+    // 模拟在倒数第二段选择跨段长音节 lei（覆盖 534，右侧剩 2 -> a）
+    let idx = segs.len() - 2;
+    s.t9_select_seg_option(idx, "lei");
+    println!("after lei: digits={} forced={:?} segs={:?} comp={:?} words={:?}", s.get_t9_digits(), s.get_t9_forced(), s.get_t9_syllables().iter().map(|v| v.first()).collect::<Vec<_>>(), s.get_t9_composition(), s.get_t9_words().iter().take(5).collect::<Vec<_>>());
+    let comp = s.get_t9_composition();
+    assert!(comp.ends_with("lei a"), "选择 lei 后末尾应为单个 a: {}", comp);
+    assert!(!comp.contains("a a"), "末尾出现了重复的 a: {}", comp);
+}

@@ -37,6 +37,25 @@ class InputViewParent @JvmOverloads constructor(context: Context?, attrs: Attrib
         child.animate().cancel()
         child.visibility = VISIBLE
         child.requestLayout()
+        // 展开/收起候选网格不做淡入淡出：网格出现后的前 190ms 曾处于 alpha=0 的过渡态，
+        // 此时手指已经能点到（甚至点在尚未稳定的视图上），快速点选会被吞掉一次。
+        // 网格直接同帧显示，收起时旧键盘同帧隐藏，保证第一下点选就落在稳定项上。
+        if (child is CandidatesContainer || old is CandidatesContainer) {
+            if (old != null) {
+                old.animate().cancel()
+                old.visibility = GONE
+                old.alpha = 1f
+                old.scaleX = 1f
+                old.scaleY = 1f
+                old.translationY = 0f
+            }
+            child.alpha = 1f
+            child.scaleX = 1f
+            child.scaleY = 1f
+            child.translationY = 0f
+            mLastContainer = child
+            return
+        }
         if (old != null) {
             // 键盘/布局切换：不做上下位移（九键↔数字↔全键时最容易产生“抖一下”的观感），
             // 改为同帧交叉淡化 + 极轻微的中心缩放，让新旧键位在视觉上像连续形变而不是整块被替换。

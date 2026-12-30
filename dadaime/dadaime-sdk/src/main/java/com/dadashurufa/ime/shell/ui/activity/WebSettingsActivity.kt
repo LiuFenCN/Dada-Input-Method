@@ -59,6 +59,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -301,6 +303,51 @@ open class WebSettingsActivity : AppCompatActivity() {
                 notifyWeb("userdict_import", true, "已导入并合并 $added 条")
             } else {
                 notifyWeb("userdict_import", false, "导入失败")
+            }
+        }.start()
+    }
+
+    private val auxCodeImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) {
+            notifyWeb("auxcode_import", false, "")
+            return@registerForActivityResult
+        }
+        Thread {
+            val tmp = File(cacheDir, "aux_code_import.dict")
+            if (!readUri(uri, tmp)) {
+                notifyWeb("auxcode_import", false, "导入失败：无法读取文件")
+                return@Thread
+            }
+            val targetDir = File(
+                getExternalFilesDir("decoder")?.absolutePath
+                    ?: (filesDir.absolutePath + "/decoder")
+            ).apply { mkdirs() }
+            val custom = File(targetDir, "aux_code_custom.dict")
+            val copied = try {
+                tmp.copyTo(custom, overwrite = true)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (!copied) {
+                notifyWeb("auxcode_import", false, "导入失败：无法写入辅助码表")
+                return@Thread
+            }
+            val count = DecoderNative.reloadAuxCodesSafe()
+            if (count > 0) {
+                com.dadashurufa.ime.engine.DecoderEngine.refreshAuxScheme()
+                notifyWeb("auxcode_import", true, "已导入自定义辅助码表（$count 套）")
+            } else if (count < 0) {
+                // 会话尚未初始化：保留文件，键盘启动加载词典时自动优先读取
+                notifyWeb("auxcode_import", true, "已保存自定义辅助码表，将在键盘启动后生效")
+            } else {
+                // 文件不合法：删除并恢复内置表，避免下次启动一直落到坏表
+                custom.delete()
+                DecoderNative.reloadAuxCodesSafe()
+                com.dadashurufa.ime.engine.DecoderEngine.refreshAuxScheme()
+                notifyWeb("auxcode_import", false, "导入失败：文件不是有效的 DADAAUX 辅助码表")
             }
         }.start()
     }
@@ -680,6 +727,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             "keyboard_balloon_show_enable" to false,
             "keyboard_double_input_pinyin_enable" to true,
             "keyboard_mnemonic_show_enable" to false,
+            "keyboard_inline_handwriting_enable" to false,
             "space_swipe_move_cursor" to true,
             "keyboard_one_handed_mod_enable" to false,
             "keyboard_menu_lock_english_enable" to false,
@@ -696,6 +744,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             "clipboard_suggestion" to true,
             "clipboard_sync" to true,
             "ime_hide_icon_enable" to false,
+            // AI 接口
+            "ai_enable" to false,
         )
         private val intKeys = listOf(
             "candidate_size" to 55,
@@ -715,7 +765,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             // 按键反馈
             "key_press_vibration_amplitude" to 0,
             "key_press_sound_volume" to 0,
-            // 辅助码方案：0=关闭，1..8
+            // 辅助码方案：0=关闭，1..12（内置 2 套，自定义表可更多）
             "input_aux_code_scheme" to 0,
         )
         private val stringKeys = listOf(
@@ -732,6 +782,13 @@ open class WebSettingsActivity : AppCompatActivity() {
             // 剪贴板
             "clipboard_layout_mode" to "ListView",
             "voice_input_language" to "SYSTEM",
+            // AI 接口（本地保存，不上传）
+            "ai_provider" to "openai",
+            "ai_base_url" to "https://api.openai.com/v1",
+            "ai_api_key" to "",
+            "ai_model" to "gpt-4o-mini",
+            "ai_trigger_mode" to "pause",
+            "ai_custom_prompt" to "请只输出修正后的完整中文句子，不要解释。",
         )
         private val kernelOptionKeys = setOf(
             "chinese_jian_fan_enable",
@@ -755,6 +812,7 @@ open class WebSettingsActivity : AppCompatActivity() {
             "keyboard_balloon_show_enable",
             "keyboard_double_input_pinyin_enable",
             "keyboard_mnemonic_show_enable",
+            "keyboard_inline_handwriting_enable",
             "space_swipe_move_cursor",
             "swipe_move_cursor_speed",
             "keyboard_one_handed_mod_enable",
@@ -890,6 +948,112 @@ open class WebSettingsActivity : AppCompatActivity() {
                 }
             }
             return true
+        }
+
+        /** 测试 AI 接口连接：OpenAI 兼容 /chat/completions，异步回调 window.dadaAiTestResult(ok,msg)。 */
+        @JavascriptInterface
+        fun aiTest(baseUrl: String, apiKey: String, model: String) {
+            Thread {
+                var conn: HttpURLConnection? = null
+                try {
+                    val base = baseUrl.trim().trimEnd('/')
+                    if (base.isEmpty()) throw IllegalArgumentException("Base URL 不能为空")
+                    val urlStr = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+                    val url = URL(urlStr)
+                    if (url.protocol != "http" && url.protocol != "https") throw IllegalArgumentException("仅支持 http/https")
+                    val body = JSONObject().apply {
+                        put("model", model.trim().ifEmpty { "gpt-4o-mini" })
+                        put("messages", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", "只回复 OK")
+                        }))
+                        put("max_tokens", 8)
+                        put("temperature", 0)
+                        put("stream", false)
+                    }.toString()
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 20000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        if (apiKey.trim().isNotEmpty()) {
+                            setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                        }
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                    if (code in 200..299) {
+                        var reply = ""
+                        runCatching {
+                            val j = JSONObject(text)
+                            val choices = j.optJSONArray("choices")
+                            if (choices != null && choices.length() > 0) {
+                                reply = choices.getJSONObject(0).optJSONObject("message")
+                                    ?.optString("content", "") ?: ""
+                            }
+                        }
+                        val msg = if (reply.trim().isNotEmpty()) reply.trim().take(40) else "模型已响应"
+                        evalUpdateJs("window.dadaAiTestResult && window.dadaAiTestResult(true, ${JSONObject.quote(msg)})")
+                    } else {
+                        var err = text.take(160)
+                        runCatching {
+                            val j = JSONObject(text)
+                            val e = j.optJSONObject("error")
+                            if (e != null) err = e.optString("message", err)
+                        }
+                        evalUpdateJs("window.dadaAiTestResult && window.dadaAiTestResult(false, ${JSONObject.quote("HTTP $code $err")})")
+                    }
+                } catch (e: Throwable) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                    evalUpdateJs("window.dadaAiTestResult && window.dadaAiTestResult(false, ${JSONObject.quote(msg.take(180))})")
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }.start()
+        }
+
+        // ---------------- 本地 AI 模型管理 ----------------
+
+        @JavascriptInterface
+        fun localAiStatus(): String {
+            return try {
+                com.dadashurufa.ime.engine.LocalAiModelManager.statusJson(activity)
+            } catch (t: Throwable) {
+                JSONObject().put("error", t.javaClass.simpleName + ": " + (t.message ?: "")).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun localAiDownload(): String {
+            return try {
+                com.dadashurufa.ime.engine.LocalAiModelManager.startDownload(activity)
+                com.dadashurufa.ime.engine.LocalAiModelManager.statusJson(activity)
+            } catch (t: Throwable) {
+                JSONObject().put("error", t.javaClass.simpleName + ": " + (t.message ?: "")).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun localAiCancel(): String {
+            return try {
+                com.dadashurufa.ime.engine.LocalAiModelManager.cancel()
+                com.dadashurufa.ime.engine.LocalAiModelManager.statusJson(activity)
+            } catch (t: Throwable) {
+                JSONObject().put("error", t.javaClass.simpleName + ": " + (t.message ?: "")).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun localAiDelete(): String {
+            return try {
+                com.dadashurufa.ime.engine.LocalAiModelManager.deleteQwen(activity)
+                com.dadashurufa.ime.engine.LocalAiModelManager.statusJson(activity)
+            } catch (t: Throwable) {
+                JSONObject().put("error", t.javaClass.simpleName + ": " + (t.message ?: "")).toString()
+            }
         }
 
         // ---------------- 输入方案 / 常用语（已有） ----------------
@@ -1507,6 +1671,42 @@ open class WebSettingsActivity : AppCompatActivity() {
             }
         } ?: false
 
+        /** 当前辅助码表：{"custom":false,"count":2,"names":[...]}，供设置页动态渲染方案列表。 */
+        @JavascriptInterface
+        fun auxSchemes(): String =
+            com.dadashurufa.ime.engine.DecoderEngine.auxSchemesJson()
+                ?: "{\"custom\":false,\"count\":0,\"names\":[]}"
+
+        /** 打开系统文件选择器导入自定义辅助码表（DADAAUX 格式，旧版 8 套表可直接替换）。 */
+        @JavascriptInterface
+        fun importAuxCode(): Boolean = onUi {
+            try {
+                auxCodeImportLauncher.launch(arrayOf("text/plain", "*/*"))
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
+
+        /** 删除自定义辅助码表并恢复内置 2 套方案（仓颉首末、哒哒鹤形）。 */
+        @JavascriptInterface
+        fun resetAuxCode(): Boolean = onUi {
+            Thread {
+                val custom = File(dictDir(), "aux_code_custom.dict")
+                if (custom.exists()) custom.delete()
+                val count = DecoderNative.reloadAuxCodesSafe()
+                if (count > 0) {
+                    com.dadashurufa.ime.engine.DecoderEngine.refreshAuxScheme()
+                    notifyWeb("auxcode_import", true, "已恢复内置辅助码表")
+                } else if (count < 0) {
+                    notifyWeb("auxcode_import", true, "已删除自定义辅助码表，将在键盘启动后恢复内置表")
+                } else {
+                    notifyWeb("auxcode_import", false, "恢复内置辅助码表失败")
+                }
+            }.start()
+            true
+        } ?: false
+
         // ---------------- 密码保险箱 / 其他 ----------------
 
         @JavascriptInterface
@@ -1553,6 +1753,8 @@ open class WebSettingsActivity : AppCompatActivity() {
             o.put("commit", BuildConfig.AppCommitHead)
             o.put("buildTime", BuildConfig.AppBuildTime)
             o.put("repo", CustomConstant.DADA_IME_REPO)
+            o.put("author", CustomConstant.AUTHOR_NAME)
+            o.put("contact", CustomConstant.AUTHOR_CONTACT)
             o.put("licenseName", CustomConstant.LICENSE_NAME)
             o.put("feedbackRepo", CustomConstant.FEEDBACK_TXC_REPO)
             return o.toString()

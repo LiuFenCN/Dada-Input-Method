@@ -72,9 +72,15 @@ object OnnxRuntimeBridge {
         }
     }
 
-    /** 检查 assets 里是否带了模型；不触发解包。 */
+    const val QWEN_MODEL_BYTES = 613_527_631L
+    const val QWEN_TOKENIZER_BYTES = 11_423_705L
+    const val BGE_MODEL_BYTES = 23_903_394L
+    const val BGE_TOKENIZER_BYTES = 439_125L
+
+    /** 检查 assets 里是否带了模型；不触发解包。Qwen 改为按需下载，不再随包。 */
     fun hasBundledModel(context: Context, key: String): Boolean {
         val spec = SPECS[key] ?: return false
+        if (key == "qwen3") return false
         return try {
             context.assets.open("models/${spec.assetName}/${spec.modelAsset}").use { true }
         } catch (_: Throwable) {
@@ -82,13 +88,37 @@ object OnnxRuntimeBridge {
         }
     }
 
-    /** 把 assets 模型与 tokenizer 解包到 app 私有目录（长度一致则复用）。 */
+    /** 模型是否可用：bge 看内置 assets，qwen3 看应用私有目录里是否已下载完整文件。 */
+    fun isModelAvailable(context: Context, key: String): Boolean {
+        val spec = SPECS[key] ?: return false
+        if (key == "qwen3") {
+            val dir = File(context.filesDir, "models/qwen3")
+            return File(dir, spec.modelAsset).length() == QWEN_MODEL_BYTES &&
+                File(dir, spec.tokenizerAsset).length() == QWEN_TOKENIZER_BYTES
+        }
+        return hasBundledModel(context, key)
+    }
+
+    fun modelDir(context: Context, key: String): File {
+        val spec = SPECS[key] ?: SPECS.getValue("bge")
+        return File(context.filesDir, "models/${spec.assetName}")
+    }
+
+    /** bge：从 assets 解包到私有目录（长度一致则复用）；qwen3：只读私有目录里的按需下载文件。 */
     private fun ensureModelFiles(context: Context, spec: Spec): Pair<File, File> {
         val dir = File(context.filesDir, "models/${spec.assetName}")
         if (!dir.exists()) dir.mkdirs()
-        val model = copyAssetIfNeeded(context, "models/${spec.assetName}/${spec.modelAsset}", File(dir, spec.modelAsset))
-        val tok = copyAssetIfNeeded(context, "models/${spec.assetName}/${spec.tokenizerAsset}", File(dir, spec.tokenizerAsset))
-        return Pair(model, tok)
+        val model = File(dir, spec.modelAsset)
+        val tok = File(dir, spec.tokenizerAsset)
+        if (spec.key == "qwen3") {
+            if (!isModelAvailable(context, "qwen3")) {
+                throw IllegalStateException("qwen3 模型尚未下载（请在 设置 → 本地 AI 中下载）")
+            }
+            return Pair(model, tok)
+        }
+        val copiedModel = copyAssetIfNeeded(context, "models/${spec.assetName}/${spec.modelAsset}", model)
+        val copiedTok = copyAssetIfNeeded(context, "models/${spec.assetName}/${spec.tokenizerAsset}", tok)
+        return Pair(copiedModel, copiedTok)
     }
 
     private fun copyAssetIfNeeded(context: Context, assetPath: String, dst: File): File {

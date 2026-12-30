@@ -2303,23 +2303,43 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         }
     }
 
-    // 【全键/14键/双拼共用】长句首位之后给出首位自身的拆分纠错变体（只改一个字），
-    // 让用户只修一处错字，不必重锁拼音或整句重打。只在完整切分且首位为中文长句时启用。
+    // 【全键/14键/双拼共用】长句首位之后优先给出首位自身的 2~5 字拆分组合
+    // （如 我们 / 这里 / 天气 / 不错 / 天气不错），不再把整句只改一个字的“近似整句”
+    // 排在前面；3~5 字短句仍保留局部改字纠错。只在完整切分且首位为中文长句时启用。
     if full_match && sylls_pinyin.len() >= 3 {
         if let Some((base, _)) = candidates.first().cloned() {
             let is_cjk = base.chars().count() == sylls_pinyin.len()
                 && base.chars().all(|c| !c.is_ascii());
             if is_cjk {
-                let edits = local_edit_variants(dict, &base, &sylls_pinyin, &[], 6);
-                if !edits.is_empty() {
-                    let mut merged: Vec<(String, u64)> = Vec::with_capacity(candidates.len() + edits.len());
+                let base_len = base.chars().count();
+                let extras = if base_len >= 3 {
+                    let mut v = split_combo_variants(dict, &base, 12);
+                    if base_len <= 5 {
+                        for e in local_edit_variants(dict, &base, &sylls_pinyin, &[], 4) {
+                            if e.0 != base && !v.iter().any(|(w, _)| w == &e.0) {
+                                v.push(e);
+                            }
+                        }
+                    }
+                    v
+                } else {
+                    local_edit_variants(dict, &base, &sylls_pinyin, &[], 6)
+                };
+                if !extras.is_empty() {
+                    let mut merged: Vec<(String, u64)> = Vec::with_capacity(candidates.len() + extras.len());
                     merged.push(candidates[0].clone());
-                    for e in edits {
+                    for e in extras {
                         if !merged.iter().any(|(w, _)| w == &e.0) {
                             merged.push(e);
                         }
                     }
                     for (w, wt) in candidates.iter().skip(1) {
+                        // 全键长句：首位之后不再保留原始候选池里与首位几乎等长的
+                        // 近似整句（如 8 字句后的 9 字同音错句），只留 2~5 字拆分组合、
+                        // 更短词组与单字，与九键路径保持一致。
+                        if base_len >= 6 && w.chars().count() > 5 {
+                            continue;
+                        }
                         if !merged.iter().any(|(x, _)| x == w) {
                             merged.push((w.clone(), *wt));
                         }
@@ -2471,6 +2491,90 @@ fn t9_pair_transition_score(dict: &Dict, prev: char, cur: char) -> f64 {
 ///    （如「会徽测试通过」→「回归测试通过」）；
 /// 2) 字级：按当前 active 读音，把某一位置的字换成同音字（如「回贵测试通过」→「回归…」）。
 /// 只插在首位之后，最多 `limit` 条，不替换原有候选。
+/// 首位长句候选的“拆分组合”：把首位按词典最长匹配切成自然词，再合并相邻自然词成
+/// 2/3/4/5 字组合（如 不过 / 没想到 / 不过没想到 / 刺中 / 刺中软肋 / 软肋），
+/// 最后补上首位内部真实存在的词典子串。用于替代过去把整句改一两个字的“近似整句”变体：
+/// 候选栏应依次给出「整句 -> 可分段/可续打的 2~5 字组合 -> 其余候选 -> 单字」。
+fn split_combo_variants(dict: &Dict, base: &str, limit: usize) -> Vec<(String, u64)> {
+    use std::collections::HashSet;
+    let chars: Vec<char> = base.chars().collect();
+    let n = chars.len();
+    if limit == 0 || n < 3 {
+        return Vec::new();
+    }
+    let is_word = |s: &str| {
+        dict.word_to_pinyin.contains_key(s) || dict.word_by_pinyin.contains_key(s)
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(base.to_string());
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let weight = u64::MAX / 4;
+
+    // 1) 对首位做从左到右的最长词典匹配，得到自然词边界（“不过 / 没想到 / 会 / 被 / 人 / 刺中 / 软肋 / 啊”）。
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        let max_l = (n - pos).min(5);
+        let mut chosen = 1usize;
+        for l in (2..=max_l).rev() {
+            let sub: String = chars[pos..pos + l].iter().collect();
+            if is_word(&sub) {
+                chosen = l;
+                break;
+            }
+        }
+        spans.push((pos, chosen));
+        pos += chosen;
+    }
+    // 2) 以多字自然词为起点，向后合并相邻词（可含中间单字），总长 2..=5；
+    //    不从单字词起头，避免切出“过没想到”这类跨词边界碎片。
+    for (i, &(start, _)) in spans.iter().enumerate() {
+        if spans[i].1 < 2 {
+            continue;
+        }
+        let mut end = start;
+        let mut has_multi = false;
+        for &(_, slen) in spans.iter().skip(i) {
+            if end + slen - start > 5 {
+                break;
+            }
+            end += slen;
+            if slen >= 2 {
+                has_multi = true;
+            }
+            let len = end - start;
+            if len >= 2 && has_multi {
+                let text: String = chars[start..end].iter().collect();
+                if text != base && seen.insert(text.clone()) {
+                    out.push((text, weight.saturating_sub(out.len() as u64)));
+                }
+            }
+        }
+    }
+
+    // 3) 词典里真实存在的连续子串（长度 2..=5），补齐自然词切分没覆盖到的词
+    //    （如 想到 / 被人 / 刺中 / 软肋）。按长度从短到长排列，逐字起点扫描。
+    for want_len in 2..=5 {
+        if want_len >= n {
+            continue;
+        }
+        for start in 0..=n - want_len {
+            if out.len() >= limit {
+                break;
+            }
+            let sub: String = chars[start..start + want_len].iter().collect();
+            if seen.contains(&sub) {
+                continue;
+            }
+            if is_word(&sub) && seen.insert(sub.clone()) {
+                out.push((sub, weight.saturating_sub(out.len() as u64)));
+            }
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
 fn local_edit_variants(
     dict: &Dict,
     base: &str,
@@ -6111,20 +6215,41 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         words.sort_by_key(|(w, _)| if w.chars().count() == sylls.len() { 0u8 } else { 1u8 });
     }
     let mut words = unique_chars(words);
-    // 首位之后插入首位自身的拆分纠错变体（只改一个字/一个词），再保留其余候选。
+    // 首位之后插入候选：长句优先给出首位的 2/3/4/5 字拆分组合（可分段上屏或续打），
+    // 不再把整句只改一两个字的近似长句排在前面（用户反馈它们和首位几乎一样长、
+    // 把真正有用的词组合全挤掉）。只有 3~5 字短句才保留局部改字纠错。
     if words.len() >= 1 {
         let base = words[0].0.clone();
         let edit_path: &[(String, u64)] = if base == composed_str { &top_path } else { &[] };
-        let edits = local_edit_variants(dict, &base, &active, edit_path, 6);
-        if !edits.is_empty() {
-            let mut merged: Vec<(String, u64)> = Vec::with_capacity(words.len() + edits.len());
+        let base_len = base.chars().count();
+        let extras = if base_len >= 3 {
+            let mut v = split_combo_variants(dict, &base, 12);
+            if base_len <= 5 {
+                for e in local_edit_variants(dict, &base, &active, edit_path, 4) {
+                    if !v.iter().any(|(w, _)| w == &e.0) && e.0 != base {
+                        v.push(e);
+                    }
+                }
+            }
+            v
+        } else {
+            local_edit_variants(dict, &base, &active, edit_path, 6)
+        };
+        if !extras.is_empty() {
+            let mut merged: Vec<(String, u64)> = Vec::with_capacity(words.len() + extras.len());
             merged.push(words[0].clone());
-            for e in edits {
+            for e in extras {
                 if !words.iter().any(|(w, _)| w == &e.0) {
                     merged.push(e);
                 }
             }
             for (w, wt) in words.iter().skip(1) {
+                // 长句（≥6 字）首位之后只保留 2~5 字拆分/词组与单字，不再把引擎
+                // 原始候选池里几乎与首位等长的近似整句排进来（它们正是用户看到的
+                // “前几个和首位一样长”的噪声）。
+                if base_len >= 6 && w.chars().count() > 5 {
+                    continue;
+                }
                 if !merged.iter().any(|(x, _)| x == w) {
                     merged.push((w.clone(), *wt));
                 }
@@ -6490,8 +6615,12 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                 }
             }
         }
-        // 单字母：本段每键的候选字母（key_len=1）
-        for &k in &kchars {
+        // 单字母：只能取【本段第一个键】的字母（key_len=1 会从段首消费 1 个键）。
+        // 旧实现把段内每个键的字母都挂到段首：例如段 "42" 里的 a 实际在第二个键，
+        // 选中 a 却从第一个键 4 开始重切分，右侧再切出一个 a，拼音变成 "a a"
+        // （用户输入“软肋啊”时末尾 5342 被切成 53|42，再点 a 就出现双 a）。
+        // 后续键的字母会由正常切分/跨段长音节覆盖，不应作为本段单字母选项。
+        if let Some(&k) = kchars.first() {
             let mut letters: Vec<&str> = t9_key_letters(k).to_vec();
             // 【哒哒输入法-九键字母偏好】同键字母按用户使用频率降序（选 l 多 →
             // l 排前）；同频保持键位原始字母序（稳定）。

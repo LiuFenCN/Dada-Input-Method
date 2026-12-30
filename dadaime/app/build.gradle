@@ -127,14 +127,10 @@ def syncBgeModel = tasks.register('syncBgeModel', Copy) {
     }
     into(layout.buildDirectory.dir('generated/modelAssets/models/bge'))
 }
-def syncQwenModel = tasks.register('syncQwenModel', Copy) {
-    from(rootProject.file('../target/model_bench/qwen3')) {
-        include 'model_quantized.onnx', 'tokenizer.json'
-    }
-    into(layout.buildDirectory.dir('generated/modelAssets/models/qwen3'))
-}
+// Qwen3-Embedding-0.6B 改为设置页按需下载（见 LocalAiModelManager），不再打进 APK；
+// 这里只同步随包内置的 bge-small-zh-v1.5。
 tasks.named('preBuild').configure {
-    dependsOn syncBgeModel, syncQwenModel
+    dependsOn syncBgeModel
 }
 
 dependencies {
