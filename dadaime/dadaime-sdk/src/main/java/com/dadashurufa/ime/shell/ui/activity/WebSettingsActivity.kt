@@ -35,7 +35,7 @@ import com.dadashurufa.ime.ImeCore
 import com.dadashurufa.ime.engine.InputStats
 import com.dadashurufa.ime.engine.PhraseStore
 import com.dadashurufa.ime.engine.core.Kernel
-import com.dadashurufa.ime.shell.BuildConfig
+import com.dadashurufa.ime.shell.BuildInfo
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.application.CustomConstant
 import com.dadashurufa.ime.shell.data.theme.Theme
@@ -133,7 +133,7 @@ open class WebSettingsActivity : AppCompatActivity() {
                     put("releaseUrl", info.releaseUrl)
                     put("releaseNotes", info.releaseNotes)
                     put("publishedAt", info.publishedAt)
-                    put("currentVersion", BuildConfig.versionName)
+                    put("currentVersion", BuildInfo.versionName())
                     put("currentVersionCode", localCode)
                 }.toString()
                 evalUpdateJs("window.dadaUpdateCheck && window.dadaUpdateCheck(${JSONObject.quote(json)})")
@@ -1749,9 +1749,9 @@ open class WebSettingsActivity : AppCompatActivity() {
         @JavascriptInterface
         fun aboutInfo(): String {
             val o = JSONObject()
-            o.put("version", BuildConfig.versionName)
-            o.put("commit", BuildConfig.AppCommitHead)
-            o.put("buildTime", BuildConfig.AppBuildTime)
+            o.put("version", BuildInfo.versionName())
+            o.put("commit", BuildInfo.commitHead())
+            o.put("buildTime", BuildInfo.buildTime())
             o.put("repo", CustomConstant.DADA_IME_REPO)
             o.put("author", CustomConstant.AUTHOR_NAME)
             o.put("contact", CustomConstant.AUTHOR_CONTACT)

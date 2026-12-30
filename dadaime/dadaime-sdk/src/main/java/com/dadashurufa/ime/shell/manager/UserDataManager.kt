@@ -1,6 +1,6 @@
 package com.dadashurufa.ime.shell.manager
 
-import com.dadashurufa.ime.shell.BuildConfig
+import com.dadashurufa.ime.shell.BuildInfo
 import com.dadashurufa.ime.shell.R
 import com.dadashurufa.ime.shell.application.Launcher
 import com.dadashurufa.ime.shell.utils.errorRuntime
@@ -64,7 +64,7 @@ object UserDataManager {
             val metadata = Metadata(
                 pkgInfo.packageName,
                 pkgInfo.versionCodeCompat,
-                BuildConfig.versionName,
+                BuildInfo.versionName(),
                 timestamp
             )
             json.encodeToStream(metadata, zipStream)

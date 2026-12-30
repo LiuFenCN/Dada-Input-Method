@@ -211,7 +211,7 @@ packaging-win/staging/
 !/publish/DadaSetup.exe
 !/publish/DadaSetup-v410-202612310635.exe
 !/publish/dadashurufa-win-v410-202612310636-portable.zip
-!/publish/dadashurufa-ime_12310537_release.apk
+!/publish/dadashurufa-ime_12310720_release.apk
 !/publish/dadashurufa-0.1.4-1.fc45.x86_64.rpm
 
 # ===== 本地开发期临时脚本 / 杂项（已从仓库移出，仅留本机）=====
