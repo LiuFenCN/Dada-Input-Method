@@ -73,7 +73,7 @@
 - **全离线运行**：输入内容不采集、不上传云端。
 - **敏感输入保护**：密码、支付、验证码等输入场景自动保护，不组词、不弹候选、不学习、不计入统计。
 - **统计与词库仅本机保存**：可随时关闭、清空或删除；跨设备传输仅限用户主动配对的设备。
-- **开源透明**：仓库以 GNU AGPL-3.0 开源，欢迎审阅与反馈。
+- **源码开放透明**：仓库以 LiuFenCN NonCommercial Attribution License 1.0 开放源码，欢迎审阅与反馈；非商业用途免费，商业用途需取得作者书面授权。
 
 ## ⌨️ 快捷键（Windows）
 
@@ -105,6 +105,8 @@ Linux 安装：`sudo dnf install ./dadashurufa-0.1.4-1.fc45.x86_64.rpm`，装完
 
 ## 📄 协议与致谢
 
-- **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（**GNU AGPL-3.0**；允许商用，衍生作品与网络服务须同样以 AGPL-3.0 开源）。
+- **主许可证**：仓库根目录 [`LICENSE`](LICENSE)（**LiuFenCN NonCommercial Attribution License 1.0**，基于 PolyForm Noncommercial 1.0.0 + Additional Attribution Terms）：非商业用途免费，分发副本及产品界面 / 关于页须展示仓库、作者和联系方式；商业用途需事先取得作者书面授权。完整条款见 `LICENSE`，版权声明见 `NOTICE`，商业授权见 `COMMERCIAL.md`，中文导读见 `LICENSE.zh-CN.md`，变更说明见 `LICENSE-CHANGE.md`。
+- **使用限制**：不向 Anthropic 及其关联方授予任何许可；不得用于宣扬、支持、美化、辩解或传播军国主义、日本军国主义、侵略战争、战争罪、反人类罪、恐怖主义等目的。详见 `LICENSE` 第 6、7 条。
+- **旧版本**：2026-12-30 之前发布的版本仍按其发布时的 GNU AGPL-3.0 授权，已授予的权利不可撤销。
 - 词库由宽松许可数据（THUOCL、jieba 词频、pinyin-data / phrase-pinyin-data 等，MIT）自建生成，第三方说明见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)。
-- 功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**。
+- 功能设计参考公开实现，**代码为自研，不包含 GPL 组件的发行**；第三方组件与许可证见 `licenses/`。
