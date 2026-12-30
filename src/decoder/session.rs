@@ -496,18 +496,27 @@ pub struct DecoderSession {
     /// 字间关联度（assoc）重排——选「脚」后 zhi 段候选把「趾」（脚→趾 66440）
     /// 提到前面，而不是按全局词频排在 42 位淹没在 98 个 zhi 字里。
     pub t9_prev_char: Option<char>,
+    /// 九键用户节奏停顿边界（数字串下标，1..len）：由上层学习用户打字间隔后，
+    /// 只在确认停顿明显长于个人基准时传入，作为切分 DP 的软提示（不改变硬规则）。
+    pub t9_rhythm_marks: Vec<usize>,
+    /// 最近一次 `consume_t9_word` 选中的词是否已覆盖（消费了）前置锁定音节。
+    /// 供 Kotlin 侧决定要不要再拼 `t9LockedWord()`，避免「温度」上屏成「问温度」。
+    pub t9_last_word_covered_locked: bool,
     /// 当前双拼方案（由 `set_scheme` 设置；默认小鹤）
     pub scheme: DoublePinyinScheme,
     /// 九键是否走「双拼折叠码」解码（true=九键双拼，false=九键全拼 T9）
     pub t9_double: bool,
     /// 九键双拼方案索引（按 scheme 懒构建，词库学习后增量补词）
     dp_t9_index: Option<super::dp_t9::DpT9Index>,
-    /// 辅助码方案：0=关闭，1..8 对应 `aux_code::AUX_NAMES`
+    /// 辅助码方案：0=关闭，1..N 对应当前辅助码表的方案（内置 2 套：仓颉首末、哒哒鹤形；自定义表可更多）
     aux_scheme: u8,
     /// 双拼输入是否为 14 键折叠键盘（QW/ER/TY... 14 个代表键）
     dp_folded: bool,
     /// 最近一次 decode_pinyin / decode_double_pinyin 结果（候选词用）
     pub last_pinyin: Option<PinyinResult>,
+    /// 【U/V 模式】最近一次解码若是 U/V 模式，这里存与候选一一对应的注释/标签。
+    /// Some 时 `pinyin_candidates_with_comments` 直接按它返回，不走拼音重排。
+    uv_comments: Option<Vec<String>>,
     /// 当前模糊拼音配置（默认全关）
     pub fuzzy_config: FuzzyConfig,
     /// **联想索引**：`word_pool` 按词字符串升序排序后的下标表（懒构建）。
@@ -530,12 +539,15 @@ impl DecoderSession {
             t9_cache: None,
             t9_forced: Vec::new(),
             t9_prev_char: None,
+            t9_rhythm_marks: Vec::new(),
+            t9_last_word_covered_locked: false,
             scheme: DoublePinyinScheme::Flypy,
             t9_double: false,
             dp_t9_index: None,
             aux_scheme: 0,
             dp_folded: false,
             last_pinyin: None,
+            uv_comments: None,
             fuzzy_config: FuzzyConfig::empty(),
             assoc_sorted: None,
         }
@@ -556,6 +568,16 @@ impl DecoderSession {
         let replayed = crate::decoder::user_dict::replay_journal(&jp, &mut self.user_dict);
         if replayed > 0 {
             log::info!("[UserDict] journal replay: {} 条 ({})", replayed, jp.display());
+        }
+        // 历史脏词条（整串 pending 挂词 / 错读键 / 打错全拼）加载时直接剔除，
+        // 并阻止它们进入工作词典；保留条目会在下次保存时写回干净词库。
+        let cleaned = self.user_dict.sanitize_invalid_entries(&self.dict);
+        if cleaned > 0 {
+            log::info!("[UserDict] 加载清理脏词条 {} 条", cleaned);
+            self.user_dict.dirty = true;
+            // 清理结果立即落盘（带原文件备份由上层/工具保留），避免每次启动重复清理，
+            // 也避免旧脏词条继续随导出/同步传播。写盘失败不影响本次内存中的干净词库。
+            let _ = self.user_dict.save(p);
         }
         self.user_dict.apply_to(&mut self.dict);
         self.dp_t9_index = None;
@@ -756,17 +778,85 @@ impl DecoderSession {
         // 那些权重永远用不上（用户反复选"是"、"芜湖"都顶不上去）。完整键对前缀路径
         // （wuh -> wuhu）、整句路径（wuhu -> 芜湖）都能吃到自学习权重。
         let canon = if mode == 0 {
-            self.canonical_pinyin_key(word, key, pinyin_spaced)
+            if !crate::decoder::user_dict::is_all_cjk(word) {
+                return;
+            }
+            let canon = self.canonical_pinyin_key(word, key, pinyin_spaced);
+            // 【防打错记录】全拼记录的原始输入必须是规范拼音的前缀（正常完整/部分输入）。
+            // 打错的串（如 agetn 拼 阿哥太难=agetainan）不是任何规范读音的前缀 ⇒ 拒收，
+            // 不再把词挂到错键上或写进词库。
+            let raw: String = key
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if raw.is_empty() || !canon.starts_with(&raw) {
+                return;
+            }
+            canon
+        } else if mode == 1 {
+            // 【防打错/防脏键】九键记录键必须规范化为「所选词自己的完整读音九键」：
+            //  • 整句/整词精确匹配 → 用它自己；
+            //  • 句中选了前缀词（pending 还有剩余）→ 取词读音前缀，不再把整串 pending
+            //    写成该词的 key（旧版产生 T 9663... 这个词挂整句键的 2000+ 脏条目）；
+            //  • 单字按未完成音节选字（如输 74 选 是 shi=744）→ 规范到 744，不污染 74(si)；
+            //  • 读音与输入不匹配（打错后的候选如 96894 选 哟西=9694）→ 拒收。
+            if !crate::decoder::user_dict::is_all_cjk(word)
+                || key.is_empty()
+                || !key.chars().all(|c| ('2'..='9').contains(&c))
+            {
+                return;
+            }
+            let variants = crate::decoder::user_dict::word_t9_reading_variants(&self.dict, word);
+            if variants.is_empty() {
+                return;
+            }
+            let picked = variants
+                .iter()
+                .find(|(d, _)| d == key)
+                .map(|(d, _)| d.clone())
+                .or_else(|| {
+                    variants
+                        .iter()
+                        .filter(|(d, _)| key.starts_with(d.as_str()))
+                        .max_by_key(|(d, _)| d.len())
+                        .map(|(d, _)| d.clone())
+                })
+                .or_else(|| {
+                    if word.chars().count() == 1 {
+                        variants
+                            .iter()
+                            .filter(|(d, _)| d.starts_with(key))
+                            .min_by_key(|(d, _)| d.len())
+                            .map(|(d, _)| d.clone())
+                    } else {
+                        None
+                    }
+                });
+            match picked {
+                Some(c) => c,
+                None => return,
+            }
         } else {
-            // 【哒哒输入法】九键自学习：词读音键与 key 不一致时【也记录】——key 是
-            // 用户实际输入串，词由用户在该串候选中主动选出（如打 96894=you xi 选
-            // 「哟西」yo xi=9694，读音键 9694≠96894 但用户就是这么选的），下次打
-            // 同串应直接命中；拒绝会让「哟西」类异读音词永远无法自学习（悠西读音
-            // 键恰=96894 能学、哟西不能）。历史「是机好图」污染是文件内已存在脏词
-            // 在加载时的问题，由 apply_t9 侧校验语义兜底，此处不拦用户当场主动选择。
             key.to_string()
         };
         if mode != 0 {
+            // 【防脏词自学习】多字词必须是词典词或能由词典词+虚词完整组成；
+            // 已是老用户词（>=3 次）的保留，避免升级后丢既有记忆。
+            if word.chars().count() >= 2 {
+                let old_cnt = self
+                    .user_dict
+                    .t9
+                    .get(&canon)
+                    .and_then(|m| m.get(word))
+                    .copied()
+                    .unwrap_or(0);
+                if old_cnt < 3
+                    && !crate::decoder::user_dict::is_learnable_word(&self.dict, word)
+                {
+                    return;
+                }
+            }
             self.user_dict.record_counted(mode, &canon, word, pinyin_spaced, inc);
             self.journal_record(mode, &canon, word, pinyin_spaced);
             self.user_dict.apply_entry(&mut self.dict, mode, &canon, word, pinyin_spaced);
@@ -790,6 +880,12 @@ impl DecoderSession {
             .pinyin
             .get(&canon)
             .map_or(false, |m| m.contains_key(word));
+        if !existed
+            && word.chars().count() >= 2
+            && !crate::decoder::user_dict::is_learnable_word(&self.dict, word)
+        {
+            return;
+        }
         self.user_dict.record_counted(0, &canon, word, pinyin_spaced, inc);
 
         // 【v400/v403】记忆层去重② + 拆分标签：只对 ≥2 字纯汉字词生效。
@@ -1262,9 +1358,11 @@ impl DecoderSession {
     /// 清空当前输入状态（拼音结果 + 九键数字串）。
     pub fn reset(&mut self) {
         self.t9_digits.clear();
+        self.t9_rhythm_marks.clear();
         self.t9_forced = Vec::new();
         self.t9_cache = None;
         self.last_pinyin = None;
+        self.uv_comments = None;
     }
 
     /// 设置当前双拼方案。方案变化时丢弃九键双拼缓存索引，下次解码按新方案重建。
@@ -1295,13 +1393,50 @@ impl DecoderSession {
         }
     }
 
-    /// 设置辅助码方案：0=关闭，1..8 见 `aux_code::AUX_NAMES`。
+    /// 当前辅助码表可用方案数（内置为 7；自定义表可到 `MAX_AUX_SCHEMES`）。
+    pub fn aux_scheme_count(&self) -> u8 {
+        self.dict
+            .aux_codes
+            .as_ref()
+            .map(|a| a.scheme_count())
+            .unwrap_or(0)
+    }
+
+    /// 当前辅助码方案名列表（下标 0 对应方案号 1）。
+    pub fn aux_scheme_names(&self) -> Vec<String> {
+        self.dict
+            .aux_codes
+            .as_ref()
+            .map(|a| a.names().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn aux_is_custom(&self) -> bool {
+        self.dict
+            .aux_codes
+            .as_ref()
+            .map(|a| a.is_custom())
+            .unwrap_or(false)
+    }
+
+    /// 重新读取词典目录下的辅助码表（优先 `aux_code_custom.dict`），并把当前方案号夹到有效范围。
+    /// 返回重载后的可用方案数。
+    pub fn reload_aux_codes(&mut self) -> u8 {
+        if let Some(dir) = self.dict_dir.clone() {
+            self.dict.aux_codes =
+                super::aux_code::AuxCodes::load_dir(std::path::Path::new(&dir));
+        }
+        let max = self.aux_scheme_count();
+        if self.aux_scheme > max {
+            self.aux_scheme = 0;
+        }
+        max
+    }
+
+    /// 设置辅助码方案：0=关闭，1..N 见 `aux_scheme_names()`（内置 N=7）。
     pub fn set_aux_scheme(&mut self, scheme_id: u8) {
-        self.aux_scheme = if scheme_id <= super::aux_code::AUX_SCHEME_COUNT {
-            scheme_id
-        } else {
-            0
-        };
+        let max = self.aux_scheme_count();
+        self.aux_scheme = if scheme_id <= max { scheme_id } else { 0 };
     }
 
     pub fn aux_scheme(&self) -> u8 {
@@ -1338,7 +1473,12 @@ impl DecoderSession {
             );
             self.t9_cache = Some(res);
         } else {
-            let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
+            let res = crate::decoder::engine::decode_t9_forced_with_rhythm(
+                &self.t9_digits,
+                &self.t9_forced,
+                &self.dict,
+                &self.t9_rhythm_marks,
+            );
             self.t9_cache = Some(res);
         }
     }
@@ -1375,6 +1515,28 @@ impl DecoderSession {
     /// 全拼解码：输入完整/进行中字母串，返回最优组词（composition）。
     /// 候选词用 `pinyin_candidates` 取。
     pub fn input_pinyin(&mut self, s: &str) -> String {
+        // 【U/V 模式】全拼空组字区先按 u/v，后续字母/数字/算式交给独立转写器；
+        // 不进入拼音纠错/简拼缓存，避免 U/V 候选被拼音排序冲掉。
+        if let Some(cands) = super::uv_mode::try_decode(s, &self.dict) {
+            let words: Vec<(String, u64)> = cands
+                .iter()
+                .enumerate()
+                .map(|(i, (w, _))| (w.clone(), u64::MAX.saturating_sub(i as u64)))
+                .collect();
+            let composition = s.to_ascii_lowercase();
+            self.uv_comments = Some(cands.into_iter().map(|(_, cmt)| cmt).collect());
+            self.last_pinyin = Some(PinyinResult {
+                composition: composition.clone(),
+                candidates: words,
+                syllables_pinyin: Vec::new(),
+                remainder: String::new(),
+                edit_fix: false,
+                edit_words: Vec::new(),
+                en_literal: None,
+            });
+            return composition;
+        }
+        self.uv_comments = None;
         let result = decode_pinyin(s, &self.dict);
         let result = self.apply_direct_aux(result, s, false);
         let composition = result.composition.clone();
@@ -1442,6 +1604,13 @@ impl DecoderSession {
     /// 组字区拼音显示（音节分词）："wu hu qi fei" / 进行中 "wo zhi d"。
     /// 与九键 T9 的 "ni hao" 显示一致，方便用户看到当前在第几个音节。
     pub fn pinyin_preedit(&self) -> String {
+        if self.uv_comments.is_some() {
+            return self
+                .last_pinyin
+                .as_ref()
+                .map(|r| r.composition.clone())
+                .unwrap_or_default();
+        }
         let Some(r) = &self.last_pinyin else {
             return String::new();
         };
@@ -1599,6 +1768,14 @@ impl DecoderSession {
     ///
     /// 【v328】出屏前统一过一遍 `display_order`（安卓 / Linux / 设置预览同序）。
     pub fn pinyin_candidates(&self) -> Vec<String> {
+        // U/V 模式保持转写器给出的顺序（金额/计算结果等顺序有语义，不参与 display_order）。
+        if self.uv_comments.is_some() {
+            return self
+                .last_pinyin
+                .as_ref()
+                .map(|r| r.candidates.iter().map(|(w, _)| w.clone()).collect())
+                .unwrap_or_default();
+        }
         self.last_pinyin
             .as_ref()
             .map(|r| {
@@ -1618,6 +1795,23 @@ impl DecoderSession {
     /// 逐字回退（动态合成词/整句），每个汉字从 `word_to_pinyin` 取单字拼音拼接，
     /// 任一汉字无记录则放弃该条（返回空串，避免错误注音）。
     pub fn pinyin_candidates_with_comments(&self) -> Vec<(String, String)> {
+        // U/V 模式：候选与注释由转写器直接给出，顺序保持一致。
+        if let Some(cmts) = &self.uv_comments {
+            return self
+                .last_pinyin
+                .as_ref()
+                .map(|r| {
+                    r.candidates
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (w, _))| {
+                            let cm = cmts.get(i).cloned().unwrap_or_default();
+                            (w.clone(), cm)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         self.last_pinyin
             .as_ref()
             .map(|r| {
@@ -1645,6 +1839,11 @@ impl DecoderSession {
         let chars: Vec<char> = w.chars().collect();
         if chars.is_empty() {
             return String::new();
+        }
+        // 【词库带声调】整词级声调覆盖优先：解决「银行 yín háng / 便宜 pián yí /
+        // 重庆 chóng qìng」这类逐字默认读音会标错的词；旧词库没有该列时自动回退。
+        if let Some(t) = self.dict.word_tone.get(w) {
+            return t.clone();
         }
         // 整词读音为骨架（读音正确，无声调）
         let whole_syls: Vec<String> = self
@@ -1851,6 +2050,7 @@ impl DecoderSession {
     /// 双拼解码（按当前 `scheme`）：把连续键码串（每 2 字符一音节）转为全拼后组词，
     /// 返回最优组词（composition）。
     pub fn input_double_pinyin(&mut self, s: &str) -> String {
+        self.uv_comments = None;
         let result = if self.dp_folded {
             super::aux_code::decode_double_pinyin_folded(s, self.scheme, &self.dict)
         } else {
@@ -1904,6 +2104,18 @@ impl DecoderSession {
 
     // ---- 九键 T9 ----
 
+    /// 上层学习到的用户节奏停顿边界：只保留当前数字串内的合法位置（1..len）。
+    /// 不在本方法里触发重解码，调用方随后 append/set_pending 时会使用这些边界。
+    pub fn set_t9_rhythm_marks(&mut self, marks: &[usize]) {
+        let n = self.t9_digits.len();
+        // 允许 m == n：上层在追加新键之前先告知「上一键之后有停顿」，
+        // 此时停顿正好落在当前数字串末尾，append 后它就是中间边界。
+        let mut v: Vec<usize> = marks.iter().copied().filter(|&m| m > 0 && m <= n).collect();
+        v.sort_unstable();
+        v.dedup();
+        self.t9_rhythm_marks = v;
+    }
+
     /// 追加一个数字键（2~9），自动切分 + 整词候选。
     /// 返回各切分位置的候选拼音（每段一个 `Vec<String>` 备选，active 排首）。
     /// 追加数字视为新输入，清空强制选音。
@@ -1915,6 +2127,7 @@ impl DecoderSession {
         };
         if ok {
             self.t9_digits.push(ch);
+            self.t9_rhythm_marks.clear();
         }
         self.t9_forced = Vec::new();
         self.redecode_t9_state();
@@ -1927,6 +2140,7 @@ impl DecoderSession {
     /// 九键退格：删掉当前数字串最后一位，重新切分。返回格式同 `input_t9_digit`。
     pub fn t9_backspace(&mut self) -> Vec<Vec<String>> {
         self.t9_digits.pop();
+        self.t9_rhythm_marks.retain(|&m| m < self.t9_digits.len());
         self.t9_forced = Vec::new();
         self.redecode_t9_state();
         self.t9_cache
@@ -1939,6 +2153,7 @@ impl DecoderSession {
     /// 自动切分并返回各切分位置的候选拼音（格式同 `input_t9_digit`）。
     pub fn set_t9_pending(&mut self, pending: &str) -> Vec<Vec<String>> {
         self.t9_digits = pending.to_string();
+        self.t9_rhythm_marks.retain(|&m| m < self.t9_digits.len());
         self.t9_forced = Vec::new();
         self.redecode_t9_state();
         self.t9_cache
@@ -2015,21 +2230,42 @@ impl DecoderSession {
             if locked_n > 0 && locked_len > 0 {
                 self.t9_digits.push(ch);
                 let rest = self.t9_digits[locked_len..].to_string();
-                let (rest_sylls, rest_pend) = split_t9(&rest, &self.dict);
+                let rest_marks: Vec<usize> = self
+                    .t9_rhythm_marks
+                    .iter()
+                    .copied()
+                    .filter(|&m| m > locked_len && m < self.t9_digits.len())
+                    .map(|m| m - locked_len)
+                    .collect();
+                let (rest_sylls, rest_pend) =
+                    crate::decoder::engine::split_t9_with_rhythm(&rest, &self.dict, &rest_marks);
                 let mut new_forced: Vec<String> = Vec::new();
                 new_forced.extend(self.t9_forced[..locked_n].iter().cloned());
                 let extra = rest_sylls.len() + if rest_pend.is_empty() { 0 } else { 1 };
                 new_forced.extend(std::iter::repeat(String::new()).take(extra));
                 self.t9_forced = new_forced;
-                let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
+                let res = crate::decoder::engine::decode_t9_forced_with_rhythm(
+                    &self.t9_digits,
+                    &self.t9_forced,
+                    &self.dict,
+                    &self.t9_rhythm_marks,
+                );
                 let sylls = res.syllables.clone();
                 self.t9_cache = Some(res);
                 return sylls;
             }
             let old_digits = self.t9_digits.clone();
-            let (_old_sylls, old_pending) = split_t9(&old_digits, &self.dict);
+            let old_marks: Vec<usize> = self
+                .t9_rhythm_marks
+                .iter()
+                .copied()
+                .filter(|&m| m < old_digits.len())
+                .collect();
+            let (_old_sylls, old_pending) =
+                crate::decoder::engine::split_t9_with_rhythm(&old_digits, &self.dict, &old_marks);
             self.t9_digits.push(ch);
-            let (sylls, pending) = split_t9(&self.t9_digits, &self.dict);
+            let (sylls, pending) =
+                crate::decoder::engine::split_t9_with_rhythm(&self.t9_digits, &self.dict, &self.t9_rhythm_marks);
             let old_pending_nonempty = !old_pending.is_empty();
             let new_n = sylls.len() + if pending.is_empty() { 0 } else { 1 };
             let mut new_forced: Vec<String> = vec![String::new(); new_n];
@@ -2074,7 +2310,12 @@ impl DecoderSession {
                 }
             }
             self.t9_forced = new_forced;
-            let res = decode_t9_forced(&self.t9_digits, &self.t9_forced, &self.dict);
+            let res = crate::decoder::engine::decode_t9_forced_with_rhythm(
+                &self.t9_digits,
+                &self.t9_forced,
+                &self.dict,
+                &self.t9_rhythm_marks,
+            );
             let sylls = res.syllables.clone();
             self.t9_cache = Some(res);
             sylls
@@ -2162,7 +2403,14 @@ impl DecoderSession {
         // 用户已选读音（如 zhuyi 左侧选 zhu）后，整串词库能组出的词组必须排在单字前，
         // 否则只剩 1 段时会把单字铺满第一页，词组完全看不到。
         let _ = (syll_count, locked_n, free_segs);
-        words.into_iter().chain(chars).collect()
+        // 整词列表与单字列表可能包含同一个字（如整词首位单字「街」+ 单字候选「街」），
+        // 串联时按文本去重，候选面板不再出现重复项。
+        let mut seen = std::collections::HashSet::new();
+        words
+            .into_iter()
+            .chain(chars)
+            .filter(|w| seen.insert(w.clone()))
+            .collect()
     }
 
     /// 【哒哒输入法-九键修复】判断整词候选是否匹配已锁定拼音（forced 前缀）：
@@ -2251,7 +2499,11 @@ impl DecoderSession {
                         .map_or(false, |alts| alts.iter().any(|a| a == &f))
                         || dict.char_by_syll.contains_key(&f);
                     if is_valid {
-                        reading.push(f.clone());
+                        // reading 存的是各段【九键数字串】（供 decode_t9_core 按
+                        // syll_by_t9 / syll_to_t9 解码），绝不能把拼音字母塞进去：
+                        // 否则改声母长度（zheng→zhen、3→er）时该段无字可选，
+                        // 整串组句也会因为混入字母而全部丢失，只剩强制音的单字。
+                        reading.push(sub.to_string());
                         new_forced.push(f.clone());
                         p += l;
                         fi += 1;
@@ -2324,6 +2576,46 @@ impl DecoderSession {
     /// （如逐字组词消费首音节后，剩余段锁定）。
     pub fn get_t9_forced(&self) -> Vec<String> {
         self.t9_forced.clone()
+    }
+
+    /// 候选词在【当前九键分段】下的逐字拼音（供上层把左栏高亮/首项对齐到重排后的首位候选）。
+    /// 优先词库读音；合成句按每字读音与当前段数字键匹配解析。无法对齐时返回空。
+    pub fn t9_word_pinyin(&self, word: &str) -> Vec<String> {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        if let Some((p, _)) = self.dict.word_to_pinyin.get(word) {
+            let v: Vec<String> = p.split_whitespace().map(|s| s.to_string()).collect();
+            if v.len() == chars.len() {
+                return v;
+            }
+        }
+        let (segs, pending) = split_t9(&self.t9_digits, &self.dict);
+        if pending.is_empty() && segs.len() == chars.len() {
+            if let Some(v) = crate::decoder::engine::pinyin_for_chars_along_segments(&self.dict, word, &segs) {
+                return v;
+            }
+        }
+        // 兜底：逐字取与当前分段数字键一致的首个读音
+        let mut out = Vec::with_capacity(chars.len());
+        for (i, ch) in chars.iter().enumerate() {
+            let Some(seg) = segs.get(i) else { return Vec::new(); };
+            let found = self
+                .dict
+                .char_readings
+                .get(ch)
+                .and_then(|rs| {
+                    rs.iter()
+                        .find(|r| self.dict.syll_to_t9.get(r.as_str()).map_or(false, |k| k == seg))
+                        .cloned()
+                });
+            match found {
+                Some(r) => out.push(r),
+                None => return Vec::new(),
+            }
+        }
+        out
     }
 
     /// 返回当前九键数字串（已消费音节被裁掉后的剩余部分）。
@@ -2642,6 +2934,7 @@ impl DecoderSession {
             return true;
         }
 
+        self.t9_last_word_covered_locked = false;
         let digits = self.t9_digits.clone();
         // 前缀连续锁定段（左侧已选拼音）：词消费从锁定段之后开始。
         // 如锁定 shi|ji(74454) 后选"凹凸"：consumed_len=4，消费位置 5+4，剩余空；
@@ -2669,46 +2962,96 @@ impl DecoderSession {
         }
         let remaining = &digits[locked_len..];
 
-        // 1) 可信读音（音节数 == 字数）优先，并且必须与当前剩余数字前缀吻合。
-        // 2) 读音不可信/与输入不符时，逐字用真实读音在剩余数字上贪心匹配。
-        // 3) 仍不匹配（自学习脏词、生僻词/旧词库无读音）时，按 split_t9 的音节数消费
-        //    `词字数` 个音节，只保留尾部未选输入，绝不整段清空。
-        let mut consumed_len = 0usize;
-        let mut consume_sylls = 0usize;
-        let mut consumed_ok = false;
-        if let Some(sylls) = trusted_sylls.as_ref() {
-            let mut len = 0usize;
-            let mut joined = String::new();
-            let mut ok = true;
-            for s in sylls {
-                match self.dict.syll_to_t9.get(s) {
-                    Some(k) => {
-                        len += k.chars().count();
-                        joined.push_str(k);
-                    }
-                    None => {
-                        ok = false;
+        // 【修复：锁定拼音后选跨锁定段的整词，尾部拼音不再丢失】
+        // 例：整句输入后左栏锁定 wen，再点整词候选「温度」：
+        // 「温度」的读音 wen du 已覆盖锁定段 wen，只需从 remaining 消费后缀 du(38)，
+        // 剩余数字原样保留继续组词。旧逻辑拿整个词的读音去匹配 remaining，必然失败，
+        // 兜底又把 split_t9 返回的「数字段」误当拼音查 syll_to_t9，直接返回 false，
+        // 调用方只好把候选整段上屏并清空，表现为"前边选出去、后边拼音丢了"。
+        let mut skip_chars = 0usize;
+        let mut covered_locked = false;
+        if locked_n > 0 && locked_n <= word_chars_n {
+            let mut matched = 0usize;
+            if let Some(sylls) = trusted_sylls.as_ref() {
+                while matched < locked_n
+                    && matched < sylls.len()
+                    && sylls[matched] == self.t9_forced[matched]
+                {
+                    matched += 1;
+                }
+            }
+            if matched < locked_n {
+                // 无词读音表：按字音贪心匹配已锁定的前缀音节
+                matched = 0;
+                for i in 0..locked_n.min(word_chars_n) {
+                    let f = self.t9_forced[i].as_str();
+                    let ok = self
+                        .dict
+                        .char_readings
+                        .get(&word_chars[i])
+                        .map_or(false, |rs| rs.iter().any(|r| r == f));
+                    if ok {
+                        matched += 1;
+                    } else {
                         break;
                     }
                 }
             }
-            if ok && len > 0 && len <= remaining.len() && remaining.starts_with(&joined) {
-                consumed_len = len;
-                consume_sylls = sylls.len();
-                consumed_ok = true;
+            if matched == locked_n {
+                skip_chars = matched;
+                covered_locked = true;
             }
         }
-        if !consumed_ok {
+        let rem_chars = &word_chars[skip_chars..];
+        let rem_n = rem_chars.len();
+
+        // 1) 可信读音（音节数 == 剩余字数）优先，并且必须与当前剩余数字前缀吻合。
+        // 2) 读音不可信/与输入不符时，逐字用真实读音在剩余数字上贪心匹配。
+        // 3) 仍不匹配（自学习脏词、生僻词/旧词库无读音）时，按 split_t9 的音节数消费
+        //    `剩余字数` 个音节，只保留尾部未选输入，绝不整段清空。
+        let mut consumed_len = 0usize;
+        let mut consume_sylls = 0usize;
+        let mut consumed_ok = false;
+        if rem_n == 0 {
+            // 候选词完全落在已锁定段内（如锁定 shi|ji 后选「实际」）
+            consumed_ok = true;
+        } else if let Some(sylls) = trusted_sylls.as_ref() {
+            let suffix = if skip_chars < sylls.len() { &sylls[skip_chars..] } else { &[][..] };
+            if suffix.len() == rem_n {
+                let mut len = 0usize;
+                let mut joined = String::new();
+                let mut ok = true;
+                for s in suffix {
+                    match self.dict.syll_to_t9.get(s) {
+                        Some(k) => {
+                            len += k.chars().count();
+                            joined.push_str(k);
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && len > 0 && len <= remaining.len() && remaining.starts_with(&joined) {
+                    consumed_len = len;
+                    consume_sylls = suffix.len();
+                    consumed_ok = true;
+                }
+            }
+        }
+        if !consumed_ok && rem_n > 0 {
             let mut cursor = 0usize;
             let mut matched_sylls = 0usize;
-            for ch in &word_chars {
+            for ch in rem_chars {
                 let mut best: Option<&str> = None;
                 if let Some(readings) = self.dict.char_readings.get(ch) {
                     for r in readings {
                         if let Some(k) = self.dict.syll_to_t9.get(r) {
                             if !k.is_empty()
+                                && cursor < remaining.len()
                                 && remaining[cursor..].starts_with(k.as_str())
-                                && best.map_or(true, |b| k.len() > b.len())
+                                && best.map_or(true, |b| k.chars().count() > b.chars().count())
                             {
                                 best = Some(k.as_str());
                             }
@@ -2717,31 +3060,27 @@ impl DecoderSession {
                 }
                 match best {
                     Some(k) => {
-                        cursor += k.len();
+                        cursor += k.chars().count();
                         matched_sylls += 1;
                     }
                     None => break,
                 }
             }
-            if matched_sylls == word_chars_n && cursor > 0 {
+            if matched_sylls == rem_n && cursor > 0 {
                 consumed_len = cursor;
                 consume_sylls = matched_sylls;
                 consumed_ok = true;
             }
         }
-        if !consumed_ok {
+        if !consumed_ok && rem_n > 0 {
+            // split_t9 返回的是【数字段】（如 "38"/"94"），段长就是占用键数；
+            // 旧代码误用 syll_to_t9.get(数字段) 永远 None → consume 必败。
             let (segments, _) = crate::decoder::engine::split_t9(remaining, &self.dict);
-            let take = word_chars_n.min(segments.len());
+            let take = rem_n.min(segments.len());
             if take == 0 {
                 return false;
             }
-            let mut len = 0usize;
-            for s in &segments[..take] {
-                match self.dict.syll_to_t9.get(s) {
-                    Some(k) => len += k.chars().count(),
-                    None => return false,
-                }
-            }
+            let len: usize = segments[..take].iter().map(|s| s.chars().count()).sum();
             if len == 0 || len > remaining.len() {
                 return false;
             }
@@ -2766,7 +3105,13 @@ impl DecoderSession {
         // 前字 = 词最后一个字：剩余段候选按它重排（选「我想吃」剩 1 段，
         // 候选按「吃→X」关联提升，如 吃→饭/面/亏）
         self.t9_prev_char = word_chars.last().copied();
+        self.t9_last_word_covered_locked = covered_locked;
         true
+    }
+
+    /// 最近一次 `consume_t9_word` 选中的词是否已覆盖前置锁定音节。
+    pub fn get_t9_last_word_covered_locked(&self) -> bool {
+        self.t9_last_word_covered_locked
     }
 
     /// 锁定段（forced 前缀）对应的 top 词：如锁定 shi|ji 且数字前缀 74454 → "实际"。
@@ -2984,12 +3329,12 @@ impl DecoderSession {
     ///   · `associate(上文词)` 返回的是**后缀**（要接在已上屏的内容后面）；
     ///   · 这里返回的是**整词**，因为当前拼音（如 `ni`）**还没上屏**，用户要的是
     ///     「把这个词打出来」——显示 `你好`、选中就整词上屏，而不是补半截。
-    pub fn words_starting_with(&mut self, head: char, limit: usize) -> Vec<String> {
-        if limit == 0 {
+    pub fn words_starting_with(&mut self, head: &str, limit: usize) -> Vec<String> {
+        if limit == 0 || head.is_empty() {
             return Vec::new();
         }
         let mut cand: Vec<(String, u64)> = Vec::new();
-        self.assoc_prefix_words(&head.to_string(), &mut cand);
+        self.assoc_prefix_words(head, &mut cand);
         // 词频门槛：地板 800 能挡住地名/生僻组合，保留 你好/我们/时间 这类真正常用词。
         cand.retain(|(w, f)| {
             let n = w.chars().count();
@@ -3438,31 +3783,37 @@ mod tests {
         }
     }
 
-    /// 回归：打 96894(you xi) 选「哟西」(yo xi=9694) 应能自学习——词条记到用户
-    /// 实际打的 key=96894 下，下次打同串候选应浮出哟西。历史 bug：apply_t9 校验
-    /// 词读音键(9694)与 key(96894) 不一致时拒收多字词，哟西 自学习失效，而
-    /// 悠西(读音键恰=96894) 能学。
+    /// 防打错/防脏键回归：打 96894(you xi) 选「哟西」(yo xi=9694) 读音不匹配，
+    /// 不再挂到 96894 键下；只能记到它自己的读音键 9694。打 96894 本身仍可正常
+    /// 学习同读音的「悠西」。
     #[test]
     fn test_t9_user_dict_yo_xi_surfaces() {
         let mut ss = DecoderSession::new(load_dict());
         ss.record_user_choice(1, "96894", "哟西", "");
+        assert!(
+            !ss.user_dict.t9.contains_key("96894"),
+            "错读词不应记录到 96894 键: {:?}",
+            ss.user_dict.t9.get("96894")
+        );
         for c in "96894".chars() {
             ss.append_t9_digit(c);
         }
         let cands: Vec<String> = ss.get_t9_words().into_iter().filter(|s| !s.is_empty()).collect();
-        let yo_xi_pos = cands.iter().position(|w| w == "哟西");
         assert!(
-            yo_xi_pos.is_some(),
-            "96894 词候选应含哟西（自学习放行）: {:?}",
+            !cands.iter().any(|w| w == "哟西"),
+            "打错串时不应把 哟西 混进 96894 候选: {:?}",
             cands.iter().take(10).collect::<Vec<_>>()
         );
-        assert!(
-            yo_xi_pos.unwrap() < 5,
-            "哟西 应排在候选前排（用户可感知），实际位置 {:?}: {:?}",
-            yo_xi_pos.unwrap(),
-            cands.iter().take(10).collect::<Vec<_>>()
-        );
-        // 对照组：悠西 读音键一致，本就该命中
+        // 正常路径：规范读音键 9694 下记录，候选应浮出哟西。
+        let mut ss_ok = DecoderSession::new(load_dict());
+        ss_ok.record_user_choice(1, "9694", "哟西", "");
+        for c in "9694".chars() {
+            ss_ok.append_t9_digit(c);
+        }
+        let cands_ok: Vec<String> = ss_ok.get_t9_words().into_iter().filter(|s| !s.is_empty()).collect();
+        let pos = cands_ok.iter().position(|w| w == "哟西");
+        assert!(pos.is_some(), "9694 候选应含哟西: {:?}", cands_ok.iter().take(10).collect::<Vec<_>>());
+        // 对照组：悠西 读音键 96894 一致，本就该命中
         let mut ss2 = DecoderSession::new(load_dict());
         ss2.record_user_choice(1, "96894", "悠西", "");
         for c in "96894".chars() {
@@ -3476,21 +3827,24 @@ mod tests {
         );
     }
 
-    /// 回归：哟西 record + save 落盘后文件必须含哟西（验证整条自学习链路，
-    /// 设备上 record 日志已打但文件无哟西，先本地确认链路本身无过滤）。
+    /// 落盘链路：规范读音键记录的词必须写盘；错读 key 不应写盘污染词库。
     #[test]
     fn test_t9_yo_xi_save_to_disk() {
         let mut ss = DecoderSession::new(load_dict());
         ss.user_dict_path = Some("target/_ud_yo_xi_test.txt".to_string());
         ss.record_user_choice(1, "96894", "哟西", "");
+        ss.record_user_choice(1, "9694", "哟西", "");
         ss.save_user_dict();
         let content = std::fs::read_to_string("target/_ud_yo_xi_test.txt").unwrap();
-        eprintln!("[save-test] file has 哟西: {}", content.contains("哟西"));
-        eprintln!("[save-test] 96894 lines: {:?}", content.lines().filter(|l| l.contains("96894")).collect::<Vec<_>>());
         assert!(
-            content.contains("哟西"),
-            "落盘文件应含哟西: 96894 段 {:?}",
-            content.lines().filter(|l| l.contains("96894")).collect::<Vec<_>>()
+            content.contains("T\t9694\t哟西"),
+            "规范键 9694 下应落盘哟西: {:?}",
+            content.lines().filter(|l| l.contains("哟西")).collect::<Vec<_>>()
+        );
+        assert!(
+            !content.contains("T\t96894\t哟西"),
+            "错读键 96894 不应写盘: {:?}",
+            content.lines().filter(|l| l.contains("哟西")).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_file("target/_ud_yo_xi_test.txt");
     }
@@ -3653,15 +4007,13 @@ mod tests {
     #[test]
     fn test_t9_record_rejects_mismatch_word() {
         let mut ss = DecoderSession::new(load_dict());
-        // 新语义：九键自学习以【用户实际打的 key】为准——词由用户在该串候选中主动
-        // 选出即记录（含读音键与 key 不一致的异读音词，如哟西=9694 记 96894）。
-        // 历史"拒多字错词"（是机好图=7445442688 记 744542688 被拒）改为放行，
-        // 词只挂到用户实际打的键下、下次同键才出现，不污染其他串。
+        // 防打错记录新语义：词读音九键必须与 key 一致才记录。
+        // 「是机好图」拼作 7445442688，记到 744542688 必须拒收。
         ss.record_user_choice(1, "744542688", "是机好图", "");
         assert!(
-            ss.user_dict.t9.contains_key("744542688")
-                && ss.user_dict.t9["744542688"].contains_key("是机好图"),
-            "744542688 上应记录 是机好图（用户主动选择放行）"
+            !ss.user_dict.t9.contains_key("744542688")
+                || !ss.user_dict.t9["744542688"].contains_key("是机好图"),
+            "错读词 是机好图 不应记录到 744542688"
         );
         // 合法词：实际凹凸=744542688 → 正常记录
         ss.record_user_choice(1, "744542688", "实际凹凸", "");
@@ -3670,25 +4022,18 @@ mod tests {
                 && ss.user_dict.t9["744542688"].get("实际凹凸") == Some(&1),
             "744542688 应记录 实际凹凸"
         );
-        // 叠加到工作词典后：两个词都挂到用户打的 key 下
-        assert!(
+        // 叠加到工作词典后：错读词不得进入词表，合法词正常生效
+        let has = |w: &str| {
             ss.dict
                 .word_by_t9
                 .get("744542688")
-                .map_or(false, |l| l
-                    .iter()
-                    .any(|(wi, _)| ss.dict.word_pool[*wi as usize] == "是机好图")),
-            "dict.word_by_t9[744542688] 应含 是机好图（放行）"
-        );
-        assert!(
-            ss.dict
-                .word_by_t9
-                .get("744542688")
-                .map_or(false, |l| l
-                    .iter()
-                    .any(|(wi, _)| ss.dict.word_pool[*wi as usize] == "实际凹凸")),
-            "dict.word_by_t9[744542688] 应含 实际凹凸"
-        );
+                .map_or(false, |l| {
+                    l.iter()
+                        .any(|(wi, _)| ss.dict.word_pool[*wi as usize] == w)
+                })
+        };
+        assert!(!has("是机好图"), "错读词不应进入 dict.word_by_t9[744542688]");
+        assert!(has("实际凹凸"), "dict.word_by_t9[744542688] 应含 实际凹凸");
     }
 
     /// 无人深空（wu ren shen kong = 9873674365664）九键自学习必须可记录并在

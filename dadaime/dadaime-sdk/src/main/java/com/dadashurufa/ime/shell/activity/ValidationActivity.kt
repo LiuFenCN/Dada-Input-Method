@@ -21,6 +21,22 @@ import java.lang.reflect.Method
 class ValidationActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val benchModel = intent?.getStringExtra("model_bench")
+        if (!benchModel.isNullOrEmpty()) {
+            // 真机语义模型 benchmark：不跑键盘回归，只加载模型/分词器并跑相似度与延迟。
+            Thread {
+                try {
+                    val res = com.dadashurufa.ime.engine.OnnxRuntimeBridge.runBenchmark(applicationContext, benchModel)
+                    android.util.Log.i("ModelBench", "RESULT $benchModel $res")
+                } catch (e: Throwable) {
+                    android.util.Log.e("ModelBench", "CRASH ${e.javaClass.simpleName}: ${e.message}")
+                }
+            }.start()
+            // Theme.NoDisplay 的 Activity 必须在 onResume 前 finish，否则系统会主动抛异常并杀进程；
+            // 后台线程在进程内继续跑 benchmark，结果落盘到 Android/data/.../files/bench。
+            finish()
+            return
+        }
         try {
             runValidation()
         } catch (e: Throwable) {

@@ -107,6 +107,34 @@ impl FuzzyConfig {
         }
     }
 
+    /// 安卓端默认推荐子集：只保留最常用的平舌/翘舌、n/l、前后鼻音；
+    /// 关闭 g/k、h/f、r/l 以及 an/ai、eng/ong、ian/iang、on/ong、uan/uang、
+    /// un/ong、un/iong、hui/fei、huang/wang 这些跨韵母/高歧义规则，避免全开时
+    /// 候选爆炸（例如 436426 被拆成 he|nian）。
+    pub fn recommended() -> Self {
+        Self {
+            z_zh: true,
+            c_ch: true,
+            s_sh: true,
+            g_k: false,
+            h_f: false,
+            n_l: true,
+            r_l: false,
+            an_ang: true,
+            en_eng: true,
+            in_ing: true,
+            an_ai: false,
+            eng_ong: false,
+            ian_iang: false,
+            on_ong: false,
+            uan_uang: false,
+            un_ong: false,
+            un_iong: false,
+            hui_fei: false,
+            huang_wang: false,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.z_zh
             && !self.c_ch
@@ -341,9 +369,21 @@ fn pin_prefix_words(
             }
         }
     }
-    // 插到最前（句首词优先）
+    // 插到最前（句首词优先）。
+    // 【v414】若候选首位已是覆盖全部已解析音节的整句（今年的冬天），前缀子词
+    // （今年/冬天）只能排在整句之后，不能把它顶下首位；否则尾字母残键一出现，
+    // 整句候选就"丢"成子词。
+    let lead_is_full_sentence = sylls.len() >= 2
+        && cands
+            .first()
+            .map(|(w, _)| {
+                let n = w.chars().count();
+                n >= sylls.len() && w.chars().all(|c| !c.is_ascii())
+            })
+            .unwrap_or(false);
+    let base = if lead_is_full_sentence { 1 } else { 0 };
     for (i, (w, wt)) in pins.into_iter().enumerate() {
-        cands.insert(i, (w, wt));
+        cands.insert((base + i).min(cands.len()), (w, wt));
     }
 }
 
@@ -603,8 +643,8 @@ pub fn sentence_candidates(
 
 /// 常用字：组句时优先（你/我/他…），避免 泥/呢 顶掉 你
 fn is_common_char(c: &str) -> bool {
-    const COMMON: [char; 15] = [
-        '我', '你', '他', '她', '它', '的', '了', '是', '在', '有', '真', '吃', '什', '么', '们',
+    const COMMON: [char; 16] = [
+        '我', '你', '他', '她', '它', '的', '了', '是', '在', '有', '真', '吃', '什', '么', '们', '饿',
     ];
     c.chars().next().map(|ch| COMMON.contains(&ch)).unwrap_or(false)
 }
@@ -920,9 +960,15 @@ pub fn best_cover_segments(raw: &str, dict: &Dict) -> Vec<String> {
                 }
             }
         }
-        // 单音节字（2..6）：完整音节优先（dian > di+an）
-        for l in 2..=(n - i).min(6) {
+        // 单音节字（1..6）：完整音节优先（dian > di+an）。
+        // 1 字母音节只认真实存在的 a/o/e（啊/哦/饿），不能把 n/m 等成音节辅音
+        // 当单字切进来；但 a/o/e 必须保留，否则句尾「饿了(e|le)」这类合法音节
+        // 会让 DP 走不到串尾，整句被截断成「…是不是」并丢掉后面的词。
+        for l in 1..=(n - i).min(6) {
             let sub: String = b[i..i + l].iter().collect();
+            if l == 1 && !matches!(sub.as_str(), "a" | "o" | "e") {
+                continue;
+            }
             if let Some(chars) = dict.char_by_syll.get(sub.as_str()) {
                 if let Some((c, wt)) = pick_syll_char(chars) {
                     let common = if is_common_char(c) { 150 } else { 0 };
@@ -1206,6 +1252,18 @@ pub(crate) fn split_syllable_count(s: &str, dict: &Dict) -> Option<usize> {
 /// （`english_literal`）时传 true —— 那种串已被判成可能是英文词，只有"换一下就是一个
 /// 完整音节"这种强证据才足以翻案：`zhaung`→`zhuang`（`zh` 开头的单音节基本只可能是
 /// 中文），而 `diana`→`dain a`（2 音节）不足以否定它是一个英文名字。
+/// 未解析尾巴本身还是某个合法拼音音节的前缀（如正在输入 `...e l` 准备打
+/// `le/la/li`）时，说明用户只是打字到一半，不是打错换位；此时绝不能走
+/// best_adjacent_swap 把尾字母吞进纠正结果（否则组字区会少一个 `l`）。
+fn remainder_is_syllable_prefix(rem: &str, dict: &Dict) -> bool {
+    if rem.is_empty() {
+        return false;
+    }
+    dict.char_by_syll
+        .keys()
+        .any(|k| k.len() > rem.len() && k.starts_with(rem))
+}
+
 fn best_adjacent_swap(input: &str, dict: &Dict, single_only: bool) -> Option<String> {
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
@@ -2141,7 +2199,13 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
             fixed = Some(f);
         }
     }
-    if fixed.is_none() && !en_hit && !typing_english && full.chars().count() >= 4 {
+    if !full_match
+        && !remainder_is_syllable_prefix(&remainder, dict)
+        && fixed.is_none()
+        && !en_hit
+        && !typing_english
+        && full.chars().count() >= 4
+    {
         if let Some(f) = best_adjacent_swap(&full, dict, english_literal) {
             fixed = Some(f);
             by_swap = true;
@@ -2234,6 +2298,33 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                         composition.truncate(cut);
                         remainder.clear();
                     }
+                }
+            }
+        }
+    }
+
+    // 【全键/14键/双拼共用】长句首位之后给出首位自身的拆分纠错变体（只改一个字），
+    // 让用户只修一处错字，不必重锁拼音或整句重打。只在完整切分且首位为中文长句时启用。
+    if full_match && sylls_pinyin.len() >= 3 {
+        if let Some((base, _)) = candidates.first().cloned() {
+            let is_cjk = base.chars().count() == sylls_pinyin.len()
+                && base.chars().all(|c| !c.is_ascii());
+            if is_cjk {
+                let edits = local_edit_variants(dict, &base, &sylls_pinyin, &[], 6);
+                if !edits.is_empty() {
+                    let mut merged: Vec<(String, u64)> = Vec::with_capacity(candidates.len() + edits.len());
+                    merged.push(candidates[0].clone());
+                    for e in edits {
+                        if !merged.iter().any(|(w, _)| w == &e.0) {
+                            merged.push(e);
+                        }
+                    }
+                    for (w, wt) in candidates.iter().skip(1) {
+                        if !merged.iter().any(|(x, _)| x == w) {
+                            merged.push((w.clone(), *wt));
+                        }
+                    }
+                    candidates = merged;
                 }
             }
         }
@@ -2350,7 +2441,152 @@ fn t9_key_letters(d: char) -> &'static [&'static str] {
     }
 }
 
+/// 两个字是否能组成词典里真实存在的双字词（按 `word_to_pinyin` 判定）。
+fn pair_is_dict_word(dict: &Dict, a: char, b: char) -> bool {
+    let mut pair = String::with_capacity(8);
+    pair.push(a);
+    pair.push(b);
+    dict.word_to_pinyin.contains_key(&pair)
+}
+
+/// 九键整句 Viterbi 的相邻单字衔接分：
+/// - 两字能组成真实双字词：奖励（让「想让 / 中尉 / 知道」压过任意拼字）；
+/// - 字间共现表里有记录：轻微奖励；
+/// - 既不是词也没有共现：惩罚（压掉「像让 / 中为 / 中看」这类无意义拼凑）。
+fn t9_pair_transition_score(dict: &Dict, prev: char, cur: char) -> f64 {
+    if pair_is_dict_word(dict, prev, cur) {
+        3.2
+    } else {
+        let a = dict.assoc_score(prev, cur);
+        if a > 0 { 1.0 } else { -6.0 }
+    }
+}
+
 /// 唯一化汉字候选（按已排序的词频，保留首次出现）
+/// 首位整句的「拆分纠错」候选：长句里只错了一个字或一个词时，用户不必
+/// 重新锁拼音，直接在候选栏选纠正后的整句。
+///
+/// 生成两类同长度变体：
+/// 1) 词级：按 Viterbi 路径把首位切成词，把其中某一个词换成同九键码的其它词
+///    （如「会徽测试通过」→「回归测试通过」）；
+/// 2) 字级：按当前 active 读音，把某一位置的字换成同音字（如「回贵测试通过」→「回归…」）。
+/// 只插在首位之后，最多 `limit` 条，不替换原有候选。
+fn local_edit_variants(
+    dict: &Dict,
+    base: &str,
+    active: &[String],
+    path: &[(String, u64)],
+    limit: usize,
+) -> Vec<(String, u64)> {
+    if limit == 0 || base.chars().count() < 3 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = base.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(base.to_string());
+
+    // 1) 词级换词：用路径覆盖的段拼出原词的九键码，再到同码桶里找替代词。
+    if path.len() >= 2 {
+        let path_ok = path.iter().map(|(w, _)| w.chars().count()).sum::<usize>() == n
+            && active.len() == n;
+        if path_ok {
+            let mut pos = 0usize;
+            for (token, _) in path {
+                let wlen = token.chars().count();
+                if wlen == 0 || pos + wlen > n {
+                    break;
+                }
+                // 叠词（看看/想想）不参与整词替换：同码桶里的「姥姥/牢牢」等叠词
+                // 替换进句子会变成“你姥姥”这类与原句无关的噪声候选。
+                let mut tchars = token.chars();
+                if let Some(first_tc) = tchars.next() {
+                    if wlen >= 2 && tchars.all(|c| c == first_tc) {
+                        pos += wlen;
+                        continue;
+                    }
+                }
+                let key: String = active[pos..pos + wlen].iter().map(|s| {
+                    dict.syll_to_t9.get(s.as_str()).map(|x| x.as_str()).unwrap_or("")
+                }).collect();
+                if !key.is_empty() {
+                    if let Some(list) = dict.word_by_t9.get(&key) {
+                        let mut per_token = 0usize;
+                        for (wi, wt) in list.iter().take(16) {
+                            if dict.colloc_words.contains(wi) {
+                                continue;
+                            }
+                            let alt = &dict.word_pool[*wi as usize];
+                            if alt == token || alt.chars().count() != wlen {
+                                continue;
+                            }
+                            let mut cand = String::with_capacity(base.len() + 8);
+                            cand.extend(chars[..pos].iter());
+                            cand.push_str(alt);
+                            cand.extend(chars[pos + wlen..].iter());
+                            if seen.insert(cand.clone()) {
+                                out.push((cand, wt.saturating_mul(4)));
+                                per_token += 1;
+                            }
+                            // 每个词位最多取 2 条，避免整列都被最后一个词的变体占满
+                            if per_token >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos += wlen;
+            }
+        }
+    }
+
+    // 2) 字级同音替换：保留其余字不变，只改一个位置。
+    if active.len() == n && out.len() < limit {
+        for i in 0..n {
+            let Some(list) = dict.char_by_syll.get(&active[i]) else {
+                continue;
+            };
+            let orig = chars[i];
+            let mut per_pos = 0usize;
+            for (ch, w) in list.iter().take(12) {
+                let mut it = ch.chars();
+                let Some(c) = it.next() else { continue };
+                if c == orig || it.next().is_some() {
+                    continue;
+                }
+                // 只接受与相邻字能成词/有共现的替换：避免把「想看」改成
+                // 「想牢 / 想姥」这类只同音、却不成词的拼凑变体。
+                let left_ok = i > 0 && {
+                    let l = chars[i - 1];
+                    pair_is_dict_word(dict, l, c) || dict.assoc_score(l, c) > 0
+                };
+                let right_ok = i + 1 < n && {
+                    let r = chars[i + 1];
+                    pair_is_dict_word(dict, c, r) || dict.assoc_score(c, r) > 0
+                };
+                if !left_ok && !right_ok {
+                    continue;
+                }
+                let mut cand = String::with_capacity(base.len() + 4);
+                cand.extend(chars[..i].iter());
+                cand.push(c);
+                cand.extend(chars[i + 1..].iter());
+                if seen.insert(cand.clone()) {
+                    out.push((cand, *w));
+                    per_pos += 1;
+                }
+                // 每个位置最多取 2 条，保证整句各段都有可替换项
+                if per_pos >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
 fn unique_chars(mut v: Vec<(String, u64)>) -> Vec<(String, u64)> {
     let mut seen = std::collections::HashSet::new();
     v.retain(|(c, _)| seen.insert(c.clone()));
@@ -2455,7 +2691,31 @@ fn repeated_syll_candidates(sylls: &[String], remainder: &str, dict: &Dict) -> V
 /// 这不影响整词候选（整词按完整数字串在 word_by_t9 查表），仅影响顶部拼音串显示与左栏分段。
 /// 左栏"按段并排展示所有拼音备选"由 Kotlin 侧实现，本函数只负责切分。
 pub fn split_t9(digits: &str, dict: &Dict) -> (Vec<String>, String) {
+    split_t9_with_rhythm(digits, dict, &[])
+}
+
+/// 词感知切分 + 可选的「用户节奏停顿边界」软提示。
+///
+/// `rhythm_marks` 是数字串里**停顿后下一键到来前**的边界位置（1..len），
+/// 表示用户在这一位之后有过明显停顿。它只作为切分打分的软信号：跨过该边界的
+/// 单字/词边会被扣一个固定小罚分，但真正的强词仍可压过它；`marks` 为空时与旧版
+/// `split_t9` 完全一致（包括整串精确命中词库读音的快速路径）。
+pub fn split_t9_with_rhythm(
+    digits: &str,
+    dict: &Dict,
+    rhythm_marks: &[usize],
+) -> (Vec<String>, String) {
     let n = digits.len();
+    let marks: Vec<usize> = {
+        let mut m: Vec<usize> = rhythm_marks
+            .iter()
+            .copied()
+            .filter(|&p| p > 0 && p < n)
+            .collect();
+        m.sort_unstable();
+        m.dedup();
+        m
+    };
     // 【v282】整串精确命中词库时，优先采用**最高频那个词的真实读音切分**。
     //
     // 下面的「最少段数」启发式只看音节合法性，不知道词库：424242 会被切成
@@ -2467,84 +2727,378 @@ pub fn split_t9(digits: &str, dict: &Dict) -> (Vec<String>, String) {
     // 整串精确命中意味着这串数字完整对应某个词的全部读音，用户按了那么多键
     // 多半就是要这个词，它的读音就是最可靠的切分依据。
     // 跳过搭配词：它们不进候选（见 Dict::colloc_words），拿它们定切分会误导。
-    if let Some(list) = dict.word_by_t9.get(digits) {
-        if let Some((wi, _)) = list
-            .iter()
-            .find(|(wi, _)| !dict.colloc_words.contains(wi))
-        {
-            if let Some((py, _)) = dict.word_to_pinyin.get(&dict.word_pool[*wi as usize]) {
-                let syls: Vec<&str> = py.split_whitespace().collect();
-                if !syls.is_empty()
-                    && syls.iter().all(|s| dict.syll_to_t9.contains_key(*s))
-                {
-                    let keys: Vec<String> = syls
-                        .iter()
-                        .map(|s| dict.syll_to_t9[*s].clone())
-                        .collect();
-                    // 校验：各音节九键码拼起来必须正好等于整串（防止读音表与
-                    // 数字索引不一致时给出错切分，那样比原启发式更糟）
-                    if keys.concat() == digits {
-                        return (keys, String::new());
+    if marks.is_empty() {
+        if let Some(list) = dict.word_by_t9.get(digits) {
+            if let Some((wi, _)) = list
+                .iter()
+                .find(|(wi, _)| !dict.colloc_words.contains(wi))
+            {
+                if let Some((py, _)) = dict.word_to_pinyin.get(&dict.word_pool[*wi as usize]) {
+                    let syls: Vec<&str> = py.split_whitespace().collect();
+                    if !syls.is_empty()
+                        && syls.iter().all(|s| dict.syll_to_t9.contains_key(*s))
+                    {
+                        let keys: Vec<String> = syls
+                            .iter()
+                            .map(|s| dict.syll_to_t9[*s].clone())
+                            .collect();
+                        // 校验：各音节九键码拼起来必须正好等于整串（防止读音表与
+                        // 数字索引不一致时给出错切分，那样比原启发式更糟）
+                        if keys.concat() == digits {
+                            return (keys, String::new());
+                        }
                     }
                 }
             }
         }
     }
-    // best[i] = (到达位置 i 的最少段数, 各段长度序列)。偏好：段数更少；段数相同则
-    // 段长序列按「前面段更短」优先（lex_lt）。这能在歧义处选对音节边界：
-    // 例如 "9694432642"(wozhidaoha) 在 段数同为 4 时，[96,944,326,42](dao+ha) 优于
-    // [96,944,3264,2](fang+a)——后者把 "3264" 误并成 fang，下游组词拼不出「我知道哈」。
-    // 而 er|gou 这类需要左栏选 er 的场景，由 decode_t9_core 的「延展音节 alts」补全，
-    // 不依赖本函数把 37 强行合并成一段。
-    let mut best: Vec<Option<(usize, Vec<usize>)>> = vec![None; n + 1];
-    best[0] = Some((0, Vec::new()));
+    split_t9_word_aware(digits, dict, &marks)
+}
+
+/// 数字串九键切分的词感知 DP。
+///
+/// 旧实现只按「音节合法 + 段数最少」贪心切分，遇到跨词边界的同码数字就会
+/// 把已经成词的前缀拆坏：
+///   `... tian qi` 输入到 `842674` 时能组成「天气」；再按一个 `2` 变成
+///   `8426742`，旧切分会把 `742` 并成 `sha`，首位从「天气」翻成「天杀」，
+///   用户正在打的「天气不错」被反复打断。
+///
+/// 这里改为在数字串上直接做 token 级 DP：
+///  - 单音节边：合法音节（char_by_t9 最高频字权重）；
+///  - 多音节词边：word_by_t9 命中且读音/字数严格匹配（与 t9_compose 同一套
+///    词频 + token 惩罚打分）；
+///  - 尾音节未完成：如果当前已完整解析的前缀里已经成词，而后面的剩余数字
+///    只是某个更长音节的前缀，且强行把剩余数字并成完整音节会破坏该词
+///    （即该前缀边界不在完整路径上），则保留已成的词，把尾部交给 pending。
+///  这样「天气」+ 未完成 `2` 不会被重新切回 `tian sha`；单独输入 `742`
+///  没有已成词前缀，仍保持 `sha` 的原有行为。
+fn split_t9_word_aware(digits: &str, dict: &Dict, rhythm_marks: &[usize]) -> (Vec<String>, String) {
+    let n = digits.len();
+    if n == 0 {
+        return (Vec::new(), String::new());
+    }
+    const TOKEN_PENALTY: f64 = 22.5;
+    const MAX_WORD_SYL: usize = 8;
+    const MAX_WORD_BRANCH: usize = 20;
+    const MAX_WORD_DIGITS: usize = 48;
+    const PENDING_SAVE_PENALTY: f64 = 1.5;
+    // 切分边跨过用户的明显停顿边界时的软罚分（对数分数量纲）。
+    // 只用于打破接近的歧义，不推翻高置信整词（用户节奏介入必须克制）。
+    const RHYTHM_CROSS_PENALTY: f64 = 2.5;
+    let rhythm_penalty = |i: usize, j: usize| -> f64 {
+        if rhythm_marks.iter().any(|&m| m > i && m < j) {
+            RHYTHM_CROSS_PENALTY
+        } else {
+            0.0
+        }
+    };
+
+    // 每个数字位置出发的合法单音节边（终点 + 该音节最高频字权重）。
+    let mut syll_edges: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for i in 0..n {
-        let cur = match &best[i] {
-            Some(c) => c.clone(),
-            None => continue,
-        };
         let max_l = std::cmp::min(6, n - i);
         for l in 1..=max_l {
             let seg = &digits[i..i + l];
-            if dict.syll_by_t9.contains_key(seg) {
-                let mut lens = cur.1.clone();
-                lens.push(l);
-                let cand = (cur.0 + 1, lens);
-                let better = match &best[i + l] {
-                    None => true,
-                    Some(b) => cand.0 < b.0 || (cand.0 == b.0 && lex_lt(&cand.1, &b.1)),
-                };
-                if better {
-                    best[i + l] = Some(cand);
+            let valid = dict
+                .syll_by_t9
+                .get(seg)
+                .map_or(false, |v| !v.is_empty());
+            if !valid {
+                continue;
+            }
+            // 单音节边权重只看「语料/字形频率」，不能直接使用自学习分层标记
+            // （USER_TIER=1e9, 实际是偏好排序标记而不是真实词频）。真机用户词库
+            // 里只要学过任意单字（如「这/好/是」），char_by_t9 的权重就会变成
+            // ~1e9，压过所有多字词边，DP 会退回逐字切分（实测手机端
+            // `...943|548|426...` 把「这里/天气」拆成「这就/好/是」）。
+            // 这里把用户分层权重视作温和偏好（≤1e6），并取该段最高字频候选，
+            // 保证词边（这里/天气）在数字串上仍能胜出。
+            let split_char_w = |w: u64| -> f64 {
+                if crate::decoder::user_dict::user_learn_count(w).is_some() {
+                    let n = crate::decoder::user_dict::user_learn_count(w).unwrap_or(0) as f64;
+                    (500_000.0 + 20_000.0 * n.min(50.0)).min(1_000_000.0)
+                } else {
+                    w as f64
+                }
+            };
+            let w = dict
+                .char_by_t9
+                .get(seg)
+                .and_then(|l| {
+                    l.iter()
+                        .take(12)
+                        .map(|(_, w)| split_char_w(*w))
+                        .fold(None, |acc: Option<f64>, x| Some(acc.map_or(x, |a| a.max(x))))
+                })
+                .or_else(|| {
+                    dict.syll_by_t9.get(seg).and_then(|sylls| {
+                        sylls
+                            .iter()
+                            .filter_map(|s| {
+                                dict.char_by_syll.get(s.as_str()).and_then(|c| {
+                                    c.iter()
+                                        .take(12)
+                                        .map(|(_, w)| split_char_w(*w))
+                                        .fold(None, |acc: Option<f64>, x| {
+                                            Some(acc.map_or(x, |a| a.max(x)))
+                                        })
+                                })
+                            })
+                            .fold(None, |acc: Option<f64>, x| {
+                                Some(acc.map_or(x, |a| a.max(x)))
+                            })
+                    })
+                })
+                .unwrap_or(1.0)
+                .max(1.0);
+            syll_edges[i].push((i + l, w));
+        }
+    }
+
+    let mut best: Vec<f64> = vec![f64::NEG_INFINITY; n + 1];
+    let mut prev: Vec<Option<usize>> = vec![None; n + 1];
+    // Some(wi) 表示这一步是多音节词典词边（wi 为 word_pool 下标）；None 是单音节边。
+    let mut prev_word: Vec<Option<u32>> = vec![None; n + 1];
+    let mut has_word: Vec<bool> = vec![false; n + 1];
+    best[0] = 0.0;
+
+    for i in 0..n {
+        if !best[i].is_finite() {
+            continue;
+        }
+        // 1) 单音节边（始终可用，作为词边的兜底）。
+        for &(j, w) in &syll_edges[i] {
+            let score = best[i] + w.ln().max(0.0) - TOKEN_PENALTY - rhythm_penalty(i, j);
+            if score > best[j] + 1e-9 {
+                best[j] = score;
+                prev[j] = Some(i);
+                prev_word[j] = None;
+                has_word[j] = has_word[i];
+            }
+        }
+        // 2) 多音节词边：从 i 向后枚举所有可能的数字终点，查 word_by_t9。
+        //    词表里的 key 本身就是各音节九键码拼接；这里再校验字数/读音拼回的数字
+        //    与切片完全一致，避免词表脏数据（如 8 字挂 15 段读音）影响切分。
+        let max_j = std::cmp::min(n, i + MAX_WORD_DIGITS);
+        for j in (i + 1)..=max_j {
+            let key = &digits[i..j];
+            let Some(list) = dict.word_by_t9.get(key) else { continue };
+            let mut edge_best: Option<(f64, u32)> = None;
+            for (wi, ww) in list.iter().take(MAX_WORD_BRANCH) {
+                if dict.colloc_words.contains(wi) {
+                    continue;
+                }
+                let text = &dict.word_pool[*wi as usize];
+                let n_chars = text.chars().count();
+                if n_chars < 2 || n_chars > MAX_WORD_SYL {
+                    continue;
+                }
+                let Some((py, _)) = dict.word_to_pinyin.get(text) else { continue };
+                let sylls: Vec<&str> = py.split_whitespace().collect();
+                if sylls.len() != n_chars {
+                    continue;
+                }
+                let mut off = 0usize;
+                let mut py_ok = true;
+                for s in &sylls {
+                    let Some(k) = dict.syll_to_t9.get(*s) else {
+                        py_ok = false;
+                        break;
+                    };
+                    if off + k.len() > key.len() || !key[off..].starts_with(k.as_str()) {
+                        py_ok = false;
+                        break;
+                    }
+                    off += k.len();
+                }
+                if !py_ok || off != key.len() {
+                    continue;
+                }
+                if dict.learned_only.contains(text)
+                    && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0)
+                        < LEARN_SEG_MIN_PICKS
+                {
+                    continue;
+                }
+                let eff = t9_eff_freq(dict.static_weight.get(wi).copied(), *ww).max(1.0);
+                let score = best[i] + eff.ln() - TOKEN_PENALTY - rhythm_penalty(i, j);
+                if edge_best.map_or(true, |(bs, _)| score > bs) {
+                    edge_best = Some((score, *wi));
+                }
+            }
+            if let Some((score, wi)) = edge_best {
+                if score > best[j] + 1e-9 {
+                    best[j] = score;
+                    prev[j] = Some(i);
+                    prev_word[j] = Some(wi);
+                    has_word[j] = true; // 多音节词边本身即已组词
                 }
             }
         }
     }
-    // 取最长可达 end：从 n 往回第一个 best 非空（避免尾段不可达时截断）
-    let mut end = n;
-    while end > 0 && best[end].is_none() {
-        end -= 1;
-    }
-    let lens: Vec<usize> = best[end].as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
-    let mut sylls = Vec::new();
-    let mut pos = 0;
-    for l in lens {
-        sylls.push(digits[pos..pos + l].to_string());
-        pos += l;
-    }
-    (sylls, digits[end..].to_string())
-}
 
-/// 段长序列按「前面段更短」优先（lexicographic less，元素越小越优，等长比较）。
-/// 用于 split_t9 的段数相同 tie-break，使音节边界选对（dao+ha 优于 fang+a）。
-fn lex_lt(a: &[usize], b: &[usize]) -> bool {
-    let k = a.len().min(b.len());
-    for i in 0..k {
-        if a[i] != b[i] {
-            return a[i] < b[i];
+    let reconstruct = |end: usize| -> Vec<String> {
+        let mut parts_rev: Vec<String> = Vec::new();
+        let mut idx = end;
+        while idx > 0 {
+            let Some(start) = prev[idx] else { break };
+            let seg = &digits[start..idx];
+            if let Some(wi) = prev_word[idx] {
+                let text = &dict.word_pool[wi as usize];
+                if let Some((py, _)) = dict.word_to_pinyin.get(text) {
+                    let keys: Vec<String> = py
+                        .split_whitespace()
+                        .filter_map(|s| dict.syll_to_t9.get(s).cloned())
+                        .collect();
+                    if !keys.is_empty() && keys.concat() == seg {
+                        for k in keys.into_iter().rev() {
+                            parts_rev.push(k);
+                        }
+                        idx = start;
+                        continue;
+                    }
+                }
+            }
+            parts_rev.push(seg.to_string());
+            idx = start;
+        }
+        parts_rev.reverse();
+        parts_rev
+    };
+
+    // 整串无法完整解析：沿用旧行为，取最长的可达前缀，剩余原样作为 pending。
+    if !best[n].is_finite() {
+        let mut end = n;
+        while end > 0 && !best[end].is_finite() {
+            end -= 1;
+        }
+        if end == 0 {
+            return (Vec::new(), digits.to_string());
+        }
+        return (reconstruct(end), digits[end..].to_string());
+    }
+
+    // 完整路径上的 token 边界与多音节词覆盖区；用于判断把尾部当作 pending
+    // 是否会拆掉完整路径里已经成好的词，或破坏完整路径已保留的词。
+    let path_tokens = |end: usize| -> Vec<(usize, usize, bool)> {
+        let mut toks: Vec<(usize, usize, bool)> = Vec::new();
+        let mut idx = end;
+        while idx > 0 {
+            let Some(start) = prev[idx] else { break };
+            toks.push((start, idx, prev_word[idx].is_some()));
+            idx = start;
+        }
+        toks.reverse();
+        toks
+    };
+    let complete_tokens = path_tokens(n);
+    let mut on_complete_path = vec![false; n + 1];
+    let mut in_complete_word = vec![false; n + 1];
+    let mut complete_word_spans: Vec<(usize, usize)> = Vec::new();
+    {
+        on_complete_path[n] = true;
+        for &(s, e, is_word) in &complete_tokens {
+            if is_word {
+                complete_word_spans.push((s, e));
+                let mut p = s + 1;
+                while p < e {
+                    if p <= n {
+                        in_complete_word[p] = true;
+                    }
+                    p += 1;
+                }
+            }
+            on_complete_path[s] = true;
+            on_complete_path[e] = true;
         }
     }
-    a.len() < b.len()
+
+    // 仅当完整路径尾部出现「相邻两个单字音节同数字码」的重复（如 天气不 28|28
+    // 正在打「不错」的第二个 28），才把尾部改成 pending，避免显示「不不」。
+    // 其余情况一律保留完整路径：`... dou 436` 本身就是完整的 hen，不能因为
+    // 43=he 频率更高就被切成 he+n，再在追加 426 时被重分成 geng|a / he|nian。
+    let last_tok = complete_tokens.last().copied();
+    let duplicate_single_tail = {
+        if complete_tokens.len() >= 2 {
+            let a = complete_tokens[complete_tokens.len() - 1];
+            let b = complete_tokens[complete_tokens.len() - 2];
+            !a.2 && !b.2 && &digits[a.0..a.1] == &digits[b.0..b.1]
+        } else {
+            false
+        }
+    };
+    // 只有「完整多字词结尾 + 后续 pending」或「相邻同码单字」才改走 pending；
+    // 其余一律保留完整路径，避免把 hen(436) 从中间/开头切走再被重分成 geng|a / he|nian。
+    {
+        for i in (1..n).rev() {
+            let suffix = &digits[i..];
+            if suffix.len() > 5 || !best[i].is_finite() {
+                continue;
+            }
+            // 只有两种情况允许把尾部改成 pending：
+            //  • 相邻两个单字同码（避免「不不」）；
+            //  • 前 i 位自身的最优路径已经形成一个完整多字词，且尾部紧接在词后或紧跟
+            //    该词的单字后（如 我们这里「天气」+2 / 「天气」+「不」+2），并且
+            //    suffix 本身还不是一个完整音节（否则 436=hen 这种完整音节不能退成 pending）。
+            let pending_tokens = path_tokens(i);
+            // 单键数字（如 2）一定还没按完一个音节，不算完整音节；只有 >=2 位且
+            // 命中 syll_by_t9 才算完整音节（如 436=hen），这种完整音节不能退成 pending。
+            let suffix_is_complete_syllable = suffix.len() > 1 && dict.syll_by_t9.contains_key(suffix);
+            let word_tail_boundary = if suffix_is_complete_syllable {
+                false
+            } else if let Some(last) = pending_tokens.last().copied() {
+                let last_is_word = last.2 && last.1 == i;
+                let prev_word_attached = pending_tokens.len() >= 2 && {
+                    let prev = pending_tokens[pending_tokens.len() - 2];
+                    prev.2 && prev.1 == last.0
+                };
+                last_is_word || prev_word_attached
+            } else {
+                false
+            };
+            if !duplicate_single_tail && !word_tail_boundary {
+                continue;
+            }
+            // 必须是某个合法音节的严格前缀（尾部还没按完）。
+            let is_strict_prefix = dict
+                .syll_by_t9
+                .keys()
+                .any(|k| k.len() > suffix.len() && k.starts_with(suffix));
+            if !is_strict_prefix {
+                continue;
+            }
+            if !has_word[i] {
+                continue;
+            }
+            if in_complete_word[i] {
+                break;
+            }
+            if on_complete_path[i] {
+                let last_is_word = prev_word[i].is_some();
+                if last_is_word {
+                    break;
+                }
+                let next_is_single_char_to_end = complete_tokens
+                    .iter()
+                    .find(|&&(s, _, _)| s == i)
+                    .map_or(false, |&(_, e, w)| !w && e == n);
+                if !next_is_single_char_to_end {
+                    break;
+                }
+            }
+            let loses_complete_word = complete_word_spans
+                .iter()
+                .any(|&(ws, we)| we <= i && !pending_tokens.iter().any(|&(s, e, w)| w && s == ws && e == we));
+            if loses_complete_word {
+                continue;
+            }
+            if best[i] - PENDING_SAVE_PENALTY > best[n] {
+                return (reconstruct(i), suffix.to_string());
+            }
+        }
+    }
+
+    (reconstruct(n), String::new())
 }
 
 /// 按【显式分段】重切分解码：左栏点选短音/单字母时，把整串按新的分段序列重解码
@@ -3458,7 +4012,210 @@ pub fn eff_weight_pub(dict: &Dict, wi: u32, stored: u64) -> u64 {
     eff_weight(dict, wi, stored)
 }
 
-fn t9_compose(sylls: &[String], dict: &Dict) -> (String, Vec<(String, u64)>, f64) {
+/// 候选字/词是否服从左侧已锁定的前缀拼音（二次确认/改音后整句必须仍符合该读音）。
+fn char_matches_forced(dict: &Dict, ch: &str, forced: &str) -> bool {
+    // 空串=该段未锁定，不限制（支持只改句子中间某一段读音，前后段仍自由组句）。
+    if forced.is_empty() {
+        return true;
+    }
+    let Some(c) = ch.chars().next() else { return false };
+    if ch.chars().nth(1).is_some() {
+        return true;
+    }
+    dict.char_readings
+        .get(&c)
+        .map_or(false, |rs| rs.iter().any(|r| syll_equiv(dict, forced, r)))
+}
+
+/// 单字能否作为某个九键数字段的【完整音节】候选。
+///
+/// `char_by_t9` 会被自学习写入单键/前缀候选（例如 `T 4 哈 1` 把「哈」挂到
+/// 键 4 下，或误选导致 `T 74 是 3`），这些只适合单键/未完成 prefix 候选；
+/// 整句 Viterbi 的每个段都已切分为完整音节，必须核对这个字确实有读音的
+/// T9 编码【精确等于】该段（不走模糊音等价）：手机端模糊音全开时，`shi`
+/// (744) 经 sh→s 会误配成 `si`(74) 的两键段，让「是」混进 74 位，把
+/// 「天气」挤成「天是」并污染整句读音锚点；整句对齐必须先保证数字段长度
+/// 与真实读音 T9 一致，模糊音只用于单键/前缀候选与显式选音。
+fn char_matches_t9_segment(dict: &Dict, ch: &str, seg: &str) -> bool {
+    let Some(c) = ch.chars().next() else { return false };
+    if ch.chars().nth(1).is_some() {
+        return true;
+    }
+    let Some(rs) = dict.char_readings.get(&c) else { return false };
+    rs.iter().any(|r| {
+        dict.syll_to_t9
+            .get(r.as_str())
+            .map_or(false, |k| k == seg)
+    })
+}
+
+fn word_matches_forced_prefix(dict: &Dict, text: &str, start: usize, forced: &[String]) -> bool {
+    if start >= forced.len() {
+        return true;
+    }
+    let Some((py, _)) = dict.word_to_pinyin.get(text) else { return false };
+    let sylls: Vec<&str> = py.split_whitespace().collect();
+    for (j, f) in forced[start..].iter().enumerate() {
+        if j >= sylls.len() {
+            break;
+        }
+        if f.is_empty() {
+            continue;
+        }
+        if !syll_equiv(dict, f, sylls[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 候选文本整体是否服从当前每段 active 读音。词典词按词拼音校验前缀段；
+/// 合成整句（无词拼音记录）逐字用单字读音集合校验，避免跨读音同数字键句子混入。
+fn text_chars_conform_active(dict: &Dict, text: &str, active: &[String]) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || chars.len() > active.len() {
+        return false;
+    }
+    chars.iter().enumerate().all(|(i, ch)| {
+        let s = ch.to_string();
+        if s.chars().count() != 1 {
+            return true;
+        }
+        dict.char_readings
+            .get(ch)
+            .map_or(true, |rs| rs.is_empty() || rs.iter().any(|r| syll_equiv(dict, &active[i], r) || syll_equiv(dict, r, &active[i])))
+    })
+}
+
+/// 手动改音（含句中任意一段）后的整句约束：锁定段必须服从强制读音；未锁定段
+/// 只要求单字读音的九键数字等于当前数字段，允许同键不同音（hou/gou 同为 468）
+/// 交给句级 LM 按语境选择，而不是被自动路径的默认音锁死。
+fn text_conforms_segment_constraints(
+    dict: &Dict,
+    text: &str,
+    sylls: &[String],
+    seg_forced: &[String],
+) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || chars.len() > sylls.len() {
+        return false;
+    }
+    chars.iter().enumerate().all(|(i, ch)| {
+        let Some(rs) = dict.char_readings.get(ch) else { return true };
+        if rs.is_empty() {
+            return true;
+        }
+        let seg = sylls.get(i).map(String::as_str).unwrap_or("");
+        let forced = seg_forced.get(i).map(String::as_str).unwrap_or("");
+        rs.iter().any(|r| {
+            let key_ok = dict
+                .syll_to_t9
+                .get(r.as_str())
+                .map_or(false, |k| k == seg);
+            let forced_ok = forced.is_empty()
+                || syll_equiv(dict, forced, r)
+                || syll_equiv(dict, r, forced);
+            key_ok && forced_ok
+        })
+    })
+}
+
+fn candidate_conforms_active(dict: &Dict, text: &str, active: &[String]) -> bool {
+    if text.is_empty() || active.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > active.len() {
+        return false;
+    }
+    // 先逐字校验读音（按单字读音集合）：自学习词可能因误选把「列表的…」挂上了
+    // jie|bian|de 的拼音记录，只信词拼音会把它放行；逐字与 active 对照可拦住。
+    if !text_chars_conform_active(dict, text, active) {
+        return false;
+    }
+    if let Some((py, _)) = dict.word_to_pinyin.get(text) {
+        let sylls: Vec<&str> = py.split_whitespace().collect();
+        let n_chars = chars.len();
+        // 误学词可能出现“8 个字挂 15 段拼音”的脏记录：字数与拼音段数不符直接剔除。
+        if sylls.len() != n_chars {
+            return false;
+        }
+        return sylls.iter().enumerate().all(|(i, s)| syll_equiv(dict, &active[i], s));
+    }
+    true
+}
+
+/// 组句路径（token 序列）是否逐段符合 active 读音（整句覆盖）。
+fn token_path_conforms_active(dict: &Dict, path: &[(String, u64)], active: &[String]) -> bool {
+    let mut pos = 0usize;
+    for (tok, _) in path {
+        if let Some((py, _)) = dict.word_to_pinyin.get(tok) {
+            let sylls: Vec<&str> = py.split_whitespace().collect();
+            if sylls.is_empty() || pos + sylls.len() > active.len() {
+                return false;
+            }
+            if sylls.iter().enumerate().any(|(j, s)| !syll_equiv(dict, &active[pos + j], s)) {
+                return false;
+            }
+            pos += sylls.len();
+        } else {
+            for ch in tok.chars() {
+                if pos >= active.len() {
+                    return false;
+                }
+                if !dict
+                    .char_readings
+                    .get(&ch)
+                    .map_or(false, |rs| rs.iter().any(|r| syll_equiv(dict, &active[pos], r)))
+                {
+                    return false;
+                }
+                pos += 1;
+            }
+        }
+    }
+    pos == active.len()
+}
+
+/// 把组句 token 路径展开成逐音节读音集合（词典词用词拼音；单字/未知词用单字读音集合）。
+fn path_reading_groups(dict: &Dict, path: &[(String, u64)]) -> Option<Vec<Vec<String>>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for (tok, _) in path {
+        if let Some((py, _)) = dict.word_to_pinyin.get(tok) {
+            let sylls: Vec<String> = py.split_whitespace().map(|s| s.to_string()).collect();
+            if sylls.is_empty() {
+                return None;
+            }
+            out.extend(sylls.into_iter().map(|s| vec![s]));
+        } else {
+            for ch in tok.chars() {
+                let rs = dict.char_readings.get(&ch)?.clone();
+                if rs.is_empty() {
+                    return None;
+                }
+                out.push(rs);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 候选组句路径的每个音节是否与锚点路径读音集合相交（同数字键不同读音直接排除）。
+fn path_readings_conform(dict: &Dict, cand: &[(String, u64)], anchor: &[Vec<String>]) -> bool {
+    let Some(cg) = path_reading_groups(dict, cand) else { return false };
+    if cg.len() != anchor.len() {
+        return false;
+    }
+    cg.iter().enumerate().all(|(i, cs)| {
+        cs.iter().any(|c| {
+            anchor[i]
+                .iter()
+                .any(|a| syll_equiv(dict, a, c) || syll_equiv(dict, c, a))
+        })
+    })
+}
+
+fn t9_compose(sylls: &[String], dict: &Dict, forced_prefix: &[String]) -> (String, Vec<(String, u64)>, f64) {
     let m = sylls.len();
     if m == 0 {
         return (String::new(), Vec::new(), f64::NEG_INFINITY);
@@ -3508,6 +4265,13 @@ fn t9_compose(sylls: &[String], dict: &Dict) -> (String, Vec<(String, u64)>, f64
                 };
                 for (wi, ww) in list.iter().take(WORD_BRANCH) {
                     let text = &dict.word_pool[*wi as usize];
+                    // 同上：多字词字数必须等于占用的音节数 k，防止脏词条把整句截短。
+                    if text.chars().count() != k {
+                        continue;
+                    }
+                    if !word_matches_forced_prefix(dict, text, i, forced_prefix) {
+                        continue;
+                    }
                     // 【v283】词库查无此词的自学习词，证据不足时不得当 Viterbi 词节点。
                     // 原因：一个 token 覆盖整串，天然比 m 个 token 少付 (m-1)×22.5 的
                     // token 惩罚 —— 只要用户曾整串选过一次（PC 实录
@@ -3542,6 +4306,15 @@ fn t9_compose(sylls: &[String], dict: &Dict) -> (String, Vec<(String, u64)>, f64
                     None => continue,
                 };
                 for (c, cw) in list.iter().take(CHAR_BRANCH) {
+                    if c.chars().count() != 1 {
+                        continue;
+                    }
+                    if !char_matches_t9_segment(dict, c, s) {
+                        continue;
+                    }
+                    if i < forced_prefix.len() && !char_matches_forced(dict, c, &forced_prefix[i]) {
+                        continue;
+                    }
                     // 单字节点同样要还原（v283）：`T 53 了 405` 会把「了」抬到 1e9 档，
                     // 直接取对数得 20.72，比它真实字频（10326846 → 16.15）还高，
                     // 而没被学习过的邻字仍是静态量纲 —— 两条路径的分数就此不可比。
@@ -3575,6 +4348,508 @@ fn t9_compose(sylls: &[String], dict: &Dict) -> (String, Vec<(String, u64)>, f64
     path.reverse();
     let composed = path.iter().map(|(w, _)| w.clone()).collect::<String>();
     (composed, path, best[m])
+}
+
+/// 九键整句 N-best（beam Viterbi）：为同一套切分保留多条候选整句，
+/// 交给字符级语言模型（P1）按上下文通顺度重排。
+///
+/// 旧的 `t9_compose` 只保留一条最大词频路径，而九键数字把大量同音词/同键字
+/// 压到同一串数字上（`ji shi du` 与 `li shi du`、`gan shou` 与 `hao shou`、
+/// `wan` 与 `yao` 等），单靠词频会稳定选出「好受到人工智能」「下降历史度」
+/// 这类语法/语义不通但字频更高的路径。这里用 beam 保留并列假设，再由 P1 重排。
+///
+/// 返回按引擎原分数降序的 `(整句, token 路径, 分数)`，路径用于反推顶部拼音串。
+fn t9_compose_nbest(
+    sylls: &[String],
+    dict: &Dict,
+    beam_width: usize,
+    forced_prefix: &[String],
+) -> Vec<(String, Vec<(String, u64)>, f64)> {
+    let m = sylls.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    const MAX_W: usize = 8;
+    const TOKEN_PENALTY: f64 = 22.5;
+    // 比单路径版放宽分支：旧版 WORD_BRANCH=8 会把「几十」（54744 第 9 位）直接裁掉，
+    // CHAR_BRANCH 放宽以保证「感/因/玩/化」等常用但字频不靠前的字能进入候选。
+    const CHAR_BRANCH_NB: usize = 28;
+    const WORD_BRANCH_NB: usize = 20;
+    struct Node<'a> {
+        text: String,
+        token: &'a str,
+        wt: u64,
+        parent: usize,
+        score: f64,
+    }
+    let mut arena: Vec<Node<'_>> = Vec::with_capacity(m * beam_width * 16);
+    arena.push(Node { text: String::new(), token: "", wt: 0, parent: usize::MAX, score: 0.0 });
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); m + 1];
+    buckets[0].push(0usize);
+    let order = |arena: &Vec<Node<'_>>, a: &usize, b: &usize| {
+        arena[*b].score.partial_cmp(&arena[*a].score).unwrap_or(std::cmp::Ordering::Equal)
+    };
+    for i in 0..m {
+        if buckets[i].is_empty() {
+            continue;
+        }
+        let mut cur = std::mem::take(&mut buckets[i]);
+        cur.sort_by(|a, b| order(&arena, a, b));
+        let mut seen = std::collections::HashSet::new();
+        cur.retain(|&idx| seen.insert(arena[idx].text.clone()));
+        cur.truncate(beam_width);
+        for pidx in cur {
+            let pscore = arena[pidx].score;
+            // 单字：与 t9_compose 同样取 char_by_t9（或 char_by_syll 兜底）
+            if let Some(list) = dict.char_by_t9.get(&sylls[i]).or_else(|| dict.char_by_syll.get(&sylls[i])) {
+                for (c, cw) in list.iter().take(CHAR_BRANCH_NB) {
+                    // 脏用户词条可能把多字短语塞进单音节键/单字表：单字节点必须真的只有一个字。
+                    if c.chars().count() != 1 {
+                        continue;
+                    }
+                    if !char_matches_t9_segment(dict, c, &sylls[i]) {
+                        continue;
+                    }
+                    if i < forced_prefix.len() && !char_matches_forced(dict, c, &forced_prefix[i]) {
+                        continue;
+                    }
+                    let base = c.chars().next().and_then(|ch| dict.char_weight.get(&ch).copied());
+                    let eff = t9_eff_freq(base, *cw);
+                    let prev_single = arena[pidx].token.chars().count() == 1;
+                    let prev_char = arena[pidx].text.chars().last();
+                    let cur_char = c.chars().next().unwrap_or(' ');
+                    let pair_bonus = if prev_single && prev_char.is_some() {
+                        t9_pair_transition_score(dict, prev_char.unwrap_or(' '), cur_char)
+                    } else {
+                        0.0
+                    };
+                    let mut text = String::with_capacity(arena[pidx].text.len() + c.len());
+                    text.push_str(&arena[pidx].text);
+                    text.push_str(c);
+                    let idx = arena.len();
+                    arena.push(Node {
+                        text,
+                        token: c.as_str(),
+                        wt: *cw,
+                        parent: pidx,
+                        score: pscore + eff.ln().max(0.0) - TOKEN_PENALTY + pair_bonus,
+                    });
+                    buckets[i + 1].push(idx);
+                }
+            }
+            // 多字词：最多 8 音节的同切分词
+            let max_k = MAX_W.min(m - i);
+            for k in 2..=max_k {
+                let key: String = sylls[i..i + k].concat();
+                let Some(list) = dict.word_by_t9.get(&key) else { continue };
+                for (wi, ww) in list.iter().take(WORD_BRANCH_NB) {
+                    let w = &dict.word_pool[*wi as usize];
+                    // 用户词库可能有“长数字键挂短文本”的脏条目：多字词必须恰好覆盖 k 个音节
+                    // （汉字字数 == k），否则会把组句的占位推进到结尾但只产出更少的字，
+                    // 候选整句被截短（如 15 段只组出 8 字「接边的早餐点一经」）。
+                    if w.chars().count() != k {
+                        continue;
+                    }
+                    if dict.learned_only.contains(w)
+                        && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0) < LEARN_SEG_MIN_PICKS
+                    {
+                        continue;
+                    }
+                    if !word_matches_forced_prefix(dict, w, i, forced_prefix) {
+                        continue;
+                    }
+                    let eff = t9_eff_freq(dict.static_weight.get(wi).copied(), *ww);
+                    let mut text = String::with_capacity(arena[pidx].text.len() + w.len());
+                    text.push_str(&arena[pidx].text);
+                    text.push_str(w);
+                    let idx = arena.len();
+                    arena.push(Node {
+                        text,
+                        token: w.as_str(),
+                        wt: *ww,
+                        parent: pidx,
+                        score: pscore + eff.ln().max(0.0) - TOKEN_PENALTY,
+                    });
+                    buckets[i + k].push(idx);
+                }
+            }
+        }
+    }
+    let mut fin = std::mem::take(&mut buckets[m]);
+    fin.sort_by(|a, b| order(&arena, a, b));
+    let mut seen = std::collections::HashSet::new();
+    fin.retain(|&idx| seen.insert(arena[idx].text.clone()));
+    // 终态不能只按 unigram 分数硬截断：同一个高频前缀（如「历史」）会把它后面
+    // 28 个同键字全塞满榜单，把「几十度」这类词频稍低但语境正确的路径挤出去。
+    // 改为按「最后一个 token 的父路径」分组，每组最多留 3 个收尾字，总数上限 96，
+    // 再交给 P1 语言模型重排。
+    const FINAL_PER_PARENT: usize = 3;
+    let final_cap = beam_width.saturating_mul(4).max(96);
+    let mut per_parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut fin_diverse: Vec<usize> = Vec::with_capacity(final_cap);
+    for &idx in &fin {
+        let parent = arena[idx].parent;
+        let cnt = per_parent.entry(parent).or_insert(0);
+        if *cnt < FINAL_PER_PARENT {
+            *cnt += 1;
+            fin_diverse.push(idx);
+            if fin_diverse.len() >= final_cap {
+                break;
+            }
+        }
+    }
+    fin_diverse.into_iter()
+        .map(|idx| {
+            let mut path = Vec::new();
+            let mut cur = idx;
+            while arena[cur].parent != usize::MAX {
+                let n = &arena[cur];
+                path.push((n.token.to_string(), n.wt));
+                cur = n.parent;
+            }
+            path.reverse();
+            (arena[idx].text.clone(), path, arena[idx].score)
+        })
+        .collect()
+}
+
+/// 全拼整句 N-best（beam Viterbi）：与 `t9_compose_nbest` 同思路，但走
+/// `word_by_pinyin` / `char_by_syll`，供整句级语言模型（P1）重排。
+/// 单靠 unigram 最优路径时，长句一旦某个音节被低频但成词的组合占住
+/// （如 看似 被拆成 看+是），整句候选里就没有正确句子可救；这里保留 beam 里的多条整句。
+pub fn pinyin_compose_nbest(
+    sylls: &[String],
+    dict: &Dict,
+    beam_width: usize,
+    context: &str,
+) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    let m = sylls.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    const MAX_W: usize = 8;
+    const TOKEN_PENALTY: f64 = 22.5;
+    const CHAR_BRANCH: usize = 16;
+    const WORD_BRANCH: usize = 12;
+    struct Node {
+        text: String,
+        parent: usize,
+        score: f64,
+        single: bool,
+    }
+    let mut arena: Vec<Node> = Vec::with_capacity(m * beam_width * 16);
+    arena.push(Node { text: String::new(), parent: usize::MAX, score: 0.0, single: false });
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); m + 1];
+    buckets[0].push(0usize);
+    let order = |arena: &Vec<Node>, a: &usize, b: &usize| {
+        arena[*b].score.partial_cmp(&arena[*a].score).unwrap_or(std::cmp::Ordering::Equal)
+    };
+    for i in 0..m {
+        if buckets[i].is_empty() {
+            continue;
+        }
+        let mut cur = std::mem::take(&mut buckets[i]);
+        cur.sort_by(|a, b| order(&arena, a, b));
+        let mut seen = HashSet::new();
+        cur.retain(|&idx| seen.insert(arena[idx].text.clone()));
+        cur.truncate(beam_width);
+        let _ = context;
+        for pidx in cur {
+            let pscore = arena[pidx].score;
+            if let Some(list) = dict.char_by_syll.get(&sylls[i]) {
+                for (c, cw) in list.iter().take(CHAR_BRANCH) {
+                    let base = c.chars().next().and_then(|ch| dict.char_weight.get(&ch).copied());
+                    let eff = t9_eff_freq(base, *cw);
+                    let pair_bonus = if arena[pidx].single {
+                        arena[pidx].text.chars().last().map(|pc| {
+                            t9_pair_transition_score(dict, pc, c.chars().next().unwrap_or(' '))
+                        }).unwrap_or(0.0)
+                    } else { 0.0 };
+                    let mut text = String::with_capacity(arena[pidx].text.len() + c.len());
+                    text.push_str(&arena[pidx].text);
+                    text.push_str(c);
+                    let idx = arena.len();
+                    arena.push(Node {
+                        text,
+                        parent: pidx,
+                        score: pscore + eff.ln().max(0.0) - TOKEN_PENALTY + pair_bonus,
+                        single: true,
+                    });
+                    buckets[i + 1].push(idx);
+                }
+            }
+            let max_k = MAX_W.min(m - i);
+            for k in 2..=max_k {
+                let key: String = sylls[i..i + k].concat();
+                let Some(list) = dict.word_by_pinyin.get(&key) else { continue };
+                for (wi, ww) in list.iter().take(WORD_BRANCH) {
+                    let w = &dict.word_pool[*wi as usize];
+                    if dict.learned_only.contains(w)
+                        && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0) < LEARN_SEG_MIN_PICKS
+                    {
+                        continue;
+                    }
+                    let eff = eff_weight(dict, *wi, *ww);
+                    let mut text = String::with_capacity(arena[pidx].text.len() + w.len());
+                    text.push_str(&arena[pidx].text);
+                    text.push_str(w);
+                    let idx = arena.len();
+                    arena.push(Node {
+                        text,
+                        parent: pidx,
+                        score: pscore + (eff.max(1) as f64).ln() - TOKEN_PENALTY,
+                        single: false,
+                    });
+                    buckets[i + k].push(idx);
+                }
+            }
+        }
+    }
+    let mut fin = std::mem::take(&mut buckets[m]);
+    fin.sort_by(|a, b| order(&arena, a, b));
+    let mut seen = HashSet::new();
+    fin.retain(|&idx| seen.insert(arena[idx].text.clone()));
+    let final_cap = beam_width.saturating_mul(4).max(128);
+    let mut per_parent: HashMap<usize, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(final_cap);
+    for &idx in &fin {
+        let parent = arena[idx].parent;
+        let cnt = per_parent.entry(parent).or_insert(0);
+        if *cnt < 12 {
+            *cnt += 1;
+            out.push(arena[idx].text.clone());
+            if out.len() >= final_cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 基于句子模型（P1）的整句局部搜索：从 unigram 整句出发，逐轮把 1~4 个音节的
+/// 词/字替换为同音候选（如 得→的、两气→亮起、没做成是→每座城市），用上下文
+/// 通顺度决定是否接受。相比按前缀裁剪的 beam，它直接比较完整句，不会出现
+/// 「部分前缀分数略低但整句最通顺」的正确写法被提前裁掉的问题。
+pub fn pinyin_lm_refine(
+    sylls: &[String],
+    dict: &Dict,
+    base: &str,
+    context: &str,
+    rounds: usize,
+) -> String {
+    use std::collections::HashSet;
+    let m = sylls.len();
+    let mut cur: Vec<char> = base.chars().collect();
+    if cur.len() != m || m == 0 {
+        return base.to_string();
+    }
+    let score1 = |text: &str| -> Option<f32> {
+        crate::lm_rerank::score_sentences(context, &[text]).map(|v| v.first().copied().unwrap_or(f32::NEG_INFINITY))
+    };
+    let Some(mut cur_score) = score1(base) else { return base.to_string() };
+    for _ in 0..rounds {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cands: Vec<String> = Vec::new();
+        seen.insert(cur.iter().collect::<String>());
+        for i in 0..m {
+            for len in 1..=3usize.min(m - i) {
+                let key: String = sylls[i..i + len].concat();
+                let mut alts: Vec<String> = Vec::new();
+                if len == 1 {
+                    if let Some(list) = dict.char_by_syll.get(&sylls[i]) {
+                        for (c, _) in list.iter().take(8) {
+                            if c.chars().count() == 1 { alts.push(c.clone()); }
+                        }
+                    }
+                } else if let Some(list) = dict.word_by_pinyin.get(&key) {
+                    for (wi, ww) in list.iter().take(8) {
+                        let w = &dict.word_pool[*wi as usize];
+                        if w.chars().count() == len
+                            && !(dict.learned_only.contains(w)
+                                && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0) < LEARN_SEG_MIN_PICKS)
+                        {
+                            alts.push(w.clone());
+                        }
+                    }
+                }
+                for alt in alts {
+                    if alt.is_empty() || cur[i..i + len].iter().collect::<String>() == alt {
+                        continue;
+                    }
+                    let mut v: Vec<char> = Vec::with_capacity(m);
+                    v.extend_from_slice(&cur[..i]);
+                    v.extend(alt.chars());
+                    v.extend_from_slice(&cur[i + len..]);
+                    let s: String = v.into_iter().collect();
+                    if seen.insert(s.clone()) {
+                        cands.push(s);
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            break;
+        }
+        let refs: Vec<&str> = cands.iter().map(|s| s.as_str()).collect();
+        let Some(scores) = crate::lm_rerank::score_sentences(context, &refs) else { break };
+        let mut best_i = usize::MAX;
+        let mut best_s = cur_score;
+        for (k, &sc) in scores.iter().enumerate() {
+            if sc > best_s + 0.0005 {
+                best_s = sc;
+                best_i = k;
+            }
+        }
+        if best_i == usize::MAX {
+            break;
+        }
+        cur = cands[best_i].chars().collect();
+        cur_score = best_s;
+    }
+    cur.into_iter().collect()
+}
+
+/// 九键整句的「同音邻域」候选：在 unigram 最优路径的每个词位/相邻词位上，
+/// 把该音节跨度替换成同九键的其他词或单字（历史→几十、是→式、制度→支付、
+/// 屏障→倾向、究竟+考验→久经考验等）。这些候选与最优句只差一个局部词，
+/// 正是 P1 句子模型最擅长判断、而纯词频容易判错的地方。
+fn t9_neighborhood(
+    base_text: &str,
+    base_path: &[(String, u64)],
+    sylls: &[String],
+    dict: &Dict,
+    base_score: f64,
+) -> Vec<(String, Vec<(String, u64)>, f64)> {
+    const TOKEN_PENALTY: f64 = 22.5;
+    let m = sylls.len();
+    let base_chars: Vec<char> = base_text.chars().collect();
+    if base_chars.len() != m || base_path.is_empty() {
+        return Vec::new();
+    }
+    // 词位 → 音节边界
+    let mut starts: Vec<usize> = Vec::with_capacity(base_path.len());
+    let mut ends: Vec<usize> = Vec::with_capacity(base_path.len());
+    let mut pos = 0usize;
+    for (w, _) in base_path {
+        let n = w.chars().count();
+        starts.push(pos);
+        pos += n;
+        ends.push(pos);
+    }
+    if pos != m {
+        return Vec::new();
+    }
+    let tok_score = |wt: u64| (wt.max(1) as f64).ln() - TOKEN_PENALTY;
+    let mut out: Vec<(String, Vec<(String, u64)>, f64)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(base_text.to_string());
+    let make_path = |t0: usize, t1: usize, alt: (String, u64)| -> Vec<(String, u64)> {
+        let mut p: Vec<(String, u64)> = Vec::with_capacity(base_path.len() + 1);
+        p.extend_from_slice(&base_path[..t0]);
+        p.push(alt);
+        p.extend_from_slice(&base_path[t1..]);
+        let _ = t1;
+        p
+    };
+    // 1) 单词位替换（单音节取同键字，多音节取同键词）
+    for t in 0..base_path.len() {
+        let a = starts[t];
+        let b = ends[t];
+        let pre: String = base_chars[..a].iter().collect();
+        let suf: String = base_chars[b..].iter().collect();
+        let old_delta = tok_score(base_path[t].1);
+        if b - a == 1 {
+            let list = match dict
+                .char_by_t9
+                .get(&sylls[a])
+                .or_else(|| dict.char_by_syll.get(&sylls[a]))
+            {
+                Some(l) => l,
+                None => continue,
+            };
+            for (c, cw) in list.iter().take(14) {
+                if c == &base_path[t].0 {
+                    continue;
+                }
+                let base = c.chars().next().and_then(|ch| dict.char_weight.get(&ch).copied());
+                let eff = t9_eff_freq(base, *cw) as u64;
+                let text = format!("{pre}{c}{suf}");
+                if seen.insert(text.clone()) {
+                    let score = base_score - old_delta + tok_score(eff);
+                    out.push((text, make_path(t, t + 1, (c.clone(), eff)), score));
+                }
+            }
+        } else {
+            let key: String = sylls[a..b].concat();
+            let Some(list) = dict.word_by_t9.get(&key) else { continue };
+            let mut added = 0usize;
+            for (wi, ww) in list {
+                if added >= 12 {
+                    break;
+                }
+                let w = &dict.word_pool[*wi as usize];
+                if dict.colloc_words.contains(wi) || w == &base_path[t].0 {
+                    continue;
+                }
+                if dict.learned_only.contains(w)
+                    && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0) < LEARN_SEG_MIN_PICKS
+                {
+                    continue;
+                }
+                let eff = t9_eff_freq(dict.static_weight.get(wi).copied(), *ww) as u64;
+                let text = format!("{pre}{w}{suf}");
+                if seen.insert(text.clone()) {
+                    let score = base_score - old_delta + tok_score(eff);
+                    out.push((text, make_path(t, t + 1, (w.clone(), eff)), score));
+                }
+                added += 1;
+            }
+        }
+    }
+    // 2) 相邻词位合并替换（两词/三词合成一个同键长词，如 究竟+考验→久经考验）
+    for span in [2usize, 3usize] {
+        if base_path.len() < span {
+            continue;
+        }
+        let limit = if span == 2 { 4 } else { 3 };
+        for t0 in 0..=base_path.len() - span {
+            let t1 = t0 + span;
+            let a = starts[t0];
+            let b = ends[t1 - 1];
+            let pre: String = base_chars[..a].iter().collect();
+            let suf: String = base_chars[b..].iter().collect();
+            let key: String = sylls[a..b].concat();
+            let Some(list) = dict.word_by_t9.get(&key) else { continue };
+            let old_delta: f64 = (t0..t1).map(|k| tok_score(base_path[k].1)).sum();
+            let mut added = 0usize;
+            for (wi, ww) in list {
+                if added >= limit {
+                    break;
+                }
+                let w = &dict.word_pool[*wi as usize];
+                let text = format!("{pre}{w}{suf}");
+                if dict.colloc_words.contains(wi) || seen.contains(&text) {
+                    continue;
+                }
+                if dict.learned_only.contains(w)
+                    && crate::decoder::user_dict::user_learn_count(*ww).unwrap_or(0) < LEARN_SEG_MIN_PICKS
+                {
+                    continue;
+                }
+                let eff = t9_eff_freq(dict.static_weight.get(wi).copied(), *ww) as u64;
+                seen.insert(text.clone());
+                let score = base_score - old_delta + tok_score(eff);
+                let mut p: Vec<(String, u64)> = Vec::with_capacity(base_path.len());
+                p.extend_from_slice(&base_path[..t0]);
+                p.push((w.clone(), eff));
+                p.extend_from_slice(&base_path[t1..]);
+                out.push((text, p, score));
+                added += 1;
+            }
+        }
+    }
+    out
 }
 
 /// 九键【跨切分枚举组词】：整串数字可能有多解切分（744542688 = shi|jian|tu 贪心，
@@ -3620,7 +4895,7 @@ fn enum_t9_compose(digits: &str, dict: &Dict) -> Option<(String, u64, Vec<(Strin
     let mut best_score = f64::NEG_INFINITY;
     let mut extras: Vec<(String, u64)> = Vec::new();
     for p in &plans {
-        let (composed, path, pscore) = t9_compose(p, dict);
+        let (composed, path, pscore) = t9_compose(p, dict, &[]);
         // 收集该切分组合路径中的全部多字词（如 里凹凸 的 path 含 凹凸），
         // 供候选区单独呈现（锁定 shi 后用户可直接选 凹凸）。
         for (w, wt) in &path {
@@ -3679,6 +4954,11 @@ fn prefix_t9_words(sylls: &[String], dict: &Dict) -> Vec<(String, u64)> {
                 // 而是 `rank_words_by_active` 把完整整句降级了 —— 已在该处修正。
                 for (wi, wt) in list.iter().take(PREFIX_PER_KEY) {
                     let w = &dict.word_pool[*wi as usize];
+                    // 前缀词必须恰好覆盖 k 个音节（字数 == k）；挡住用户词库里
+                    // “长数字键挂短/错文本”的脏条目进入前缀候选。
+                    if w.chars().count() != k {
+                        continue;
+                    }
                     if seen.insert(w.clone()) {
                         out.push((w.clone(), *wt));
                     }
@@ -3818,7 +5098,109 @@ fn syll_equiv(dict: &Dict, a: &str, b: &str) -> bool {    if a == b {
 ///   这样删除到不完整尾音节(如 "644")时拼音不会凭空消失。
 /// - `syllables`：每段备选拼音（active 排首，其余字母序），最后一段为进行中尾音节的候选首字母
 ///   （如 [..., "h", "g", "i"]），供 UI 左侧栏显示下一段可选首字母 + 点击选音。
+/// 锁定拼音只改了少数段时，尽量保留自动首选整句的其余用字：
+/// 以自动首选整句为底，仅替换“被强制改了读音”的那些段（取该读音最高频字），
+/// 避免重跑 Viterbi 后退化成同音字拼凑句（街边的早餐店… → 接变得早餐点…）。
+fn patch_auto_sentence_for_forced(
+    base: &str,
+    auto_res: &T9Result,
+    forced: &[String],
+    dict: &Dict,
+) -> Option<String> {
+    let mut chars: Vec<char> = base.chars().collect();
+    let n = auto_res.syllables.len();
+    if n == 0 || chars.len() != n {
+        return None;
+    }
+    let mut changed = false;
+    for i in 0..n {
+        let Some(f) = forced.get(i).filter(|f| !f.is_empty()) else { continue };
+        let cur = auto_res
+            .syllables
+            .get(i)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+        if !cur.is_empty() && (syll_equiv(dict, f, &cur) || syll_equiv(dict, &cur, f)) {
+            continue;
+        }
+        let rep = dict.char_by_syll.get(f.as_str())?.first()?.0.clone();
+        if rep.chars().count() != 1 {
+            return None;
+        }
+        chars[i] = rep.chars().next()?;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    let text: String = chars.into_iter().collect();
+    let active: Vec<String> = (0..n)
+        .map(|i| {
+            forced
+                .get(i)
+                .filter(|f| !f.is_empty())
+                .cloned()
+                .or_else(|| auto_res.syllables.get(i).and_then(|v| v.first()).cloned())
+                .unwrap_or_default()
+        })
+        .collect();
+    if text_chars_conform_active(dict, &text, &active) {
+        Some(text)
+    } else {
+        None
+    }
+}
+
 pub fn decode_t9_forced(digits: &str, forced: &[String], dict: &Dict) -> T9Result {
+    decode_t9_forced_with_rhythm(digits, forced, dict, &[])
+}
+
+/// 同 `decode_t9_forced`，但把节奏停顿边界透传给所有切分入口（整串重建 + 自动对照）。
+/// 为路径中的词逐字恢复读音：词表降采样后低频整词可能不在 `word_to_pinyin`，
+/// 但每个字仍在 `char_readings`，按对应切分段的九键码挑读音。
+pub fn pinyin_for_chars_along_segments(dict: &Dict, word: &str, segs: &[String]) -> Option<Vec<String>> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() != segs.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chars.len());
+    for (ch, seg) in chars.iter().zip(segs.iter()) {
+        let readings = dict.char_readings.get(ch)?;
+        let mut picked: Option<String> = None;
+        for r in readings {
+            if dict.syll_to_t9.get(r.as_str()).map_or(false, |k| k == seg) {
+                picked = Some(r.clone());
+                break;
+            }
+        }
+        if picked.is_none() {
+            // 模糊拼音：允许等价九键读音（如 z/zh），否则放弃整体定音
+            for r in readings {
+                if let Some(k) = dict.syll_to_t9.get(r.as_str()) {
+                    if k == seg
+                        || dict
+                            .fuzzy_t9_map
+                            .get(seg)
+                            .map_or(false, |alts| alts.iter().any(|a| a == k))
+                    {
+                        picked = Some(r.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        out.push(picked?);
+    }
+    Some(out)
+}
+
+pub fn decode_t9_forced_with_rhythm(
+    digits: &str,
+    forced: &[String],
+    dict: &Dict,
+    rhythm_marks: &[usize],
+) -> T9Result {
     let cleaned: String = digits
         .chars()
         .filter(|c| c.is_ascii_digit() && ('2'..='9').contains(c))
@@ -3852,12 +5234,47 @@ pub fn decode_t9_forced(digits: &str, forced: &[String], dict: &Dict) -> T9Resul
         }
         if ok {
             let rest = &cleaned[p..];
-            let (rs, rp) = split_t9(rest, dict);
+            let rest_marks: Vec<usize> = rhythm_marks
+                .iter()
+                .copied()
+                .filter(|&m| m > p && m < cleaned.len())
+                .map(|m| m - p)
+                .collect();
+            let (rs, rp) = split_t9_with_rhythm(rest, dict, &rest_marks);
             rebuilt.extend(rs);
-            return decode_t9_core(rebuilt, rp, forced, dict);
+                        // 【左栏确认自动分词】用户在左侧选中的前缀拼音若与自动解码的当前读音一致，
+            // 这属于「二次确认」而不是改拼音：必须原样保留整句候选（例如确认 jie|bian 后
+            // 「街边的早餐店…」仍居首），不能把锁定段从整句组合中切掉、只剩后半截组句。
+            // 仅前缀部分锁定时走此判断；全部段锁定的既有测试/逐段选字行为保持不变。
+            let mut patched_auto: Option<String> = None;
+            if locked_n < rebuilt.len() {
+                let (auto_sylls, auto_pending) = split_t9_with_rhythm(&cleaned, dict, rhythm_marks);
+                let auto_res = decode_t9_core(auto_sylls, auto_pending, &[], dict);
+                let same_as_auto = forced[..locked_n].iter().enumerate().all(|(i, f)| {
+                    auto_res
+                        .syllables
+                        .get(i)
+                        .and_then(|v| v.first())
+                        .map_or(false, |a| syll_equiv(dict, f, a))
+                });
+                if same_as_auto {
+                    return auto_res;
+                }
+                if let Some((base, _)) = auto_res.words.first() {
+                    patched_auto =
+                        patch_auto_sentence_for_forced(base, &auto_res, forced, dict);
+                }
+            }
+            let mut res = decode_t9_core(rebuilt, rp, forced, dict);
+            if let Some(patched) = patched_auto {
+                let n = res.syllables.len();
+                res.words.retain(|(w, _)| w != &patched && w.chars().count() != n);
+                res.words.insert(0, (patched, u64::MAX / 2));
+            }
+            return res;
         }
     }
-    let (sylls, pending) = split_t9(&cleaned, dict);
+    let (sylls, pending) = split_t9_with_rhythm(&cleaned, dict, rhythm_marks);
     decode_t9_core(sylls, pending, forced, dict)
 }
 
@@ -3892,7 +5309,21 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
     // 否则全部锁定后无任何整词候选（"重切分后候选空"）。
     let all_locked = locked_n >= sylls.len();
     let free: Vec<String> = sylls[locked_n..].to_vec();
-    let match_sylls: Vec<String> = if all_locked { sylls.clone() } else { free.clone() };
+    // 【锁音后仍按整句组句】左栏锁拼音是二次确认/改音，不是把前缀上屏：
+    // 整句组词必须仍覆盖全部音节，并在 Viterbi 中把锁定前缀当作读音约束；
+    // 旧实现只对未锁定后缀组句，导致锁 jie|bian 后「街边的早餐店…」消失、只剩「的要…」。
+    let match_sylls: Vec<String> = sylls.clone();
+    // 逐段读音约束（空串=不限制）：不仅前缀锁定，中途单改一段（zheng→zhen）也要
+    // 约束整句 Viterbi 在该位置选 zhen 音字，前后未改段继续自由组句；否则组句路径
+    // 会按默认音拼出与 active 不一致的整句，被一致性过滤后长句候选全部消失。
+    let forced_constraints: &[String] = if forced[..sylls.len().min(forced.len())]
+        .iter()
+        .any(|f| !f.is_empty())
+    {
+        &forced[..sylls.len().min(forced.len())]
+    } else {
+        &[]
+    };
     let joined = match_sylls.concat();
     // 在音节数字段序列上做最大匹配组词：整串非词典词（如 wozhidaoha）时，
     // 也能把子词拼出（我知道 + 哈），不退化成单字候选。
@@ -3904,29 +5335,109 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
     // `chi dao le`（段 326 的首个读音是 dao，fan 排在后面）。用户看到的读音与
     // 实际候选字不符，违反「候选必须与音节栏自洽」这条定案。
     let mut composed_str = String::new();
+    let mut top_path: Vec<(String, u64)> = Vec::new();
     let mut composed_py: Vec<String> = Vec::new();
     let mut words = if match_sylls.is_empty() || match_sylls.len() == 1 {
         Vec::new()
     } else {
         // 1) 词优先 Viterbi 求最优整句组词（如 我想吃饭了 压过 我想吃+犯+了）。
         //    多字词额外加 SPAN_BONUS，稳定压过其等价单字组合。
-        let (composed, path, _cs) = t9_compose(&match_sylls, dict);
-        composed_str = composed.clone();
-        // 路径逐词取读音（单字取字音），拼出的段数必须**严格等于**占位段数才采用，
-        // 否则说明有词是多音节同数字串（如 94264 既可能是 zhang 也可能是 xia+ni），
-        // 用到别处会错位 —— 此时宁可不采用。
-        let mut cpy: Vec<String> = Vec::new();
-        for (w, _) in &path {
-            match dict.word_to_pinyin.get(w) {
-                Some((p, _)) => cpy.extend(p.split_whitespace().map(|s| s.to_string())),
-                None => {
-                    cpy.clear();
-                    break;
+        //    九键长句（>=3 音节且无锁定段）同时跑 beam N-best，后面交给 P1 语言模型
+        //    在并列路径中选最通顺的一条（好受到→感受到、历史度→几十度等）。
+        let t_nb = std::time::Instant::now();
+        let nbest = if match_sylls.len() >= 3 && forced_constraints.is_empty() {
+            t9_compose_nbest(&match_sylls, dict, 12, &[])
+        } else if match_sylls.len() >= 3 {
+            // 手动改音（含句中单段改音）时放宽 beam，避免被约束位置附近的同键字早剪枝，
+            // 让 LM/邻域有机会看到完整同音候选句（如 真够/真后）。
+            t9_compose_nbest(&match_sylls, dict, 24, forced_constraints)
+        } else {
+            Vec::new()
+        };
+        let t_nb_el = t_nb.elapsed();
+        let (mut composed, mut path, cs) = if let Some((t, p, s)) = nbest.first() {
+            (t.clone(), p.clone(), *s)
+        } else {
+            t9_compose(&match_sylls, dict, forced_constraints)
+        };
+                // 语言模型候选池 = beam N-best + 在 unigram 最优路径上做「同音邻域」局部替换。
+        let t_nh = std::time::Instant::now();
+        let mut lm_pool: Vec<(String, Vec<(String, u64)>, f64)> = nbest.clone();
+        if match_sylls.len() >= 2 && !path.is_empty() {
+            for (t, p, sc) in t9_neighborhood(&composed, &path, &match_sylls, dict, cs) {
+                if let Some(pos) = lm_pool.iter().position(|(et, _, _)| et == &t) {
+                    // 同一条整句可能既在 beam 里又在邻域里：保留更高（更大）的 unigram 分。
+                    // 否则 beam 里一条低分副本会顶掉邻域算出的高分，LM/词频融合时吃亏。
+                    if sc > lm_pool[pos].2 {
+                        lm_pool[pos].2 = sc;
+                    }
+                } else {
+                    lm_pool.push((t, p, sc));
                 }
             }
         }
-        if cpy.len() == match_sylls.len() {
-            composed_py = cpy;
+        // 【机端跟手】beam+邻域往往有 ~100 条整句，逐条喂 6 层小模型在平板上要 ~250ms/键。
+        // 先按 unigram 分只保留前 24 条再打分：离线 31 句验证命中数与全量 96 条一致
+        // （目标句均在前 24），LM 批大小降为 1/4。
+        // 【LM 候选池多样性】只按 unigram 分截前 24 会让高频字家族占满整池：
+        // 九键同键字里某个字频率碾压其他字（如 468 键的「后」远高于「够」），
+        // 所有候选都带「后」，LM 再强也看不到「真够」这类正确搭配。截断前按
+        // 位置做字符覆盖：每个位置各保留最多 4 种不同字的最佳句子，再按分数
+        // 补足，保证同键备选字能进入 LM 重排。
+        // 手动改音/锁音时放宽到 64 条并每位置覆盖 8 种同键字（只在用户主动锁音的
+        // 按键上发生，正常连打仍 24 条不增加延迟）。
+        let lm_pool_cap = if forced_constraints.is_empty() { 24 } else { 128 };
+        let per_pos_chars = if forced_constraints.is_empty() { 2 } else { 16 };
+        if lm_pool.len() > lm_pool_cap {
+            let mut order: Vec<usize> = (0..lm_pool.len()).collect();
+            order.sort_by(|&a, &b| {
+                lm_pool[b].2.partial_cmp(&lm_pool[a].2).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let cand_chars: Vec<Vec<char>> = lm_pool
+                .iter()
+                .map(|(t, _, _)| t.chars().collect())
+                .collect();
+            let mut picked: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let max_len = cand_chars.iter().map(|c| c.len()).max().unwrap_or(0);
+            for pos in 0..max_len {
+                let mut seen_char: std::collections::HashSet<char> =
+                    std::collections::HashSet::new();
+                for &idx in &order {
+                    let Some(&ch) = cand_chars[idx].get(pos) else { continue };
+                    if seen_char.insert(ch) {
+                        picked.insert(idx);
+                        if seen_char.len() >= per_pos_chars {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut idxs: Vec<usize> = picked.into_iter().collect();
+            idxs.sort_by(|&a, &b| {
+                lm_pool[b].2.partial_cmp(&lm_pool[a].2).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            idxs.truncate(lm_pool_cap);
+            let mut chosen: std::collections::HashSet<usize> = idxs.iter().copied().collect();
+            for idx in order {
+                if idxs.len() >= lm_pool_cap {
+                    break;
+                }
+                if chosen.insert(idx) {
+                    idxs.push(idx);
+                }
+            }
+            lm_pool = idxs
+                .into_iter()
+                .map(|i| {
+                    let (t, p, s) = &lm_pool[i];
+                    (t.clone(), p.clone(), *s)
+                })
+                .collect();
+        }
+        let t_nh_el = t_nh.elapsed();
+        if std::env::var("DADA_T9_DEBUG").is_ok() {
+            eprintln!("[T9POOL] nbest={} pool={} nb={:?} nh={:?}", nbest.len(), lm_pool.len(), t_nb_el, t_nh_el);
         }
         // 2) 首位置多长度前缀词（我想吃饭了 / 我想吃 / 我想 / 我），
         //    供用户按任意粒度选词续打（选 我想吃 后保留 饭了 继续，选 我 后保留 想吃…）。
@@ -3963,6 +5474,11 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
                     .take(whole_limit)
                 {
                     let w = &dict.word_pool[*wi as usize];
+                    // 整串词必须覆盖全部音节（字数 == 整句段数）：用户词库可能把前缀短词
+                    // 误挂到更长的数字键上，不能让它冒充整句候选。
+                    if w.chars().count() != match_sylls.len() {
+                        continue;
+                    }
                     if whole_seen.insert(w.clone()) {
                         // ⚠️ 这里**不能**因为"薄证据"降档：自学习整词在自己的键上
                         // 必须立刻出现（test_t9_user_dict_xingne_surfaces /
@@ -3977,6 +5493,143 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         // Viterbi 合成整句：仅当它【不是】整串短语时才置顶（否则上面已加入）。
         // 避免无意义的合成短语(我只到了)压过真实整串短语(我知道了)。
         let composed_is_whole = ws.iter().any(|(w, _)| w == &composed);
+        // P1 句子语言模型重排 beam N-best：只在整串不是词典短语、且有 >=2 条并列整句时
+        // 介入，避免推翻词典里已验证的整串短语/用户自学习整词。
+        let mut lm_order: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+        if !lm_pool.is_empty() {
+            if !composed_is_whole && lm_pool.len() >= 2 {
+                let t_lm = std::time::Instant::now();
+                let cands: Vec<&str> = lm_pool.iter().map(|(t, _, _)| t.as_str()).collect();
+                // 公共前缀当上下文、只给不同的尾段打分：既避免整句逐字均值把
+                // 末段差异稀释掉（「下降几十度」比「下降历史都」更通顺），又更省算力。
+                let chars_list: Vec<Vec<char>> = cands.iter().map(|s| s.chars().collect()).collect();
+                let mut lcp = chars_list.first().map(|c| c.len()).unwrap_or(0);
+                for c in chars_list.iter().skip(1) {
+                    let mut i = 0usize;
+                    while i < lcp && i < c.len() && c[i] == chars_list[0][i] {
+                        i += 1;
+                    }
+                    lcp = i;
+                }
+                let ctx: String = chars_list[0][..lcp].iter().collect();
+                let tails: Vec<String> = chars_list
+                    .iter()
+                    .map(|c| c[lcp.min(c.len())..].iter().collect())
+                    .collect();
+                let tail_refs: Vec<&str> = tails.iter().map(|s| s.as_str()).collect();
+                if let Some(scores) = crate::lm_rerank::score_sentences(&ctx, &tail_refs) {
+                    if std::env::var("DADA_T9_DEBUG").is_ok() {
+                        eprintln!("[T9LM] pool={} lcp={} ctx={:?} elapsed={:?}", cands.len(), lcp, ctx, t_lm.elapsed());
+                    }
+                    if std::env::var("DADA_T9_SC_DUMP").is_ok() {
+                        for (i, (t, _, us)) in lm_pool.iter().enumerate() {
+                            eprintln!("[SC]\t{}\t{:.4}\t{:.3}\t{}", lcp, scores[i], us, t);
+                        }
+                    }
+                    // 【LM 与词频融合】小模型（6 层/8192 词表）单独排序会把常见搭配
+                    // 判错（手机支付→手机制度、个人化倾向→个人画屏障、久经考验→究竟考研）。
+                    // 把 unigram 整句对数分按字数归一后以 1.4 权重与 LM 分相加：
+                    // 长句里 LM 仍能纠正几十度/跳跃式/感受到等，词频则守住高频实词。
+                    // 正常自动输入用 1.8 保留词频惯性；用户手动改音/锁音时，未锁定段
+                    // 的同键字（后/够 同为 468）应主要由句级 LM 按语境决定，只留
+                    // 0.15 的 unigram 分数做稳定 tie-break，避免高频字把 LM 结论压死。
+                    let lm_unigram_w = if forced_constraints.is_empty() { 1.8 } else { 0.15 };
+                    let mut combined: Vec<f64> = (0..lm_pool.len())
+                        .map(|i| {
+                            let n = lm_pool[i].0.chars().count().max(1) as f64;
+                            scores[i] as f64 + lm_unigram_w * lm_pool[i].2 / n
+                        })
+                        .collect();
+                    let mut order: Vec<usize> = (0..lm_pool.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        combined[b].partial_cmp(&combined[a]).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let anchor_reading_groups = path_reading_groups(dict, &path);
+                    // 先按读音路径过滤，再选 LM 首位：锁了 jie|bian 时，即使同数字键的
+                    // lie|biao 句子在 LM 池里分更高，也绝不能把首选改回错误读音。
+                    let lm_forced: Vec<String> = forced[..match_sylls.len().min(forced.len())].to_vec();
+                    let valid_order: Vec<usize> = order
+                        .into_iter()
+                        .filter(|&k| {
+                            if !forced_constraints.is_empty() {
+                                return text_conforms_segment_constraints(
+                                    dict,
+                                    &lm_pool[k].0,
+                                    &match_sylls,
+                                    &lm_forced,
+                                );
+                            }
+                            match anchor_reading_groups {
+                                Some(ref anchor) => path_readings_conform(dict, &lm_pool[k].1, anchor),
+                                None => false,
+                            }
+                        })
+                        .collect();
+                    if let Some(&bi) = valid_order.first() {
+                        if lm_pool[bi].0 != composed {
+                            composed = lm_pool[bi].0.clone();
+                            path = lm_pool[bi].1.clone();
+                        }
+                    }
+                    // 只保留当前读音下的整句首选；不再把其余同长度整句塞进候选栏
+                    // （用户反馈：首位可以长，第二/第三位不该还是一条长句）。
+                    lm_order = valid_order
+                        .into_iter()
+                        .take(1)
+                        .map(|k| (lm_pool[k].0.clone(), lm_pool[k].1.clone()))
+                        .collect();
+                } else {
+                    lm_order = lm_pool.iter().map(|(t, p, _)| (t.clone(), p.clone())).collect();
+                }
+            } else {
+                lm_order = lm_pool.iter().map(|(t, p, _)| (t.clone(), p.clone())).collect();
+            }
+        }
+        composed_str = composed.clone();
+        top_path = path.clone();
+                        // 路径逐词取读音（单字取字音），拼出的段数必须**严格等于**占位段数才采用，
+        // 否则说明有词是多音节同数字串（如 94264 既可能是 zhang 也可能是 xia+ni），
+        // 用到别处会错位 —— 此时宁可不采用。
+        // 【低词频整词路径也要能定音】`word_to_pinyin` 会在加载末尾按词频降采样
+        // （trim_word_to_pinyin(300)），像「回归测试」(18) 这种在 tech.dict 里的词
+        // 进了 Viterbi 路径却查不到拼音，旧逻辑会清空 composed_py → active 回退成
+        // 每段最高频单字（hui hui…）→ 把正确的「回归测试通过」整句按读音过滤掉，
+        // 首位反而变成同数字的「会徽」。改为：词级读音缺省时，沿当前切分逐字回查
+        // char_readings，取与各段九键码一致的读音。
+        let mut cpy: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+        for (w, _) in &path {
+            let wlen = w.chars().count();
+            if pos + wlen > match_sylls.len() {
+                cpy.clear();
+                break;
+            }
+            let segs = &match_sylls[pos..pos + wlen];
+            let from_word = dict.word_to_pinyin.get(w).and_then(|(p, _)| {
+                let v: Vec<String> = p.split_whitespace().map(|s| s.to_string()).collect();
+                if v.len() == wlen
+                    && v.iter().zip(segs.iter()).all(|(s, seg)| {
+                        dict.syll_to_t9.get(s.as_str()).map_or(false, |k| k == seg)
+                    })
+                {
+                    Some(v)
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = from_word {
+                cpy.extend(v);
+            } else if let Some(v) = pinyin_for_chars_along_segments(dict, w, segs) {
+                cpy.extend(v);
+            } else {
+                cpy.clear();
+                break;
+            }
+            pos += wlen;
+        }
+        if pos == match_sylls.len() && cpy.len() == match_sylls.len() {
+            composed_py = cpy;
+        }
         if std::env::var("DADA_T9_DEBUG").is_ok() {
             eprintln!(
                 "[T9DBG] sylls={:?} composed={:?} is_whole={} ws={:?}",
@@ -3988,6 +5641,9 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         }
         if !composed_is_whole {
             ws.push((composed.clone(), W_SAME_SEG));
+            // 其余整句备选不再加入候选栏（避免第二/第三位仍是整条长句）；用户可按前缀词
+            // 或左栏锁定读音继续组句。
+            let _ = &lm_order;
         }
         // 3) 首位置多长度前缀词：真实短语按词频加入（不与整串短语重复）。
         let whole_words: std::collections::HashSet<String> =
@@ -4126,7 +5782,8 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
             if let Some((p, _)) = dict.word_to_pinyin.get(w) {
                 let v: Vec<String> = p.split_whitespace().map(|s| s.to_string()).collect();
                 let n = v.len();
-                if n == match_sylls.len() || n == sylls.len() {
+                // 词的拼音段数必须等于字数，避免误学脏记录（8 字挂 15 段拼音）抢先决定顶部读音。
+                if (n == match_sylls.len() || n == sylls.len()) && n == w.chars().count() {
                     found = v;
                     break;
                 }
@@ -4242,8 +5899,35 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
     // 同频保持键位原始字母序（sort_by 稳定）；无偏好记录时顺序不变。
     let pending_alts: Vec<String> = if !pending.is_empty() {
         let first = pending.chars().next().unwrap_or('0');
-        let mut letters: Vec<String> =
+        let base_letters: Vec<String> =
             t9_key_letters(first).iter().map(|s| s.to_string()).collect();
+        // pending 可能不止一位（如 "28" 正在打 cuo/cun）：首字母必须来自
+        // 真实以该数字前缀开头的音节（28 -> b/c，不能把单音 a 混进来）。
+        // 单键 pending 保持原键位字母表，避免改变既有单键选音体验。
+        let mut letters = if pending.len() > 1 {
+            let valid: std::collections::HashSet<char> = dict
+                .syll_by_t9
+                .iter()
+                .filter(|(k, _)| k.starts_with(&pending))
+                .filter_map(|(_, sylls)| sylls.first().and_then(|s| s.chars().next()))
+                .collect();
+            let filtered: Vec<String> = base_letters
+                .iter()
+                .filter(|l| {
+                    l.chars()
+                        .next()
+                        .map_or(false, |c| valid.contains(&c))
+                })
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                base_letters
+            } else {
+                filtered
+            }
+        } else {
+            base_letters
+        };
         if let Some(freq) = dict.t9_letter_freq.get(&first) {
             letters.sort_by(|a, b| {
                 let fa = freq
@@ -4298,11 +5982,9 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
         // （凹凸 与 段0=shi、段1=ji 比较永远 0 分 → unmatched）。
         // 全部段都锁定（如 fa|mian、ha|ha|ha）时 words 是全部段的整词，
         // 过滤必须用全部段的 active/seg_forced，把同数字串但读音无关的词滤掉。
-        let (r_active, r_forced): (Vec<String>, Vec<String>) = if all_locked {
-            (active.clone(), seg_forced.clone())
-        } else {
-            (active[locked_n..].to_vec(), seg_forced[locked_n..].to_vec())
-        };
+        // 整句 words 现在始终覆盖全部音节（含锁定前缀），过滤/计分也用全部 active 与 seg_forced，
+        // 不再按 locked_n 切片；否则前缀词/整句首音节索引会错位。
+        let (r_active, r_forced): (Vec<String>, Vec<String>) = (active.clone(), seg_forced.clone());
         let n_f = r_forced.iter().filter(|f| !f.is_empty()).count();
         rank_words_by_active(words, &r_active, &r_forced, dict, pp, n_f)
     } else if pending.is_empty() && !active.is_empty() {
@@ -4396,7 +6078,61 @@ fn decode_t9_core(sylls: Vec<String>, pending: String, forced: &[String], dict: 
     } else {
         words
     };
-
+    // 【候选服从当前读音 + 去掉异常长/重复项】
+    // 1) 手动输入/改拼音(forced)之外，候选整词必须与当前每段 active 拼音一致：
+    //    左栏显示 jie bian… 时，lie biao… / jie hua… 这类同数字键但不同读音的词不再混入；
+    //    前缀词（街边/街边的）按覆盖到的前几段校验，仍可正常选词。
+    // 2) 自学习误存的超长整段「词」长度不可能超过当前音节数，直接剔除。
+    let mut words = words;
+    let max_candidate_chars = sylls.len().max(1);
+    words.retain(|(w, _)| {
+        let wl = w.chars().count();
+        if wl == 0 || wl > max_candidate_chars {
+            return false;
+        }
+        // 当前受约束 Viterbi 组出的整句正文以路径读音为准：即使词库里同文本挂过
+        // 旧读音（如 灯光 改为 风 后），也不能把这条合法整句过滤掉；
+        // 但仍必须逐字服从 active 读音，避免自动组句里的同键错读整句（列表的…）漏网。
+        if !forced_constraints.is_empty() {
+            // 手动改过音（尤其句中某段）：锁定段读音必须精确匹配；未锁定段允许
+            // 同九键数字的不同读音，由句级 LM 选最通顺的字词（hou/gou 都可）。
+            return text_conforms_segment_constraints(dict, w, &match_sylls, &seg_forced);
+        }
+        if !composed_str.is_empty() && w == &composed_str {
+            return text_chars_conform_active(dict, w, &active);
+        }
+        // active 已含用户锁定读音（seg_forced 优先）；无论自动还是锁音状态，
+        // 候选的每个已覆盖音节都必须与当前读音一致（前缀词只校验其覆盖的前几段）。
+        candidate_conforms_active(dict, w, &active)
+    });
+    // 整句输入时满覆盖候选稳定置前（同优先级保持原词频序），短前缀词/误学半截词
+    // 不能再顶在整句前面，避免选完某个拼音后前面已确定的整句被短词顶掉。
+    if sylls.len() >= 3 {
+        words.sort_by_key(|(w, _)| if w.chars().count() == sylls.len() { 0u8 } else { 1u8 });
+    }
+    let mut words = unique_chars(words);
+    // 首位之后插入首位自身的拆分纠错变体（只改一个字/一个词），再保留其余候选。
+    if words.len() >= 1 {
+        let base = words[0].0.clone();
+        let edit_path: &[(String, u64)] = if base == composed_str { &top_path } else { &[] };
+        let edits = local_edit_variants(dict, &base, &active, edit_path, 6);
+        if !edits.is_empty() {
+            let mut merged: Vec<(String, u64)> = Vec::with_capacity(words.len() + edits.len());
+            merged.push(words[0].clone());
+            for e in edits {
+                if !words.iter().any(|(w, _)| w == &e.0) {
+                    merged.push(e);
+                }
+            }
+            for (w, wt) in words.iter().skip(1) {
+                if !merged.iter().any(|(x, _)| x == w) {
+                    merged.push((w.clone(), *wt));
+                }
+            }
+            words = merged;
+        }
+    }
+    
     let chars = if !pending.is_empty() {
         // 进行中尾音节：候选汉字应跟随「已选/默认首字母」，而非四个字母的全局混合。
         // - 用户在左栏选了某字母(pending_forced) -> 用该字母；
