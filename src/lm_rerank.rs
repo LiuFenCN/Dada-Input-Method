@@ -50,36 +50,50 @@ fn model_path_candidates() -> Vec<std::path::PathBuf> {
 }
 
 /// 全进程共享一份只读模型权重（约 4.5MB），各 DesktopSession 持有自己的 Reranker（带前缀缓存）。
+///
+/// 注意不能把「没找到」缓存成 None：安卓端模型路径由 `lmSetModelPath` 在进程启动后
+/// 才通过环境变量 `DADA_LM_MODEL` 传入，若首键输入早于该调用，会把失败永久缓存住。
 pub fn shared_model() -> Option<Arc<SentenceModel>> {
-    static MODEL: OnceLock<Option<Arc<SentenceModel>>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            if !lm_enabled() {
-                return None;
+    static MODEL: OnceLock<Arc<SentenceModel>> = OnceLock::new();
+    if let Some(m) = MODEL.get() {
+        return Some(m.clone());
+    }
+    if !lm_enabled() {
+        return None;
+    }
+    for p in model_path_candidates() {
+        let Ok(bytes) = std::fs::read(&p) else {
+            continue;
+        };
+        match SentenceModel::load(&bytes) {
+            Ok(m) => {
+                log::info!(
+                    "[LM] loaded sentence model {} (license={}, context={})",
+                    p.display(),
+                    m.license(),
+                    m.context_length()
+                );
+                let arc = Arc::new(m);
+                let _ = MODEL.set(arc.clone());
+                return Some(arc);
             }
-            for p in model_path_candidates() {
-                let Ok(bytes) = std::fs::read(&p) else {
-                    continue;
-                };
-                match SentenceModel::load(&bytes) {
-                    Ok(m) => {
-                        log::info!(
-                            "[LM] loaded sentence model {} (license={}, context={})",
-                            p.display(),
-                            m.license(),
-                            m.context_length()
-                        );
-                        return Some(Arc::new(m));
-                    }
-                    Err(e) => {
-                        log::warn!("[LM] model parse failed {}: {:?}", p.display(), e);
-                    }
-                }
+            Err(e) => {
+                log::warn!("[LM] model parse failed {}: {:?}", p.display(), e);
             }
-            log::info!("[LM] sentence model not found, reranker stays off");
-            None
-        })
-        .clone()
+        }
+    }
+    None
+}
+
+/// 给一组候选整句打分（逐字平均对数概率，越大越通顺）。
+/// 模型尚未就绪（安卓首键早于 lmSetModelPath、或桌面未找到权重）返回 None，
+/// 调用方保持引擎原顺序，不影响正常输入。
+pub fn score_sentences(context: &str, candidates: &[&str]) -> Option<Vec<f32>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let model = shared_model()?;
+    Some(model.score(context, candidates))
 }
 
 pub fn new_reranker() -> Option<Reranker> {

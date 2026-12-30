@@ -2303,6 +2303,83 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
         }
     }
 
+    // 【全拼 v415】完整多音节中文输入：默认整句 = 全拼统一整句（best_cover），放到
+    // 首位。旧逻辑会被 pin_prefix_words / inject_tail_words / enum_pinyin_compose
+    // 插成「就近」这种前缀词，导致安卓端打 jiujingkaoyande 首位是「就近」、打
+    // kaifang 首位是「开发」而不是完整整句。英文置顶、纠错置顶等不覆盖。
+    if full_match
+        && sylls_pinyin.len() >= 2
+        && !en_hit
+        && !edit_fix
+        && composition.chars().count() >= 2
+        && composition.chars().all(|c| !c.is_ascii())
+    {
+        match candidates.iter().position(|(w, _)| w == &composition) {
+            Some(p) if p > 0 => {
+                let item = candidates.remove(p);
+                candidates.insert(0, item);
+            }
+            None => candidates.insert(0, (composition.clone(), u64::MAX / 2)),
+            _ => {}
+        }
+    }
+
+    // 【全拼 v415】长整句（>=4 音节）句子模型择优：
+    // PC/安卓/Linux 共用同一套引擎与随包 4.5MB 句子模型。词典 N-best 只从
+    // 完整音节组句里取一小池（最多 8 条，不进展示列表），再把「当前整句 +
+    // 池内整句」交给模型按整句通意识别；只有模型比当前首选高出 0.15（平均
+    // 对数概率）且确有更通顺整句时才换首位。九键不经过这里，原有优化不受影响。
+    // 换首位后下面「2~5 字拆分组合」会按新的首位重新生成。
+    if full_match && remainder.is_empty() && sylls_pinyin.len() >= 4 && !edit_fix && !en_hit {
+        let m = sylls_pinyin.len();
+        let is_full_cjk = |w: &str| w.chars().count() == m && w.chars().all(|c| !c.is_ascii());
+        let leader = candidates
+            .first()
+            .filter(|(w, _)| is_full_cjk(w))
+            .map(|(w, _)| w.clone())
+            .or_else(|| {
+                let c = composition.clone();
+                if is_full_cjk(&c) { Some(c) } else { None }
+            });
+        if let Some(leader) = leader {
+            let mut pool: Vec<String> = vec![leader.clone()];
+            for (w, _) in candidates.iter().skip(1) {
+                if pool.len() >= 4 { break; }
+                if is_full_cjk(w) && !pool.iter().any(|x| x == w) {
+                    pool.push(w.clone());
+                }
+            }
+            let nb = pinyin_compose_nbest(&sylls_pinyin, dict, 32, "");
+            for w in nb.into_iter().take(8) {
+                if pool.len() >= 12 { break; }
+                if is_full_cjk(&w) && !pool.iter().any(|x| x == &w) {
+                    pool.push(w);
+                }
+            }
+            if pool.len() >= 2 {
+                let refs: Vec<&str> = pool.iter().map(|s| s.as_str()).collect();
+                if let Some(scores) = crate::lm_rerank::score_sentences("", &refs) {
+                    if scores.len() == pool.len() {
+                        let mut bi = 0usize;
+                        for i in 1..scores.len() {
+                            if scores[i] > scores[bi] { bi = i; }
+                        }
+                        if bi > 0 && scores[bi] - scores[0] > 0.15 {
+                            let chosen = pool[bi].clone();
+                            if let Some(pos) = candidates.iter().position(|(w, _)| w == &chosen) {
+                                let item = candidates.remove(pos);
+                                candidates.insert(0, item);
+                            } else {
+                                candidates.insert(0, (chosen.clone(), u64::MAX / 2 - 1));
+                            }
+                            composition = chosen;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 【全键/14键/双拼共用】长句首位之后优先给出首位自身的 2~5 字拆分组合
     // （如 我们 / 这里 / 天气 / 不错 / 天气不错），不再把整句只改一个字的“近似整句”
     // 排在前面；3~5 字短句仍保留局部改字纠错。只在完整切分且首位为中文长句时启用。
