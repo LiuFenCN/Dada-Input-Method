@@ -41,7 +41,21 @@ fn full_pinyin_exact_reading_and_long_sentence() {
         ("houtaiyunxingshifenzhongzidongguanbi", "后台运行十分钟自动关闭"),
         ("zhegefuhaoshurudefangshishifeichangfangbiande", "这个符号输入的方式是非常方便的"),
         ("fenfenzhongjiejuewenti", "分分钟解决问题"),
+        ("buxiaode", "不晓得"),
+        ("gerenhuaqingxiang", "个人化倾向"),
+        ("qufendubugao", "区分度不高"),
     ] {
         assert_eq!(top_for(&dict, py), want, "pinyin={py}");
     }
+}
+
+#[test]
+fn full_pinyin_multi_partition_combinations_are_listed() {
+    let dict = load_dict();
+    let mut dec = DecoderSession::new(dict.clone());
+    let _ = dec.input_pinyin("buxiaode");
+    let cands = dec.pinyin_candidates();
+    // 1+2（不+晓得）应成为首选；2+1（不小+的）应作为另一整串组合保留在候选中。
+    assert_eq!(cands.first().map(|s| s.as_str()), Some("不晓得"), "cands={:?}", &cands[..cands.len().min(10)]);
+    assert!(cands.iter().any(|w| w == "不小的"), "不应丢掉 2+1 组合: {:?}", &cands[..cands.len().min(15)]);
 }

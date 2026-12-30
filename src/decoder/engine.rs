@@ -1555,7 +1555,18 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                 let path_char = |i: usize| -> Option<(String, u64)> {
                     dict.char_by_syll.get(&sylls_pinyin[i]).and_then(|l| l.first().cloned())
                 };
-                let (_path, composed) = word_lattice(&sylls_pinyin, &path_word, &path_char);
+                let (_path, mut composed) = word_lattice(&sylls_pinyin, &path_word, &path_char);
+                // 【全拼 v416】多音节组合 N-best：除了整串和固定最长词贪心（buxiaode →
+                // 不小+的），还要枚举所有合法分词组合（不+晓得、不小+的、不+小+的…），
+                // 1+2/2+1/1+1+1… 都参与打分。以「多字词覆盖字数」优先，同覆盖取
+                // 词典对数词频和（不+晓得 优于 不小+的），最优者作为默认整句，其余
+                // 组合紧随其后进入候选，用户不必翻页找 1+2 拆法。
+                let part_nbest = pinyin_partition_nbest(&sylls_pinyin, dict, 8);
+                if let Some((best, _)) = part_nbest.first() {
+                    if best.chars().count() == sylls_pinyin.len() {
+                        composed = best.clone();
+                    }
+                }
                 // 组词结果作为默认提交文本（如 我知道哈），替代逐音节单字拼接（我只大哦哈）
                 composition = if composed.is_empty() {
                     sylls_pinyin.concat()
@@ -1623,6 +1634,14 @@ pub fn decode_pinyin(input: &str, dict: &Dict) -> PinyinResult {
                         if seen.insert(sub.clone()) {
                             cands.push((sub.clone(), u64::MAX / 2 + *w));
                         }
+                    }
+                }
+                // 【全拼 v416】多音节组合 N-best 的其余组合（已按多字词覆盖 + 对数
+                // 词频排好序）：如 wozhidao 的「我知道/我+知道」、buxiaode 的
+                // 「不小的/不晓得」，全部整串覆盖当前所有音节，紧跟最优整句之后。
+                for (alt, _sc) in part_nbest.iter().skip(1) {
+                    if alt != &composed && seen.insert(alt.clone()) {
+                        cands.push((alt.clone(), u64::MAX / 2 - 1));
                     }
                 }
                 // ② 分词层·单字候选：某音节的单字（含模糊等价音节），按词频降序追加
@@ -3817,6 +3836,71 @@ fn swap_to_syllable(sub: &str, dict: &Dict) -> Option<String> {
 /// 说明：不能用"词频 Viterbi"——单个汉字语料频率远超多字词，纯按 ln(词频) 求和
 /// 必然选单字（这正是原 bug 根因）。这里改用语义明确的"最大匹配"规则，
 /// 命中词典词就优先合并，正好满足"长拼音也要保持最多匹配效果"的诉求。
+/// 【全拼 v416】多音节组合 N-best：在精确音节序列上枚举报词组合
+/// （整词、1+2、2+1、1+1+1…），每个多字词按覆盖字数给覆盖分，同覆盖按
+/// 词典对数词频和比较。解决只走最长词贪心时 buxiaode 只出「不小+的」、
+/// 永远组不出「不+晓得」的问题。返回按得分降序、去重后的整串组合。
+fn pinyin_partition_nbest(sylls: &[String], dict: &Dict, limit: usize) -> Vec<(String, f64)> {
+    if sylls.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    const BEAM: usize = 24;
+    const WORD_COVER_BONUS: f64 = 1_000_000.0;
+    let m = sylls.len();
+    let mut dp: Vec<Vec<(f64, usize, String)>> = vec![Vec::new(); m + 1];
+    dp[0].push((0.0, 0, String::new()));
+    for i in 0..m {
+        let cur = std::mem::take(&mut dp[i]);
+        if cur.is_empty() {
+            continue;
+        }
+        for k in 1..=std::cmp::min(8, m - i) {
+            let edge: Option<(String, u64, f64, usize)> = if k == 1 {
+                dict.char_by_syll
+                    .get(&sylls[i])
+                    .and_then(|l| l.first())
+                    .filter(|(w, _)| w.chars().count() == 1)
+                    .map(|(w, wt)| (w.clone(), *wt, 0.0, 0))
+            } else {
+                let key: String = sylls[i..i + k].concat();
+                dict.word_by_pinyin
+                    .get(&key)
+                    .and_then(|l| {
+                        l.iter()
+                            .filter_map(|(wi, wt)| {
+                                let (w, wwt) = dict.word_at(*wi, *wt);
+                                (w.chars().count() == k).then_some((w, wwt))
+                            })
+                            .max_by_key(|(_, wt)| *wt)
+                    })
+                    .map(|(w, wt)| (w, wt, k as f64 * WORD_COVER_BONUS, k))
+            };
+            let Some((word, wt, cover_bonus, cover_chars)) = edge else { continue; };
+            let edge_score = cover_bonus + (wt.max(1) as f64).ln();
+            for (sc, cov, text) in &cur {
+                let mut nt = String::with_capacity(text.len() + word.len());
+                nt.push_str(text);
+                nt.push_str(&word);
+                let dest = &mut dp[i + k];
+                dest.push((sc + edge_score, cov + cover_chars, nt));
+                dest.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2))
+                });
+                dest.dedup_by(|a, b| a.2 == b.2);
+                dest.truncate(BEAM);
+            }
+        }
+    }
+    let mut out = std::mem::take(&mut dp[m]);
+    // 只保留至少包含一个多字词的组合；全单字路径不是「组合词」，单字
+    // 候选下面会逐音节单独给，不能把「我之到」这种整串噪声塞进整句层。
+    out.retain(|(_, cov, _)| *cov > 0);
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    out.dedup_by(|a, b| a.2 == b.2);
+    out.truncate(limit);
+    out.into_iter().map(|(sc, _cov, text)| (text, sc)).collect()
+}
+
 fn word_lattice(
     segs: &[String],
     seg_word: &dyn Fn(usize, usize) -> Option<(String, u64)>,
